@@ -77,6 +77,8 @@ export interface PostResult {
    *  blocking, and this bot's latest review already carries the same headline
    *  (the summary comment was updated). */
   reviewSkipped?: boolean
+  /** Earlier blocking altimate reviews dismissed because this run no longer blocks. */
+  dismissedReviews?: number
 }
 
 /** Only a 422 that is actually about line POSITIONING justifies silently
@@ -95,6 +97,13 @@ function describeError(e: any): string {
 /** Headline of a review this bot posted (see verdictHeadline). */
 const BOT_REVIEW_RE = /(Approved|Reviewed with comments|Changes requested)\b.*\((trivial|lite|full) tier/
 
+/** The Octokit surface the poster uses; injectable so the posting rules
+ *  (dedup, dismissal, skip) are testable without the network. `users` is
+ *  optional: it only resolves the token's login for non-bot tokens. */
+export type GitHubClient = Pick<Octokit, "paginate"> & {
+  rest: Pick<Octokit["rest"], "issues" | "pulls"> & Partial<Pick<Octokit["rest"], "users">>
+}
+
 const statusOf = (e: any): number | undefined => e?.status ?? e?.response?.status
 
 /** Wait before retrying a transient `/user` failure, so a 429 or a brief 5xx can clear. */
@@ -105,7 +114,8 @@ const ACTIONS_BOT_LOGIN = "github-actions[bot]"
 
 /** The token's own login, or `undefined` for a token that cannot read `/user`
  *  (an app or Actions token). A transient failure is retried once, then thrown. */
-async function authenticatedLogin(octo: Octokit): Promise<string | undefined> {
+async function authenticatedLogin(octo: GitHubClient): Promise<string | undefined> {
+  if (!octo.rest.users) return undefined
   for (let attempt = 0; ; attempt++) {
     try {
       return (await octo.rest.users.getAuthenticated()).data.login
@@ -121,8 +131,9 @@ async function authenticatedLogin(octo: Octokit): Promise<string | undefined> {
 export async function postGitHubReview(
   env: VerdictEnvelope,
   target: GitHubTarget,
-  octo: Octokit = new Octokit({ auth: target.token }),
+  client?: GitHubClient,
 ): Promise<PostResult> {
+  const octo = client ?? new Octokit({ auth: target.token })
   const { owner, repo, prNumber } = target
   const result: PostResult = { inlineFellBack: false }
 
@@ -179,6 +190,7 @@ export async function postGitHubReview(
   // ignores line numbers) is not posted again on the next push.
   let posted = new Set<string>()
   let lastBotHeadline: string | undefined
+  let staleBlocking: number[] = []
   try {
     const [reviewComments, reviews] = await Promise.all([
       octo.paginate(octo.rest.pulls.listReviewComments, { owner, repo, pull_number: prNumber, per_page: 100 }),
@@ -187,11 +199,14 @@ export async function postGitHubReview(
     // Only this bot's own comments count: a marker anyone else posts (or quotes)
     // must not suppress a finding. Unknown bot login: dedup nothing.
     posted = postedFindingIds(reviewComments.filter((c) => !!botLogin && c.user?.login === botLogin).map((c) => c.body))
-    // Reviews are listed oldest first; only this bot's own latest review counts.
-    const mine = botLogin
-      ? reviews.filter((r) => r.user?.login === botLogin && BOT_REVIEW_RE.test(r.body ?? ""))
-      : []
-    lastBotHeadline = mine.at(-1)?.body?.trim()
+    // Reviews are listed oldest first; only this bot's own reviews count. When
+    // the bot's login is unknown, fall back to the headline match alone for
+    // dismissal, and never skip (no own-review headline to compare).
+    const botReviews = reviews.filter(
+      (r) => BOT_REVIEW_RE.test(r.body ?? "") && (!botLogin || r.user?.login === botLogin),
+    )
+    lastBotHeadline = botLogin ? botReviews.at(-1)?.body?.trim() : undefined
+    staleBlocking = botReviews.filter((r) => r.state === "CHANGES_REQUESTED").map((r) => r.id)
   } catch {
     /* listing failed: post everything rather than nothing */
   }
@@ -211,6 +226,28 @@ export async function postGitHubReview(
   const eligible = inlineComments(env, new Set(), commentable)
   const comments = eligible.filter((c) => ![...postedFindingIds([c.body])].some((id) => posted.has(id)))
   result.inlineSkippedAsPosted = eligible.length - comments.length
+
+  // Gate lifecycle: when this run no longer blocks, an earlier blocking
+  // altimate review would keep the PR blocked forever. Dismiss it, pointing at
+  // the new verdict. (Requires `pull-requests: write`; a failure is non-fatal.)
+  if (event === "COMMENT" && staleBlocking.length) {
+    let dismissed = 0
+    for (const id of staleBlocking) {
+      try {
+        await octo.rest.pulls.dismissReview({
+          owner,
+          repo,
+          pull_number: prNumber,
+          review_id: id,
+          message: `Superseded by a newer altimate review: ${reviewBody}`,
+        })
+        dismissed++
+      } catch {
+        /* keep going; the summary still shows the current verdict */
+      }
+    }
+    result.dismissedReviews = dismissed
+  }
 
   // Nothing new inline, not blocking, and this bot's latest review already says
   // the same thing: the updated summary comment covers it; another identical

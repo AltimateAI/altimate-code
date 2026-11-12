@@ -335,22 +335,25 @@ export function coverageNotes(env: VerdictEnvelope, maxChars = Infinity): string
   const undecided = env.findings.filter((f) => f.degraded).length
   if (undecided) notes.push(`${undecided} finding(s) could not be decided by the engine and are marked _unverified_.`)
   const unverified = env.scope?.unverified ?? []
-  if (unverified.length) {
-    // One line per reason: models can lack the head compile or the base compile.
-    const byReason = new Map<string, string[]>()
-    for (const u of unverified) byReason.set(u.reason, [...(byReason.get(u.reason) ?? []), u.path])
-    for (const [reason, paths] of byReason) {
-      const label = `${paths.length} model(s) not verified by the engine — ${reasonOf(reason)}`
-      // Whole paths only: at most 5, and within an even share of the notes budget.
-      const shown = takeWhole(
-        paths.slice(0, 5).map((p) => `\`${p}\``),
-        maxChars / (byReason.size + 1) - label.length - 30,
-        ", ",
-      )
-      const more = paths.length > shown.length ? `${shown.length ? " and " : " "}${paths.length - shown.length} more` : ""
-      notes.push(`${label}:${shown.length ? " " : ""}${shown.join(", ")}${more}.`)
-    }
-    notes.push("Run `dbt compile` (and compile the base into `target-base/`) for equivalence and lineage checks.")
+  const byReason = new Map<string, string[]>()
+  for (const u of unverified) byReason.set(u.reason, [...(byReason.get(u.reason) ?? []), u.path])
+  for (const [reason, paths] of byReason) {
+    const label = `${paths.length} model(s) not fully verified — ${reasonOf(reason)}`
+    const hint = /compiled SQL/.test(reason)
+      ? " Run `dbt compile` (and compile the base into `target-base/`) for equivalence and lineage checks."
+      : ""
+    // Whole paths only: at most 5, and within an even share of the notes budget.
+    const shown = takeWhole(
+      paths.slice(0, 5).map((p) => `\`${p}\``),
+      maxChars / (byReason.size + 1) - label.length - hint.length - 30,
+      ", ",
+    )
+    const more = paths.length > shown.length ? `${shown.length ? " and " : " "}${paths.length - shown.length} more` : ""
+    notes.push(`${label}:${shown.length ? " " : ""}${shown.join(", ")}${more}.${hint}`)
+  }
+  if (env.engineErrors?.length) {
+    const list = env.engineErrors.map((e) => `${e.method} ×${e.count} (${reasonOf(e.reason)})`).join("; ")
+    notes.push(`Some engine checks failed and did not run: ${list}. This verdict is not a clean approval.`)
   }
   if (env.scope?.outOfScopeFiles)
     notes.push(`${env.scope.outOfScopeFiles} changed file(s) outside the dbt project were not reviewed.`)

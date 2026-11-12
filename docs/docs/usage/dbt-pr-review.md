@@ -352,6 +352,13 @@ rubric:
   cannot follow (Jinja that builds the select list, lateral or scalar
   subqueries, unusual syntax), or in a model whose output also takes a `*` or a
   Jinja column list over a table, whose columns the SQL does not show.
+  A model the PII check could not analyse is listed as not fully verified.
+- **Failures are never a clean pass:** if an engine check throws, the comment
+  names it and the verdict is at most COMMENT, never APPROVE (envelope
+  `engineErrors`). A failure on one file marks that file unverified and the rest
+  of the PR is still reviewed.
+- **The gate clears itself:** when a rerun no longer blocks, the earlier blocking
+  altimate review is dismissed (needs `pull-requests: write`).
 
 ### Risk-tier path tokens
 
