@@ -386,6 +386,7 @@ export async function postGitHubReview(
         result.reviewId = r.data.id
         result.inlineFellBack = false
         result.inlineDropped = comments.length - verified.length
+        await dismissStale()
         return result
       } catch (e3: any) {
         // Another positioning 422 falls through to the event-only review; any
