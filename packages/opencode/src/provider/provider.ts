@@ -2033,11 +2033,13 @@ export namespace Provider {
       mergeProvider(providerID, partial)
     }
 
-    // altimate_change start — record the saved login type; see `auth` on Info
+    // altimate_change start — record the saved login type; see `auth` on Info. Its own read keeps the
+    // upstream API-key loop above unchanged. OPENCODE_AUTH_CONTENT is parsed without validation, so
+    // only a known type is reported.
     const savedLogins = await Auth.all()
     for (const [id, provider] of Object.entries(providers)) {
-      const saved = savedLogins[id]
-      if (saved) provider.auth = saved.type
+      const type = savedLogins[id]?.type
+      if (type === "api" || type === "oauth" || type === "wellknown") provider.auth = type
     }
     // altimate_change end
 

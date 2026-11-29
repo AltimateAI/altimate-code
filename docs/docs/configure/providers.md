@@ -556,15 +556,18 @@ The `small_model` is used for lightweight tasks like summarization and context c
 
 In the TUI, `/logout` signs out of the provider behind the model you're using. The command names it and how you signed in, for example "Log out of OpenAI (ChatGPT subscription)" or "Log out of OpenAI (API key)". To sign out of a different provider, switch to one of its models first.
 
-After you confirm, the saved login is removed, the provider list reloads, and the session switches to another connected model. If no provider is left, the connect picker opens.
+After you confirm, the saved login is removed and the provider list reloads. If the provider is gone, the session switches to another connected model; if no provider is left, the connect picker opens.
+
+For the Claude Agent provider, `/logout` shows "Log out of Claude Agent (Claude Code connection)". It disconnects Claude Agent from Altimate Code; your Claude Code sign-in stays as it is.
 
 Some providers have no saved login to remove:
 
 - **Set by an environment variable**, such as `OPENAI_API_KEY`: `/logout` names the variable. Unset it and restart to disconnect.
 - **Set in your config**: remove the provider from the config file.
-- **Connected outside Altimate Code**, such as the Claude Agent provider, which uses your Claude Code sign-in: sign out in that tool.
+- **OpenCode free models**: they need no login, so there is nothing to log out of.
+- **Connected outside Altimate Code**, by another tool: sign out in that tool.
 
-If a provider has both a saved login and an environment variable, `/logout` removes the saved login and tells you the provider is still connected through the variable.
+If a provider has both a saved login and an environment variable or a config entry, `/logout` removes the saved login. The provider stays connected that way, and `/logout` tells you how to remove it.
 
 From a terminal, `altimate providers logout [provider]` removes any saved login. Without a provider it lists the ones you can choose.
 

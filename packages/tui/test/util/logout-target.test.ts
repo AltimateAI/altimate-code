@@ -65,6 +65,9 @@ describe("logoutTarget", () => {
       [provider({ id: "google", name: "Google", source: "env", env: ["GOOGLE_API_KEY", "GEMINI_API_KEY"] })],
     )
     expect(logoutTitle(target)).toBe("Google is set by an environment variable")
+    expect(target?.kind === "external" && target.hint).toBe(
+      "Google is set by an environment variable. Unset it and restart to disconnect.",
+    )
   })
 
   test("a provider from config without a saved login points at the config", () => {
@@ -73,8 +76,43 @@ describe("logoutTarget", () => {
   })
 
   test("a provider connected by another tool says there is nothing to remove", () => {
-    const target = logoutTarget({ providerID: "claude-agent" }, [provider({ id: "claude-agent", name: "Claude" })])
+    const target = logoutTarget({ providerID: "acme" }, [provider({ id: "acme", name: "Acme" })])
     expect(target?.kind).toBe("external")
-    expect(logoutTitle(target)).toBe("Claude is connected outside Altimate Code")
+    expect(logoutTitle(target)).toBe("Acme is connected outside Altimate Code")
+  })
+
+  test("Claude Agent is named as the Claude Code connection, not an API key", () => {
+    // `/connect` saves { type: "api", key: "claude-code-login" } for it; the login itself stays with `claude`.
+    const target = logoutTarget(
+      { providerID: "claude-agent" },
+      [provider({ id: "claude-agent", name: "Claude Agent", auth: "api" })],
+    )
+    expect(target?.kind).toBe("saved")
+    expect(logoutTitle(target)).toBe("Log out of Claude Agent (Claude Code connection)")
+  })
+
+  test("OpenCode free models say there is no login, not that another tool connected them", () => {
+    const target = logoutTarget({ providerID: "opencode" }, [provider({ id: "opencode", name: "OpenCode Zen" })])
+    expect(target?.kind).toBe("external")
+    expect(logoutTitle(target)).toBe("OpenCode Zen free models need no login")
+  })
+
+  test("OpenCode with a saved key is logged out like any saved key", () => {
+    const target = logoutTarget(
+      { providerID: "opencode" },
+      [provider({ id: "opencode", name: "OpenCode Zen", auth: "api" })],
+    )
+    expect(logoutTitle(target)).toBe("Log out of OpenCode Zen (API key)")
+  })
+
+  test("with several saved logins, the target is the current model's provider", () => {
+    const providers = [
+      provider({ id: "anthropic", name: "Anthropic", auth: "api" }),
+      provider({ id: "openai", name: "OpenAI", auth: "oauth" }),
+      provider({ id: "google", name: "Google", source: "env", env: ["GOOGLE_API_KEY"] }),
+    ]
+    const target = logoutTarget({ providerID: "openai" }, providers)
+    expect(target).toEqual({ kind: "saved", providerID: "openai", label: "OpenAI (ChatGPT subscription)" })
+    expect(logoutTarget({ providerID: "google" }, providers)?.kind).toBe("external")
   })
 })

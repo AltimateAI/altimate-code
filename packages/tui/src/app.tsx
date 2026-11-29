@@ -910,13 +910,12 @@ function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPlugi
     } else {
       try {
         await sdk.client.auth.remove({ providerID: target.providerID }, { throwOnError: true })
-        await sdk.client.instance.dispose()
+        await sdk.client.instance.dispose(undefined, { throwOnError: true })
       } catch (err) {
         toast.show({ variant: "error", message: err instanceof Error ? err.message : "Logout failed" })
         return
       }
     }
-    if (!othersConnected) resetSetupComplete()
     // The instance reload drops the provider from the synced list; the current model then falls
     // back to another connected one. Say which, or reopen /connect when nothing is left.
     const remaining = () => sync.data.provider.find((item) => item.id === target.providerID)
@@ -926,7 +925,15 @@ function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPlugi
       const provider = remaining()
       return !provider || (target.kind === "saved" && !provider.auth)
     })
-    if (!settled) return
+    if (!settled) {
+      // The gateway and Base sign-outs report their own failure; this covers a reload that is slow or lost.
+      toast.show({
+        variant: "warning",
+        message: `The provider list hasn't reloaded yet. If ${target.label} is still listed, run /logout again or restart.`,
+        duration: 8000,
+      })
+      return
+    }
     const still = remaining()
     if (still) {
       const after = logoutTarget({ providerID: still.id }, sync.data.provider)
@@ -937,6 +944,8 @@ function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPlugi
       })
       return
     }
+    // Only now is the sign-out known to have landed; with nothing else connected, setup starts over.
+    if (!othersConnected) resetSetupComplete()
     const next = local.model.current()
     if (!next || next.providerID === target.providerID) {
       dialog.replace(() => <DialogModelWelcome />)
@@ -1193,8 +1202,7 @@ function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPlugi
         category: "Provider",
       },
       // altimate_change end
-      // altimate_change start — /auth: sign in to the Altimate LLM Gateway directly;
-      // /logout: clear the stored gateway credential and disconnect.
+      // altimate_change start — /auth: sign in to the Altimate LLM Gateway directly
       {
         name: "altimate.auth",
         title: "Sign in to Altimate LLM Gateway",
@@ -1205,6 +1213,7 @@ function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPlugi
         },
         category: "Provider",
       },
+      // altimate_change end
       // altimate_change start — /logout signs out of the provider behind the current model; the
       // title names it, e.g. "Log out of OpenAI (ChatGPT subscription)". See util/logout-target.ts.
       {
@@ -1217,7 +1226,6 @@ function App(props: { onSnapshot?: () => Promise<string[]>; pluginHost: TuiPlugi
         },
         category: "Provider",
       },
-      // altimate_change end
       // altimate_change end
       ...(sync.data.console_state.switchableOrgCount > 1
         ? [

@@ -1,22 +1,21 @@
 // altimate_change start — /logout signs out of the provider behind the current model. This file
 // decides what that means for the provider: which login to remove, and what to call it.
+import type { Provider } from "@opencode-ai/sdk/v2"
+
 export const GATEWAY_PROVIDER_ID = "altimate-backend"
 export const ALTIMATE_BASE_PROVIDER_ID = "altimate-free"
+/** Its saved entry only records that the user chose the Claude Code login; the login itself stays with `claude`. */
+const CLAUDE_AGENT_PROVIDER_ID = "claude-agent"
+/** OpenCode Zen: its free models load with a public key, so there is no login behind them. */
+const OPENCODE_PROVIDER_ID = "opencode"
 
-/** Subscription names for providers whose sign-in is a paid plan rather than a generic OAuth login. */
+/** Subscription names for OAuth sign-ins that are a paid plan; any other OAuth login is a generic "sign-in". */
 const SUBSCRIPTION_NAMES: Record<string, string> = {
   openai: "ChatGPT subscription",
-  anthropic: "Claude subscription",
   "github-copilot": "Copilot subscription",
 }
 
-export type LogoutProvider = {
-  id: string
-  name: string
-  source: "env" | "config" | "custom" | "api"
-  auth?: "api" | "oauth" | "wellknown"
-  env: readonly string[]
-}
+export type LogoutProvider = Pick<Provider, "id" | "name" | "source" | "auth" | "env">
 
 export type LogoutTarget =
   /** The Altimate LLM Gateway: its own sign-out also removes the MCP servers that carry its key. */
@@ -56,6 +55,14 @@ export function logoutTarget(
       hint: `${provider.name} is set in your config. Remove it there to disconnect.`,
     }
   }
+  if (providerID === OPENCODE_PROVIDER_ID) {
+    return {
+      kind: "external",
+      providerID,
+      label: `${provider.name} free models need no login`,
+      hint: `${provider.name} free models need no login, so there is nothing to log out of.`,
+    }
+  }
   return {
     kind: "external",
     providerID,
@@ -65,6 +72,7 @@ export function logoutTarget(
 }
 
 function loginName(provider: LogoutProvider): string {
+  if (provider.id === CLAUDE_AGENT_PROVIDER_ID) return "Claude Code connection"
   if (provider.auth === "api") return "API key"
   if (provider.auth === "oauth") return SUBSCRIPTION_NAMES[provider.id] ?? "sign-in"
   return "sign-in"

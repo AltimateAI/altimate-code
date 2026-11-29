@@ -3110,6 +3110,30 @@ test("provider reports a saved API key as auth: api even when config also lists 
   }
 })
 
+test("provider reports a saved sign-in as auth: oauth", async () => {
+  const saved = await Auth.get("openai")
+  await Auth.set("openai", {
+    type: "oauth",
+    refresh: "refresh-test",
+    access: "access-test",
+    expires: Date.now() + 3_600_000,
+  })
+  try {
+    await using tmp = await tmpdir({ config: {} })
+    await provideProviderTestInstance({
+      directory: tmp.path,
+      init: async () => Env.remove("OPENAI_API_KEY"),
+      fn: async () => {
+        const providers = await Provider.list()
+        expect(providers[ProviderID.openai].auth).toBe("oauth")
+      },
+    })
+  } finally {
+    if (saved) await Auth.set("openai", saved)
+    else await Auth.remove("openai")
+  }
+})
+
 test("provider set only by an environment variable has no saved login", async () => {
   const saved = await Auth.get("anthropic")
   if (saved) await Auth.remove("anthropic")
