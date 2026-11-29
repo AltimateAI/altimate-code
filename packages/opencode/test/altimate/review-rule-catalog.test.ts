@@ -450,6 +450,7 @@ describe("rawReach", () => {
       ["whole row, dropped by its reader", src(", b as (\n  select s as row_s, customer_id from src s\n)\nselect customer_id from b"), false],
       ["whole row by the CTE's own name, in a reader with a source that did not parse", src(`\nselect o.customer_id, row_to_json(src) as payload from ${OTHER} o join ${OTHER} p on true, src`), true],
       ["whole row after `unnest(…) with offset`", src(`\nselect o.customer_id, to_json_string(src) as payload from ${OTHER} o, unnest(o.tags) with offset, src`), true],
+      ["whole row after `unnest(…) with offset`, a long comment inside it", src(`\nselect o.customer_id, to_json_string(src) as payload from ${OTHER} o, unnest(o.tags) with /* the position is kept so that the tags can be put back in their original order downstream; the loader does not guarantee any order of its own, and two consumers rely on the first tag being the primary one */ offset, src`), true],
       ["a name resolved at run time", src("\nselect identifier('tax_ref') as t from src"), true],
       ["a name resolved at run time, from a variable and behind a comment", src("\nselect IDENTIFIER /* by name */ ($col) as t from src"), true],
       ["struct expansion of the column", src("\nselect tax_ref.* from src"), true],
@@ -570,6 +571,22 @@ describe("rawReach", () => {
     expect(exposes(hashed("select customer_id, ssn from h"))).toBe(true)
     // A CTE named like the table an earlier CTE reads.
     expect(exposes(`with raw_rows as (\n  select customer_id, ssn from customers\n), customers as (\n  select customer_id from raw_rows\n)\nselect r.customer_id, r.ssn from raw_rows r join customers c on c.customer_id = r.customer_id`)).toBe(true)
+  })
+
+  test("mayExpose: the type word of a typed literal is neither a row nor a value", () => {
+    const exposes = (sql: string) => rawReach(sql).mayExpose("ssn")
+    // A model or an alias named like a type.
+    expect(exposes("select customer_id, md5(ssn) as h, date '2024-01-01' as d from {{ ref('date') }}")).toBe(false)
+    expect(exposes("select customer_id, md5(ssn) as h, date '2024-01-01' as d from analytics.dim_date date")).toBe(false)
+    expect(exposes("select customer_id, md5(ssn) as h, to_json(date) as d from {{ ref('date') }}")).toBe(true)
+    expect(exposes("select customer_id, date '2024-01-01' as d, to_json(date) as p from {{ ref('date') }}")).toBe(true)
+    // A constant under the column's name.
+    expect(exposes(`select customer_id, date '1900-01-01' as ssn from ${REF}`)).toBe(false)
+    expect(exposes(`select customer_id, interval 1 day as ssn from ${REF}`)).toBe(false)
+    expect(exposes(`select customer_id, coalesce(tax_date, date '1900-01-01') as ssn from ${REF}`)).toBe(true)
+    expect(exposes(`select customer_id, date as ssn from ${REF}`)).toBe(true)
+    // A string that ends in a type word hides nothing after it.
+    expect(exposes(`select customer_id, concat('due date ', tax_id, ' ok') as ssn from ${REF}`)).toBe(true)
   })
 
   test("mayExpose: a table's columns that leave a select unnamed", () => {

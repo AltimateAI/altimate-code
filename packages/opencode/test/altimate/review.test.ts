@@ -3422,7 +3422,7 @@ describe("orchestrate", () => {
 
   test("the raw-base proof parses each file once however many PII lines it adds", async () => {
     // Added PII lines in a wide CTE: the proof is asked twice per line.
-    const cols = Array.from({ length: 200 }, (_, i) => `    c${i},`).join("\n")
+    const cols = Array.from({ length: 3000 }, (_, i) => `    c${i},`).join("\n")
     const base = `with src as (\n  select\n${cols}\n    customer_id\n  from {{ ref('customers') }}\n)\nselect customer_id from src`
     const parses = async (lines: number) => {
       const pii = Array.from({ length: lines }, (_, i) => `    ssn as t${i},`).join("\n")
