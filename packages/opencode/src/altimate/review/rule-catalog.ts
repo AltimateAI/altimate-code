@@ -580,6 +580,14 @@ function parseSelects(sql: string): ParsedSelects {
     }
     return false
   }
+  // The word that ends before `at`, across any white space (a masked comment is white space).
+  const wordBefore = (at: number) => {
+    let stop = at
+    while (stop > 0 && /\s/.test(s[stop - 1])) stop--
+    let from = stop
+    while (from > 0 && /[\w$]/.test(s[from - 1])) from--
+    return s.slice(from, stop).toLowerCase()
+  }
   // The last 40 characters before `at`, each run of white space as one space.
   const textBefore = (at: number) => {
     let out = ""
@@ -836,7 +844,7 @@ function parseSelects(sql: string): ParsedSelects {
       } else if (boundary && FROM_LIST_END.test(s.slice(j, j + 10))) {
         // `unnest(x) with offset` is part of a source, not the end of the
         // list: what follows it is not read as a source.
-        if (inFrom && /^offset\b/i.test(s.slice(j, j + 7)) && /\bwith\s+$/i.test(s.slice(Math.max(0, j - 200), j))) unknownSources.add(key)
+        if (inFrom && /^offset\b/i.test(s.slice(j, j + 7)) && wordBefore(j) === "with") unknownSources.add(key)
         closeSegment(j)
         inCondition = inFrom || inCondition ? /^(?:on|using)\b/i.test(s.slice(j, j + 6)) : false
         inFrom = false
@@ -1260,12 +1268,15 @@ function columnUses(expr: string, name: string): Array<{ qualifier?: string; pat
 
 /** `name` (a source's alias) stands in the expression as a whole row (`select
  *  s`, `to_json(s)`): alone, and not as the date part of `dateadd(s, …)`, the
- *  prefix of a literal (`r'…'`, `e'…'`), or a type or field name after `as`
- *  (`cast(x as date)`, `struct(o.id as o)`). */
+ *  prefix of a literal (`r'…'`, `e'…'`), the type of a typed literal (`date
+ *  '2024-01-01'`), or a type or field name after `as` (`cast(x as date)`,
+ *  `struct(o.id as o)`). */
 const NOT_A_ROW_BEFORE = /(?:(?<![\w$.])(?:dateadd|timestampadd|timeadd|date_add|datetime_add|timestamp_add)\s*\(|(?<![\w$.])as\s)\s*$/i
 function namesRow(expr: string, name: string): boolean {
-  return columnUses(expr, name).some(
-    (use) => !use.qualifier && !use.path && !NOT_A_ROW_BEFORE.test(expr.slice(0, use.at)) && !/^["\x60]?[\w$]+["\x60]?'/.test(expr.slice(use.at)),
+  // Blanked in place, so the offsets still hold.
+  const e = expr.replace(TYPED_LITERAL, (literal) => " ".repeat(literal.length))
+  return columnUses(e, name).some(
+    (use) => !use.qualifier && !use.path && !NOT_A_ROW_BEFORE.test(e.slice(0, use.at)) && !/^["\x60]?[\w$]+["\x60]?'/.test(e.slice(use.at)),
   )
 }
 
@@ -1772,9 +1783,9 @@ export function rawReach(sql: string): RawReach {
     if (columnUses(expr, column).length > 0 || new RegExp(`\\b${column.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(expr)) return true
     // Some other column, unmasked, under the PII name: an identifier that is
     // neither a call nor a keyword is left in the expression.
-    // The type of a cast is not one (`cast(null as varchar) as ssn`,
-    // `md5(x)::varchar as ssn`).
-    const values = expr.replace(/::\s*["\x60]?[\w$]+["\x60]?(?:\s*\([\d\s,]*\))?/g, " ").replace(/(?<![\w$.])as\s+[\w$]+(?:\s*\([\d\s,]*\))?\s*(?=\))/gi, " ")
+    // The type of a cast or of a typed literal is not one (`cast(null as
+    // varchar) as ssn`, `md5(x)::varchar as ssn`, `date '1900-01-01' as dob`).
+    const values = expr.replace(TYPED_LITERAL, " ").replace(/::\s*["\x60]?[\w$]+["\x60]?(?:\s*\([\d\s,]*\))?/g, " ").replace(/(?<![\w$.])as\s+[\w$]+(?:\s*\([\d\s,]*\))?\s*(?=\))/gi, " ")
     return (
       item.name === column &&
       [...values.matchAll(/(?<![\w$])["\x60]?([A-Za-z_][\w$]*)["\x60]?(?![\w$])(\s*\()?/g)].some(
@@ -1821,11 +1832,11 @@ export function rawReach(sql: string): RawReach {
         })
         if (rows.some((t) => itemsNaming(sel, t).some((item) => namesRow(exprOf(item), t) && reaches(item)))) return true
         // An item that cannot be named may read a table of the selects around it.
-        if (outerTables.length && sel.stars.some((item) => !spanning(item)) && reachMemo(sel.scope, undefined)) return true
+        if (outerTables.length && sel.stars.some((item) => !spanning(item))) return true
         if (!tables.length && !unknownSources.has(sel.key)) return false
         // A table function, `unpivot` or array join over the column in the
         // source list moves its values under a name of its own.
-        if (sel.words.has(column) && reachMemo(sel.scope, undefined)) return true
+        if (sel.words.has(column)) return true
         // A Jinja column list, alone or glued to a `*` (`a.* {{ extra() }}`).
         if (sel.jinja.length && reachMemo(sel.scope, column)) return true
         const tableNames = new Set(tables.flatMap(naming))
