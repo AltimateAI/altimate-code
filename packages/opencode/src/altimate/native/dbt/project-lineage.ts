@@ -128,6 +128,14 @@ function unquoteName(name: string): string {
 /** A name's characters, unquoted: letters and digits in any script, `_` and `$`. */
 const NAME = "[\\p{L}\\p{N}_$]"
 
+/** The character before index `i`, a whole code point even outside the BMP (`𐐨` is two UTF-16 units); "" at the start. */
+function charBefore(text: string, i: number): string {
+  if (i <= 0) return ""
+  const unit = text.charCodeAt(i - 1)
+  if (unit >= 0xdc00 && unit <= 0xdfff && i >= 2) return String.fromCodePoint(text.codePointAt(i - 2)!)
+  return text[i - 1]!
+}
+
 /**
  * The items of the SQL's outermost SELECT list (the first one outside parentheses, so after any WITH), split at
  * top-level commas, from literal- and comment-stripped SQL; [] when there is none.
@@ -146,7 +154,7 @@ export function selectItems(stripped: string): string[] {
     if (depth !== 0) continue
     // A keyword is a whole name: `from` inside `éfrom` or `fromage` ends no list.
     const word = /^[\p{L}\p{N}_$]+/u.exec(text.slice(i))?.[0]?.toLowerCase()
-    const boundary = i === 0 || !/[\p{L}\p{N}_$]/u.test(text[i - 1]!)
+    const boundary = !/[\p{L}\p{N}_$]/u.test(charBefore(text, i))
     if (start < 0) {
       if (boundary && word === "select") {
         start = i + 6
@@ -176,8 +184,11 @@ const LITERAL_WORDS = ["null", "true", "false", "end"]
 const wordList = (list: string[]) => new RegExp(`^(?:${list.join("|")})$`, "i")
 /** Words that end an expression rather than alias it. */
 const ENDS_EXPRESSION = wordList(LITERAL_WORDS)
-/** Words after which the next word is an operand, not an alias: the operators, and words that take one (`interval`, `at time zone`). */
-const TAKES_OPERAND = wordList([...OPERATOR_WORDS, "to", "interval", "distinct", "by", "as", "at", "zone"])
+/**
+ * Words after which the next word is an operand, not an alias: the operators, and words that take one (`interval`,
+ * `at time zone`). `isnull` and `notnull` end an expression, so the word after them is an alias (`x isnull flag`).
+ */
+const TAKES_OPERAND = wordList([...OPERATOR_WORDS.filter((word) => word !== "isnull" && word !== "notnull"), "to", "interval", "distinct", "by", "as", "at", "zone"])
 /** Words a type name never holds: an item with one after `::` is more than a cast (`amount::numeric is not null`). */
 const NOT_TYPE = wordList([...OPERATOR_WORDS, ...LITERAL_WORDS, "as", "at"])
 /** An interval's fields: after a complete interval literal (`interval '1' day`) the word is part of it, not an alias. */
@@ -303,12 +314,8 @@ export function castColumn(item: string): string | null {
     const start = at++
     while (punct(at, ".") && named(at + 1)) at += 2
     const last = t[at - 1]!
-    // Only the token's own quote is escaped by doubling: `"a``b"` is a``b.
-    if (last.kind === "quoted") {
-      const q = last.text[0]!
-      return last.text.slice(1, -1).replaceAll(q + q, q).toLowerCase()
-    }
-    return at - start === 1 && ENDS_EXPRESSION.test(last.text) ? null : last.text.toLowerCase()
+    if (last.kind === "quoted") return unquoteName(last.text)
+    return at - start === 1 && ENDS_EXPRESSION.test(last.text) ? null : unquoteName(last.text)
   }
   const operand = (): string | null => {
     if ((punct(at, "(") || word(at, "cast")) && nesting >= CAST_NESTING) return null

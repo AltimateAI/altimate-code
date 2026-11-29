@@ -1231,7 +1231,9 @@ describe("both tools: names at the edges", () => {
       // An operator word after a dot is a column name; a complete interval literal can carry an alias.
       "t.mod id": "id", "t.div total": "total", "interval '' id": "id", "interval 1 day total": "total",
       // A quoted name drops its own doubled quote; Unicode names are names.
-      '"a""b"': 'a"b', 'x as "a""b"': 'a"b', "`a``b`": "a`b", '"a``b"': "a``b", "allé": "allé", "x allé": "allé", "t.日本": "日本" }
+      '"a""b"': 'a"b', 'x as "a""b"': 'a"b', "`a``b`": "a`b", '"a``b"': "a``b", "allé": "allé", "x allé": "allé", "t.日本": "日本",
+      // `isnull` and `notnull` end an expression: the next word is its alias.
+      "x isnull flag": "flag", "x notnull flag": "flag" }
     for (const [item, name] of Object.entries(named)) expect(itemName(item)).toBe(name)
     for (const item of ["x is null", "x is not true", "case when a > 0 then 1 else 0 end", "sum(x) over w", "a and b", "a + b",
       "a div b", "a mod b", "a xor b", "x between a and b", "interval '' day", "interval 1 day", "interval 1.5 hour", "interval '' days",
@@ -1412,6 +1414,8 @@ describe("both tools: names at the edges", () => {
     expect(selectItems("select éfrom, id from t")).toEqual(["éfrom", "id"])
     expect(selectItems("select fromage, prix_é from t where x")).toEqual(["fromage", "prix_é"])
     expect(selectItems("select 日本, id from t")).toEqual(["日本", "id"])
+    // A name outside the BMP is two UTF-16 units; the keyword check reads the whole code point before `from`.
+    expect(selectItems("select 𐐨from, id from t")).toEqual(["𐐨from", "id"])
   })
 
   test("a Unicode name right after SELECT isn't read as a modifier", () => {
