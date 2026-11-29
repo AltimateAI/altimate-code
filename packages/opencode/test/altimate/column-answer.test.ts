@@ -1418,6 +1418,19 @@ describe("both tools: names at the edges", () => {
     expect(selectItems("select 𐐨from, id from t")).toEqual(["𐐨from", "id"])
   })
 
+  test("an engine-style name inside a Unicode name (é_1) writes no _1, so the engine's twin still goes", () => {
+    const path = write(nodes("duckdb", [
+      model("f", [], `select 1 as "é_1", 2.5 as amount`, ["é_1", "amount"]),
+      model("r", ["f"], `select é_1, amount * 2 from ${T("f")}`),
+      model("child", ["r"], `select * from ${T("r")}`),
+    ]))
+    const raw = dbtLineage({ manifest_path: path, model: "child" }).raw_lineage as any
+    expect(raw.error).toBeUndefined()
+    const listed = Object.keys(raw.column_dict ?? {})
+    expect(listed).toContain("é_1")
+    expect(listed).not.toContain("_1")
+  })
+
   test("a Unicode name right after SELECT isn't read as a modifier", () => {
     const path = write(nodes("postgres", [
       model("f", [], `select 2.5 as "allé"`, ["allé"]),

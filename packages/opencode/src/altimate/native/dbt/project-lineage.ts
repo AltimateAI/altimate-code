@@ -104,7 +104,8 @@ const COLUMNS_CALL = /(?<![\p{L}\p{N}_$])columns\s*\(/iu
  * name for it. A name the SQL itself writes (`amount as _1`) is a real alias.
  */
 export function engineMade(name: string, stripped: string): boolean {
-  return ENGINE_NAME.test(name) && !new RegExp(`(?<![\\w$])${name}(?![\\w$])`, "i").test(stripped)
+  // A whole name only, in any script: `é_1` is a name of its own, so it writes no `_1`.
+  return ENGINE_NAME.test(name) && !new RegExp(`(?<!${NAME})${name}(?!${NAME})`, "iu").test(stripped)
 }
 
 /**
