@@ -31,6 +31,7 @@ const E2E_TIMEOUT = 90_000
 let dir = ""
 let originalPath = ""
 let originalHome: string | undefined
+let homeOverridden = false
 
 async function setupProject(): Promise<string> {
   dir = await fs.mkdtemp(join(tmpdir(), "e2e-real-5-"))
@@ -39,6 +40,7 @@ async function setupProject(): Promise<string> {
   // `altimate-dbt init` writes $HOME/.altimate-code/dbt.json, and the validators' altimate-dbt
   // calls read it. A home inside the project keeps both off the user's own file.
   originalHome = process.env.HOME
+  homeOverridden = true
   process.env.HOME = join(dir, "home")
   await fs.mkdir(process.env.HOME)
   await fs.writeFile(join(dir, "dbt_project.yml"), `name: e2e
@@ -77,8 +79,12 @@ async function writeModel(name: string, sql: string): Promise<void> {
 
 async function teardown(): Promise<void> {
   process.env.PATH = originalPath
-  if (originalHome === undefined) delete process.env.HOME
-  else process.env.HOME = originalHome
+  // A test that sets `dir` itself never changed HOME, so leave it alone.
+  if (homeOverridden) {
+    if (originalHome === undefined) delete process.env.HOME
+    else process.env.HOME = originalHome
+    homeOverridden = false
+  }
   delete process.env.DBT_PROFILES_DIR
   if (dir) await fs.rm(dir, { recursive: true, force: true })
   dir = ""
