@@ -564,7 +564,7 @@ Some providers have no saved login to remove:
 
 - **Set by an environment variable**, such as `OPENAI_API_KEY`: `/logout` names the variable. Unset it and restart to disconnect.
 - **Set in your config**: remove the provider from the config file.
-- **OpenCode free models**: they need no login, so there is nothing to log out of.
+- **Free models on the keyless public Zen tier**: they need no login, so `/logout` says there is nothing to log out of.
 - **Connected outside Altimate Code**, by another tool: sign out in that tool.
 
 If a provider has both a saved login and an environment variable or a config entry, `/logout` removes the saved login. The provider stays connected that way, and `/logout` tells you how to remove it.

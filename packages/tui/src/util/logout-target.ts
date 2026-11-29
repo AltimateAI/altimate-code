@@ -6,8 +6,8 @@ export const GATEWAY_PROVIDER_ID = "altimate-backend"
 export const ALTIMATE_BASE_PROVIDER_ID = "altimate-free"
 /** Its saved entry only records that the user chose the Claude Code login; the login itself stays with `claude`. */
 const CLAUDE_AGENT_PROVIDER_ID = "claude-agent"
-/** OpenCode Zen: its free models load with a public key, so there is no login behind them. */
-const OPENCODE_PROVIDER_ID = "opencode"
+/** The keyless public Zen tier: its free models load with a public key, so there is no login behind them. */
+const ZEN_PROVIDER_ID = "opencode"
 
 /** Subscription names for OAuth sign-ins that are a paid plan; any other OAuth login is a generic "sign-in". */
 const SUBSCRIPTION_NAMES: Record<string, string> = {
@@ -55,12 +55,12 @@ export function logoutTarget(
       hint: `${provider.name} is set in your config. Remove it there to disconnect.`,
     }
   }
-  if (providerID === OPENCODE_PROVIDER_ID) {
+  if (providerID === ZEN_PROVIDER_ID) {
     return {
       kind: "external",
       providerID,
-      label: `${provider.name} free models need no login`,
-      hint: `${provider.name} free models need no login, so there is nothing to log out of.`,
+      label: "Free models need no login",
+      hint: "Free models need no login, so there is nothing to log out of.",
     }
   }
   return {

@@ -91,18 +91,18 @@ describe("logoutTarget", () => {
     expect(logoutTitle(target)).toBe("Log out of Claude Agent (Claude Code connection)")
   })
 
-  test("OpenCode free models say there is no login, not that another tool connected them", () => {
-    const target = logoutTarget({ providerID: "opencode" }, [provider({ id: "opencode", name: "OpenCode Zen" })])
+  // The keyless public Zen tier's provider ID.
+  const zen = "opencode"
+
+  test("the free Zen models say there is no login, not that another tool connected them", () => {
+    const target = logoutTarget({ providerID: zen }, [provider({ id: zen, name: "Zen" })])
     expect(target?.kind).toBe("external")
-    expect(logoutTitle(target)).toBe("OpenCode Zen free models need no login")
+    expect(logoutTitle(target)).toBe("Free models need no login")
   })
 
-  test("OpenCode with a saved key is logged out like any saved key", () => {
-    const target = logoutTarget(
-      { providerID: "opencode" },
-      [provider({ id: "opencode", name: "OpenCode Zen", auth: "api" })],
-    )
-    expect(logoutTitle(target)).toBe("Log out of OpenCode Zen (API key)")
+  test("Zen with a saved key is logged out like any saved key", () => {
+    const target = logoutTarget({ providerID: zen }, [provider({ id: zen, name: "Zen", auth: "api" })])
+    expect(logoutTitle(target)).toBe("Log out of Zen (API key)")
   })
 
   test("with several saved logins, the target is the current model's provider", () => {
