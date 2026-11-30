@@ -973,6 +973,25 @@ export async function finderSystemPrompt(
   return ((promptRes.data ?? {}) as Record<string, unknown>).prompt as string | undefined
 }
 
+/**
+ * Appended to the core prompt when this review's verifier will check the finder's comments.
+ * The core prompt asks for every defect, graded by `severity` and `confidence`, and cannot
+ * know whether its caller verifies them, so the caller says so.
+ */
+export const VERIFIER_NOTE = `
+
+## Verification
+Each comment is checked by a separate verifier before it is posted.`
+
+/**
+ * The system prompt the finder is sent: the base prompt, the verifier note when the verifier
+ * will run, and the test-gap instruction when it is on. A prompt from
+ * `ALTIMATE_REVIEW_AI_SYSTEM_PROMPT_FILE` replaces the core prompt whole, so it gets no note.
+ */
+export function finderSystemText(base: string, opts: { fromFile: boolean; verifier: boolean; testGap: boolean }): string {
+  return base + (opts.verifier && !opts.fromFile ? VERIFIER_NOTE : "") + (opts.testGap ? TEST_GAP_INSTRUCTION : "")
+}
+
 /** What the lane would send: files, the unsent rest, one message per call, and a record per file. */
 export interface AiInputPlan {
   budget: AiInputBudget
@@ -1090,12 +1109,18 @@ async function runFinderLane(input: AiReviewInput): Promise<AiReviewResult> {
   }
 
   let modelLabel: string | undefined
+  // The verifier runs only with something to read and the `verify` switch on.
+  const willVerify = !!input.evidence && switchOn("verify", input.switches)
   try {
     // The file named by ALTIMATE_REVIEW_AI_SYSTEM_PROMPT_FILE when set, else the compiled core's prompt.
     const corePrompt = await finderSystemPrompt(process.env, input.reviewDir)
     if (!corePrompt) return done([], { state: "error", reason: "the core reviewer prompt is unavailable" })
     const testGap = aiTestGapEnabled()
-    const system = testGap ? corePrompt + TEST_GAP_INSTRUCTION : corePrompt
+    const system = finderSystemText(corePrompt, {
+      fromFile: !!process.env.ALTIMATE_REVIEW_AI_SYSTEM_PROMPT_FILE,
+      verifier: willVerify,
+      testGap,
+    })
 
     let model: Awaited<ReturnType<typeof Provider.getModel>>
     try {
@@ -1135,7 +1160,7 @@ async function runFinderLane(input: AiReviewInput): Promise<AiReviewResult> {
     )
     // Try to refute each finding with dbt evidence (the `verify` switch). Never throws.
     let verifier: VerifierStatus | undefined
-    if (input.evidence && switchOn("verify", input.switches)) {
+    if (willVerify && input.evidence) {
       const v = await runAiVerify({ findings, grounding: input.grounding, evidence: input.evidence, model })
       findings = v.findings
       verifier = v.status

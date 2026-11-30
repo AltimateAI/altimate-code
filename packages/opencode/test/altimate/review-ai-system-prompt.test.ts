@@ -2,7 +2,7 @@ import { describe, test, expect, spyOn, afterEach } from "bun:test"
 import path from "node:path"
 import os from "node:os"
 import { promises as fs, existsSync, mkdtempSync, rmSync } from "node:fs"
-import { finderSystemPrompt } from "../../src/altimate/review/ai-review"
+import { finderSystemPrompt, finderSystemText, VERIFIER_NOTE, TEST_GAP_INSTRUCTION } from "../../src/altimate/review/ai-review"
 import { Dispatcher } from "../../src/altimate/native"
 import { tmpdir } from "../fixture/fixture"
 
@@ -205,5 +205,28 @@ describe("ALTIMATE_REVIEW_AI_SYSTEM_PROMPT_FILE", () => {
       },
     } as any)
     expect(seen.reviewDir).toBe("/repo/root")
+  })
+})
+
+describe("finderSystemText", () => {
+  const off = { fromFile: false, verifier: false, testGap: false }
+
+  test("verifier off: the core prompt unchanged, with no mention of a verifier", () => {
+    expect(finderSystemText("CORE", off)).toBe("CORE")
+  })
+
+  test("verifier on: the core prompt is told its comments are verified", () => {
+    const text = finderSystemText("CORE", { ...off, verifier: true })
+    expect(text).toBe("CORE" + VERIFIER_NOTE)
+    expect(text).toContain("Each comment is checked by a separate verifier before it is posted.")
+  })
+
+  test("a prompt from the override file replaces the core prompt whole: no note", () => {
+    expect(finderSystemText("FILE PROMPT", { fromFile: true, verifier: true, testGap: false })).toBe("FILE PROMPT")
+  })
+
+  test("the test-gap instruction follows the note", () => {
+    expect(finderSystemText("CORE", { fromFile: false, verifier: true, testGap: true })).toBe("CORE" + VERIFIER_NOTE + TEST_GAP_INSTRUCTION)
+    expect(finderSystemText("FILE PROMPT", { fromFile: true, verifier: true, testGap: true })).toBe("FILE PROMPT" + TEST_GAP_INSTRUCTION)
   })
 })
