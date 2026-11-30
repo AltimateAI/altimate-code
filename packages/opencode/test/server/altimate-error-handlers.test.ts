@@ -35,14 +35,18 @@ async function withoutPrintLogs<T>(run: () => Promise<T>) {
   }
 }
 
-// Everything printed to the console or the standard streams while `run` runs.
+// Everything printed while `run` runs, through any console method (Bun's console.info and console.debug don't go
+// through process.stdout.write) or either standard stream's write. Objects are recorded as Bun prints them.
 async function printedDuring<T>(run: () => T | Promise<T>) {
   const printed: string[] = []
-  const record = (...args: unknown[]) => void printed.push(args.map(String).join(" "))
+  const text = (arg: unknown) =>
+    typeof arg === "string" ? arg : arg instanceof Uint8Array ? new TextDecoder().decode(arg) : Bun.inspect(arg)
+  const record = (...args: unknown[]) => void printed.push(args.map(text).join(" "))
+  const methods = Object.keys(console).filter(
+    (key) => key !== "Console" && typeof Reflect.get(console, key) === "function",
+  )
   const spies = [
-    spyOn(console, "log").mockImplementation(record),
-    spyOn(console, "error").mockImplementation(record),
-    spyOn(console, "warn").mockImplementation(record),
+    ...methods.map((method) => spyOn(console, method as "log").mockImplementation(record)),
     spyOn(process.stderr, "write").mockImplementation((chunk: unknown) => (record(chunk), true)),
     spyOn(process.stdout, "write").mockImplementation((chunk: unknown) => (record(chunk), true)),
   ]
