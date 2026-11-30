@@ -271,7 +271,7 @@ This writes `altimate-debug-report-<time>.md` in the current folder (use `--outp
 
 - **Environment:** version and install method, operating system, terminal, Bun and Node.js versions, the Altimate account and free tier, and the telemetry machine id and last launch id, which let support find your events without asking for logs.
 - **Configuration:** each config file in the order it is merged and whether it loads, the `model` and `small_model` settings with the file that set each, the last model picked in the app, on/off settings, the permission mode, plugin names, and where skills and rules files are found, with counts.
-- **Credentials:** for each provider, where a credential was found (`auth.json`, an environment variable by name, or the config) and when a stored sign-in expires. Values are never read.
+- **Credentials:** for each provider, where a credential was found (`auth.json`, an environment variable by name, or the config) and when a stored OAuth sign-in expires (API keys carry no expiry). Values are never read.
 - **Warehouse connections:** names, types, sign-in method and which fields are set, never values.
 - **Workspace:** whether the project is linked to an Altimate workspace, and when its skills and memory last synced.
 - **Runtime health:** whether the native modules (the SQL engine, the file watcher, DuckDB) load, the size of the log, database and cache, free disk space, and a newer release if the app has seen one.
@@ -280,7 +280,7 @@ This writes `altimate-debug-report-<time>.md` in the current folder (use `--outp
 
 It also checks that the Snowflake and Databricks warehouses, the Altimate API, the telemetry endpoint (when telemetry is on) and the model catalogue this installation uses are reachable over HTTPS. Add `--no-network` (or `--network=false`) and the command makes no network requests at all, telemetry included. It does not start your project (plugins, language servers), so it still works when that is what hangs. The file is created readable only by you, where the filesystem supports it.
 
-Passwords, keys, tokens and other secret settings (in `name=value`, JSON and connection-URL forms), email addresses, URL parameters, your home folder, your user name and your computer's name are removed. This is pattern-based and can miss a secret in an unusual format, so read the report before you send it. It stays on your machine until you send it to Altimate support yourself.
+Passwords, keys, tokens and other secret settings (in `name=value`, JSON and connection-URL forms), email addresses, URL parameters, your home folder, your user name and your computer's name are removed. Keys recognisable by their shape (`sk-…`, `ghp_…`, `AKIA…`, `xox…-`, JWTs and other long mixed-case keys) are removed too. The report does include the telemetry machine id and last launch id, which identify this machine's telemetry events. This is pattern-based and can miss a secret in an unusual format, so read the report before you send it. It stays on your machine until you send it to Altimate support yourself.
 
 ### Testing the models
 
@@ -288,7 +288,7 @@ Passwords, keys, tokens and other secret settings (in `name=value`, JSON and con
 altimate debug probe
 ```
 
-Sends one short request, with tools off, to the chat model and to the model used for session titles, chosen the way a session chooses them (`small_model` when it is set). For each it prints the model, where it came from, and either the time it took or why it failed: the error class and HTTP status, for example `AI_APICallError, HTTP 401, class auth` for a rejected API key. The reply text is not printed. Use it when chat works but session titles stay `New session - <time>`. Unlike `debug bundle` it starts your project and sends requests to your providers, so it is a separate command; it exits with status 1 when a request fails.
+Sends one short request, with tools off, to the chat model and to the model used for session titles, chosen the way a session chooses them (`small_model` when it is set). For each it prints the model, where it came from, and either the time it took or why it failed: the error class and HTTP status, for example `AI_APICallError, HTTP 401, class auth` for a rejected API key. The reply text is not printed, and the output goes through the same redaction as the bundle. Use it when chat works but session titles stay `New session - <time>`. Unlike `debug bundle` it starts your project and sends requests to your providers, so it is a separate command; it exits with status 1 when a request fails.
 
 ### Model catalogue
 

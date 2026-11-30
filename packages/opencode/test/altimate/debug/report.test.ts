@@ -46,6 +46,38 @@ function facts(over: Partial<Facts> = {}): Facts {
 
 describe("redact", () => {
   const ctx = { home: "C:\\Users\\jdoe", username: "jdoe" }
+  test("removes keys recognisable by shape alone, with no key name before them", () => {
+    // Fake keys, assembled at run time so secret scanners do not flag this file.
+    const keys = [
+      ["sk-proj-", "Ab3dEf6hIj9kLm2nOp5q"].join(""),
+      ["sk-ant-api03-", "Zx8cVb7nM6aS5dF4gH3j"].join(""),
+      ["ghp_", "aB1cD2eF3gH4iJ5kL6mN7oP8qR9s"].join(""),
+      ["github_pat_", "11ABCDEFG0aBcDeFgHiJkLmNoP"].join(""),
+      ["AKIA", "IOSFODNN7EXAMPLE"].join(""),
+      ["xoxb-", "1234567890-abcdefghij"].join(""),
+      ["AIza", "SyA1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q"].join(""),
+      ["eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiIxMjM0NTY3ODkwIn0", "SflKxwRJSMeKKF2QT4fwpMeJf36P"].join("."),
+      ["Q7mZ2xR9", "kL4pV8nT1wY6bH3jD5sF0gAz"].join(""),
+    ]
+    for (const key of keys) {
+      const out = redact(`model openai/${key} plugin git+https://github.com/org/p.git#${key} "${key}"`, ctx)
+      expect(out).not.toContain(key)
+    }
+  })
+
+  test("leaves model names, ids, hashes and timestamps alone", () => {
+    const text = [
+      "anthropic/claude-haiku-4-5",
+      "openai/gpt-5-mini",
+      "1c8b833a-54b8-4918-9f50-08d4982834c1",
+      "ses_01JZ8Q2V3W4X5Y6Z7A8B9C0D1E",
+      "96ac7661ee0f1d2c3b4a5968778695a4b3c2d1e0",
+      "2026-11-30T10:20:30.123Z",
+      "@altimateai/altimate-core",
+    ].join(" ")
+    expect(redact(text, ctx)).toBe(text)
+  })
+
   test("removes secrets, keys, tokens, emails and URL queries", () => {
     // Fake secrets, assembled at run time so secret scanners do not flag this file.
     const pw = ["hun", "ter2"].join("")
@@ -416,6 +448,15 @@ describe("renderReport: config, credential, workspace, health and session sectio
     expect(md).not.toContain("/Users/jdoe")
     expect(md).not.toContain("jdoe")
     expect(md).not.toContain("the user's prompt text")
+  })
+
+  test("a model setting that is not a provider/model id is only measured", () => {
+    const f = fullFacts()
+    const pasted = ["Q7mZ2xR9", "kL4pV8nT1wY6bH3jD5sF0gAz", " extra"].join("")
+    f.config!.model = { value: pasted, source: "/Users/jdoe/proj/opencode.json" }
+    const md = renderReport(f, detectProblems(f))
+    expect(md).toContain(`| model | <unusual value, ${pasted.length} characters> |`)
+    expect(md).not.toContain(pasted)
   })
 })
 // altimate_change end

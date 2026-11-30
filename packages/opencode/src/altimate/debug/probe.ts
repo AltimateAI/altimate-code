@@ -15,6 +15,7 @@ import { MessageV2 } from "@/session/message-v2"
 import { MessageID, SessionID } from "@/session/schema"
 import { Telemetry } from "@/altimate/telemetry"
 import { errorKind, errorShape } from "./small-model-log"
+import { modelRef } from "./report"
 
 export const PROBE_TIMEOUT_MS = 60_000
 
@@ -138,7 +139,7 @@ export async function probe(): Promise<ProbeResult[]> {
       const configured = (await Config.get()).small_model
       if (configured) {
         source = "small_model"
-        asked = configured
+        asked = modelRef(configured)
       }
       // `getSmallModel` reads `small_model` itself; the provider only matters when it is not set.
       const providerID = chat?.providerID ?? (configured ? Provider.parseModel(configured).providerID : undefined)

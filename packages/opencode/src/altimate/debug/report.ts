@@ -28,6 +28,23 @@ const SECRET_KV =
   /(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]*(?:password|passwd|pwd|secret|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|passphrase|authorization|credentials?))(["']?\s*[:=]\s*)("(?:[^"\\]|\\.)*"|'[^']*'|[^\s"',;&}]+)/gi
 const BEARER = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/g
 const PEM = /-----BEGIN [A-Z ]+-----[\s\S]*?-----END [A-Z ]+-----/g
+/**
+ * Secrets recognisable by shape alone, with no key name before them: a key pasted into `model`, a plugin spec or a
+ * log line. OpenAI and Anthropic (`sk-`), GitHub, AWS access key ids, Slack, Google API keys and JWTs.
+ */
+const TOKEN_SHAPES = [
+  /(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{16,}/g,
+  /(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})/g,
+  /(?<![A-Za-z0-9])(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Za-z0-9])/g,
+  /(?<![A-Za-z0-9-])xox[abprs]-[A-Za-z0-9-]{10,}/g,
+  /(?<![A-Za-z0-9_-])AIza[A-Za-z0-9_-]{35}/g,
+  /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g,
+]
+/**
+ * A run of 32+ letters and digits that mixes upper case, lower case and digits, the shape of most other API keys.
+ * Hex hashes, UUIDs and the app's own ids (prefix and underscore, or one case) do not match.
+ */
+const KEY_LIKE = /(?<![A-Za-z0-9_-])(?=[A-Za-z0-9]*[a-z])(?=[A-Za-z0-9]*[A-Z])(?=[A-Za-z0-9]*[0-9])[A-Za-z0-9]{32,}(?![A-Za-z0-9_-])/g
 
 function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
@@ -37,6 +54,8 @@ function escapeRegExp(s: string): string {
 export function redact(text: string, ctx: RedactContext = {}): string {
   let out = text.replace(PEM, "<private key>")
   out = out.replace(BEARER, "$1 <redacted>")
+  for (const shape of TOKEN_SHAPES) out = out.replace(shape, "<redacted>")
+  out = out.replace(KEY_LIKE, "<redacted>")
   out = out.replace(URL_USERINFO, "$1:<redacted>@")
   out = out.replace(SECRET_KV, "$1$2<redacted>")
   out = out.replace(URL_QUERY, "$1?<query removed>")
@@ -607,13 +626,13 @@ function smallModelFindings(f: Facts): Finding[] {
       purpose !== "title"
         ? ""
         : small
-          ? ` \`small_model\` is set to ${small.value} in ${small.source}.`
+          ? ` \`small_model\` is set to ${modelRef(small.value)} in ${small.source}.`
           : " \`small_model\` is not set, so titles use a small model picked from the session's provider, or the chat model."
     const stuck = purpose === "title" && f.sessions?.sessions ? ` ${f.sessions.placeholderTitles} of ${f.sessions.sessions} sessions in the last ${f.sessions.days} days still have the placeholder title.` : ""
     out.push({
       severity: count >= 3 ? "problem" : "warning",
       title: `${PURPOSE[purpose] ?? purpose} failed on ${model} (${count}×)`,
-      detail: `Errors: ${errors}. First ${first}, last ${last}.${setBy}${stuck} Run \`altimate-code debug probe\` to send one test request to this model.`,
+      detail: `Errors: ${errors}. First ${first}, last ${last}.${setBy}${stuck} Run \`altimate debug probe\` to send one test request to this model.`,
     })
   }
   return out
@@ -628,7 +647,7 @@ function sessionFindings(f: Facts): Finding[] {
     out.push({
       severity: "warning",
       title: `${s.placeholderTitles} of ${s.sessions} sessions in the last ${s.days} days kept the placeholder title`,
-      detail: "Their titles were never generated. No failed title request is in the log, so the requests may predate this version; `altimate-code debug probe` tests the title model now.",
+      detail: "Their titles were never generated. No failed title request is in the log, so the requests may predate this version; `altimate debug probe` tests the title model now.",
     })
   }
   const auth = s.providerErrors.filter((e) => e.status === 401 || e.status === 403)
@@ -709,6 +728,12 @@ function table(header: string[], rows: string[][]): string {
   ].join("\n") + "\n"
 }
 
+/** `provider/model` ids are shown; any other value is only measured, in case a key was pasted into the setting. */
+const MODEL_REF = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._:@\/+-]{1,120}$/
+export function modelRef(value: string): string {
+  return MODEL_REF.test(value) ? value : `<unusual value, ${value.length} characters>`
+}
+
 function renderConfig(f: Facts, parts: string[]): void {
   const c = f.config
   parts.push(`## Configuration\n`)
@@ -721,9 +746,9 @@ function renderConfig(f: Facts, parts: string[]): void {
     table(
       ["Setting", "Value", "Set in"],
       [
-        ["model", c.model?.value ?? "not set", c.model?.source ?? ""],
-        ["small_model", c.smallModel?.value ?? "not set", c.smallModel?.source ?? ""],
-        ["Last model picked in the app", c.lastPick ?? "none", c.model ? "used only when `model` is not set" : "used because `model` is not set"],
+        ["model", c.model ? modelRef(c.model.value) : "not set", c.model?.source ?? ""],
+        ["small_model", c.smallModel ? modelRef(c.smallModel.value) : "not set", c.smallModel?.source ?? ""],
+        ["Last model picked in the app", c.lastPick ? modelRef(c.lastPick) : "none", c.model ? "used only when `model` is not set" : "used because `model` is not set"],
       ],
     ),
   )
@@ -805,7 +830,7 @@ export function renderReport(f: Facts, findings: Finding[]): string {
   const parts: string[] = []
   parts.push(`# Altimate Code debug report\n`)
   parts.push(
-    `Generated ${f.generatedAt} by Altimate Code ${f.version}. Passwords, keys, tokens, email addresses, URL parameters and your home folder and user name have been removed. Please read it before sending.\n`,
+    `Generated ${f.generatedAt} by Altimate Code ${f.version}. Passwords, keys, tokens, email addresses, URL parameters and your home folder and user name have been removed. It includes the telemetry machine id and the id of the last launch, which identify this machine's telemetry events. Please read it before sending.\n`,
   )
 
   parts.push(`## Findings\n`)

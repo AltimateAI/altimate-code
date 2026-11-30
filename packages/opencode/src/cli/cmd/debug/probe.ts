@@ -11,9 +11,11 @@ export const ProbeCommand = effectCmd({
   builder: (yargs) => yargs,
   handler: Effect.fn("Cli.debug.probe")(function* () {
     const { probe, renderProbe } = yield* Effect.promise(() => import("@/altimate/debug/probe"))
+    const { redact } = yield* Effect.promise(() => import("@/altimate/debug/report"))
+    const { redactContext } = yield* Effect.promise(() => import("@/altimate/debug/collect"))
     process.stderr.write("Sending one test request to each model…\n")
     const results = yield* Effect.promise(() => probe())
-    process.stdout.write(renderProbe(results))
+    process.stdout.write(redact(renderProbe(results), redactContext()))
     if (results.some((r) => !r.ok)) process.exitCode = 1
   }),
 })

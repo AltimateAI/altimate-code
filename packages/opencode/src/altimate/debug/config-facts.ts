@@ -156,8 +156,10 @@ export function summarizePermission(merged: Record<string, string>): Record<stri
 
 /** A plugin as a name: an npm spec without its version, a file plugin by its file name. */
 export function pluginName(spec: string): string {
-  if (/^(file:|\.|\/|~|[A-Za-z]:\\)/.test(spec)) return path.basename(spec.replace(/^file:\/\//, ""))
-  return spec.replace(/(?<=.)@[^@/]*$/, "")
+  // A query, a fragment (`github:org/repo#ref`) or `user:token@` in a git URL can carry a secret.
+  const bare = spec.replace(/[?#].*$/, "").replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/@]*@/i, "$1")
+  if (/^(file:|\.|\/|~|[A-Za-z]:\\)/.test(bare)) return path.basename(bare.replace(/^file:\/\//, ""))
+  return bare.replace(/(?<=.)@[^@/]*$/, "")
 }
 
 /** How many SKILL.md files sit under `dir` (following no symlinks), up to the cap. */

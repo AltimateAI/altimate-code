@@ -96,6 +96,14 @@ describe("config facts", () => {
     expect(pluginName("./plugins/local.ts")).toBe("local.ts")
   })
 
+  test("plugin names drop credentials, queries and fragments", () => {
+    const secret = ["tok", "123secret"].join("")
+    expect(pluginName(`git+https://user:${secret}@github.com/org/plug.git`)).toBe("git+https://github.com/org/plug.git")
+    expect(pluginName(`https://x.example.com/p.js?token=${secret}`)).toBe("https://x.example.com/p.js")
+    expect(pluginName(`github:org/repo#${secret}`)).toBe("github:org/repo")
+    expect(pluginName(`./plugins/local.ts?v=${secret}`)).toBe("local.ts")
+  })
+
   test("skill folders are the ones discovery scans, counted, and switched off by the same flags", () => {
     const home = tmp()
     const project = tmp()
