@@ -7,7 +7,7 @@ import { Global } from "@opencode-ai/core/global"
 import { ModelsDev } from "@opencode-ai/core/models-dev"
 import { EventV2 } from "@opencode-ai/core/event"
 import { it } from "./lib/effect"
-import { chmod, readFile, rm, writeFile, utimes, mkdir } from "fs/promises"
+import { chmod, readFile, rm, stat, writeFile, utimes, mkdir } from "fs/promises"
 import path from "path"
 
 // test/preload.ts pins OPENCODE_MODELS_PATH to a fixture so other tests can
@@ -254,16 +254,20 @@ describe("ModelsDev Service", () => {
     }),
   )
 
-  it.live("a fetched catalogue is served even when the cache can't be written", () =>
+  // A read-only folder blocks the write only where its mode is enforced: not on Windows, and not for root.
+  const modeBlocksWrites = process.platform !== "win32" && process.getuid?.() !== 0
+  ;(modeBlocksWrites ? it.live : it.live.skip)("a fetched catalogue is served even when the cache can't be written", () =>
     Effect.gen(function* () {
       const state = yield* Ref.make(initialState)
       const result = yield* Effect.acquireUseRelease(
         Effect.promise(async () => {
           await mkdir(Global.Path.cache, { recursive: true })
+          const { mode } = await stat(Global.Path.cache)
           await chmod(Global.Path.cache, 0o555)
+          return mode
         }),
         () => getWithFetch(state),
-        () => Effect.promise(() => chmod(Global.Path.cache, 0o755)),
+        (mode) => Effect.promise(() => chmod(Global.Path.cache, mode)),
       )
       expect(result).toEqual(fixture)
       expect(yield* cacheText).toBe("absent")
