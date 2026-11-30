@@ -107,13 +107,18 @@ describe("middleware.ts errorHandler, an unknown error", () => {
 describe("server.ts handler, through the full server", () => {
   const authPath = () => path.join(Global.Path.data, "auth.json")
   let original: string | undefined
+  let replaced = false
   let servers: Array<{ stop: (force?: boolean) => unknown }> = []
 
   afterEach(async () => {
     for (const server of servers) await server.stop(true)
     servers = []
-    if (original !== undefined) await Filesystem.write(authPath(), original)
-    else await unlink(authPath()).catch(() => undefined)
+    // Only a test that wrote auth.json puts back what was there before it.
+    if (replaced) {
+      if (original !== undefined) await Filesystem.write(authPath(), original)
+      else await unlink(authPath()).catch(() => undefined)
+    }
+    replaced = false
     original = undefined
     await disposeAllInstances()
   })
@@ -126,6 +131,7 @@ describe("server.ts handler, through the full server", () => {
     })
     servers.push(remote)
     original = await Filesystem.readText(authPath()).catch(() => undefined)
+    replaced = true
     await Filesystem.write(
       authPath(),
       JSON.stringify({ [remote.url.origin]: { type: "wellknown", key: "TEST_TOKEN", token: "test-token" } }),
