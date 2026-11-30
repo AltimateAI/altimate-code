@@ -21,7 +21,7 @@ import { Filesystem } from "@/util/filesystem"
 import { Log } from "@/altimate/util/log"
 // Type-only: the value side is imported dynamically in resolveBinding to keep
 // this module's import graph free of the API client at load time.
-import type { Binding, ProjectBindingLookup } from "./api-client"
+import type { Binding, LookupFailureReport, ProjectBindingLookup } from "./api-client"
 import type { SeedOutcome } from "./memory-backfill"
 // altimate_change — the IDE extension's workspace pin; see ./pin.ts
 import { readPin, readPinLogged, resolveWithinRoot, type ValidPin } from "./pin"
@@ -881,7 +881,7 @@ export async function resolveBindingOutcome(directory: string): Promise<BindingO
     if (validated !== undefined && Date.now() - validated < REVALIDATE_MS) {
       return { status: "bound", binding: local }
     }
-    const fresh = await lookupBinding(directory, key)
+    const fresh = await lookupBinding(directory, key, "stale")
     if (fresh.status === "unknown") {
       // Cannot reach the server: keep serving what we have rather than tearing
       // a working setup down over a network blip — marked, so a caller that
@@ -913,7 +913,7 @@ export async function resolveBindingOutcome(directory: string): Promise<BindingO
       },
     }
   }
-  return await lookupBinding(directory, key)
+  return await lookupBinding(directory, key, "error")
 }
 
 /** Listeners fired when THIS process changes a project's binding.
@@ -1151,10 +1151,13 @@ function forgetBinding(
   return true
 }
 
-/** The server's answer for this project, with no cache consulted. */
+/** The server's answer for this project, with no cache consulted. `report`: how a failed lookup is
+ * reported, `stale` when the caller serves the saved link if it fails (a fallback the user never sees,
+ * not an API error). */
 async function lookupBinding(
   directory: string,
   key: AccountKey,
+  report: LookupFailureReport,
 ): Promise<BindingOutcome> {
   const canon = accountScopedKey(directory, key)
   const missedAt = serverLookupMissed.get(canon)
@@ -1164,7 +1167,7 @@ async function lookupBinding(
   try {
     const { resolveProjectIdentifier } = await import("./detect")
     const { WorkspaceApi } = await import("./api-client")
-    hit = await WorkspaceApi.getBindingForProject(resolveProjectIdentifier(directory))
+    hit = await WorkspaceApi.getBindingForProject(resolveProjectIdentifier(directory), undefined, report)
   } catch (err) {
     // Unreachable or a 5xx: unknown, not unbound. Deliberately NOT memoized —
     // the next session should ask again rather than inherit a network blip.

@@ -289,12 +289,15 @@ function workspaceIdIn(body: unknown): number | undefined {
   return typeof id === "number" && Number.isInteger(id) && id > 0 ? id : undefined
 }
 
-function reportApiErrorRow(input: {
+/** One failed call, as `req` would report it. */
+interface ApiErrorRow {
   endpoint: string
   status?: number
   kind: "4xx" | "5xx" | "network" | "timeout" | "response"
   workspaceId?: number
-}) {
+}
+
+function reportApiErrorRow(input: ApiErrorRow) {
   const session_id = Telemetry.getContext().sessionId
   const ws = input.workspaceId !== undefined ? { workspace_id: input.workspaceId } : {}
   // Only a 401 says the session expired. A 403 is a refusal (a teammate's private workspace), so
@@ -426,6 +429,11 @@ async function req<T>(
     expectedStatuses?: readonly number[]
     /** false for a call that is not a workspace call (`GET /users/me`): it reports no row at all. */
     reportErrors?: boolean
+    /** Hand a failure's row to the caller instead of reporting it, for a caller that only knows what
+     * the failure means once it has decided what to do about it (the link check, `lookupBinding`). */
+    onErrorRow?: (row: ApiErrorRow) => void
+    /** Send the request on a new connection rather than a pooled one. */
+    freshConnection?: boolean
     // altimate_change end
   } = {},
 ): Promise<T> {
@@ -436,8 +444,10 @@ async function req<T>(
   const target = `${url}${basePath}${subpath}${qs}`
   const endpoint = endpointOf(method, basePath, subpath)
   const bodyWorkspaceId = workspaceIdIn(opts.body)
-  const reportApiError = (input: Parameters<typeof reportApiErrorRow>[0]) => {
-    if (opts.reportErrors !== false) reportApiErrorRow(input)
+  const reportApiError = (input: ApiErrorRow) => {
+    if (opts.reportErrors === false) return
+    if (opts.onErrorRow) opts.onErrorRow(input)
+    else reportApiErrorRow(input)
   }
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), timeoutMs)
@@ -455,6 +465,8 @@ async function req<T>(
       },
       signal: controller.signal,
       ...(opts.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
+      // Bun opens a new connection for a request with keepalive off, instead of reusing a pooled one.
+      ...(opts.freshConnection ? { keepalive: false } : {}),
     })
     answered = res.status
     // Keep the AbortController timeout ACTIVE while we read the response body.
@@ -624,34 +636,83 @@ async function readBounded(res: Response, target: string): Promise<string> {
 
 export { req as altimateRequest }
 
-export namespace WorkspaceApi {
-  /** Server-authoritative pre-check by git remote. Returns null on 404. */
-  export async function getBindingForRemote(remote: string, actAs?: ActAs): Promise<GetBindingResponse | null> {
+/** How a link-check lookup that still fails after its retry is reported. `error`: as
+ * `workspace_api_error`, like any failed call. `stale`: the caller serves the saved link instead, which
+ * the user never notices, so it is `workspace_link_check_stale`. A 401 is `workspace_auth_expired` in
+ * both: the sign-in has expired whatever the caller serves. */
+export type LookupFailureReport = "error" | "stale"
+
+/** A lookup that failed before any answer (a timeout, a dropped or refused connection) or that a gateway
+ * answered for a server it could not reach. Long-idle processes see the first kind one at a time, which
+ * reads as a dead pooled connection, so the retry goes out on a new one. */
+function retriesLookup(err: unknown): boolean {
+  if (!(err instanceof WorkspaceApiError)) return false
+  if (err.status === undefined) return err.failure === "transport"
+  return err.status === 502 || err.status === 503 || err.status === 504
+}
+
+/** The by-remote / by-path lookup, retried once (`retriesLookup`). Only the last attempt's failure is
+ * reported, once, as `report` says: a first attempt that the retry answers reports nothing. */
+async function lookup(
+  subpath: "/by-remote" | "/by-path",
+  query: Record<string, string>,
+  actAs: ActAs | undefined,
+  report: LookupFailureReport,
+): Promise<GetBindingResponse | null> {
+  let rows: ApiErrorRow[] = []
+  const attempt = (freshConnection: boolean) =>
+    req<GetBindingResponse>("GET", subpath, {
+      query,
+      expectedStatuses: [404],
+      ...(actAs ? { actAs } : {}),
+      onErrorRow: (row) => rows.push(row),
+      freshConnection,
+    })
+  try {
     try {
-      return await req<GetBindingResponse>("GET", "/by-remote", {
-        query: { repo_remote: remote },
-        expectedStatuses: [404],
-        ...(actAs ? { actAs } : {}),
-      })
+      return await attempt(false)
     } catch (err) {
-      if (err instanceof NotFoundError) return null
-      throw err
+      if (!retriesLookup(err)) throw err
+      rows = []
+      return await attempt(true)
     }
+  } catch (err) {
+    if (err instanceof NotFoundError) return null
+    for (const row of rows) {
+      if (report === "error" || row.status === 401) reportApiErrorRow(row)
+      else
+        Telemetry.track({
+          type: "workspace_link_check_stale",
+          timestamp: Date.now(),
+          session_id: Telemetry.getContext().sessionId,
+          endpoint: row.endpoint,
+          status_class: row.kind,
+          ...(row.status !== undefined ? { status: row.status } : {}),
+        })
+    }
+    throw err
+  }
+}
+
+export namespace WorkspaceApi {
+  /** Server-authoritative pre-check by git remote. Returns null on 404. Retried once on a transport
+   * failure or a 502/503/504; `report` says how a failure that outlasts the retry is reported. */
+  export async function getBindingForRemote(
+    remote: string,
+    actAs?: ActAs,
+    report: LookupFailureReport = "error",
+  ): Promise<GetBindingResponse | null> {
+    return lookup("/by-remote", { repo_remote: remote }, actAs, report)
   }
 
   /** Symmetric pre-check by absolute project directory path (for projects
-   * without a git remote). Returns null on 404. */
-  export async function getBindingForPath(projectPath: string, actAs?: ActAs): Promise<GetBindingResponse | null> {
-    try {
-      return await req<GetBindingResponse>("GET", "/by-path", {
-        query: { project_path: projectPath },
-        expectedStatuses: [404],
-        ...(actAs ? { actAs } : {}),
-      })
-    } catch (err) {
-      if (err instanceof NotFoundError) return null
-      throw err
-    }
+   * without a git remote). Returns null on 404. Retried and reported as `getBindingForRemote` is. */
+  export async function getBindingForPath(
+    projectPath: string,
+    actAs?: ActAs,
+    report: LookupFailureReport = "error",
+  ): Promise<GetBindingResponse | null> {
+    return lookup("/by-path", { project_path: projectPath }, actAs, report)
   }
 
   /** Tries remote first (stronger identity), then path. Returns the first hit
@@ -662,13 +723,14 @@ export namespace WorkspaceApi {
   export async function getBindingForProject(
     id: ProjectIdentifier,
     actAs?: ActAs,
+    report: LookupFailureReport = "error",
   ): Promise<ProjectBindingLookup | null> {
     if (id.repoRemote) {
-      const hit = await getBindingForRemote(id.repoRemote, actAs)
+      const hit = await getBindingForRemote(id.repoRemote, actAs, report)
       if (hit) return { ...hit, matchedBy: "remote" }
     }
     if (id.projectPath) {
-      const hit = await getBindingForPath(id.projectPath, actAs)
+      const hit = await getBindingForPath(id.projectPath, actAs, report)
       if (hit) return { ...hit, matchedBy: "path" }
     }
     return null
