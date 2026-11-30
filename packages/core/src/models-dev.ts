@@ -127,6 +127,21 @@ export function provideSnapshot(load: SnapshotLoader | undefined) {
 }
 // altimate_change end
 
+// altimate_change start — only a catalogue is served or cached
+// A proxy or captive portal can answer 200 with JSON that isn't one (`{"error": ...}`). Served, or read back
+// from the cache on every start, it failed plugin boot, which reads `id`, `env` and `models` on each provider.
+// The provider entries shaped that way, or undefined when there are none (the fork's loader keeps the same rule).
+function catalogOf(value: unknown): Record<string, Provider> | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined
+  const entries = Object.entries(value).filter(([, entry]) => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return false
+    const { id, env, models } = entry as Record<string, unknown>
+    return typeof id === "string" && Array.isArray(env) && !!models && typeof models === "object" && !Array.isArray(models)
+  })
+  return entries.length > 0 ? (Object.fromEntries(entries) as Record<string, Provider>) : undefined
+}
+// altimate_change end
+
 export interface Interface {
   readonly get: () => Effect.Effect<Record<string, Provider>>
   readonly refresh: (force?: boolean) => Effect.Effect<void>
@@ -184,18 +199,39 @@ export const layer = Layer.effect(
         }
         return Effect.succeed(undefined)
       }),
-      Effect.map((v) => v as Record<string, Provider> | undefined),
+      // altimate_change start — a cache that isn't a catalogue is dropped like a corrupt one
+      Effect.flatMap((v) => {
+        if (v === undefined) return Effect.succeed(undefined)
+        const catalogue = catalogOf(v)
+        if (catalogue || Flag.OPENCODE_MODELS_PATH !== undefined) return Effect.succeed(catalogue)
+        return fs.remove(filepath, { force: true }).pipe(Effect.ignore, Effect.as(undefined))
+      }),
+      // altimate_change end
     )
 
     // altimate_change start — with no build-time snapshot, the host's (provideSnapshot)
     const loadSnapshot = Effect.promise(async () => {
       if (typeof OPENCODE_MODELS_DEV !== "undefined") return OPENCODE_MODELS_DEV
-      return hostSnapshot ? await hostSnapshot().catch(() => undefined) : undefined
+      if (!hostSnapshot) return undefined
+      // A loader that throws, synchronously or not, counts as no snapshot.
+      try {
+        return await hostSnapshot()
+      } catch {
+        return undefined
+      }
     })
     // altimate_change end
 
-    const fetchAndWrite = Effect.fn("ModelsDev.fetchAndWrite")(function* () {
+    // altimate_change start — fetch and check, then write, as separate steps
+    // Only a catalogue (`catalogOf`) is written to the cache. `populate` serves one even when the write fails.
+    const fetchCatalogue = Effect.fn("ModelsDev.fetchCatalogue")(function* () {
       const text = yield* fetchApi()
+      const catalogue = catalogOf(yield* Effect.try({ try: () => JSON.parse(text) as unknown, catch: (error) => error }))
+      if (!catalogue) return yield* Effect.fail(new Error("models.dev answered with JSON that is not a catalogue"))
+      return { text, catalogue }
+    })
+
+    const writeCache = Effect.fn("ModelsDev.writeCache")(function* (text: string) {
       const tempfile = `${filepath}.${process.pid}.${Date.now()}.tmp`
       yield* fs.writeWithDirs(tempfile, text).pipe(
         Effect.andThen(fs.rename(tempfile, filepath)),
@@ -206,8 +242,14 @@ export const layer = Layer.effect(
           }),
         ),
       )
-      return text
     })
+
+    const fetchAndWrite = Effect.fn("ModelsDev.fetchAndWrite")(function* () {
+      const { text, catalogue } = yield* fetchCatalogue()
+      yield* writeCache(text)
+      return catalogue
+    })
+    // altimate_change end
 
     const populate = Effect.gen(function* () {
       const fromDisk = yield* loadFromDisk
@@ -224,12 +266,13 @@ export const layer = Layer.effect(
       const loaded = yield* Effect.scoped(
         Effect.gen(function* () {
           yield* Flock.effect(lockKey)
-          return yield* fetchAndWrite()
+          const { text, catalogue } = yield* fetchCatalogue()
+          yield* writeCache(text).pipe(
+            Effect.catch((error) => Effect.logWarning("Failed to write the models cache; serving the catalogue anyway", { error })),
+          )
+          return catalogue
         }),
       ).pipe(
-        Effect.flatMap((text) =>
-          Effect.try({ try: () => JSON.parse(text) as Record<string, Provider>, catch: (error) => error }),
-        ),
         Effect.catch((error) =>
           Effect.logError("Failed to load models.dev; serving an empty catalogue until a refresh succeeds", {
             error,

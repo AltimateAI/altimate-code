@@ -7,7 +7,7 @@ import { Global } from "@opencode-ai/core/global"
 import { ModelsDev } from "@opencode-ai/core/models-dev"
 import { EventV2 } from "@opencode-ai/core/event"
 import { it } from "./lib/effect"
-import { readFile, rm, writeFile, utimes, mkdir } from "fs/promises"
+import { chmod, readFile, rm, writeFile, utimes, mkdir } from "fs/promises"
 import path from "path"
 
 // test/preload.ts pins OPENCODE_MODELS_PATH to a fixture so other tests can
@@ -153,77 +153,129 @@ describe("ModelsDev Service", () => {
     }),
   )
 
-  it.live("get() recovers from a corrupted cache file by fetching a fresh catalog", () =>
-    Effect.gen(function* () {
-      yield* writeCacheText("{")
-      const state = yield* Ref.make({ ...initialState, body: JSON.stringify(fixture2) })
-      const result = yield* Effect.acquireUseRelease(
-        Effect.sync(() => {
-          Flag.OPENCODE_DISABLE_MODELS_FETCH = false
-        }),
-        () =>
-          provided(
-            state,
-            ModelsDev.Service.use((s) => s.get()),
-          ),
-        () =>
-          Effect.sync(() => {
-            Flag.OPENCODE_DISABLE_MODELS_FETCH = true
-          }),
-      )
-      expect(result).toEqual(fixture2)
-      expect(yield* Effect.promise(() => readFile(cacheFile, "utf8"))).toBe(JSON.stringify(fixture2))
-      const final = yield* Ref.get(state)
-      expect(final.calls.length).toBe(1)
-    }),
-  )
-
-  // No cache and no bundled snapshot (tests never define one), so the first get() has to fetch.
+  // Fetching is on only inside `eff`. `provided` builds the layer before that, with fetching off, so the
+  // layer's eager background refresh never starts and every request a test sees is the one under test.
   const withFetch = <A, E, R>(eff: Effect.Effect<A, E, R>) =>
     Effect.acquireUseRelease(
       Effect.sync(() => {
         Flag.OPENCODE_DISABLE_MODELS_FETCH = false
       }),
       () => eff,
+      // Back to this suite's value (beforeAll); afterAll restores the original.
       () =>
         Effect.sync(() => {
           Flag.OPENCODE_DISABLE_MODELS_FETCH = true
         }),
     )
+  const getWithFetch = (state: Ref.Ref<MockState>) =>
+    provided(state, withFetch(ModelsDev.Service.use((s) => s.get())))
+  const cacheText = Effect.promise(() => readFile(cacheFile, "utf8").catch(() => "absent"))
+  const withHostSnapshot = <A, E, R>(load: Parameters<typeof ModelsDev.provideSnapshot>[0], eff: Effect.Effect<A, E, R>) =>
+    Effect.acquireUseRelease(
+      Effect.sync(() => ModelsDev.provideSnapshot(load)),
+      () => eff,
+      () => Effect.sync(() => ModelsDev.provideSnapshot(undefined)),
+    )
+
+  it.live("get() recovers from a corrupted cache file by fetching a fresh catalog", () =>
+    Effect.gen(function* () {
+      yield* writeCacheText("{")
+      const state = yield* Ref.make({ ...initialState, body: JSON.stringify(fixture2) })
+      expect(yield* getWithFetch(state)).toEqual(fixture2)
+      expect(yield* cacheText).toBe(JSON.stringify(fixture2))
+      expect((yield* Ref.get(state)).calls.length).toBe(1)
+    }),
+  )
 
   it.live("get() serves an empty catalogue when the first fetch fails", () =>
     Effect.gen(function* () {
       const state = yield* Ref.make({ ...initialState, status: 503, body: "unavailable" })
-      const result = yield* withFetch(
-        provided(
-          state,
-          ModelsDev.Service.use((s) => s.get()),
-        ),
-      )
-      expect(result).toEqual({})
+      expect(yield* getWithFetch(state)).toEqual({})
       expect((yield* Ref.get(state)).calls.length).toBeGreaterThanOrEqual(1)
+      expect(yield* cacheText).toBe("absent")
     }),
   )
 
   it.live("get() serves an empty catalogue when models.dev answers with a body that is not JSON", () =>
     Effect.gen(function* () {
       const state = yield* Ref.make({ ...initialState, body: "<html>sign in to this network</html>" })
-      const result = yield* withFetch(
-        provided(
-          state,
-          ModelsDev.Service.use((s) => s.get()),
-        ),
+      expect(yield* getWithFetch(state)).toEqual({})
+      expect(yield* cacheText).toBe("absent")
+    }),
+  )
+
+  it.live("JSON that isn't a catalogue is neither served nor cached", () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make({ ...initialState, body: JSON.stringify({ error: "blocked by proxy" }) })
+      expect(yield* getWithFetch(state)).toEqual({})
+      expect(yield* cacheText).toBe("absent")
+    }),
+  )
+
+  it.live("a cache file that is JSON but not a catalogue is dropped, not served", () =>
+    Effect.gen(function* () {
+      yield* writeCache({ error: "blocked by proxy" })
+      const state = yield* Ref.make(initialState)
+      const result = yield* provided(
+        state,
+        ModelsDev.Service.use((s) => s.get()),
       )
-      expect(result).toEqual({})
+      expect(result).toEqual({}) // fetching is off here, and there is no snapshot
+      expect(yield* cacheText).toBe("absent")
+    }),
+  )
+
+  it.live("a refresh that answers with something other than a catalogue leaves the cache as it was", () =>
+    Effect.gen(function* () {
+      yield* writeCache(fixture)
+      const state = yield* Ref.make({ ...initialState, body: JSON.stringify({ error: "blocked by proxy" }) })
+      const result = yield* provided(
+        state,
+        Effect.gen(function* () {
+          const svc = yield* ModelsDev.Service
+          yield* svc.refresh(true)
+          return yield* svc.get()
+        }),
+      )
+      expect(result).toEqual(fixture)
+      expect(yield* cacheText).toBe(JSON.stringify(fixture))
+    }),
+  )
+
+  it.live("provider entries not shaped like one are left out", () =>
+    Effect.gen(function* () {
+      yield* writeCache({ ...fixture, broken: { id: "broken", name: "Broken" }, note: "not a provider" })
+      const state = yield* Ref.make(initialState)
+      const result = yield* provided(
+        state,
+        ModelsDev.Service.use((s) => s.get()),
+      )
+      expect(result).toEqual(fixture)
+    }),
+  )
+
+  it.live("a fetched catalogue is served even when the cache can't be written", () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(initialState)
+      const result = yield* Effect.acquireUseRelease(
+        Effect.promise(async () => {
+          await mkdir(Global.Path.cache, { recursive: true })
+          await chmod(Global.Path.cache, 0o555)
+        }),
+        () => getWithFetch(state),
+        () => Effect.promise(() => chmod(Global.Path.cache, 0o755)),
+      )
+      expect(result).toEqual(fixture)
+      expect(yield* cacheText).toBe("absent")
     }),
   )
 
   it.live("a refresh that succeeds replaces the empty catalogue served after a failed fetch", () =>
     Effect.gen(function* () {
       const state = yield* Ref.make({ ...initialState, status: 503, body: "unavailable" })
-      const result = yield* withFetch(
-        provided(
-          state,
+      const result = yield* provided(
+        state,
+        withFetch(
           Effect.gen(function* () {
             const svc = yield* ModelsDev.Service
             const before = yield* svc.get()
@@ -239,42 +291,27 @@ describe("ModelsDev Service", () => {
     }),
   )
 
-  const withHostSnapshot = <A, E, R>(load: Parameters<typeof ModelsDev.provideSnapshot>[0], eff: Effect.Effect<A, E, R>) =>
-    Effect.acquireUseRelease(
-      Effect.sync(() => ModelsDev.provideSnapshot(load)),
-      () => eff,
-      () => Effect.sync(() => ModelsDev.provideSnapshot(undefined)),
-    )
-
-  it.live("with no cache, get() serves the host's catalogue (provideSnapshot) without waiting on a fetch", () =>
+  it.live("with no cache, get() serves the host's catalogue (provideSnapshot) without a fetch", () =>
     Effect.gen(function* () {
       const state = yield* Ref.make({ ...initialState, status: 503, body: "unavailable" })
-      const result = yield* withHostSnapshot(
-        async () => fixture2,
-        withFetch(
-          provided(
-            state,
-            ModelsDev.Service.use((s) => s.get()),
-          ),
-        ),
-      )
-      expect(result).toEqual(fixture2)
+      expect(yield* withHostSnapshot(async () => fixture2, getWithFetch(state))).toEqual(fixture2)
+      expect((yield* Ref.get(state)).calls).toEqual([])
     }),
   )
 
-  it.live("a host catalogue that fails to load counts as none: get() fetches", () =>
+  it.live("a host catalogue that fails to load, or whose loader throws, counts as none: get() fetches", () =>
     Effect.gen(function* () {
-      const state = yield* Ref.make(initialState)
-      const result = yield* withHostSnapshot(
+      for (const load of [
         () => Promise.reject(new Error("no snapshot module")),
-        withFetch(
-          provided(
-            state,
-            ModelsDev.Service.use((s) => s.get()),
-          ),
-        ),
-      )
-      expect(result).toEqual(fixture)
+        () => {
+          throw new Error("no snapshot module")
+        },
+      ]) {
+        yield* Effect.promise(() => rm(cacheFile, { force: true }))
+        const state = yield* Ref.make(initialState)
+        expect(yield* withHostSnapshot(load, getWithFetch(state))).toEqual(fixture)
+        expect((yield* Ref.get(state)).calls.length).toBe(1)
+      }
     }),
   )
 
