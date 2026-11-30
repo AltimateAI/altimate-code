@@ -19,6 +19,12 @@ import { AltimateApi } from "@/altimate/api/client"
 import * as Registry from "@/altimate/native/connections/registry"
 import { resolveConfig } from "@/altimate/native/connections/credential-store"
 import { isDebugMode } from "./mode"
+import { readExistingMachineId } from "@/altimate/util/machine-id"
+import { configFacts } from "./config-facts"
+import { readCredentialFacts } from "./credential-facts"
+import { workspaceFacts } from "./workspace-facts"
+import { runtimeFacts } from "./runtime-facts"
+import { sessionStats } from "./session-stats"
 import { analyzeLog, needsPassword, parseLog, redact, withLiveness, type ConnectionFact, type Facts, type NetworkCheck, type RedactContext } from "./report"
 
 /** Last part of the log read; enough for weeks of normal use without loading a huge file. */
@@ -104,13 +110,42 @@ async function telemetryFacts(network: boolean): Promise<Facts["telemetry"]> {
 }
 
 async function accountFacts(): Promise<Facts["account"]> {
+  const freeTier = await freeTierState()
   try {
-    if (!(await AltimateApi.isConfigured())) return { configured: false }
+    if (!(await AltimateApi.isConfigured())) return { configured: false, freeTier }
     const c = await AltimateApi.getCredentials()
-    return { configured: true, instance: c.altimateInstanceName, apiHost: new URL(c.altimateUrl).host }
+    return { configured: true, instance: c.altimateInstanceName, apiHost: new URL(c.altimateUrl).host, freeTier }
   } catch {
-    return { configured: false }
+    return { configured: false, freeTier }
   }
+}
+
+/** The free tier's stored registration, read without refreshing or registering. */
+async function freeTierState(): Promise<Facts["account"]["freeTier"]> {
+  try {
+    const { credentials } = await import("@/altimate/free/client")
+    const c = await credentials()
+    if (!c) return "not registered"
+    if (c.rejected) return "rejected"
+    if (c.expiresAt && !(Date.parse(c.expiresAt) > Date.now())) return "expired"
+    return "registered"
+  } catch {
+    return undefined
+  }
+}
+
+/** Runs one collector; a failure leaves its section out rather than stopping the report. */
+async function guarded<T>(fn: () => Promise<T> | T): Promise<T | undefined> {
+  try {
+    return await fn()
+  } catch {
+    return undefined
+  }
+}
+
+/** Providers the configured models name, as `provider` of `provider/model`. */
+function providersOf(...models: Array<string | undefined>): string[] {
+  return [...new Set(models.filter((m): m is string => !!m && m.includes("/")).map((m) => m.split("/")[0]))]
 }
 
 async function connectionFacts(): Promise<ConnectionFact[]> {
@@ -424,6 +459,17 @@ export async function collect(opts: { network: boolean }): Promise<Facts> {
   } catch {
     installMethod = undefined
   }
+  const { Database } = await import("@/storage/db")
+  const dbPath = Database.Path
+  const config = await guarded(() => configFacts())
+  const [credentials, workspace, runtimeHealth, sessions] = await Promise.all([
+    guarded(() =>
+      readCredentialFacts(config?.providers ?? [], providersOf(config?.model?.value, config?.smallModel?.value, config?.lastPick)),
+    ),
+    guarded(() => workspaceFacts()),
+    guarded(() => runtimeFacts(dbPath)),
+    guarded(() => (dbPath === ":memory:" ? undefined : sessionStats(dbPath))),
+  ])
   return {
     generatedAt: new Date().toISOString(),
     version: InstallationVersion,
@@ -443,6 +489,12 @@ export async function collect(opts: { network: boolean }): Promise<Facts> {
     logPath: redact(logPath, ctx),
     log: logText ? withLiveness(analyzeLog(lines), pidAlive) : undefined,
     logTail: tail.map((l) => redact(l, ctx)),
+    config,
+    credentials,
+    workspace,
+    runtimeHealth,
+    sessions,
+    machineId: readExistingMachineId() || undefined,
   }
 }
 // altimate_change end

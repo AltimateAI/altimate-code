@@ -153,6 +153,7 @@ function workspaceUseFields(sessionID: string, turn: number) {
 }
 // altimate_change end
 import { TraceContext } from "@/altimate/observability/trace-context" // altimate_change — client trace per turn
+import { errorKind, logSmallModelFailure } from "@/altimate/debug/small-model-log" // altimate_change — small-model failures in opencode.log
 import * as OnboardingTelemetry from "@/altimate/telemetry/onboarding" // altimate_change — onboarding funnel
 import * as WorkspaceFirstEvents from "@/altimate/workspace/first-events" // altimate_change — a workspace's first prompt and job
 // altimate_change start — keyless public Zen predicate (flat module)
@@ -5126,6 +5127,17 @@ NOTE: At any point in time through this workflow you should feel free to ask the
         attempt,
         providerID,
         modelID,
+      })
+      // The line above reaches stderr only with print-logs on; this one reaches opencode.log, which
+      // `debug bundle` reads. Class and status only, no message text.
+      logSmallModelFailure({
+        purpose: "title",
+        providerID,
+        modelID,
+        errorType: described.name,
+        errorClass: errorKind(described.status, Telemetry.classifyError(described.message)),
+        status: described.status,
+        attempt,
       })
       Telemetry.track({
         type: "title_generation_failed",

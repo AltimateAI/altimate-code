@@ -7,6 +7,8 @@ import { Log } from "@/altimate/util/log"
 import { MessageV2 } from "@/session/message-v2"
 import { MessageID, SessionID } from "@/session/schema"
 import { readStreamText } from "./llm/stream-text"
+import { errorKind, errorShape, logSmallModelFailure } from "./debug/small-model-log"
+import { Telemetry } from "./telemetry"
 
 const ENHANCE_NAME = "enhance-prompt"
 const ENHANCE_TIMEOUT_MS = 15_000
@@ -78,6 +80,13 @@ export async function isAutoEnhanceEnabled(): Promise<boolean> {
   return cfg.experimental?.auto_enhance_prompt === true
 }
 
+/** Class, status and kind of a failed request, for the opencode.log line (no message text). */
+function failureOf(err: unknown) {
+  const shape = errorShape(err)
+  const message = err instanceof Error ? err.message : ""
+  return { ...shape, errorClass: errorKind(shape.status, Telemetry.classifyError(message)) }
+}
+
 export async function enhancePrompt(text: string): Promise<string> {
   const trimmed = text.trim()
   if (!trimmed) return text
@@ -87,9 +96,11 @@ export async function enhancePrompt(text: string): Promise<string> {
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), ENHANCE_TIMEOUT_MS)
 
+  // The model the request went to, for the failure line in opencode.log.
+  let model: Provider.Model | undefined
   try {
     const defaultModel = await Provider.defaultModel()
-    const model =
+    model =
       (await Provider.getSmallModel(defaultModel.providerID)) ??
       (await Provider.getModel(defaultModel.providerID, defaultModel.modelID))
 
@@ -141,6 +152,13 @@ export async function enhancePrompt(text: string): Promise<string> {
     return cleaned || text
   } catch (err) {
     log.error("enhance prompt failed", { error: err })
+    logSmallModelFailure({
+      purpose: "enhance_prompt",
+      providerID: model?.providerID,
+      modelID: model?.id,
+      // The 15 s budget aborts the request; named so it is not read as a provider failure.
+      ...(controller.signal.aborted ? { errorType: "timeout" } : failureOf(err)),
+    })
     return text
   } finally {
     clearTimeout(timeout)

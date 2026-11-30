@@ -1,0 +1,151 @@
+// altimate_change start — debug report: runtime health (versions, native modules, sizes, disk)
+/**
+ * Versions of the runtimes and native modules, whether each native module loads in this process,
+ * the size of the log, database and cache, free disk space, and a newer release the upgrade check
+ * has already cached. Local reads only. Loading a native module is the check: a binding built for
+ * another platform or a missing shared library fails here the way it fails in the app.
+ */
+import fs from "fs"
+import path from "path"
+import { createRequire } from "module"
+import { Global } from "@opencode-ai/core/global"
+import type { NativeModuleFact, RuntimeHealthFacts } from "./report"
+
+/** Folder walks stop after this many entries; the size is then a lower bound. */
+const SIZE_WALK_CAP = 200_000
+
+export function errorName(err: unknown): string {
+  const e = err as { code?: unknown; name?: unknown } | undefined
+  const pick = (v: unknown) => (typeof v === "string" && /^[A-Za-z0-9_.:-]{1,64}$/.test(v) ? v : undefined)
+  return pick(e?.code) ?? pick(e?.name) ?? "Error"
+}
+
+function packageVersion(name: string): string | undefined {
+  try {
+    return (createRequire(import.meta.url)(`${name}/package.json`) as { version?: string }).version
+  } catch {
+    return undefined
+  }
+}
+
+/** The version in the nearest `package.json` named `name` above a resolved entry file. */
+export function versionAbove(entry: string | undefined, name: string): string | undefined {
+  if (!entry) return undefined
+  for (let dir = path.dirname(entry); path.dirname(dir) !== dir; dir = path.dirname(dir)) {
+    try {
+      const pkg = JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf-8")) as {
+        name?: string
+        version?: string
+      }
+      if (pkg.name === name) return pkg.version
+    } catch {
+      // no package.json here
+    }
+  }
+  return undefined
+}
+
+/** Imports `name`; `optional` decides whether a failure means "not installed" rather than "does not load". */
+export async function nativeModule(
+  name: string,
+  load: () => Promise<unknown>,
+  opts: { optional?: boolean; version?: string } = {},
+): Promise<NativeModuleFact> {
+  const version = opts.version ?? packageVersion(name)
+  try {
+    const mod = await load()
+    if (mod === undefined) return { name, loads: "not installed" }
+    return { name, version, loads: "yes" }
+  } catch (err) {
+    const code = errorName(err)
+    if (opts.optional && /MODULE_NOT_FOUND|ERR_MODULE_NOT_FOUND|ResolveMessage/.test(code))
+      return { name, loads: "not installed" }
+    return { name, version, loads: "no", error: code }
+  }
+}
+
+/** Bytes in a file, or in a folder's files (walked without following symlinks, up to the cap). */
+export function sizeOf(target: string, cap = SIZE_WALK_CAP): number | undefined {
+  let st: fs.Stats
+  try {
+    st = fs.lstatSync(target)
+  } catch {
+    return undefined
+  }
+  if (!st.isDirectory()) return st.size
+  let total = 0
+  let seen = 0
+  const stack = [target]
+  while (stack.length && seen < cap) {
+    const d = stack.pop()!
+    let entries: fs.Dirent[]
+    try {
+      entries = fs.readdirSync(d, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const e of entries) {
+      if (++seen >= cap) break
+      const p = path.join(d, e.name)
+      if (e.isDirectory()) stack.push(p)
+      else if (e.isFile()) {
+        try {
+          total += fs.lstatSync(p).size
+        } catch {
+          // vanished while walking
+        }
+      }
+    }
+  }
+  return total
+}
+
+function freeDisk(dir: string): number | undefined {
+  try {
+    const s = fs.statfsSync(dir)
+    return Number(s.bavail) * Number(s.bsize)
+  } catch {
+    return undefined
+  }
+}
+
+/** The newer version the TUI's upgrade check stored, if any. */
+function updateAvailable(): string | undefined {
+  try {
+    const kv = JSON.parse(fs.readFileSync(path.join(Global.Path.state, "kv.json"), "utf-8")) as Record<string, unknown>
+    const v = kv["update_available_version"]
+    return typeof v === "string" && /^[0-9A-Za-z.+-]{1,40}$/.test(v) ? v : undefined
+  } catch {
+    return undefined
+  }
+}
+
+export async function runtimeFacts(dbPath: string): Promise<RuntimeHealthFacts> {
+  const { isDriverInstalled, loadOptionalPackage, resolveOptionalPackage } = await import("@altimateai/drivers/resolve")
+  const native = [
+    await nativeModule("@altimateai/altimate-core", () => import("@altimateai/altimate-core")),
+    await nativeModule("@parcel/watcher", () => import("@parcel/watcher")),
+    // A warehouse driver installed on demand: absent until a DuckDB connection is first used.
+    isDriverInstalled("duckdb")
+      ? await nativeModule("duckdb", () => loadOptionalPackage("duckdb"), {
+          optional: true,
+          version: versionAbove(resolveOptionalPackage("duckdb"), "duckdb"),
+        })
+      : { name: "duckdb", loads: "not installed" as const },
+  ]
+  return {
+    node: process.versions.node,
+    bun: process.versions.bun,
+    native,
+    sizes: [
+      { item: "log file", bytes: sizeOf(path.join(Global.Path.log, "opencode.log")) },
+      { item: "log folder", bytes: sizeOf(Global.Path.log) },
+      { item: "database", bytes: dbPath === ":memory:" ? undefined : sizeOf(dbPath) },
+      { item: "database write-ahead log", bytes: dbPath === ":memory:" ? undefined : sizeOf(`${dbPath}-wal`) },
+      { item: "cache folder", bytes: sizeOf(Global.Path.cache) },
+    ],
+    freeDiskBytes: freeDisk(Global.Path.data),
+    updateAvailable: updateAvailable(),
+  }
+}
+// altimate_change end

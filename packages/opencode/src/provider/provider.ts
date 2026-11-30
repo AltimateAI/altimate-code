@@ -2404,6 +2404,22 @@ export namespace Provider {
 
     const provider = await state().then((state) => state.providers[providerID])
     if (provider) {
+      // altimate_change start — upstream_fix: run the `experimental.provider.small_model` hook upstream's
+      // getSmallModel runs. The Promise rewrite dropped it, so the GitHub Copilot plugin's utility model for
+      // titles was never chosen and titles went to the name-matched model instead.
+      const experimental = await Plugin.trigger<"experimental.provider.small_model">(
+        "experimental.provider.small_model",
+        { provider: toPublicInfo(provider) },
+        { model: undefined },
+      )
+      if (experimental.model) {
+        return {
+          ...experimental.model,
+          id: ModelID.make(experimental.model.id),
+          providerID: ProviderID.make(experimental.model.providerID),
+        } as Model
+      }
+      // altimate_change end
       let priority = [
         "claude-haiku-4-5",
         "claude-haiku-4.5",

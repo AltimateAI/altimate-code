@@ -248,4 +248,174 @@ describe("renderReport", () => {
     expect(md).toContain("a\\|b")
   })
 })
+
+// The broader facts: configuration, credentials, workspace, runtime health, sessions.
+const SMALL = (ts: string, extra: string) =>
+  L(ts, "WARN", "eeee5555", `service=small-model message="small model call failed" purpose=title providerID=anthropic modelID=claude-haiku-4-5 ${extra}`)
+
+describe("analyzeLog: small-model failures, launch ids, debug runs", () => {
+  test("failures group by call, model and error, with first and last seen", () => {
+    const log = analyzeLog(
+      parseLog(
+        [
+          SMALL("2026-11-01T10:00:00.000Z", "errorType=AI_APICallError errorClass=auth status=401 attempt=1"),
+          SMALL("2026-11-01T11:00:00.000Z", "errorType=AI_APICallError errorClass=auth status=401 attempt=2"),
+          SMALL("2026-11-02T09:00:00.000Z", "errorType=ProviderModelNotFoundError attempt=1"),
+        ].join("\n"),
+      ),
+    )
+    expect(log.smallModelFailures).toEqual([
+      { purpose: "title", model: "anthropic/claude-haiku-4-5", errorType: "AI_APICallError", errorClass: "auth", status: "401", count: 2, firstAt: "2026-11-01T10:00:00.000Z", lastAt: "2026-11-01T11:00:00.000Z" },
+      { purpose: "title", model: "anthropic/claude-haiku-4-5", errorType: "ProviderModelNotFoundError", count: 1, firstAt: "2026-11-02T09:00:00.000Z", lastAt: "2026-11-02T09:00:00.000Z" },
+    ])
+  })
+
+  test("the last launch id skips debug commands, and a debug run is not an app start", () => {
+    const log = analyzeLog(
+      parseLog(
+        [
+          L("2026-11-01T10:00:00.000Z", "INFO", "aaaa0001", 'service=debug message="altimate-code started" thread=main command=tui launch=11111111-1111-4111-8111-111111111111 pid=1'),
+          L("2026-11-01T10:00:01.000Z", "INFO", "aaaa0002", 'service=debug message="altimate-code started" thread=worker pid=1'),
+          L("2026-11-01T12:00:00.000Z", "INFO", "aaaa0003", 'service=debug message="altimate-code started" thread=main command=debug launch=22222222-2222-4222-8222-222222222222 pid=2'),
+        ].join("\n"),
+      ),
+    )
+    expect(log.lastLaunch).toEqual({ id: "11111111-1111-4111-8111-111111111111", at: "2026-11-01T10:00:00.000Z", command: "tui" })
+    expect(log.starts).toBe(1)
+  })
+
+  test("quoted values are read back without the logger's escapes", () => {
+    const [line] = parseLog(L("2026-11-01T10:00:00.000Z", "WARN", "aaaa0001", 'message="server unavailable" key=dbt error="Path \\"C:\\\\x\\" not found"'))
+    expect(line.fields.error).toBe('Path "C:\\x" not found')
+  })
+})
+
+/** Facts with every newer section filled, using the home folder, user name and secret-looking values that the
+ * report must not carry. */
+function fullFacts(over: Partial<Facts> = {}): Facts {
+  const home = "/Users/jdoe"
+  return facts({
+    generatedAt: "2026-11-30T00:00:00.000Z",
+    account: { configured: true, instance: "acme", apiHost: "api.myaltimate.com", freeTier: "registered" },
+    machineId: "1c8b833a-54b8-4918-9f50-08d4982834c1",
+    config: {
+      files: [
+        { path: `${home}/.config/altimate-code/altimate-code.json`, status: "parsed" },
+        { path: `${home}/proj/opencode.jsonc`, status: "failed", error: "ConfigJsonError" },
+      ],
+      notInspected: ["Altimate account config"],
+      model: { value: "anthropic/claude-sonnet-4", source: `${home}/.config/altimate-code/altimate-code.json` },
+      smallModel: { value: "anthropic/claude-haiku-4-5", source: `${home}/proj/opencode.json` },
+      lastPick: "anthropic/claude-sonnet-4",
+      toggles: ["autoupdate=false"],
+      permission: { default: "ask", "pattern rules": "2 deny" },
+      telemetryDisabled: { value: false, source: `${home}/.config/altimate-code/altimate-code.json` },
+      plugins: ["some-plugin"],
+      skillDirs: [{ dir: `${home}/.claude/skills`, skills: 3 }],
+      skillUrls: 1,
+      rulesFiles: [`${home}/proj/AGENTS.md`],
+      instructions: 2,
+      providers: [{ id: "anthropic", apiKey: true }],
+      projectRoot: { kind: "git", path: `${home}/proj` },
+    },
+    credentials: {
+      providers: [
+        { provider: "anthropic", sources: ["auth.json (api)", "config (apiKey)"] },
+        { provider: "github-copilot", sources: ["auth.json (oauth)"], expiresAt: "2026-11-01T00:00:00.000Z" },
+      ],
+      authFileChangedAt: "2026-11-12T17:06:02.326Z",
+    },
+    workspace: { linked: true, method: "linked", linkedAt: "2026-11-01T00:00:00.000Z", sync: [{ kind: "skills", status: "error", items: 4, errorClass: "auth" }] },
+    runtimeHealth: {
+      node: "24.3.0",
+      bun: "1.3.14",
+      native: [
+        { name: "@altimateai/altimate-core", version: "0.9.0", loads: "no", error: "ERR_DLOPEN_FAILED" },
+        { name: "duckdb", loads: "not installed" },
+      ],
+      sizes: [{ item: "log file", bytes: 5_500_000 }],
+      freeDiskBytes: 500 * 1024 ** 2,
+      updateAvailable: "0.13.0",
+    },
+    sessions: {
+      db: `${home}/.local/share/altimate-code/opencode.db`,
+      days: 14,
+      sessions: 10,
+      placeholderTitles: 7,
+      endedInError: 3,
+      medianFirstResponseMs: 4200,
+      providerErrors: [
+        { errorType: "APIError", status: 401, count: 4, lastAt: "2026-11-29T00:00:00.000Z" },
+        { errorType: "APIError", status: 429, count: 3, lastAt: "2026-11-28T00:00:00.000Z" },
+      ],
+    },
+    log: analyzeLog(
+      parseLog(
+        [1, 2, 3].map((i) => SMALL(`2026-11-2${i}T00:00:00.000Z`, `errorType=AI_APICallError errorClass=auth status=401 attempt=${i} errorMessage="the user's prompt text"`)).join("\n"),
+      ),
+    ),
+    ...over,
+  })
+}
+
+describe("detectProblems: config, small-model, session and health findings", () => {
+  const titles = () => detectProblems(fullFacts()).map((x) => `${x.severity}: ${x.title}`)
+
+  test("a broken small_model names the model, its file, the failure count and the error class", () => {
+    const f = detectProblems(fullFacts()).find((x) => x.title.startsWith("Session titles failed"))
+    expect(f?.severity).toBe("problem")
+    expect(f?.title).toBe("Session titles failed on anthropic/claude-haiku-4-5 (3×)")
+    expect(f?.detail).toContain("AI_APICallError (HTTP 401) [auth] ×3")
+    expect(f?.detail).toContain("`small_model` is set to anthropic/claude-haiku-4-5 in /Users/jdoe/proj/opencode.json")
+    expect(f?.detail).toContain("7 of 10 sessions")
+  })
+
+  test("a config file the loader rejects, rejected sign-ins, rate limits, a broken native module, low disk, an expired sign-in and a failing sync", () => {
+    const t = titles()
+    expect(t).toContain("problem: Config file /Users/jdoe/proj/opencode.jsonc does not load (ConfigJsonError)")
+    expect(t).toContain("problem: The model provider rejected the sign-in (HTTP 401, 4×)")
+    expect(t).toContain("warning: Replies failed with APIError (HTTP 429) 3×")
+    expect(t).toContain("problem: Native module @altimateai/altimate-core does not load (ERR_DLOPEN_FAILED)")
+    expect(t).toContain("warning: Low disk space (500.0 MB free)")
+    expect(t).toContain("warning: The stored sign-in for github-copilot has expired")
+    expect(t).toContain("warning: Workspace skills sync is failing (auth)")
+    expect(t).toContain("info: A newer release is available (0.13.0)")
+  })
+
+  test("placeholder titles with no failure in the log are a warning of their own", () => {
+    const f = fullFacts({ log: analyzeLog([]) })
+    expect(detectProblems(f).map((x) => x.title)).toContain("7 of 10 sessions in the last 14 days kept the placeholder title")
+  })
+})
+
+describe("renderReport: config, credential, workspace, health and session sections", () => {
+  test("every new section renders, and after the bundle's redaction no home folder, user name or message text is left", () => {
+    const f = fullFacts()
+    const md = redact(renderReport(f, detectProblems(f)), { home: "/Users/jdoe", username: "jdoe" })
+    for (const heading of [
+      "## Configuration",
+      "### Config files, in merge order (later wins)",
+      "### Models",
+      "### Skill folders",
+      "### Rules files",
+      "## Credentials",
+      "### Provider credentials",
+      "## Workspace",
+      "### Workspace sync",
+      "## Runtime health",
+      "### Native modules",
+      "### Disk use",
+      "## Sessions (last 14 days)",
+      "### Failed replies by error",
+      "### Small-model call failures",
+    ]) {
+      expect(md).toContain(heading)
+    }
+    expect(md).toContain("| small_model | anthropic/claude-haiku-4-5 | ~/proj/opencode.json |")
+    expect(md).toContain("| Telemetry machine id | 1c8b833a-54b8-4918-9f50-08d4982834c1 |")
+    expect(md).not.toContain("/Users/jdoe")
+    expect(md).not.toContain("jdoe")
+    expect(md).not.toContain("the user's prompt text")
+  })
+})
 // altimate_change end

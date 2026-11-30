@@ -6,6 +6,9 @@
  * keeps raw evidence below them.
  */
 
+/** The message of the line `small-model-log.ts` writes; kept here as a literal so this file stays import-free. */
+export const SMALL_MODEL_FAILED = "small model call failed"
+
 export interface RedactContext {
   home?: string
   username?: string
@@ -79,8 +82,17 @@ function parseFields(rest: string): Record<string, string> {
   const fields: Record<string, string> = {}
   const re = /([A-Za-z_][\w.-]*)=("((?:[^"\\]|\\.)*)"|\S+)/g
   let m: RegExpExecArray | null
-  while ((m = re.exec(rest))) fields[m[1]] = m[3] !== undefined ? m[3] : m[2]
+  while ((m = re.exec(rest))) fields[m[1]] = m[3] !== undefined ? unquote(m[3]) : m[2]
   return fields
+}
+
+/** A quoted value as the logger wrote it (JSON string escapes), back to its text. */
+function unquote(inner: string): string {
+  try {
+    return JSON.parse(`"${inner}"`) as string
+  } catch {
+    return inner
+  }
 }
 
 export function parseLog(text: string): LogLine[] {
@@ -126,6 +138,21 @@ export interface LogFindings {
   unattributedLoads: number
   /** A start line said debug mode was on, whether or not any tool call followed. */
   debugOn: boolean
+  /** Failed small-model calls (session titles, prompt enhancement), grouped by call, model and error. */
+  smallModelFailures: SmallModelFailure[]
+  /** The newest launch other than a `debug` command (the bundle's own run), with the id its telemetry carries. */
+  lastLaunch?: { id: string; at: string; command: string }
+}
+
+export interface SmallModelFailure {
+  purpose: string
+  model: string
+  errorType: string
+  errorClass?: string
+  status?: string
+  count: number
+  firstAt: string
+  lastAt: string
 }
 
 export function analyzeLog(lines: LogLine[]): LogFindings {
@@ -145,7 +172,9 @@ export function analyzeLog(lines: LogLine[]): LogFindings {
   /** Each run's first timestamp, and what kind of start it shows: a start line (main or worker thread), or only
    * project loads (logs written before start lines existed). A process counts once however many projects it loads. */
   const runFirstAt = new Map<string, string>()
-  const runStart = new Map<string, "main" | "worker" | "loads-only">()
+  const runStart = new Map<string, "main" | "worker" | "debug" | "loads-only">()
+  const smallModel = new Map<string, SmallModelFailure>()
+  let lastLaunch: LogFindings["lastLaunch"]
 
   for (const l of lines) {
     if (l.run) lastAtByRun.set(l.run, l.timestamp)
@@ -153,7 +182,28 @@ export function analyzeLog(lines: LogLine[]): LogFindings {
     if (l.message === "altimate-code started") {
       if (l.run && Number(l.fields.pid) > 0) pidByRun.set(l.run, Number(l.fields.pid))
       if (l.fields.debug === "true") debugOn = true
-      if (l.run) runStart.set(l.run, l.fields.thread === "worker" ? "worker" : "main")
+      // A `debug` command (this report's own run among them) is not a use of the app.
+      if (l.run) runStart.set(l.run, l.fields.thread === "worker" ? "worker" : l.fields.command === "debug" ? "debug" : "main")
+      if (l.fields.launch && l.fields.thread !== "worker" && l.fields.command !== "debug") {
+        lastLaunch = { id: l.fields.launch, at: l.timestamp, command: l.fields.command ?? "?" }
+      }
+    }
+    if (l.message === SMALL_MODEL_FAILED) {
+      const model = `${l.fields.providerID ?? "?"}/${l.fields.modelID ?? "?"}`
+      const k = [l.fields.purpose, model, l.fields.errorType, l.fields.status, l.fields.errorClass].join("|")
+      const e = smallModel.get(k) ?? {
+        purpose: l.fields.purpose ?? "?",
+        model,
+        errorType: l.fields.errorType ?? "?",
+        ...(l.fields.errorClass ? { errorClass: l.fields.errorClass } : {}),
+        ...(l.fields.status ? { status: l.fields.status } : {}),
+        count: 0,
+        firstAt: l.timestamp,
+        lastAt: l.timestamp,
+      }
+      e.count++
+      e.lastAt = l.timestamp
+      smallModel.set(k, e)
     }
     if (l.message === "creating instance") {
       // A load with no run id cannot be tied to a process (one process may load several projects).
@@ -200,6 +250,7 @@ export function analyzeLog(lines: LogLine[]): LogFindings {
 
   for (const [run, kind] of runStart) {
     if (kind === "worker") continue // the TUI's worker belongs to a process already counted by its main thread
+    if (kind === "debug") continue
     const day = (runFirstAt.get(run) ?? "").slice(0, 10)
     if (day) startsByDay.set(day, (startsByDay.get(day) ?? 0) + 1)
   }
@@ -226,6 +277,8 @@ export function analyzeLog(lines: LogLine[]): LogFindings {
     debugTracing,
     debugOn,
     unattributedLoads,
+    smallModelFailures: [...smallModel.values()].sort((a, b) => b.count - a.count),
+    lastLaunch,
   }
 }
 
@@ -270,7 +323,7 @@ export interface Facts {
   debugMode: boolean
   /** `checked: false` when it was not determined (with `--no-network`, telemetry is not started). */
   telemetry: { enabled: boolean; reason?: string; checked?: boolean }
-  account: { configured: boolean; instance?: string; apiHost?: string }
+  account: { configured: boolean; instance?: string; apiHost?: string; freeTier?: "registered" | "expired" | "rejected" | "not registered" }
   connections: ConnectionFact[]
   /** undefined when no configuration file could be read. */
   mcpServers?: Array<{ name: string; type: string; enabled: boolean }>
@@ -278,6 +331,111 @@ export interface Facts {
   logPath?: string
   log?: LogFindings
   logTail: string[]
+  config?: ConfigFacts
+  credentials?: CredentialFacts
+  workspace?: WorkspaceFacts
+  runtimeHealth?: RuntimeHealthFacts
+  sessions?: SessionStats
+  /** The telemetry machine id, so support can find this machine's events. */
+  machineId?: string
+}
+
+/** A config source in the loader's merge order. `failed`: the loader would reject it (and Altimate Code would not
+ * start); `unreadable`: it exists but could not be read. */
+export interface ConfigFileFact {
+  path: string
+  status: "parsed" | "failed" | "unreadable"
+  /** The error's class name, never its message. */
+  error?: string
+}
+
+/** A setting and the source that set it last (the one that wins). */
+export interface SourcedValue<T = string> {
+  value: T
+  source: string
+}
+
+export interface ConfigFacts {
+  /** Sources that exist, in merge order (later wins). */
+  files: ConfigFileFact[]
+  /** Sources the loader also merges that need the network, so they are not read here. */
+  notInspected: string[]
+  model?: SourcedValue
+  smallModel?: SourcedValue
+  /** The model most recently picked in the app (`model.json`), used when `model` is not set. */
+  lastPick?: string
+  /** Boolean settings, as `path=value`. */
+  toggles: string[]
+  /** Permission per tool: its action, or the number of rules it has. */
+  permission: Record<string, string>
+  telemetryDisabled?: SourcedValue<boolean>
+  /** Plugin names (a file plugin by its file name). */
+  plugins: string[]
+  /** Folders where skills are found, and how many SKILL.md files each holds. */
+  skillDirs: Array<{ dir: string; skills: number; capped?: boolean }>
+  skillUrls: number
+  /** Rules files (AGENTS.md, CLAUDE.md) that load for this folder. */
+  rulesFiles: string[]
+  /** Entries in the config's `instructions`. */
+  instructions: number
+  /** Providers the config defines, and whether it sets an API key for each (never the key). */
+  providers: Array<{ id: string; apiKey: boolean }>
+  /** The project boundary skills and rules are scoped to: the git root, or none (the `/` sentinel). */
+  projectRoot: { kind: "git"; path: string } | { kind: "none" }
+}
+
+export interface ProviderCredential {
+  provider: string
+  /** Where a credential was found: `auth.json (api)`, `env ANTHROPIC_API_KEY`, `config`. Empty: none. */
+  sources: string[]
+  /** For a stored sign-in: when it expires or expired, ISO. */
+  expiresAt?: string
+}
+
+export interface CredentialFacts {
+  providers: ProviderCredential[]
+  /** When auth.json last changed, ISO. */
+  authFileChangedAt?: string
+}
+
+export interface WorkspaceFacts {
+  linked: boolean
+  /** `linked`: by the user; `adopted`: found on the server for this project. */
+  method?: "linked" | "adopted"
+  linkedAt?: string
+  sync: Array<{ kind: string; status: string; items?: number | null; lastSucceededAt?: string; errorClass?: string }>
+}
+
+export interface NativeModuleFact {
+  name: string
+  version?: string
+  loads: "yes" | "no" | "not installed"
+  error?: string
+}
+
+export interface RuntimeHealthFacts {
+  node?: string
+  bun?: string
+  native: NativeModuleFact[]
+  /** Sizes in bytes; undefined when the item is missing. */
+  sizes: Array<{ item: string; bytes?: number }>
+  freeDiskBytes?: number
+  /** A newer release the app has already seen (cached by the upgrade check; no network here). */
+  updateAvailable?: string
+}
+
+export interface SessionStats {
+  /** The database file read. */
+  db: string
+  days: number
+  sessions: number
+  placeholderTitles: number
+  endedInError: number
+  medianFirstResponseMs?: number
+  /** Failed replies in those sessions, by error class and HTTP status. */
+  providerErrors: Array<{ errorType: string; status?: number; count: number; lastAt: string }>
+  /** Why the statistics could not be read. */
+  error?: string
 }
 
 export interface Finding {
@@ -407,8 +565,134 @@ export function detectProblems(f: Facts): Finding[] {
     })
   }
 
+  out.push(...configFindings(f), ...smallModelFindings(f), ...sessionFindings(f), ...healthFindings(f))
+
   const order = { problem: 0, warning: 1, info: 2 }
   return out.sort((a, b) => order[a.severity] - order[b.severity])
+}
+
+function configFindings(f: Facts): Finding[] {
+  const out: Finding[] = []
+  for (const c of f.config?.files ?? []) {
+    if (c.status === "failed") {
+      out.push({
+        severity: "problem",
+        title: `Config file ${c.path} does not load (${c.error ?? "error"})`,
+        detail: "Altimate Code rejects this file when it starts, so none of the configuration loads until it is fixed. Check it for a syntax error, a setting with the wrong type, or a {file:} or {env:} reference to something that does not exist.",
+      })
+    } else if (c.status === "unreadable") {
+      out.push({ severity: "warning", title: `Config file ${c.path} cannot be read (${c.error ?? "error"})`, detail: "Check its permissions." })
+    }
+  }
+  return out
+}
+
+const PURPOSE: Record<string, string> = { title: "Session titles", enhance_prompt: "Prompt enhancement" }
+
+/** One finding per small-model call and model, from the failures `small-model-log.ts` writes. */
+function smallModelFindings(f: Facts): Finding[] {
+  const groups = new Map<string, SmallModelFailure[]>()
+  for (const s of f.log?.smallModelFailures ?? []) groups.set(`${s.purpose}|${s.model}`, [...(groups.get(`${s.purpose}|${s.model}`) ?? []), s])
+  const out: Finding[] = []
+  for (const list of groups.values()) {
+    const { purpose, model } = list[0]
+    const count = list.reduce((n, s) => n + s.count, 0)
+    const first = list.map((s) => s.firstAt).sort()[0]
+    const last = list.map((s) => s.lastAt).sort().at(-1)
+    const errors = list
+      .map((s) => `${s.errorType}${s.status ? ` (HTTP ${s.status})` : ""}${s.errorClass ? ` [${s.errorClass}]` : ""} ×${s.count}`)
+      .join(", ")
+    const small = f.config?.smallModel
+    const setBy =
+      purpose !== "title"
+        ? ""
+        : small
+          ? ` \`small_model\` is set to ${small.value} in ${small.source}.`
+          : " \`small_model\` is not set, so titles use a small model picked from the session's provider, or the chat model."
+    const stuck = purpose === "title" && f.sessions?.sessions ? ` ${f.sessions.placeholderTitles} of ${f.sessions.sessions} sessions in the last ${f.sessions.days} days still have the placeholder title.` : ""
+    out.push({
+      severity: count >= 3 ? "problem" : "warning",
+      title: `${PURPOSE[purpose] ?? purpose} failed on ${model} (${count}×)`,
+      detail: `Errors: ${errors}. First ${first}, last ${last}.${setBy}${stuck} Run \`altimate-code debug probe\` to send one test request to this model.`,
+    })
+  }
+  return out
+}
+
+function sessionFindings(f: Facts): Finding[] {
+  const s = f.sessions
+  if (!s || s.error) return []
+  const out: Finding[] = []
+  const titleFailures = (f.log?.smallModelFailures ?? []).some((x) => x.purpose === "title")
+  if (!titleFailures && s.sessions >= 3 && s.placeholderTitles * 2 >= s.sessions) {
+    out.push({
+      severity: "warning",
+      title: `${s.placeholderTitles} of ${s.sessions} sessions in the last ${s.days} days kept the placeholder title`,
+      detail: "Their titles were never generated. No failed title request is in the log, so the requests may predate this version; `altimate-code debug probe` tests the title model now.",
+    })
+  }
+  const auth = s.providerErrors.filter((e) => e.status === 401 || e.status === 403)
+  if (auth.length) {
+    const n = auth.reduce((a, e) => a + e.count, 0)
+    out.push({
+      severity: "problem",
+      title: `The model provider rejected the sign-in (HTTP ${[...new Set(auth.map((e) => e.status))].join("/")}, ${n}×)`,
+      detail: `Last at ${auth.map((e) => e.lastAt).sort().at(-1)}. The API key or sign-in for the provider is missing, expired or lacks access to the model; see "Credentials" below.`,
+    })
+  }
+  for (const e of s.providerErrors) {
+    if (e.status === 401 || e.status === 403 || e.count < 3) continue
+    out.push({
+      severity: "warning",
+      title: `Replies failed with ${e.errorType}${e.status ? ` (HTTP ${e.status})` : ""} ${e.count}×`,
+      detail: `In the last ${s.days} days, most recently at ${e.lastAt}.${e.status === 429 ? " HTTP 429 is the provider's rate limit or quota." : ""}`,
+    })
+  }
+  return out
+}
+
+function healthFindings(f: Facts): Finding[] {
+  const out: Finding[] = []
+  for (const m of f.runtimeHealth?.native ?? []) {
+    if (m.loads !== "no") continue
+    out.push({
+      severity: m.name === "@altimateai/altimate-core" ? "problem" : "warning",
+      title: `Native module ${m.name} does not load (${m.error ?? "error"})`,
+      detail:
+        m.name === "@altimateai/altimate-core"
+          ? "The SQL analysis tools depend on it and will fail. Reinstalling Altimate Code usually fixes a binding built for another platform."
+          : "Features that use it will fail. Reinstalling it usually fixes a binding built for another platform.",
+    })
+  }
+  const free = f.runtimeHealth?.freeDiskBytes
+  if (free !== undefined && free < 1024 ** 3) {
+    out.push({ severity: "warning", title: `Low disk space (${bytes(free)} free)`, detail: "The log, the session database and undo snapshots need room to write." })
+  }
+  for (const p of f.credentials?.providers ?? []) {
+    if (p.expiresAt && Date.parse(p.expiresAt) < Date.parse(f.generatedAt)) {
+      out.push({ severity: "warning", title: `The stored sign-in for ${p.provider} has expired`, detail: `It expired at ${p.expiresAt}. It is normally refreshed on use; if requests to this provider fail, sign in again.` })
+    }
+  }
+  for (const s of f.workspace?.sync ?? []) {
+    if (s.status !== "error") continue
+    out.push({ severity: "warning", title: `Workspace ${s.kind} sync is failing (${s.errorClass ?? "other"})`, detail: `Last successful sync: ${s.lastSucceededAt ?? "never"}.` })
+  }
+  if (f.runtimeHealth?.updateAvailable) {
+    out.push({ severity: "info", title: `A newer release is available (${f.runtimeHealth.updateAvailable})`, detail: "Upgrading may already fix the problem." })
+  }
+  return out
+}
+
+function bytes(n: number | undefined): string {
+  if (n === undefined) return "not found"
+  const units = ["B", "KB", "MB", "GB", "TB"]
+  let v = n
+  let i = 0
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024
+    i++
+  }
+  return `${i === 0 ? v : v.toFixed(1)} ${units[i]}`
 }
 
 // ---------------------------------------------------------------------------
@@ -423,6 +707,97 @@ function table(header: string[], rows: string[][]): string {
     `|${header.map(() => "---").join("|")}|`,
     ...rows.map((r) => `| ${r.map(esc).join(" | ")} |`),
   ].join("\n") + "\n"
+}
+
+function renderConfig(f: Facts, parts: string[]): void {
+  const c = f.config
+  parts.push(`## Configuration\n`)
+  if (!c) return void parts.push("The configuration could not be read.\n")
+  parts.push(`### Config files, in merge order (later wins)\n`)
+  parts.push(table(["Order", "File", "Result"], c.files.map((x, i) => [String(i + 1), x.path, x.status === "parsed" ? "loaded" : `${x.status.toUpperCase()} (${x.error ?? "?"})`])))
+  parts.push(`Not read here (they need the network): ${c.notInspected.join("; ")}.\n`)
+  parts.push(`### Models\n`)
+  parts.push(
+    table(
+      ["Setting", "Value", "Set in"],
+      [
+        ["model", c.model?.value ?? "not set", c.model?.source ?? ""],
+        ["small_model", c.smallModel?.value ?? "not set", c.smallModel?.source ?? ""],
+        ["Last model picked in the app", c.lastPick ?? "none", c.model ? "used only when `model` is not set" : "used because `model` is not set"],
+      ],
+    ),
+  )
+  parts.push(`### Settings\n`)
+  parts.push(
+    table(
+      ["Setting", "Value"],
+      [
+        ["Telemetry", c.telemetryDisabled ? `${c.telemetryDisabled.value ? "disabled" : "enabled"} in ${c.telemetryDisabled.source}` : "not set (on)"],
+        ["Permission", Object.entries(c.permission).map(([k, v]) => `${k}: ${v}`).join(", ") || "defaults"],
+        ["Plugins", c.plugins.join(", ") || "none"],
+        ["On/off settings", c.toggles.join(", ") || "none"],
+        ["Project boundary", c.projectRoot.kind === "git" ? `git repository at ${c.projectRoot.path}` : "no git repository: skills and rules are scoped to this folder"],
+      ],
+    ),
+  )
+  parts.push(`### Skill folders\n`)
+  parts.push(table(["Folder", "SKILL.md files"], c.skillDirs.map((d) => [d.dir, `${d.skills}${d.capped ? "+" : ""}`])))
+  if (c.skillUrls) parts.push(`Skills also load from ${c.skillUrls} URL${c.skillUrls === 1 ? "" : "s"} (not fetched here).\n`)
+  parts.push(`### Rules files\n`)
+  parts.push(table(["File"], c.rulesFiles.map((r) => [r])))
+  if (c.instructions) parts.push(`The config adds ${c.instructions} \`instructions\` entr${c.instructions === 1 ? "y" : "ies"}.\n`)
+}
+
+function renderCredentials(f: Facts, parts: string[]): void {
+  const c = f.credentials
+  if (!c) return
+  parts.push(`## Credentials\n`)
+  parts.push("Where a credential was found for each provider. Values are never read into this report.\n")
+  parts.push(`### Provider credentials\n`)
+  parts.push(table(["Provider", "Credential found in", "Stored sign-in expires"], c.providers.map((p) => [p.provider, p.sources.join(", ") || "NONE", p.expiresAt ?? ""])))
+  if (c.authFileChangedAt) parts.push(`Stored sign-ins (auth.json) last changed ${c.authFileChangedAt}.\n`)
+}
+
+function renderWorkspace(f: Facts, parts: string[]): void {
+  const w = f.workspace
+  if (!w) return
+  parts.push(`## Workspace\n`)
+  if (!w.linked) return void parts.push("This folder is not linked to an Altimate workspace.\n")
+  parts.push(`Linked${w.method ? ` (${w.method === "adopted" ? "found on the server for this project" : "by the user"})` : ""}${w.linkedAt ? ` on ${w.linkedAt}` : ""}.\n`)
+  parts.push(`### Workspace sync\n`)
+  parts.push(table(["What syncs", "Status", "Items", "Last successful sync", "Error class"], w.sync.map((s) => [s.kind, s.status, s.items === null || s.items === undefined ? "" : String(s.items), s.lastSucceededAt ?? "never", s.errorClass ?? ""])))
+}
+
+function renderHealth(f: Facts, parts: string[]): void {
+  const h = f.runtimeHealth
+  if (!h) return
+  parts.push(`## Runtime health\n`)
+  parts.push(`### Native modules\n`)
+  parts.push(table(["Module", "Version", "Loads"], h.native.map((m) => [m.name, m.version ?? "", m.loads === "no" ? `NO (${m.error ?? "?"})` : m.loads])))
+  parts.push(`### Disk use\n`)
+  parts.push(table(["Item", "Size"], [...h.sizes.map((s) => [s.item, bytes(s.bytes)]), ["Free disk space", bytes(h.freeDiskBytes)]]))
+}
+
+function renderSessions(f: Facts, parts: string[]): void {
+  const s = f.sessions
+  if (!s) return
+  parts.push(`## Sessions (last ${s.days} days)\n`)
+  if (s.error) return void parts.push(`The session database ${s.db} ${s.error}.\n`)
+  parts.push(`From ${s.db}. Counts only; no titles or messages are read into this report.\n`)
+  parts.push(`### Session counts\n`)
+  parts.push(
+    table(
+      ["Measure", "Value"],
+      [
+        ["Sessions", String(s.sessions)],
+        ["Still titled \"New session - <time>\"", String(s.placeholderTitles)],
+        ["Ended in an error", String(s.endedInError)],
+        ["Median time to the first output of the first reply", s.medianFirstResponseMs === undefined ? "n/a" : `${(s.medianFirstResponseMs / 1000).toFixed(1)} s`],
+      ],
+    ),
+  )
+  parts.push(`### Failed replies by error\n`)
+  parts.push(table(["Error class", "HTTP status", "Count", "Last"], s.providerErrors.map((e) => [e.errorType, e.status === undefined ? "" : String(e.status), String(e.count), e.lastAt])))
 }
 
 export function renderReport(f: Facts, findings: Finding[]): string {
@@ -447,6 +822,7 @@ export function renderReport(f: Facts, findings: Finding[]): string {
         ["Install method", f.installMethod ?? "unknown"],
         ["OS", `${f.os} (${f.arch})`],
         ["Runtime", f.runtime],
+        ...(f.runtimeHealth ? [["Node.js compatibility", f.runtimeHealth.node ?? "?"]] : []),
         ["Debug traces in the log", f.log?.debugTracing ? "yes" : f.log?.debugOn ? "no (debug mode on, no tool calls)" : "no (debug mode was off)"],
         [
           "Telemetry",
@@ -457,6 +833,10 @@ export function renderReport(f: Facts, findings: Finding[]): string {
               : `off${f.telemetry.reason ? ` (${f.telemetry.reason})` : ""}`,
         ],
         ["Altimate account", f.account.configured ? `${f.account.instance ?? "?"} @ ${f.account.apiHost ?? "?"}` : "not configured"],
+        ...(f.account.freeTier ? [["Altimate free tier", f.account.freeTier]] : []),
+        ["Telemetry machine id", f.machineId ?? "none"],
+        ["Last launch id (telemetry)", f.log?.lastLaunch ? `${f.log.lastLaunch.id} (${f.log.lastLaunch.command}, ${f.log.lastLaunch.at})` : "not in the log"],
+        ...(f.runtimeHealth?.updateAvailable ? [["Newer release seen", f.runtimeHealth.updateAvailable]] : []),
         ...Object.entries(f.terminal).map(([k, v]) => [`Terminal: ${k}`, v]),
         ...Object.entries(f.proxy).map(([k, v]) => [`Proxy: ${k}`, v]),
         ["Settings in the environment", f.envFlags.join(", ") || "none"],
@@ -485,6 +865,12 @@ export function renderReport(f: Facts, findings: Finding[]): string {
   if (f.mcpServers) parts.push(table(["Name", "Type", "Enabled"], f.mcpServers.map((m) => [m.name, m.type, m.enabled ? "yes" : "no"])))
   else parts.push("No configuration file could be read, so MCP servers are not listed.\n")
 
+  renderConfig(f, parts)
+  renderCredentials(f, parts)
+  renderWorkspace(f, parts)
+  renderHealth(f, parts)
+  renderSessions(f, parts)
+
   const log = f.log
   parts.push(`## Log summary\n`)
   if (!log) parts.push(`No log file found${f.logPath ? ` at ${f.logPath}` : ""}.\n`)
@@ -499,6 +885,13 @@ export function renderReport(f: Facts, findings: Finding[]): string {
       table(
         ["Run", "Last activity", "Tools not finished", "Process"],
         log.endedMidTool.map((e) => [e.run, e.at, e.tools, e.alive === undefined ? "unknown" : e.alive ? "still running (or its pid was reused)" : "ended"]),
+      ),
+    )
+    parts.push(`### Small-model call failures\n`)
+    parts.push(
+      table(
+        ["Call", "Model", "Error class", "HTTP status", "Error kind", "Count", "First", "Last"],
+        log.smallModelFailures.map((s) => [PURPOSE[s.purpose] ?? s.purpose, s.model, s.errorType, s.status ?? "", s.errorClass ?? "", String(s.count), s.firstAt, s.lastAt]),
       ),
     )
     parts.push(`### Warehouse connection failures\n`)
