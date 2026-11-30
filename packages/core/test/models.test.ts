@@ -239,6 +239,45 @@ describe("ModelsDev Service", () => {
     }),
   )
 
+  const withHostSnapshot = <A, E, R>(load: Parameters<typeof ModelsDev.provideSnapshot>[0], eff: Effect.Effect<A, E, R>) =>
+    Effect.acquireUseRelease(
+      Effect.sync(() => ModelsDev.provideSnapshot(load)),
+      () => eff,
+      () => Effect.sync(() => ModelsDev.provideSnapshot(undefined)),
+    )
+
+  it.live("with no cache, get() serves the host's catalogue (provideSnapshot) without waiting on a fetch", () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make({ ...initialState, status: 503, body: "unavailable" })
+      const result = yield* withHostSnapshot(
+        async () => fixture2,
+        withFetch(
+          provided(
+            state,
+            ModelsDev.Service.use((s) => s.get()),
+          ),
+        ),
+      )
+      expect(result).toEqual(fixture2)
+    }),
+  )
+
+  it.live("a host catalogue that fails to load counts as none: get() fetches", () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(initialState)
+      const result = yield* withHostSnapshot(
+        () => Promise.reject(new Error("no snapshot module")),
+        withFetch(
+          provided(
+            state,
+            ModelsDev.Service.use((s) => s.get()),
+          ),
+        ),
+      )
+      expect(result).toEqual(fixture)
+    }),
+  )
+
   it.live("get() is single-flight under concurrent calls", () =>
     Effect.gen(function* () {
       yield* writeCache(fixture)

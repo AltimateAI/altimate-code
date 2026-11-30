@@ -656,10 +656,6 @@ for (const item of targets) {
       OPENCODE_MIGRATIONS: JSON.stringify(migrations),
       OPENCODE_BUILTIN_SKILLS: JSON.stringify(builtinSkills),
       OPENCODE_CHANGELOG: JSON.stringify(changelog),
-      // altimate_change start — the bundled snapshot for core's models loader (packages/core/src/models-dev.ts)
-      // Without it a release binary with no models cache has to fetch models.dev before it can serve a request.
-      OPENCODE_MODELS_DEV: modelsData,
-      // altimate_change end
       OPENCODE_WORKER_PATH: workerPath,
       OTUI_TREE_SITTER_WORKER_PATH: bunfsRoot + workerRelativePath,
     },

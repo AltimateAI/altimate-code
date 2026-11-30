@@ -117,6 +117,16 @@ export const Event = {
 
 declare const OPENCODE_MODELS_DEV: Record<string, Provider> | undefined
 
+// altimate_change start — a bundled catalogue the host process hands over at runtime
+// A build that already ships the catalogue in its own module passes a loader for it here rather than defining
+// OPENCODE_MODELS_DEV, which would embed a second copy of it in every bundle of the binary.
+type SnapshotLoader = () => Promise<Record<string, Provider> | undefined>
+let hostSnapshot: SnapshotLoader | undefined
+export function provideSnapshot(load: SnapshotLoader | undefined) {
+  hostSnapshot = load
+}
+// altimate_change end
+
 export interface Interface {
   readonly get: () => Effect.Effect<Record<string, Provider>>
   readonly refresh: (force?: boolean) => Effect.Effect<void>
@@ -177,9 +187,12 @@ export const layer = Layer.effect(
       Effect.map((v) => v as Record<string, Provider> | undefined),
     )
 
-    const loadSnapshot = Effect.sync(() =>
-      typeof OPENCODE_MODELS_DEV === "undefined" ? undefined : OPENCODE_MODELS_DEV,
-    )
+    // altimate_change start — with no build-time snapshot, the host's (provideSnapshot)
+    const loadSnapshot = Effect.promise(async () => {
+      if (typeof OPENCODE_MODELS_DEV !== "undefined") return OPENCODE_MODELS_DEV
+      return hostSnapshot ? await hostSnapshot().catch(() => undefined) : undefined
+    })
+    // altimate_change end
 
     const fetchAndWrite = Effect.fn("ModelsDev.fetchAndWrite")(function* () {
       const text = yield* fetchApi()
