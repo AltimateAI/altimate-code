@@ -297,7 +297,9 @@ describe("full server, HttpApi error boundary", () => {
     const line = logged.split("\n").find((entry) => entry.includes(`ref=${body.data.ref}`))
     expect(line).toContain("level=ERROR")
     expect(line).toContain("service=httpapi")
+    expect(line).toContain("HttpClientError")
     expect(printed).not.toContain(body.data.ref)
+    expect(printed).not.toContain("HttpClientError")
   })
 
   test("a declared HttpApi error keeps its own status and body", async () => {
