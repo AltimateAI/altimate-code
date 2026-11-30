@@ -178,6 +178,67 @@ describe("ModelsDev Service", () => {
     }),
   )
 
+  // No cache and no bundled snapshot (tests never define one), so the first get() has to fetch.
+  const withFetch = <A, E, R>(eff: Effect.Effect<A, E, R>) =>
+    Effect.acquireUseRelease(
+      Effect.sync(() => {
+        Flag.OPENCODE_DISABLE_MODELS_FETCH = false
+      }),
+      () => eff,
+      () =>
+        Effect.sync(() => {
+          Flag.OPENCODE_DISABLE_MODELS_FETCH = true
+        }),
+    )
+
+  it.live("get() serves an empty catalogue when the first fetch fails", () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make({ ...initialState, status: 503, body: "unavailable" })
+      const result = yield* withFetch(
+        provided(
+          state,
+          ModelsDev.Service.use((s) => s.get()),
+        ),
+      )
+      expect(result).toEqual({})
+      expect((yield* Ref.get(state)).calls.length).toBeGreaterThanOrEqual(1)
+    }),
+  )
+
+  it.live("get() serves an empty catalogue when models.dev answers with a body that is not JSON", () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make({ ...initialState, body: "<html>sign in to this network</html>" })
+      const result = yield* withFetch(
+        provided(
+          state,
+          ModelsDev.Service.use((s) => s.get()),
+        ),
+      )
+      expect(result).toEqual({})
+    }),
+  )
+
+  it.live("a refresh that succeeds replaces the empty catalogue served after a failed fetch", () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make({ ...initialState, status: 503, body: "unavailable" })
+      const result = yield* withFetch(
+        provided(
+          state,
+          Effect.gen(function* () {
+            const svc = yield* ModelsDev.Service
+            const before = yield* svc.get()
+            yield* Ref.update(state, (s) => ({ ...s, status: 200, body: JSON.stringify(fixture) }))
+            yield* svc.refresh(true)
+            const after = yield* svc.get()
+            return { before, after }
+          }),
+        ),
+      )
+      expect(result.before).toEqual({})
+      expect(result.after).toEqual(fixture)
+    }),
+  )
+
   it.live("get() is single-flight under concurrent calls", () =>
     Effect.gen(function* () {
       yield* writeCache(fixture)

@@ -203,13 +203,28 @@ export const layer = Layer.effect(
       if (snapshot) return snapshot
       if (Flag.OPENCODE_DISABLE_MODELS_FETCH) return {}
       // Flock is cross-process: concurrent opencode CLIs can race on this cache file.
-      const text = yield* Effect.scoped(
+      // altimate_change start — a failed first load serves an empty catalogue instead of dying
+      // Plugin boot waits on this load, and agent state and every prompt wait on plugin boot, so
+      // dying here failed all of them on a machine with no cache that could not reach models.dev.
+      // The empty catalogue lasts until a refresh succeeds: `refresh` invalidates it and publishes
+      // `Refreshed`, and the models-dev plugin reloads.
+      const loaded = yield* Effect.scoped(
         Effect.gen(function* () {
           yield* Flock.effect(lockKey)
           return yield* fetchAndWrite()
         }),
+      ).pipe(
+        Effect.flatMap((text) =>
+          Effect.try({ try: () => JSON.parse(text) as Record<string, Provider>, catch: (error) => error }),
+        ),
+        Effect.catch((error) =>
+          Effect.logError("Failed to load models.dev; serving an empty catalogue until a refresh succeeds", {
+            error,
+          }).pipe(Effect.as(undefined)),
+        ),
       )
-      return JSON.parse(text) as Record<string, Provider>
+      return loaded ?? {}
+      // altimate_change end
     }).pipe(Effect.withSpan("ModelsDev.populate"), Effect.orDie)
 
     const [cachedGet, invalidate] = yield* Effect.cachedInvalidateWithTTL(populate, Duration.infinity)
