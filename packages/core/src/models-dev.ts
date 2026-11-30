@@ -223,7 +223,8 @@ export const layer = Layer.effect(
     // altimate_change end
 
     // altimate_change start — fetch and check, then write, as separate steps
-    // Only a catalogue (`catalogOf`) is written to the cache. `populate` serves one even when the write fails.
+    // Only a catalogue (`catalogOf`) is written to the cache. A failed write is logged and the catalogue still
+    // returned, so `populate` serves it and `refresh` still invalidates (the next load fetches it again).
     const fetchCatalogue = Effect.fn("ModelsDev.fetchCatalogue")(function* () {
       const text = yield* fetchApi()
       const catalogue = catalogOf(yield* Effect.try({ try: () => JSON.parse(text) as unknown, catch: (error) => error }))
@@ -246,7 +247,9 @@ export const layer = Layer.effect(
 
     const fetchAndWrite = Effect.fn("ModelsDev.fetchAndWrite")(function* () {
       const { text, catalogue } = yield* fetchCatalogue()
-      yield* writeCache(text)
+      yield* writeCache(text).pipe(
+        Effect.catch((error) => Effect.logWarning("Failed to write the models cache; using the catalogue anyway", { error })),
+      )
       return catalogue
     })
     // altimate_change end
@@ -266,11 +269,7 @@ export const layer = Layer.effect(
       const loaded = yield* Effect.scoped(
         Effect.gen(function* () {
           yield* Flock.effect(lockKey)
-          const { text, catalogue } = yield* fetchCatalogue()
-          yield* writeCache(text).pipe(
-            Effect.catch((error) => Effect.logWarning("Failed to write the models cache; serving the catalogue anyway", { error })),
-          )
-          return catalogue
+          return yield* fetchAndWrite()
         }),
       ).pipe(
         Effect.catch((error) =>

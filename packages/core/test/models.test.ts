@@ -274,6 +274,37 @@ describe("ModelsDev Service", () => {
     }),
   )
 
+  ;(modeBlocksWrites ? it.live : it.live.skip)("a refresh fills the empty catalogue even when the cache can't be written", () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make({ ...initialState, status: 503, body: "unavailable" })
+      const result = yield* Effect.acquireUseRelease(
+        Effect.promise(async () => {
+          await mkdir(Global.Path.cache, { recursive: true })
+          const { mode } = await stat(Global.Path.cache)
+          await chmod(Global.Path.cache, 0o555)
+          return mode
+        }),
+        () =>
+          provided(
+            state,
+            withFetch(
+              Effect.gen(function* () {
+                const svc = yield* ModelsDev.Service
+                const before = yield* svc.get()
+                yield* Ref.update(state, (s) => ({ ...s, status: 200, body: JSON.stringify(fixture) }))
+                yield* svc.refresh(true)
+                return { before, after: yield* svc.get() }
+              }),
+            ),
+          ),
+        (mode) => Effect.promise(() => chmod(Global.Path.cache, mode)),
+      )
+      expect(result.before).toEqual({})
+      expect(result.after).toEqual(fixture)
+      expect(yield* cacheText).toBe("absent")
+    }),
+  )
+
   it.live("a refresh that succeeds replaces the empty catalogue served after a failed fetch", () =>
     Effect.gen(function* () {
       const state = yield* Ref.make({ ...initialState, status: 503, body: "unavailable" })
