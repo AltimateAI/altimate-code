@@ -323,7 +323,7 @@ export async function dbtAdapterHasLineage(): Promise<boolean> {
  * is no parse to ask about.
  */
 export async function dbtPartialManifestNote(): Promise<
-  { message: string; errors: { file_path: string; message: string }[] } | undefined
+  { message: string; errors: { file_path: string; message: string }[]; omitted_errors?: number } | undefined
 > {
   const adapter = dbtAdapter
   if (!adapter) return undefined

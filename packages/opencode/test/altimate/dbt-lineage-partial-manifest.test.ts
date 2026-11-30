@@ -153,6 +153,44 @@ describe("dbt_lineage with the dbt adapter running", () => {
     expect(result.metadata.partial_manifest?.message).toBe(NOTE)
   })
 
+  test("the note lists the errors it carries and counts the rest", async () => {
+    const adapter = await runningAdapter(false)
+    const errors = Array.from({ length: 12 }, (_, i) => ({
+      filePath: path.join(project, "models", `m${i}.sql`),
+      message: `error ${i}`,
+    }))
+    recordPartialManifest(adapter, { partial: { errors } } as any)
+    const call = manifestOnly()
+    try {
+      const result = await lineage({})
+      const lines = result.output.split("\n")
+      expect(lines.slice(1, 12)).toEqual([
+        ...errors.slice(0, 10).map((_, i) => `  models/m${i}.sql: error ${i}`),
+        "  … 2 more errors",
+      ])
+      expect(result.metadata.partial_manifest?.errors).toHaveLength(10)
+      expect(result.metadata.partial_manifest?.omitted_errors).toBe(2)
+    } finally {
+      call.mockRestore()
+    }
+  })
+
+  test("a cancel while the note is read stops the adapter's answer", async () => {
+    dbtAdapterInternals.hasModelLineage = () => true
+    const adapter = await runningAdapter(false, async () => TRACE)
+    const cancel = new AbortController()
+    // The note reads the failed file's path after the lineage came back: the call is cancelled then.
+    const error = {
+      get filePath() {
+        cancel.abort()
+        return path.join(project, "models", "customers.sql")
+      },
+      message: MISSING_REF,
+    }
+    recordPartialManifest(adapter, { partial: { errors: [error] } } as any)
+    await expect(lineage({}, { ...ctx, abort: cancel.signal })).rejects.toThrow()
+  })
+
   test("the note goes after a clean parse", async () => {
     const adapter = await runningAdapter(true)
     recordPartialManifest(adapter, {} as any)

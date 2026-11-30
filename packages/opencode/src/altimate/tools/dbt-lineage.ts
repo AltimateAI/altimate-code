@@ -77,6 +77,8 @@ export const DbtLineageTool = Tool.define("dbt_lineage", {
       // A lineage viewer also wants the manifest's graph: exposures and tests sit there, not here.
       const graph = args.include_graph ? manifestGraph(args.manifest_path ?? (await defaultManifestPath(session)), result.focus.uniqueId) : undefined
       const partial = await partialManifest(readOnly)
+      // A call cancelled while the answer was put together doesn't answer.
+      ctx.abort.throwIfAborted()
       return {
         title: `dbt Lineage: ${what} [${result.confidence}]`,
         metadata: {
@@ -153,16 +155,12 @@ async function partialManifest(readOnly: boolean, manifest?: string): Promise<Pa
   return fs.existsSync(manifest) && !(await manifestOutsideAdapterProject(manifest)) ? note : undefined
 }
 
-/** Text errors listed under the partial manifest's note; the metadata carries them all. */
-const MAX_TEXT_PARSE_ERRORS = 10
-
 /** The answer led by the partial manifest's note: a long answer can be cut off on its way to the reader. */
 function withPartialNote(note: PartialManifestNote | undefined, text: string): string {
   if (!note) return text
-  const errors = note.errors
-    .slice(0, MAX_TEXT_PARSE_ERRORS)
-    .map((e) => `  ${e.file_path}: ${e.message.split("\n").join("\n    ")}`)
-  if (note.errors.length > MAX_TEXT_PARSE_ERRORS) errors.push(`  … ${note.errors.length - MAX_TEXT_PARSE_ERRORS} more in the metadata`)
+  const errors = note.errors.map((e) => `  ${e.file_path}: ${e.message.split("\n").join("\n    ")}`)
+  const more = note.omitted_errors ?? 0
+  if (more > 0) errors.push(`  … ${more} more error${more === 1 ? "" : "s"}`)
   return [note.message, ...errors, "", text].join("\n")
 }
 

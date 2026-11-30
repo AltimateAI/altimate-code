@@ -12,6 +12,8 @@ export function recordPartialManifest(adapter: object, parsed: ParsedManifest): 
 
 /** Files named in the note's sentence; the rest are counted. */
 const NAMED_FILES = 5
+/** Errors the note carries; the rest are counted. Every answer carries the note, so a parse failing everywhere can't swell it. */
+const KEPT_ERRORS = 10
 
 /**
  * What an answer built from the adapter's manifest adds, or undefined when its last parse had no errors.
@@ -38,6 +40,7 @@ export function partialManifestNote(adapter: object, projectRoot?: string) {
         : named[0]
   return {
     message: `This graph is missing parts because ${list} failed to parse.`,
-    errors,
+    errors: errors.slice(0, KEPT_ERRORS),
+    ...(errors.length > KEPT_ERRORS && { omitted_errors: errors.length - KEPT_ERRORS }),
   }
 }

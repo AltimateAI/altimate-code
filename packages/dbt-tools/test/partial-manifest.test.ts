@@ -64,6 +64,18 @@ describe("the partial manifest note", () => {
     expect(partialManifestNote(adapter, ROOT)?.message).toContain("models/e.sql and 1 more file failed to parse.")
   })
 
+  test("carries the first ten errors and counts the rest", () => {
+    const adapter = {}
+    const errors = Array.from({ length: 12 }, (_, i) => ({ filePath: `/p/models/m${i}.sql`, message: `error ${i}` }))
+    recordPartialManifest(adapter, parsed(...errors))
+    const note = partialManifestNote(adapter, ROOT)
+    expect(note?.errors.map((e) => e.message)).toEqual(errors.slice(0, 10).map((e) => e.message))
+    expect(note?.omitted_errors).toBe(2)
+    expect(note?.message).toContain("and 7 more files failed to parse.")
+    recordPartialManifest(adapter, parsed(...errors.slice(0, 10)))
+    expect(partialManifestNote(adapter, ROOT)).not.toHaveProperty("omitted_errors")
+  })
+
   test("goes once a later parse has no errors", () => {
     const adapter = {}
     recordPartialManifest(adapter, parsed({ filePath: "/p/models/customers.sql", message: MISSING_REF }))
