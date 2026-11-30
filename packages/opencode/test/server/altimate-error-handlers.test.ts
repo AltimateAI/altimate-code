@@ -148,6 +148,7 @@ describe("server.ts handler, through the full server", () => {
     expect(body).toMatchObject({ name: "UnknownError", data: { message: UNEXPECTED } })
     expect(await loggedUnder(body.data.ref)).toContain("failed to decode remote config")
     expect(printed).not.toContain(body.data.ref)
+    expect(printed).not.toContain("failed to decode")
   })
 
   test("a busy session answers 400 with its message", async () => {
