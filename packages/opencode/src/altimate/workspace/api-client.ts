@@ -710,7 +710,8 @@ async function lookup(
 
 export namespace WorkspaceApi {
   /** Server-authoritative pre-check by git remote. Returns null on 404. Retried once on a transport
-   * failure or a 502/503/504; `report` says how a failure that outlasts the retry is reported. */
+   * failure, a timeout while a 2xx body is arriving, or a 502/503/504 (`retriesLookup`); `report` says
+   * how a failure that outlasts the retry is reported. */
   export async function getBindingForRemote(
     remote: string,
     actAs?: ActAs,
