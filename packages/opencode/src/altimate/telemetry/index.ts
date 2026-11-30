@@ -640,8 +640,8 @@ export namespace Telemetry {
         workspace_id?: number
       }
     | {
-        /** The check of which workspace a project is linked to failed, after its retry, and the saved
-         * link was served instead. Not an API error: the user never sees it. */
+        /** The check of which workspace a project is linked to failed, after one retry when the failure
+         * was eligible for one, and the saved link was served instead. Not an API error: the user never sees it. */
         type: "workspace_link_check_stale"
         timestamp: number
         session_id: string

@@ -213,6 +213,8 @@ export class WorkspaceApiError extends Error {
     public readonly failure: "transport" | "response" = status === undefined ? "transport" : "response",
     // altimate_change — workspace rules: a coded `detail` object, read by `rules/api.ts` `classify`
     public readonly detail?: Record<string, unknown>,
+    /** Our own timeout fired, before an answer or while its body was still arriving. */
+    public readonly timedOut = false,
   ) {
     super(msg)
     this.name = "WorkspaceApiError"
@@ -509,7 +511,13 @@ async function req<T>(
       })
       // The answer's status rides on the error too, so a link failure after an answer is not
       // classified as a network failure.
-      throw new WorkspaceApiError(`Request to ${target} timed out after ${Math.round(timeoutMs / 1000)}s`, answered)
+      throw new WorkspaceApiError(
+        `Request to ${target} timed out after ${Math.round(timeoutMs / 1000)}s`,
+        answered,
+        undefined,
+        undefined,
+        true,
+      )
     }
     // The server answered and the body failed afterwards (readBounded's cap, a cut stream):
     // classify by the status it answered with, so an oversized 500 is still a 5xx row; only a
@@ -642,54 +650,60 @@ export { req as altimateRequest }
  * both: the sign-in has expired whatever the caller serves. */
 export type LookupFailureReport = "error" | "stale"
 
-/** A lookup that failed before any answer (a timeout, a dropped or refused connection) or that a gateway
- * answered for a server it could not reach. Long-idle processes see the first kind one at a time, which
- * reads as a dead pooled connection, so the retry goes out on a new one. */
+/** A lookup that failed before any answer (a timeout, a dropped or refused connection), that timed out
+ * while a 2xx body was still arriving, or that a gateway answered for a server it could not reach.
+ * Long-idle processes see the first kind one at a time, which reads as a dead pooled connection, so the
+ * retry goes out on a new one. */
 function retriesLookup(err: unknown): boolean {
   if (!(err instanceof WorkspaceApiError)) return false
   if (err.status === undefined) return err.failure === "transport"
+  if (err.timedOut && err.status < 300) return true
   return err.status === 502 || err.status === 503 || err.status === 504
 }
 
-/** The by-remote / by-path lookup, retried once (`retriesLookup`). Only the last attempt's failure is
- * reported, once, as `report` says: a first attempt that the retry answers reports nothing. */
+/** The by-remote / by-path lookup, retried once (`retriesLookup`). Both attempts run as one credential,
+ * read once here unless the caller passed one, so an account switch between them can't answer for another
+ * account. Only the last attempt's failure is reported, once, as `report` says: a first attempt that the
+ * retry answers reports nothing. */
 async function lookup(
   subpath: "/by-remote" | "/by-path",
   query: Record<string, string>,
   actAs: ActAs | undefined,
   report: LookupFailureReport,
 ): Promise<GetBindingResponse | null> {
-  let rows: ApiErrorRow[] = []
-  const attempt = (freshConnection: boolean) =>
-    req<GetBindingResponse>("GET", subpath, {
+  const account = actAs ?? (await creds())
+  let failure: ApiErrorRow | undefined
+  const attempt = (freshConnection: boolean) => {
+    failure = undefined
+    return req<GetBindingResponse>("GET", subpath, {
       query,
       expectedStatuses: [404],
-      ...(actAs ? { actAs } : {}),
-      onErrorRow: (row) => rows.push(row),
+      actAs: account,
+      onErrorRow: (row) => {
+        failure = row
+      },
       freshConnection,
     })
+  }
   try {
     try {
       return await attempt(false)
     } catch (err) {
       if (!retriesLookup(err)) throw err
-      rows = []
       return await attempt(true)
     }
   } catch (err) {
     if (err instanceof NotFoundError) return null
-    for (const row of rows) {
-      if (report === "error" || row.status === 401) reportApiErrorRow(row)
-      else
-        Telemetry.track({
-          type: "workspace_link_check_stale",
-          timestamp: Date.now(),
-          session_id: Telemetry.getContext().sessionId,
-          endpoint: row.endpoint,
-          status_class: row.kind,
-          ...(row.status !== undefined ? { status: row.status } : {}),
-        })
-    }
+    if (failure && (report === "error" || failure.status === 401)) reportApiErrorRow(failure)
+    else if (failure)
+      Telemetry.track({
+        type: "workspace_link_check_stale",
+        timestamp: Date.now(),
+        session_id: Telemetry.getContext().sessionId,
+        endpoint: failure.endpoint,
+        status_class: failure.kind,
+        ...(failure.status !== undefined ? { status: failure.status } : {}),
+      })
     throw err
   }
 }
@@ -725,12 +739,15 @@ export namespace WorkspaceApi {
     actAs?: ActAs,
     report: LookupFailureReport = "error",
   ): Promise<ProjectBindingLookup | null> {
+    if (!id.repoRemote && !id.projectPath) return null
+    // One credential for both lookups and their retries.
+    const account = actAs ?? (await creds())
     if (id.repoRemote) {
-      const hit = await getBindingForRemote(id.repoRemote, actAs, report)
+      const hit = await getBindingForRemote(id.repoRemote, account, report)
       if (hit) return { ...hit, matchedBy: "remote" }
     }
     if (id.projectPath) {
-      const hit = await getBindingForPath(id.projectPath, actAs, report)
+      const hit = await getBindingForPath(id.projectPath, account, report)
       if (hit) return { ...hit, matchedBy: "path" }
     }
     return null

@@ -26,6 +26,7 @@ const {
   ConflictError,
 } = await import("../../../src/altimate/workspace/api-client")
 const { Telemetry } = await import("../../../src/altimate/telemetry")
+const { AltimateApi } = await import("../../../src/altimate/api/client")
 
 type Reply = { status: number; body?: unknown } | { throw: Error } | { hang: true }
 type Event = import("../../../src/altimate/telemetry").Telemetry.Event
@@ -33,7 +34,7 @@ type Event = import("../../../src/altimate/telemetry").Telemetry.Event
 describe("workspace link telemetry", () => {
   const ORIGINAL_FETCH = globalThis.fetch
   let events: Event[]
-  let requests: { method: string; url: string; body: unknown; keepalive?: boolean }[]
+  let requests: { method: string; url: string; body: unknown; keepalive?: boolean; auth?: string }[]
   let replies: Reply[]
   let trackSpy: ReturnType<typeof spyOn>
 
@@ -55,6 +56,7 @@ describe("workspace link telemetry", () => {
         url: String(input),
         body: init?.body ? JSON.parse(String(init.body)) : undefined,
         keepalive: init?.keepalive,
+        auth: (init?.headers as Record<string, string> | undefined)?.Authorization,
       })
       const r = replies.shift() ?? { status: 200, body: binding(1) }
       if ("throw" in r) throw r.throw
@@ -404,6 +406,45 @@ describe("workspace link telemetry", () => {
       // The retry goes out on a new connection; the first attempt used the pool as before.
       expect(requests.map((r) => r.keepalive)).toEqual([undefined, false])
     }, 40_000)
+
+    test("a 2xx whose body stalls until the timeout is retried", async () => {
+      let call = 0
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        requests.push({ method: init?.method ?? "GET", url: String(input), body: undefined, keepalive: init?.keepalive })
+        if (call++ > 0) return new Response(JSON.stringify(binding(9)), { status: 200 })
+        return new Response(
+          new ReadableStream({
+            start(controller) {
+              init?.signal?.addEventListener("abort", () =>
+                controller.error(Object.assign(new Error("aborted"), { name: "AbortError" })),
+              )
+            },
+          }),
+          { status: 200 },
+        )
+      }) as typeof globalThis.fetch
+      expect((await WorkspaceApi.getBindingForRemote("git@x:y.git"))?.binding.datamate_id).toBe(9)
+      expect(requests.map((r) => r.keepalive)).toEqual([undefined, false])
+      expect(events).toEqual([])
+    }, 40_000)
+
+    test("every attempt of a lookup, and both lookups of a project, run as the account read first", async () => {
+      const real = await AltimateApi.getCredentials()
+      let reads = 0
+      const credsSpy = spyOn(AltimateApi, "getCredentials").mockImplementation(async () => ({
+        ...real,
+        altimateApiKey: reads++ === 0 ? "key-a" : "key-b",
+      }))
+      try {
+        replies = [dropped(), { status: 404, body: { detail: "no binding" } }, dropped(), { status: 200, body: binding(3) }]
+        const hit = await WorkspaceApi.getBindingForProject({ repoRemote: "git@x:y.git", projectPath: "/p" })
+        expect(hit?.matchedBy).toBe("path")
+        expect(requests.map((r) => r.auth)).toEqual(Array(4).fill("Bearer key-a"))
+        expect(reads).toBe(1)
+      } finally {
+        credsSpy.mockRestore()
+      }
+    })
 
     test("a dropped connection or a 502, 503 or 504 is retried, and an answer to the retry reports nothing", async () => {
       for (const first of [dropped(), { status: 502 }, { status: 503 }, { status: 504 }] as Reply[]) {
