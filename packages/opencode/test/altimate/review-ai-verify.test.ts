@@ -1,4 +1,4 @@
-import { describe, test, expect, spyOn, mock, afterEach } from "bun:test"
+import { describe, test, expect, spyOn, mock, afterEach, beforeAll } from "bun:test"
 import { streamText, tool, type ModelMessage } from "ai"
 import { MockLanguageModelV3 } from "ai/test"
 import z from "zod"
@@ -49,6 +49,11 @@ import { runReview, type ReviewRunner } from "../../src/altimate/review/orchestr
 import { DEFAULT_REVIEW_CONFIG } from "../../src/altimate/review/config"
 import { DEFAULT_RUBRIC } from "../../src/altimate/review/rubric"
 import { Provider } from "../../src/provider/provider"
+import { registerAll as registerCoreHandlers } from "../../src/altimate/native/altimate-core"
+
+// Another test file may have called `Dispatcher.reset()`: put the core handlers
+// back, so the lane can read its system prompt and parse the model's answer.
+beforeAll(() => registerCoreHandlers())
 
 // Fake credential markers are assembled at runtime so secret scanners do not flag the fixtures.
 const pkHeader = (kind?: string) => ["-----BEGIN", kind, "PRIVATE", "KEY-----"].filter(Boolean).join(" ")

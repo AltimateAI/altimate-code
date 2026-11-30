@@ -54,7 +54,9 @@ describe("v0.12.3: agent.ts / review.ts auto-register ordering", () => {
   test("review.ts registers Altimate Base BEFORE reviewPullRequest AND outside the latency timer", () => {
     const source = read("review.ts")
     const registerIdx = source.indexOf("autoRegisterWithin(")
-    const reviewCallIdx = source.indexOf("await reviewPullRequest({")
+    // The command picks `reviewAllProjects` or `reviewPullRequest` and calls it as `review`.
+    expect(source).toContain("? reviewAllProjects : reviewPullRequest")
+    const reviewCallIdx = source.indexOf("await review({")
     const timerIdx = source.indexOf("const startedAt = Date.now()")
     expect(registerIdx, "review.ts must call autoRegisterWithin()").toBeGreaterThan(-1)
     expect(reviewCallIdx, "review.ts must call reviewPullRequest()").toBeGreaterThan(-1)

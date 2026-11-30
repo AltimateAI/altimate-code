@@ -450,9 +450,17 @@ export function coverageNotes(env: VerdictEnvelope, maxChars = Infinity): string
     const more = paths.length > shown.length ? `${shown.length ? " and " : " "}${paths.length - shown.length} more` : ""
     notes.push(`${label}:${shown.length ? " " : ""}${shown.join(", ")}${more}.${hint}`)
   }
+  // A failed check or a failed AI lane is why the verdict is not clean: these
+  // notes go first, so the notes budget never hides them behind longer ones.
+  const failures: string[] = []
   if (env.engineErrors?.length) {
-    const list = env.engineErrors.map((e) => `${e.method} ×${e.count} (${reasonOf(e.reason)})`).join("; ")
-    notes.push(`Some engine checks failed and did not run: ${list}. This verdict is not a clean approval.`)
+    // Whole entries within a third of the notes budget (always the first); the rest are counted.
+    const entries = env.engineErrors.map((e) => `${e.method} ×${e.count} (${reasonOf(e.reason)})`)
+    const shown = takeWhole(entries.slice(1), maxChars / 3 - entries[0].length - 2, "; ")
+    const more = entries.length > shown.length + 1 ? `; and ${entries.length - shown.length - 1} more` : ""
+    failures.push(
+      `Some engine checks failed and did not run: ${[entries[0], ...shown].join("; ")}${more}. This verdict is not a clean approval.`,
+    )
   }
   // The ledger lists out-of-scope and moved files by path; the count lines are
   // for envelopes that carry only the counts.
@@ -473,10 +481,13 @@ export function coverageNotes(env: VerdictEnvelope, maxChars = Infinity): string
   }
   if (env.ai && env.ai.state !== "ok") {
     const what = { skipped: "skipped", timeout: "timed out", error: "failed" }[env.ai.state]
-    notes.push(`Advisory AI review ${what}${env.ai.reason ? `: ${reasonOf(env.ai.reason)}` : ""}.`)
+    // A lane that was skipped is a plain note; one that timed out or failed goes with the failures.
+    ;(env.ai.state === "skipped" ? notes : failures).push(
+      `Advisory AI review ${what}${env.ai.reason ? `: ${reasonOf(env.ai.reason)}` : ""}.`,
+    )
   } else if (env.ai?.reason) {
     // Some calls answered and some failed: the files in the failed calls were not reviewed by the AI.
-    notes.push(`Advisory AI review partly failed: ${reasonOf(env.ai.reason)}.`)
+    failures.push(`Advisory AI review partly failed: ${reasonOf(env.ai.reason)}.`)
   }
   // Files over the AI coverage quotas still went through the deterministic checks,
   // so they are a note on the AI lane, not entries in the "Not reviewed" ledger.
@@ -496,6 +507,7 @@ export function coverageNotes(env: VerdictEnvelope, maxChars = Infinity): string
     notes.push(
       `${offCount + refutedCount + policyCount} rule finding(s) not posted (rule types off: ${offCount}, refuted by the verifier: ${refutedCount}, rule-post policy: ${policyCount}); the envelope lists the counts.`,
     )
+  notes.unshift(...failures)
   // Whole notes within the budget; the rest are counted.
   const lines = takeWhole(
     notes.map((n) => `> ℹ️ ${n}`),

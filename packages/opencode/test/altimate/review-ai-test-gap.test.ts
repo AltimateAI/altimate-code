@@ -1,7 +1,12 @@
-import { describe, test, expect, spyOn, mock, afterEach } from "bun:test"
+import { describe, test, expect, spyOn, mock, afterEach, beforeAll } from "bun:test"
 import { listedFiles, testGapFileList, TEST_GAP_INSTRUCTION, runAiReview, type AiReviewFile } from "../../src/altimate/review/ai-review"
 import { LLM } from "../../src/session/llm"
 import { Provider } from "../../src/provider/provider"
+import { registerAll as registerCoreHandlers } from "../../src/altimate/native/altimate-core"
+
+// Another test file may have called `Dispatcher.reset()`: put the core handlers
+// back, so the lane can read its system prompt and parse the model's answer.
+beforeAll(() => registerCoreHandlers())
 
 const FAKE_MODEL = { providerID: "fake", id: "m", api: { npm: "x" }, cost: {} } as unknown as Provider.Model
 const file = (path: string, line = 11): AiReviewFile => ({

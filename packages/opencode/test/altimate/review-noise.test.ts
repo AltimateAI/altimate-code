@@ -521,6 +521,32 @@ describe("summary grouping and budget", () => {
     expect(md.match(/3 findings across 3 model\(s\)/g)?.length).toBe(2)
   })
 
+  test("a failed engine check or AI lane is named first, whatever else fills the notes budget", () => {
+    const long = (i: number) => `models/${"deeply/nested/".repeat(8)}unverified_${i}.sql`
+    const env = buildEnvelope({
+      findings: [],
+      tier: "full",
+      mode: "comment",
+      scope: {
+        unverified: Array.from({ length: 30 }, (_, i) => ({
+          path: long(i),
+          reason: `reason ${i % 3}: ${"no compiled SQL for the head ".repeat(10)}`,
+        })),
+        outOfScopeFiles: 4,
+      } as any,
+      engineErrors: Array.from({ length: 12 }, (_, i) => ({ method: `check${i}`, reason: "native core failed ".repeat(30), count: i + 1 })),
+      ai: { state: "error", reason: "z".repeat(2_000) } as any,
+    })
+    const md = renderSummary(env)
+    expect(md.length).toBeLessThanOrEqual(SUMMARY_BUDGET_CHARS)
+    expect(md).toContain("Some engine checks failed and did not run: check0 ×1")
+    expect(md).toMatch(/and \d+ more\. This verdict is not a clean approval\./)
+    expect(md).toContain("Advisory AI review failed")
+    expect(md.indexOf("Some engine checks failed")).toBeLessThan(md.indexOf("not fully verified"))
+    // Local output lists every failed check.
+    expect(renderSummary(env, { maxChars: Infinity })).toContain("check11 ×12")
+  })
+
   test("the metadata is budgeted too: a run with no findings and huge metadata stays within budget", () => {
     const long = (tag: string, i: number) => `models/${"deeply/nested/".repeat(8)}${tag}_${i}.sql`
     const env = buildEnvelope({
