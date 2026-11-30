@@ -21,6 +21,7 @@ import {
   inlineComments,
   postedFindingIds,
   renderSummary,
+  REVIEW_MARKER,
   SUMMARY_BUDGET_CHARS,
 } from "../../src/altimate/review/format"
 import { buildEnvelope } from "../../src/altimate/review/verdict"
@@ -31,6 +32,7 @@ import { classifyPostOutcome } from "../../src/altimate/review/telemetry"
 import { postGitHubReview } from "../../src/altimate/review/post-github"
 import { shouldSuppressPortability } from "../../src/altimate/review/run"
 import { DEFAULT_RULE_TIERS, ruleTier, type RuleTier } from "../../src/altimate/review/rule-tiers"
+import { scopeToProject } from "../../src/altimate/review/diff-filter"
 
 /**
  * The PR comment must stay readable: inline comments land on real lines of the
@@ -81,6 +83,14 @@ describe("inline anchors", () => {
   test("an added SQL line starting with `++` still counts; headers outside hunks do not", () => {
     const d = "--- a/x.sql\n+++ b/x.sql\n@@ -0,0 +1,2 @@\n+select 1\n++ 1 as weird\n"
     expect([...commentableLines(d)].sort()).toEqual([1, 2])
+  })
+
+  test("a deleted file has no commentable line; a pure rename without a patch has none either", () => {
+    const deleted = "diff --git a/models/old.sql b/models/old.sql\n--- a/models/old.sql\n+++ /dev/null\n@@ -1,3 +0,0 @@\n-select\n-  id\n-from src\n"
+    expect(commentableLines(deleted).size).toBe(0)
+    expect(commentableLines("@@ -1,3 +0,0 @@\n-select\n-  id\n-from src").size).toBe(0)
+    // GitHub lists a pure rename with no `patch` field.
+    expect(commentableLines(undefined).size).toBe(0)
   })
 
   test("a line outside the diff is not posted inline but keeps its location in the envelope", () => {
@@ -144,6 +154,14 @@ describe("inline dedup across pushes", () => {
     const posted = postedFindingIds(["🛑 old\n\n" + findingMarker(a.id), null, "human comment"])
     expect([...posted]).toEqual([a.id])
     expect(inlineComments(env, posted).comments.map((c) => c.line)).toEqual([4])
+  })
+
+  test("only the trailing marker of a bot comment counts, not one echoed inside its body", () => {
+    const a = finding({ startLine: 3, title: "m: a" })
+    const b = finding({ startLine: 4, title: "m: b" })
+    // `b`'s body quotes PR text that carries `a`'s marker; only `b`'s trailing marker counts.
+    const echoed = `🛑 **m: b**\n\nThe SQL reads \`${findingMarker(a.id)}\` here.\n\n${findingMarker(b.id)}\n`
+    expect([...postedFindingIds([echoed])]).toEqual([b.id])
   })
 
   test("a skipped repeat review counts as a full post in telemetry", () => {
@@ -232,7 +250,68 @@ describe("summary grouping and budget", () => {
     const md = renderSummary(buildEnvelope({ findings: fs, tier: "lite", mode: "comment" }))
     expect(md).toContain("3 findings across 3 model(s)")
     expect(md).toContain("Column `…` has no not_null test.")
-    expect(md).not.toContain("`a_id`")
+    // Each column is attributed to its own model, never shown as everyone's.
+    expect(md).not.toContain("Column `a_id`")
+    expect(md).toContain("`a`: `a_id` · `b`: `b_id` · `c`: `c_id`")
+  })
+
+  test("a group whose members differ by more than the model lists each member's values", () => {
+    const fs = [
+      ["a", "ILIKE"],
+      ["b", "QUALIFY"],
+      ["c", "IFF"],
+      ["c", "NVL2"],
+    ].map(([m, fn]) =>
+      finding({
+        severity: "warning",
+        category: "sql_quality",
+        model: m,
+        file: `models/${m}.sql`,
+        title: `${m}: unsupported function`,
+        body: `Function \`${fn}\` is unsupported on the target dialect.`,
+      }),
+    )
+    const md = renderSummary(buildEnvelope({ findings: fs, tier: "lite", mode: "comment" }))
+    expect(md).toContain("4 findings across 3 model(s)")
+    expect(md).toContain("`a`: `ILIKE` · `b`: `QUALIFY` · `c`: `IFF` · `c`: `NVL2`")
+  })
+
+  test("a long per-member list keeps whole entries and counts the rest", () => {
+    // Nine members, each naming several long columns: the list exceeds the body budget.
+    const fs = Array.from({ length: 9 }, (_, i) =>
+      finding({
+        severity: "warning",
+        category: "sql_quality",
+        model: `model_${i}`,
+        file: `models/model_${i}.sql`,
+        title: `model_${i}: unsupported function`,
+        body: ["a", "b", "c"].map((x) => `\`${x}_${i}_${"y".repeat(30)}\``).join(", ") + " are unsupported.",
+      }),
+    )
+    const md = renderSummary(buildEnvelope({ findings: fs, tier: "lite", mode: "comment" }))
+    const detail = md.split("\n").find((l) => l.includes("`model_0`: "))!
+    expect(detail).toBeDefined()
+    // Every code span is closed, and the entries left out are counted.
+    expect((detail.match(/`/g) ?? []).length % 2).toBe(0)
+    const shown = (detail.match(/`model_\d+`: /g) ?? []).length
+    expect(shown).toBeGreaterThan(0)
+    expect(shown).toBeLessThan(9)
+    expect(detail).toContain(`(+${9 - shown} more)`)
+    expect(detail).not.toContain("…")
+  })
+
+  test("findings titled by their file group like findings titled by their model", () => {
+    const fs = ["a", "b", "c"].map((m) =>
+      finding({
+        model: m,
+        file: `models/${m}/schema.yml`,
+        // The removed-test shape: file prefix, model named unquoted mid-title.
+        title: `schema.yml: unique test removed from ${m}.id`,
+        category: "test_coverage",
+      }),
+    )
+    const md = renderSummary(buildEnvelope({ findings: fs, tier: "lite", mode: "comment" }))
+    expect(md).toContain("3 findings across 3 model(s)")
   })
 
   test("more than eight models: the posted comment lists eight, local output lists every finding", () => {
@@ -246,6 +325,14 @@ describe("summary grouping and budget", () => {
     const local = renderSummary(env, { maxChars: Infinity })
     expect(local).not.toContain("findings across")
     for (const m of ms) expect(local).toContain(`\`models/${m}.sql\``)
+  })
+
+  test("a model name longer than the model-list budget is counted and the shorter names after it are listed", () => {
+    const ms = [`m_${"x".repeat(250)}`, "m_b", "m_c"]
+    const fs = ms.map((m) => finding({ model: m, file: `models/${m}.sql`, title: `${m}: new model has no uniqueness/grain test` }))
+    const md = renderSummary(buildEnvelope({ findings: fs, tier: "lite", mode: "comment" }))
+    expect(md).toContain("3 findings across 3 model(s): `m_b`, `m_c` (+1 more)")
+    expect(md).not.toContain("x".repeat(250))
   })
 
   test("the posted comment stays within budget, most severe first, and counts what it hides", () => {
@@ -268,6 +355,199 @@ describe("summary grouping and budget", () => {
     expect(md).toMatch(/… \d+ more finding\(s\) not shown/)
     // Local output is complete.
     expect(renderSummary(env, { maxChars: Infinity })).toContain("m199: distinct issue number 199")
+  })
+
+  test("a critical whose title lists hundreds of columns is still shown, its title clipped", () => {
+    const cols = Array.from({ length: 300 }, (_, i) => `column_number_${i}`)
+    const f = finding({
+      severity: "critical",
+      category: "pii_exposure",
+      title: `wide: exposes PII columns (${cols.join(", ")})`,
+      body: "Confirm masking. ".repeat(60),
+    })
+    const env = buildEnvelope({ findings: [f], tier: "full", mode: "gate" })
+    const md = renderSummary(env)
+    expect(md.length).toBeLessThanOrEqual(SUMMARY_BUDGET_CHARS)
+    expect(md).toContain("wide: exposes PII columns (column_number_0, ")
+    expect(md).not.toMatch(/more finding\(s\) not shown/)
+    // Local output keeps the whole title.
+    expect(renderSummary(env, { maxChars: Infinity })).toContain("column_number_299)")
+  })
+
+  test("a grouped bullet is no larger than a single one: model list, body and detail are capped together", () => {
+    // Nine long-named models, each with a long title, a long body and its own long values.
+    const fs = Array.from({ length: 9 }, (_, i) => {
+      const model = `model_${i}_${"m".repeat(60)}`
+      return finding({
+        severity: "critical",
+        category: "pii_exposure",
+        model,
+        file: `models/marts/${model}.sql`,
+        title: `${model}: exposes PII columns (${Array.from({ length: 40 }, (_, k) => `col_${k}`).join(", ")})`,
+        body: ["a", "b", "c"].map((x) => `\`${x}_${i}_${"y".repeat(40)}\``).join(", ") + " are exposed. " + "Confirm masking. ".repeat(60),
+      })
+    })
+    const md = renderSummary(buildEnvelope({ findings: fs, tier: "full", mode: "gate" }))
+    const start = md.indexOf("- **")
+    const bullet = md.slice(start, md.indexOf("</sub>", start) + "</sub>".length)
+    expect(bullet).toContain("9 findings across 9 model(s)")
+    expect(bullet.length).toBeLessThanOrEqual(1200)
+    expect((bullet.match(/`/g) ?? []).length % 2).toBe(0)
+    expect(md.length).toBeLessThanOrEqual(SUMMARY_BUDGET_CHARS)
+  })
+
+  test("a grouped body shortened for its per-model detail never ends inside a code span", () => {
+    // The body's code span starts before the half-budget cut and runs past it.
+    const fs = Array.from({ length: 3 }, (_, i) =>
+      finding({
+        severity: "warning",
+        category: "sql_quality",
+        model: `model_${i}`,
+        file: `models/model_${i}.sql`,
+        // Members differ by the title's value, so a per-model detail is shown;
+        // every body is the same, so it is shown verbatim.
+        title: `model_${i}: unsupported \`fn_${i}\``,
+        body: `${"word ".repeat(55)}\`${Array.from({ length: 30 }, (_, k) => `part${k}`).join(" ")}\` is unsupported.`,
+      }),
+    )
+    const md = renderSummary(buildEnvelope({ findings: fs, tier: "lite", mode: "comment" }))
+    const start = md.indexOf("- **")
+    const body = md.slice(start).split("\n")[1]
+    expect(body).toContain("…")
+    expect((body.match(/`/g) ?? []).length % 2).toBe(0)
+  })
+
+  test("a grouped body shortened inside a multi-backtick code span cuts before the span's opening run", () => {
+    // A span closes only on a run of its own length; a single backtick inside a
+    // double-backtick span does not close it.
+    const spans = [
+      `\`\`\`${Array.from({ length: 30 }, (_, k) => `part${k}`).join(" ")}\`\`\``,
+      `\`\`${Array.from({ length: 15 }, (_, k) => `part${k}`).join(" ")} \` ${Array.from({ length: 15 }, (_, k) => `more${k}`).join(" ")}\`\``,
+    ]
+    for (const span of spans) {
+      const fs = Array.from({ length: 3 }, (_, i) =>
+        finding({
+          severity: "warning",
+          category: "sql_quality",
+          model: `model_${i}`,
+          file: `models/model_${i}.sql`,
+          title: `model_${i}: unsupported \`fn_${i}\``,
+          body: `${"word ".repeat(55)}${span} is unsupported.`,
+        }),
+      )
+      const md = renderSummary(buildEnvelope({ findings: fs, tier: "lite", mode: "comment" }))
+      const start = md.indexOf("- **")
+      const body = md.slice(start).split("\n")[1]
+      expect(body.trim()).toBe(`${"word ".repeat(55).trim()}…`)
+    }
+  })
+
+  test("a critical that does not fit stops the listing: no later, shorter finding jumps ahead of it", () => {
+    // Twelve criticals with long bodies (each clipped, still ~700 chars) cannot
+    // all fit; the short suggestions after them must not be listed instead.
+    const fs: Finding[] = [
+      ...Array.from({ length: 12 }, (_, i) =>
+        finding({
+          severity: "critical",
+          category: "lineage_breakage",
+          model: `c${i}`,
+          file: `models/c${i}.sql`,
+          title: `c${i}: long critical`,
+          body: `issue ${i} `.repeat(600),
+        }),
+      ),
+      ...Array.from({ length: 10 }, (_, i) =>
+        finding({ model: `s${i}`, file: `models/s${i}.sql`, title: `s${i}: short suggestion ${i}` }),
+      ),
+    ]
+    const md = renderSummary(buildEnvelope({ findings: fs, tier: "full", mode: "comment" }))
+    expect(md.length).toBeLessThanOrEqual(SUMMARY_BUDGET_CHARS)
+    expect(md).toContain("c0: long critical")
+    expect(md).not.toContain("c11: long critical")
+    expect(md).not.toContain("short suggestion")
+    const shown = Number(/Critical \((\d+) of 12\)/.exec(md)?.[1])
+    expect(shown).toBeGreaterThanOrEqual(3)
+    expect(md).not.toMatch(/### 💡 Suggestion/)
+    expect(md).toContain(`${22 - shown} more finding(s) not shown (${12 - shown} critical, 10 suggestion)`)
+  })
+
+  test("a critical with a huge body is still listed: bullet bodies are clipped", () => {
+    // One critical whose body alone would fill the budget: the gate comment must
+    // not say "Changes requested — 1 critical" while listing nothing.
+    const fs: Finding[] = [
+      finding({
+        severity: "critical",
+        category: "pii_exposure",
+        model: "b",
+        file: "models/b.sql",
+        title: "b: exposes PII column (ssn)",
+        body: "y".repeat(4_800),
+      }),
+    ]
+    const md = renderSummary(buildEnvelope({ findings: fs, tier: "full", mode: "gate" }))
+    expect(md.length).toBeLessThanOrEqual(SUMMARY_BUDGET_CHARS)
+    expect(md).toContain("b: exposes PII column (ssn)")
+    expect(md).toContain("Critical (1)")
+    expect(md).not.toContain("more finding(s) not shown")
+    expect(md).not.toContain("y".repeat(700))
+    // Local output keeps the whole body.
+    expect(renderSummary(buildEnvelope({ findings: fs, tier: "full", mode: "gate" }), { maxChars: Infinity })).toContain(
+      "y".repeat(4_800),
+    )
+  })
+
+  test("diagnostic reasons are clipped in the posted comment but whole in local output", () => {
+    const reason = `compile failed: ${"Database Error in model m (models/m.sql) ".repeat(8)}END`
+    const env = buildEnvelope({
+      findings: [],
+      tier: "lite",
+      mode: "comment",
+      scope: { unverified: [{ path: "models/m.sql", reason }] } as any,
+      ai: { state: "error", reason: `ai lane: ${"timeout talking to provider ".repeat(10)}END` } as any,
+    })
+    const local = renderSummary(env, { maxChars: Infinity })
+    expect(local).toContain(reason)
+    expect(local).toContain("provider END")
+    const posted = renderSummary(env)
+    expect(posted).not.toContain(reason)
+    expect(posted).not.toContain("provider END")
+  })
+
+  test("the grouping key cannot be forged by a `|` in a title or body", () => {
+    const make = (models: string[], title: string, body: string) =>
+      models.map((m) => finding({ model: m, file: `models/${m}.sql`, title: `${m}: ${title}`, body }))
+    const fs = [...make(["a", "b", "c"], "r|x", "y"), ...make(["d", "e", "f"], "r", "x|y")]
+    const md = renderSummary(buildEnvelope({ findings: fs, tier: "lite", mode: "comment" }))
+    expect(md.match(/3 findings across 3 model\(s\)/g)?.length).toBe(2)
+  })
+
+  test("the metadata is budgeted too: a run with no findings and huge metadata stays within budget", () => {
+    const long = (tag: string, i: number) => `models/${"deeply/nested/".repeat(8)}${tag}_${i}.sql`
+    const env = buildEnvelope({
+      findings: [],
+      tier: "full",
+      mode: "comment",
+      tierReasons: Array.from({ length: 40 }, (_, i) => `PII column in ${long("tier", i)}`),
+      scope: {
+        unverified: Array.from({ length: 30 }, (_, i) => ({
+          path: long("unverified", i),
+          reason: `reason ${i % 3}: ${"no compiled SQL for the head ".repeat(10)}`,
+        })),
+        outOfScopeFiles: 4,
+        movedUnchangedFiles: 2,
+      } as any,
+      ai: { state: "error", reason: "z".repeat(2_000) } as any,
+    })
+    const withOverride = { ...env, override: { by: "lead", reason: "because ".repeat(400), priorVerdict: "REQUEST_CHANGES" } }
+    for (const e of [env, withOverride as typeof env]) {
+      const md = renderSummary(e)
+      expect(md.length).toBeLessThanOrEqual(SUMMARY_BUDGET_CHARS)
+      expect(md).toContain("No issues found")
+      expect(md).toContain("more in verdict envelope)")
+      expect(md).toMatch(/\d+ model\(s\) not fully verified/)
+      // Local output keeps every reason.
+      expect(renderSummary(e, { maxChars: Infinity })).toContain(long("tier", 7))
+    }
   })
 })
 
@@ -302,14 +582,16 @@ describe("portability noise", () => {
     expect(isSuppressiblePortability(portability, "postgres")).toBe(true)
     expect(isSuppressiblePortability(portability, "snowflake")).toBe(false)
     const untagged = { ...portability, evidence: { tool: "rule-catalog", result: { rule: "pivot-portability", portability: true } } }
-    expect(isSuppressiblePortability(untagged, "snowflake")).toBe(true)
+    // Support never established: the advice may be an error here, so it stays.
+    expect(isSuppressiblePortability(untagged, "snowflake")).toBe(false)
   })
 
   test("a package with macros for several adapters keeps advice that fails on any of them", () => {
     expect(isSuppressiblePortability(portability, "postgres", ["duckdb"])).toBe(true)
     expect(isSuppressiblePortability(portability, "postgres", ["duckdb", "snowflake"])).toBe(false)
     const untagged = { ...portability, evidence: { tool: "rule-catalog", result: { rule: "pivot-portability", portability: true } } }
-    expect(isSuppressiblePortability(untagged, "postgres", ["snowflake"])).toBe(true)
+    // Support never established: kept, whatever the other adapters are.
+    expect(isSuppressiblePortability(untagged, "postgres", ["snowflake"])).toBe(false)
   })
 
   test("catalog portability advice is recognised; core's dialect-aware check is not", () => {
@@ -369,6 +651,52 @@ describe("portability noise", () => {
     expect(grounding!.filter(isCatalogPortability).length).toBe(0)
     expect(grounding!.map((f) => f.title)).toEqual(env.findings.map((f) => f.title))
   })
+
+  test("PIVOT is kept on Postgres and a string interval literal on BigQuery; both drop where they work", async () => {
+    const runner = {
+      async impact() {
+        return { hasManifest: true, severity: "SAFE", directCount: 0, transitiveCount: 0, testCount: 0 }
+      },
+      async grade() {
+        return { grade: "B" }
+      },
+      async check() {
+        return { issues: [], ran: true }
+      },
+      async equivalence() {
+        return { decided: true, equivalent: true }
+      },
+      async detectPii() {
+        return { columns: [] }
+      },
+    } as ReviewRunner
+    const rules = async (sql: string, dialect: string) => {
+      const env = await runReview({
+        changedFiles: [{ path: "models/m.sql", status: "added" as const, diff: `+${sql}\n` }],
+        config: { ...DEFAULT_REVIEW_CONFIG, reviewers: ["dbt_patterns"], dialect },
+        rubric: DEFAULT_RUBRIC,
+        mode: "comment" as const,
+        runner,
+        getContent: async () => sql,
+        suppressPortability: true,
+      })
+      return env.findings.filter(isCatalogPortability).map((f) => (f.evidence?.result as any)?.rule)
+    }
+    const pivot = "select * from t pivot(sum(x) for k in ('a'))"
+    expect(await rules(pivot, "postgres")).toContain("pivot-portability")
+    expect(await rules(pivot, "snowflake")).not.toContain("pivot-portability")
+    const interval = "select d + interval '1 day' as next_day from t"
+    expect(await rules(interval, "bigquery")).toContain("interval-string-literal")
+    expect(await rules(interval, "postgres")).not.toContain("interval-string-literal")
+    // The ANSI form (`interval '30' day`) is what those engines want: never flagged.
+    for (const ansi of ["select d - interval '30' day as d30 from t", "select d + interval '12' month as d12 from t"])
+      for (const dialect of ["trino", "athena", "bigquery", "oracle", "mysql"])
+        expect(await rules(ansi, dialect)).not.toContain("interval-string-literal")
+    // DuckDB accepts `FETCH FIRST n ROWS ONLY`; BigQuery does not.
+    const fetchFirst = "select id from t order by id fetch first 10 rows only"
+    expect(await rules(fetchFirst, "duckdb")).not.toContain("fetch-first")
+    expect(await rules(fetchFirst, "bigquery")).toContain("fetch-first")
+  })
 })
 
 describe("moved files", () => {
@@ -382,6 +710,43 @@ describe("moved files", () => {
     expect(renderSummary(env)).toContain("3 file(s) moved without edits")
     expect(renderSummary(env)).toContain("`+schema`")
   })
+
+  test("a run of only unchanged moves, through runReview without a manifest, is not lint-only", async () => {
+    const scoped = scopeToProject(
+      [
+        {
+          path: "models/staging/b/schema.yml",
+          oldPath: "models/staging/a/schema.yml",
+          status: "renamed",
+          similarity: 100,
+          diff: "",
+        },
+      ],
+      undefined,
+    )
+    expect(scoped).toMatchObject({ inScope: [], movedUnchanged: 1 })
+    const runner = {
+      async impact() {
+        return { hasManifest: false, severity: "SAFE", directCount: 0, transitiveCount: 0, testCount: 0 }
+      },
+      async detectPii() {
+        return { columns: [] }
+      },
+    } as unknown as ReviewRunner
+    const env = await runReview({
+      changedFiles: scoped.inScope,
+      config: { ...DEFAULT_REVIEW_CONFIG },
+      rubric: DEFAULT_RUBRIC,
+      mode: "comment",
+      runner,
+      getContent: async () => undefined,
+      scope: { movedUnchangedFiles: scoped.movedUnchanged },
+    })
+    expect(env.summary.degraded).toBe(false)
+    const md = renderSummary(env)
+    expect(md).toContain("1 file(s) moved without edits")
+    expect(md).not.toContain("Lint-only")
+  })
 })
 
 describe("postGitHubReview", () => {
@@ -394,25 +759,69 @@ describe("postGitHubReview", () => {
       reviews?: Array<{ body: string; user?: { login: string } }>
       listFails?: boolean
       files?: Array<{ filename: string; patch?: string }>
+      reviewComments?: Array<{ body: string; user?: { login: string } }>
+      issueComments?: Array<{ id: number; body: string; user?: { login: string; type?: string } }>
+      /** The token's account as `/user` reports it; unset, the call fails like an app token's (403). */
+      self?: string
+      /** Statuses `/user` fails with first, one per call, before answering as above. */
+      selfErrors?: number[]
+      /** Comment ids `updateComment` refuses with 403; any other comment is edited. */
+      refuse?: number[]
       createReview?: (call: number) => unknown
     } = {},
   ) {
     const reviewCalls: any[] = []
+    const summaryCalls: string[] = []
+    const selfCalls = { count: 0 }
     const fail = async () => {
       throw new Error("listing failed")
     }
+    // GitHub lists in pages: each list call returns one page of PAGE items, and
+    // `paginate` walks the pages, so anything read without it sees page one only.
+    const PAGE = 2
+    const paged =
+      <T>(items: T[]) =>
+      async (p: { page?: number }) =>
+        items.slice(((p?.page ?? 1) - 1) * PAGE, (p?.page ?? 1) * PAGE)
     const octo = {
-      paginate: async (fn: (p: unknown) => unknown, p: unknown) => fn(p),
+      paginate: async (fn: (p: unknown) => Promise<unknown[]>, p: Record<string, unknown>) => {
+        const all: unknown[] = []
+        for (let page = 1; ; page++) {
+          const items = await fn({ ...p, page })
+          all.push(...items)
+          if (items.length < PAGE) return all
+        }
+      },
       rest: {
         issues: {
-          listComments: async () => [],
-          createComment: async () => ({ data: { id: 1, user: { login: BOT } } }),
-          updateComment: async () => ({ data: { id: 1, user: { login: BOT } } }),
+          listComments: paged(opts.issueComments ?? []),
+          createComment: async () => {
+            summaryCalls.push("create")
+            return { data: { id: 1, user: { login: opts.self ?? BOT } } }
+          },
+          // Returns the comment's original author, not the token's account. A token
+          // with write access can edit another account's comment, so only the
+          // listed ids are refused.
+          updateComment: async (p: { comment_id: number }) => {
+            summaryCalls.push(`update ${p.comment_id}`)
+            if (opts.refuse?.includes(p.comment_id))
+              throw Object.assign(new Error("Resource not accessible by integration"), { status: 403 })
+            const author = opts.issueComments?.find((c) => c.id === p.comment_id)?.user ?? { login: BOT }
+            return { data: { id: p.comment_id, user: author } }
+          },
+        },
+        users: {
+          getAuthenticated: async () => {
+            selfCalls.count++
+            const status = opts.selfErrors?.shift() ?? (opts.self ? undefined : 403)
+            if (status) throw Object.assign(new Error(status === 403 ? "Resource not accessible by integration" : "Bad gateway"), { status })
+            return { data: { login: opts.self } }
+          },
         },
         pulls: {
-          listReviewComments: opts.listFails ? fail : async () => [],
-          listReviews: opts.listFails ? fail : async () => opts.reviews ?? [],
-          listFiles: opts.listFails ? fail : async () => opts.files ?? [{ filename: "models/m.sql", patch: PATCH }],
+          listReviewComments: opts.listFails ? fail : paged(opts.reviewComments ?? []),
+          listReviews: opts.listFails ? fail : paged(opts.reviews ?? []),
+          listFiles: opts.listFails ? fail : paged(opts.files ?? [{ filename: "models/m.sql", patch: PATCH }]),
           get: async () => ({ data: { head: { sha: "abc" } } }),
           createReview: async (p: any) => {
             reviewCalls.push(p)
@@ -422,10 +831,79 @@ describe("postGitHubReview", () => {
         },
       },
     }
-    return { octo: octo as any, reviewCalls }
+    return { octo: octo as any, reviewCalls, summaryCalls, selfCalls }
   }
 
   const noLine = buildEnvelope({ findings: [finding()], tier: "lite", mode: "comment" })
+
+  test("markers, reviews, files and the prior summary are read from every page", async () => {
+    const env = buildEnvelope({
+      findings: [inlineFinding({ startLine: 3, title: "m: a" }), inlineFinding({ file: "models/late.sql", startLine: 5, title: "late: b" })],
+      tier: "lite",
+      mode: "comment",
+    })
+    const first = inlineComments(env, new Set(), undefined).comments.find((c) => c.path === "models/m.sql")!
+    const filler = (n: number) => Array.from({ length: n }, (_, i) => ({ body: `other ${i}`, user: { login: "someone" } }))
+    const { octo, reviewCalls, summaryCalls } = fakeOcto({
+      // Each item that matters is on page two or later.
+      issueComments: [...filler(3).map((c, i) => ({ id: 100 + i, body: c.body })), { id: 42, body: `${REVIEW_MARKER}\nold`, user: { login: BOT, type: "Bot" } }],
+      reviewComments: [...filler(3), { body: first.body, user: { login: BOT } }],
+      files: [
+        { filename: "models/x.sql", patch: PATCH },
+        { filename: "models/y.sql", patch: PATCH },
+        { filename: "models/m.sql", patch: PATCH },
+        { filename: "models/late.sql", patch: PATCH },
+      ],
+    })
+    const r = await postGitHubReview(env, { ...target, actions: true }, octo)
+    expect(summaryCalls).toEqual(["update 42"])
+    expect(r.inlineSkippedAsPosted).toBe(1)
+    expect(reviewCalls[0].comments.map((c: { path: string; line: number }) => `${c.path}:${c.line}`)).toEqual(["models/late.sql:5"])
+    // This bot's latest review on page two carries the same headline: no new review.
+    const quiet = buildEnvelope({ findings: [finding()], tier: "lite", mode: "comment" })
+    const again = fakeOcto({ reviews: [...filler(2), { body: verdictHeadline(quiet), user: { login: BOT } }] })
+    expect((await postGitHubReview(quiet, target, again.octo)).reviewSkipped).toBe(true)
+  })
+
+  test("a file the PR does not list gets no inline comment once the file list is known", async () => {
+    const env = buildEnvelope({
+      findings: [inlineFinding({ startLine: 3, title: "m: a" }), inlineFinding({ file: "models/unlisted.sql", startLine: 3, title: "u: b" })],
+      tier: "lite",
+      mode: "comment",
+    })
+    const { octo, reviewCalls } = fakeOcto()
+    await postGitHubReview(env, target, octo)
+    expect(reviewCalls[0].comments.map((c: { path: string }) => c.path)).toEqual(["models/m.sql"])
+  })
+
+  test("a non-positioning failure of the verified-only retry is recorded", async () => {
+    const env = buildEnvelope({
+      findings: [
+        inlineFinding({ file: "models/known.sql", startLine: 3, title: "known: a" }),
+        inlineFinding({ file: "models/big.sql", startLine: 900, title: "big: b" }),
+      ],
+      tier: "lite",
+      mode: "comment",
+    })
+    const { octo, reviewCalls } = fakeOcto({
+      files: [{ filename: "models/known.sql", patch: PATCH }, { filename: "models/big.sql" }],
+      createReview: (call) => {
+        if (call === 1)
+          throw Object.assign(new Error("Unprocessable Entity"), {
+            status: 422,
+            response: { data: { errors: ["Line could not be resolved"] } },
+          })
+        if (call === 2) throw Object.assign(new Error("Server Error"), { status: 502 })
+        return undefined
+      },
+    })
+    const r = await postGitHubReview(env, target, octo)
+    expect(reviewCalls.length).toBe(3)
+    expect(reviewCalls[2].comments).toBeUndefined()
+    expect(r.reviewId).toBe(9)
+    expect(r.inlineFellBack).toBe(true)
+    expect(r.postError).toBe("502 Server Error")
+  })
 
   test("skips a new review when this bot's latest review has the same headline", async () => {
     const { octo, reviewCalls } = fakeOcto({
@@ -493,6 +971,130 @@ describe("postGitHubReview", () => {
     ])
   })
 
+  test("a finding marker counts only in this bot's own review comments", async () => {
+    const env = buildEnvelope({ findings: [inlineFinding({ startLine: 3, title: "m: a" })], tier: "lite", mode: "comment" })
+    const [first] = inlineComments(env, new Set(), undefined).comments
+    // Another account posting (or quoting) the marker does not suppress the finding.
+    const foreign = fakeOcto({ reviewComments: [{ body: first.body, user: { login: "pr-author" } }] })
+    const r = await postGitHubReview(env, target, foreign.octo)
+    expect(foreign.reviewCalls[0].comments.map((c: { line: number }) => c.line)).toEqual([3])
+    expect(r.inlineSkippedAsPosted).toBe(0)
+    // The bot's own earlier comment does.
+    const own = fakeOcto({ reviewComments: [{ body: first.body, user: { login: BOT } }] })
+    const again = await postGitHubReview(env, target, own.octo)
+    expect(again.inlineSkippedAsPosted).toBe(1)
+  })
+
+  test("a summary marker someone else posted is not this bot's summary", async () => {
+    const env = buildEnvelope({ findings: [inlineFinding({ startLine: 3, title: "m: a" })], tier: "lite", mode: "comment" })
+    const [first] = inlineComments(env, new Set(), undefined).comments
+    // A maintainer posts the marker first, then a comment carrying the finding's marker.
+    const planted = {
+      issueComments: [{ id: 7, body: `${REVIEW_MARKER}\nplanted`, user: { login: "maintainer", type: "User" } }],
+      reviewComments: [{ body: first.body, user: { login: "maintainer" } }],
+    }
+    const app = fakeOcto(planted)
+    const r = await postGitHubReview(env, target, app.octo)
+    expect(app.summaryCalls).toEqual(["create"])
+    expect(r.inlineSkippedAsPosted).toBe(0)
+    expect(app.reviewCalls[0].comments.map((c: { line: number }) => c.line)).toEqual([3])
+    // A PAT run: only the authenticated account's summary is updated.
+    const pat = fakeOcto({ ...planted, self: "local-dev" })
+    await postGitHubReview(env, target, pat.octo)
+    expect(pat.summaryCalls).toEqual(["create"])
+    const own = fakeOcto({
+      issueComments: [{ id: 8, body: `${REVIEW_MARKER}\nmine`, user: { login: "local-dev", type: "User" } }],
+      self: "local-dev",
+    })
+    await postGitHubReview(env, target, own.octo)
+    expect(own.summaryCalls).toEqual(["update 8"])
+  })
+
+  test("a transient `/user` failure retries once, then fails the post rather than duplicating the summary", async () => {
+    const env = buildEnvelope({ findings: [inlineFinding({ startLine: 3, title: "m: a" })], tier: "lite", mode: "comment" })
+    const mine = { issueComments: [{ id: 8, body: `${REVIEW_MARKER}\nmine`, user: { login: "local-dev", type: "User" } }], self: "local-dev" }
+    // One 502, then the PAT's own login: its summary is updated in place.
+    const once = fakeOcto({ ...mine, selfErrors: [502] })
+    await postGitHubReview(env, target, once.octo)
+    expect(once.summaryCalls).toEqual(["update 8"])
+    // Two failures: nothing is created or posted.
+    const twice = fakeOcto({ ...mine, selfErrors: [502, 503] })
+    await expect(postGitHubReview(env, target, twice.octo)).rejects.toThrow()
+    expect(twice.summaryCalls).toEqual([])
+    expect(twice.reviewCalls).toEqual([])
+  })
+
+  test("another account's summary marker is never edited, even when the token could edit it", async () => {
+    const env = buildEnvelope({ findings: [inlineFinding({ startLine: 3, title: "m: a" })], tier: "lite", mode: "comment" })
+    const [first] = inlineComments(env, new Set(), undefined).comments
+    const other = { id: 5, body: `${REVIEW_MARKER}\nother bot`, user: { login: "other-app[bot]", type: "Bot" } }
+    const mine = { id: 6, body: `${REVIEW_MARKER}\nmine`, user: { login: BOT, type: "Bot" } }
+    const actions = { ...target, actions: true }
+    // Actions token (`/user` 403s, so the account is `github-actions[bot]`): the
+    // other bot's marker is left alone, and its finding markers suppress nothing.
+    const alone = fakeOcto({ issueComments: [other], reviewComments: [{ body: first.body, user: { login: "other-app[bot]" } }] })
+    const r = await postGitHubReview(env, actions, alone.octo)
+    expect(alone.summaryCalls).toEqual(["create"])
+    expect(r.inlineSkippedAsPosted).toBe(0)
+    expect(alone.reviewCalls[0].comments.map((c: { line: number }) => c.line)).toEqual([3])
+    // The other bot's marker first, this bot's own after it: only this bot's is updated.
+    const both = fakeOcto({ issueComments: [other, mine] })
+    expect((await postGitHubReview(env, actions, both.octo)).summaryCommentId).toBe(6)
+    expect(both.summaryCalls).toEqual(["update 6"])
+    // An app token outside Actions without `ALTIMATE_REVIEW_BOT_LOGIN`: the account
+    // is unknown, so no marker is adopted and a new summary is created.
+    const unknown = fakeOcto({ issueComments: [other, mine] })
+    await postGitHubReview(env, target, unknown.octo)
+    expect(unknown.summaryCalls).toEqual(["create"])
+    // With the account set explicitly, its marker is updated and `/user` is not read.
+    const app = fakeOcto({ issueComments: [mine, { ...other, id: 7 }] })
+    await postGitHubReview(env, { ...target, botLogin: "other-app[bot]" }, app.octo)
+    expect(app.summaryCalls).toEqual(["update 7"])
+    expect(app.selfCalls.count).toBe(0)
+  })
+
+  test("a summary comment the token is refused to edit falls back to the next one, then a new summary", async () => {
+    const env = buildEnvelope({ findings: [inlineFinding({ startLine: 3, title: "m: a" })], tier: "lite", mode: "comment" })
+    const marker = (id: number) => ({ id, body: `${REVIEW_MARKER}\n${id}`, user: { login: BOT, type: "Bot" } })
+    const actions = { ...target, actions: true }
+    const next = fakeOcto({ issueComments: [marker(5), marker(6)], refuse: [5] })
+    expect((await postGitHubReview(env, actions, next.octo)).summaryCommentId).toBe(6)
+    expect(next.summaryCalls).toEqual(["update 5", "update 6"])
+    const none = fakeOcto({ issueComments: [marker(5)], refuse: [5] })
+    expect((await postGitHubReview(env, actions, none.octo)).summaryCommentId).toBe(1)
+    expect(none.summaryCalls).toEqual(["update 5", "create"])
+  })
+
+  test("without a summary marker on the PR, `/user` is not read and its failure cannot lose the review", async () => {
+    const env = buildEnvelope({ findings: [inlineFinding({ startLine: 3, title: "m: a" })], tier: "lite", mode: "comment" })
+    const pat = fakeOcto({ self: "local-dev", selfErrors: [502, 503] })
+    await postGitHubReview(env, target, pat.octo)
+    expect(pat.selfCalls.count).toBe(0)
+    expect(pat.summaryCalls).toEqual(["create"])
+    expect(pat.reviewCalls).toHaveLength(1)
+  })
+
+  test("a deleted file gets no inline comment; a pure rename without a patch keeps its comments", async () => {
+    const env = buildEnvelope({
+      findings: [
+        inlineFinding({ file: "models/old.sql", model: "old", startLine: 2, title: "old: a" }),
+        inlineFinding({ file: "models/renamed.sql", model: "renamed", startLine: 5, title: "renamed: b" }),
+      ],
+      tier: "lite",
+      mode: "comment",
+    })
+    const { octo, reviewCalls } = fakeOcto({
+      files: [
+        { filename: "models/old.sql", patch: "@@ -1,3 +0,0 @@\n-select\n-  id\n-from src" },
+        { filename: "models/renamed.sql" },
+      ],
+    })
+    await postGitHubReview(env, target, octo)
+    expect(reviewCalls[0].comments.map((c: { path: string; line: number }) => `${c.path}:${c.line}`)).toEqual([
+      "models/renamed.sql:5",
+    ])
+  })
+
   test("when listing fails, everything is posted and nothing is skipped", async () => {
     const env = buildEnvelope({
       findings: [inlineFinding({ startLine: 3, title: "m: a" }), inlineFinding({ startLine: 40, title: "m: b" })],
@@ -554,7 +1156,10 @@ describe("postGitHubReview", () => {
       ["models/big.sql:900", "models/known.sql:3"],
       ["models/known.sql:3"],
     ])
-    expect(r.inlineFellBack).toBe(true)
+    // Some inline comments were posted: a partial drop, not a summary-only fallback.
+    expect(r.inlineFellBack).toBe(false)
+    expect(r.inlineDropped).toBe(1)
+    expect(classifyPostOutcome(r)).toBe("partial")
     expect(r.postError).toBeUndefined()
     expect(r.reviewId).toBe(9)
 

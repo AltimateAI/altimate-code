@@ -30,6 +30,11 @@ export interface GitHubTarget {
   owner: string
   repo: string
   prNumber: number
+  /** The account the token posts as, when set explicitly (`ALTIMATE_REVIEW_BOT_LOGIN`,
+   *  e.g. `my-app[bot]` for a GitHub App installation token). */
+  botLogin?: string
+  /** Running in GitHub Actions (`GITHUB_ACTIONS=true`). */
+  actions?: boolean
 }
 
 /** Resolve owner/repo/prNumber from the GitHub Actions environment. */
@@ -53,14 +58,19 @@ export async function resolveGitHubTarget(): Promise<GitHubTarget | undefined> {
   const fromEnv = process.env["ALTIMATE_PR_NUMBER"]
   if (!prNumber && fromEnv) prNumber = Number(fromEnv)
   if (!prNumber) return undefined
-  return { token, owner, repo, prNumber }
+  const botLogin = process.env["ALTIMATE_REVIEW_BOT_LOGIN"]?.trim() || undefined
+  return { token, owner, repo, prNumber, botLogin, actions: process.env["GITHUB_ACTIONS"] === "true" }
 }
 
 export interface PostResult {
   summaryCommentId?: number
   reviewId?: number
-  /** True when some or all inline comments were dropped due to a 422 positioning error. */
+  /** True when every inline comment was dropped after a 422 positioning error
+   *  (the review was posted without them). */
   inlineFellBack: boolean
+  /** Inline comments dropped after a positioning 422 when the retry with only
+   *  the comments on files with a known patch succeeded. */
+  inlineDropped?: number
   /** Set when the review event could not be posted for a non-positioning reason. */
   postError?: string
   /** Inline comments not re-posted because the same finding is already on the PR. */
@@ -81,6 +91,19 @@ export interface PostResult {
  *  "fixed", not "not checked". */
 export function runCompleted(env: VerdictEnvelope): boolean {
   return !reviewIncomplete(env)
+}
+
+/** Only a 422 that is actually about line POSITIONING justifies silently
+ *  dropping inline comments. A generic 422 (and any other status) is a real
+ *  error and must be reported, not masqueraded as "lines outside diff". */
+function isPositioningError(e: any): boolean {
+  const status = e?.status ?? e?.response?.status
+  const detail = `${e?.message ?? ""} ${JSON.stringify(e?.response?.data?.errors ?? e?.errors ?? "")}`.toLowerCase()
+  return status === 422 && /(position|\bline\b|diff|commit)/.test(detail)
+}
+
+function describeError(e: any): string {
+  return `${e?.status ?? e?.response?.status ?? ""} ${e?.message ?? e}`.trim()
 }
 
 /** Headline of a review this bot posted (see verdictHeadline). */
@@ -170,6 +193,30 @@ async function tokenLogin(octo: GitHubClient): Promise<string | undefined> {
   }
 }
 
+const statusOf = (e: any): number | undefined => e?.status ?? e?.response?.status
+
+/** Wait before retrying a transient `/user` failure, so a 429 or a brief 5xx can clear. */
+const SELF_RETRY_DELAY_MS = 1000
+
+/** The account Actions' own `GITHUB_TOKEN` posts as. */
+const ACTIONS_BOT_LOGIN = "github-actions[bot]"
+
+/** The token's own login, or `undefined` for a token that cannot read `/user`
+ *  (an app or Actions token). A transient failure is retried once, then thrown. */
+async function authenticatedLogin(octo: GitHubClient): Promise<string | undefined> {
+  if (!octo.rest.users) return undefined
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return (await octo.rest.users.getAuthenticated()).data.login
+    } catch (e: any) {
+      const status = statusOf(e)
+      if (status === 401 || status === 403 || status === 404) return undefined
+      if (attempt > 0) throw e
+      await new Promise((resolve) => setTimeout(resolve, SELF_RETRY_DELAY_MS))
+    }
+  }
+}
+
 export async function postGitHubReview(
   env: VerdictEnvelope,
   target: GitHubTarget,
@@ -185,26 +232,31 @@ export async function postGitHubReview(
   // 1. Read what is already on the PR. Rerun dedup: a finding already
   //    commented inline (same fingerprint, which ignores line numbers) is not
   //    posted again on the next push.
-  let posted = new Set<string>()
+  let reviewComments: Array<{ body?: string | null; user?: { login?: string } | null }> = []
   let reviews: Array<{ id: number; body?: string | null; state?: string; user?: { type?: string; login?: string } | null }> = []
   try {
-    const [reviewComments, listed] = await Promise.all([
+    const [listedComments, listed] = await Promise.all([
       octo.paginate(octo.rest.pulls.listReviewComments, { owner, repo, pull_number: prNumber, per_page: 100 }),
       octo.paginate(octo.rest.pulls.listReviews, { owner, repo, pull_number: prNumber, per_page: 100 }),
     ])
-    posted = postedFindingIds(reviewComments.map((c) => c.body))
+    reviewComments = listedComments
     reviews = listed
   } catch {
     /* listing failed: post everything rather than nothing */
   }
+  // Only this bot's own comments count: a marker anyone else posts (or quotes)
+  // must not suppress a finding. Unknown bot login: dedup nothing.
+  const postedBy = (login: string | undefined) =>
+    postedFindingIds(reviewComments.filter((c) => !!login && c.user?.login === login).map((c) => c.body))
 
-  // Inline comments only on lines GitHub accepts (inside the PR's diff hunks).
-  // If the file list can't be read, or a file has no `patch` (GitHub omits it
-  // for large diffs), post those lines and rely on the 422 fallback.
-  let commentable: Map<string, Set<number>> | undefined
+  // Inline comments only on lines GitHub accepts (inside the PR's diff hunks),
+  // and only on files the PR lists. If the file list can't be read, or a file
+  // has no `patch` (GitHub omits it for large diffs), post those lines and rely
+  // on the 422 fallback.
+  let commentable: Map<string, Set<number> | undefined> | undefined
   try {
     const files = await octo.paginate(octo.rest.pulls.listFiles, { owner, repo, pull_number: prNumber, per_page: 100 })
-    commentable = new Map(files.filter((f) => f.patch).map((f) => [f.filename, commentableLines(f.patch)]))
+    commentable = new Map(files.map((f) => [f.filename, f.patch ? commentableLines(f.patch) : undefined]))
   } catch {
     /* fall back to the positioning retry below */
   }
@@ -214,27 +266,63 @@ export async function postGitHubReview(
   //    missing it would post a duplicate summary on every rerun. A silent clean
   //    run posts nothing, but still overwrites an earlier summary so it does
   //    not keep showing findings that are gone.
-  const summary = renderSummary(env, { alreadyPosted: posted, commentable })
-  const silent = summary === ""
   const existing = await octo.paginate(octo.rest.issues.listComments, {
     owner,
     repo,
     issue_number: prNumber,
     per_page: 100,
   })
-  const prior = existing.find((c) => c.body?.includes(REVIEW_MARKER))
-  let botLogin: string | undefined
-  if (prior) {
-    const body = silent ? renderSummary(env, { alreadyPosted: posted, commentable, allowSilent: false }) : summary
-    const r = await octo.rest.issues.updateComment({ owner, repo, comment_id: prior.id, body })
-    result.summaryCommentId = r.data.id
-    botLogin = r.data.user?.login
-  } else if (!silent) {
-    const r = await octo.rest.issues.createComment({ owner, repo, issue_number: prNumber, body: summary })
-    result.summaryCommentId = r.data.id
-    botLogin = r.data.user?.login
+  // Only a summary this token's own account posted is ours to update: anyone
+  // can post the marker, and a token with write access may be able to edit a
+  // comment another account posted, so the account is decided before writing:
+  // `ALTIMATE_REVIEW_BOT_LOGIN` when set, else the `/user` login (a PAT), else
+  // `github-actions[bot]` for a token in Actions that cannot read `/user`. A
+  // transient `/user` failure is retried once, then fails the post. With no
+  // known account (an app token outside Actions without the override) no
+  // marker comment is adopted and a new summary is created each run: a
+  // duplicate summary is recoverable, overwriting another bot's comment and
+  // taking its finding markers as ours is not. With no marker comment at all
+  // there is nothing to decide, so `/user` is not read.
+  const markers = existing.filter((c) => c.body?.includes(REVIEW_MARKER))
+  let selfLogin = target.botLogin
+  if (!selfLogin && markers.length) selfLogin = (await authenticatedLogin(octo)) ?? (target.actions ? ACTIONS_BOT_LOGIN : undefined)
+  const candidates = selfLogin ? markers.filter((c) => c.user?.login === selfLogin) : []
+  let posted = postedBy(selfLogin)
+  const summary = renderSummary(env, { alreadyPosted: posted, commentable })
+  const silent = summary === ""
+  const priorBody = silent ? renderSummary(env, { alreadyPosted: posted, commentable, allowSilent: false }) : summary
+  let upserted: { data: { id: number; user?: { login?: string } | null } } | undefined
+  for (const c of candidates) {
+    try {
+      upserted = await octo.rest.issues.updateComment({ owner, repo, comment_id: c.id, body: priorBody })
+      break
+    } catch (e: any) {
+      // A comment this token may not edit after all (403) or one deleted
+      // meanwhile (404): try the next candidate, else create a new summary.
+      const status = statusOf(e)
+      if (status !== 403 && status !== 404) throw e
+    }
   }
-  // `botLogin`: the account this token posts as (the summary comment's author).
+  if (!upserted && !silent)
+    upserted = await octo.rest.issues.createComment({ owner, repo, issue_number: prNumber, body: summary })
+  if (upserted) result.summaryCommentId = upserted.data.id
+  // The account this token posts as: the summary comment's author.
+  const botLogin = upserted?.data.user?.login ?? selfLogin
+  // A new summary's author can name the account only after it is written; when
+  // that changes which findings count as already posted, re-render the summary
+  // so its inline pointers match the inline comments this run posts.
+  if (upserted && botLogin !== selfLogin) {
+    const own = postedBy(botLogin)
+    if (own.size !== posted.size || [...own].some((id) => !posted.has(id))) {
+      posted = own
+      try {
+        const body = renderSummary(env, { alreadyPosted: posted, commentable })
+        await octo.rest.issues.updateComment({ owner, repo, comment_id: upserted.data.id, body })
+      } catch {
+        /* the summary as first written still records the verdict */
+      }
+    }
+  }
 
   // Reviews are listed oldest first; only this bot's own reviews count. When
   // the summary author is unknown, ask the API (only needed for a marked
@@ -242,9 +330,9 @@ export async function postGitHubReview(
   // and never skip (no own-review headline to compare).
   const needsLogin =
     !botLogin && reviews.some((r) => r.user?.type !== "Bot" && BOT_REVIEW_MARKER_RE.test(r.body ?? ""))
-  const selfLogin = botLogin ?? (needsLogin ? await tokenLogin(octo) : undefined)
+  const reviewerLogin = botLogin ?? (needsLogin ? await tokenLogin(octo) : undefined)
   const botReviews = reviews.filter(
-    (r) => isBotReview(r, covered, selfLogin) && (!botLogin || r.user?.login === botLogin),
+    (r) => isBotReview(r, covered, reviewerLogin) && (!botLogin || r.user?.login === botLogin),
   )
   const lastBotHeadline = botLogin ? botReviews.at(-1)?.body?.replace(BOT_REVIEW_MARKER_RE, "").trim() : undefined
   const staleBlocking = botReviews.filter((r) => r.state === "CHANGES_REQUESTED").map((r) => r.id)
@@ -336,18 +424,13 @@ export async function postGitHubReview(
     // inline comments — anchoring outside the diff hunk. Other errors (auth,
     // can't-approve-own-PR, 5xx) should NOT masquerade as "lines outside diff",
     // so we still retry event-only but record the real reason.
-    const status = e?.status ?? e?.response?.status
-    // Only a 422 that is actually about line POSITIONING justifies silently
-    // dropping inline comments. A generic 422 (and any other status) is a real
-    // error and must be reported, not masqueraded as "lines outside diff".
-    const detail = `${e?.message ?? ""} ${JSON.stringify(e?.response?.data?.errors ?? e?.errors ?? "")}`.toLowerCase()
-    const isPositioning = status === 422 && /(position|\bline\b|diff|commit)/.test(detail)
+    const isPositioning = isPositioningError(e)
     result.inlineFellBack = isPositioning
-    result.postError = isPositioning ? undefined : `${status ?? ""} ${e?.message ?? e}`.trim()
+    result.postError = isPositioning ? undefined : describeError(e)
     // Lines on files without a known hunk (no `patch`) are the likely cause of a
     // positioning 422: retry once with only the comments on verified files
     // before dropping every inline comment.
-    const verified = isPositioning && commentable ? comments.filter((c) => commentable!.has(c.path)) : []
+    const verified = isPositioning && commentable ? comments.filter((c) => commentable!.get(c.path)) : []
     if (verified.length && verified.length < comments.length) {
       try {
         const r = await octo.rest.pulls.createReview({
@@ -360,10 +443,14 @@ export async function postGitHubReview(
           comments: verified,
         })
         result.reviewId = r.data.id
+        result.inlineFellBack = false
+        result.inlineDropped = comments.length - verified.length
         await dismissStale()
         return result
-      } catch {
-        /* fall through to the event-only review */
+      } catch (e3: any) {
+        // Another positioning 422 falls through to the event-only review; any
+        // other failure is recorded even if that review then succeeds.
+        if (!isPositioningError(e3)) result.postError = describeError(e3)
       }
     }
     // The summary listed inline findings as one-line pointers; with the inline
@@ -390,7 +477,7 @@ export async function postGitHubReview(
     } catch (e2: any) {
       // The replacement review did not land: keep the earlier block.
       // Summary comment already landed; don't fail CI on a review-post error.
-      result.postError = `${e2?.status ?? ""} ${e2?.message ?? e2}`.trim()
+      result.postError = describeError(e2)
     }
   }
   return result

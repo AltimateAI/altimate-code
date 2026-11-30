@@ -73,6 +73,21 @@ describe("only the engine blocks", () => {
     expect(computeIdealVerdict([pii], rubric)).toBe("REQUEST_CHANGES")
   })
 
+  test("a PII twin proven new without a compiled base blocks unnamed; the mark counts nowhere else", () => {
+    const mark = (x: Finding): Finding => ({ ...x, evidence: { ...x.evidence!, result: { ...(x.evidence!.result as object), provenNew: true } } })
+    const twin = f("dbt-patterns", "critical", "pii_exposure", 1, "pii_into_mart")
+    expect(verdictEligible(twin)).toBe(false)
+    expect(computeIdealVerdict([twin])).toBe("COMMENT")
+    expect(verdictEligible(mark(twin))).toBe(true)
+    expect(computeIdealVerdict([mark(twin)])).toBe("REQUEST_CHANGES")
+    expect(verdictEligible(mark(f("rule-catalog", "critical", "pii_exposure", 2, "select-pii-columns")))).toBe(true)
+    // Another rule, another category, an AI finding or a pre-existing line: the mark is ignored.
+    expect(verdictEligible(mark(f("rule-catalog", "critical", "pii_exposure", 3, "hardcoded-credential")))).toBe(false)
+    expect(verdictEligible(mark(f("dbt-patterns", "critical", "sql_correctness", 4, "pii_into_mart")))).toBe(false)
+    expect(verdictEligible(mark(f("ai-review", "critical", "pii_exposure", 5, "pii_into_mart")))).toBe(false)
+    expect(verdictEligible({ ...mark(twin), preExisting: true })).toBe(false)
+  })
+
   test("a supplied origin never overrides the evidence tool", () => {
     const ai = [1, 2, 3].map((i) => ({ ...f("ai-review", "warning", "sql_quality", i), origin: "engine" as const }))
     expect(findingOrigin(ai[0])).toBe("ai")
