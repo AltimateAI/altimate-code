@@ -44,6 +44,9 @@ cliIt.live(
         extraArgs: ["--print-logs"],
         env: {
           OPENCODE_PURE: "0",
+          // The suite's preload switches the install off, and a child inherits it: a real cold
+          // start must decide for itself. The registry below answers 503 with no retries.
+          ALTIMATE_DISABLE_DEPENDENCY_INSTALL: "0",
           OPENCODE_CONFIG_DIR: configDir,
           OPENCODE_CONFIG_CONTENT: JSON.stringify({ plugin: [pathToFileURL(plugin).href] }),
           OPENCODE_DISABLE_DEFAULT_PLUGINS: "1",
