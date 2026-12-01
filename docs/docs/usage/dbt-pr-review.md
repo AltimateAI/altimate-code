@@ -316,8 +316,9 @@ rubric:
   rules) or `ai`. Only `engine` findings count toward REQUEST_CHANGES. A pattern
   rule you trust can be allowed to block by naming its id in
   `rubric.blockingRules`. One pattern finding blocks without being named: a
-  highly sensitive PII column proven new when the base cannot be compiled (see
-  **PII** below). The advisory AI lane never blocks.
+  highly sensitive PII column proven new when the base or the head cannot be
+  compiled, so the engine has nothing to compare (see the **PII** bullet under
+  "What the PR comment shows"). The advisory AI lane never blocks.
 
 ### What the PR comment shows
 
