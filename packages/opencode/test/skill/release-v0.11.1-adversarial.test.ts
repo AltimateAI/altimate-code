@@ -249,7 +249,24 @@ describe("shouldInstallDependencies — Flag.OPENCODE_PURE fold", () => {
     fs.mkdirSync(path.join(dir, "node_modules"))
     saved = process.env[ENV_KEY]
     delete process.env[ENV_KEY]
-    expect(ConfigPlugin.shouldInstallDependencies(dir, undefined)).toBe(true)
+    // The suite's preload switches the install off; this case is about the product default.
+    const off = process.env["ALTIMATE_DISABLE_DEPENDENCY_INSTALL"]
+    delete process.env["ALTIMATE_DISABLE_DEPENDENCY_INSTALL"]
+    try {
+      expect(ConfigPlugin.shouldInstallDependencies(dir, undefined)).toBe(true)
+    } finally {
+      if (off !== undefined) process.env["ALTIMATE_DISABLE_DEPENDENCY_INSTALL"] = off
+    }
+  })
+
+  test("ALTIMATE_DISABLE_DEPENDENCY_INSTALL=1 suppresses installation, as the test suite's preload does", () => {
+    const dir = tmp()
+    fs.mkdirSync(path.join(dir, "node_modules"))
+    saved = process.env[ENV_KEY]
+    delete process.env[ENV_KEY]
+    expect(process.env["ALTIMATE_DISABLE_DEPENDENCY_INSTALL"]).toBe("1")
+    expect(ConfigPlugin.needsDependencies(dir, undefined)).toBe(true)
+    expect(ConfigPlugin.shouldInstallDependencies(dir, undefined)).toBe(false)
   })
 })
 

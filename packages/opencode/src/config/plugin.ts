@@ -81,11 +81,18 @@ export function needsDependencies(dir: string, plugins: readonly ConfigPluginV1.
 // PURE mode skips dependency installs entirely: isolated-HOME environments and subprocess tests run
 // with no package cache, so the install attempt fails, npm retries, and the process hangs past exit.
 // Fold that check in here so both call sites (Config and TuiConfig) stay in sync.
+/** `ALTIMATE_DISABLE_DEPENDENCY_INSTALL=1` skips the install. The test suite sets it: an install
+ *  started by one test is not awaited, outlives the test, and runs inside the test process. */
+function installDisabled(): boolean {
+  const v = process.env["ALTIMATE_DISABLE_DEPENDENCY_INSTALL"]?.toLowerCase()
+  return v === "true" || v === "1"
+}
+
 export function shouldInstallDependencies(
   dir: string,
   plugins: readonly ConfigPluginV1.Spec[] | undefined,
 ): boolean {
-  return !Flag.OPENCODE_PURE && needsDependencies(dir, plugins)
+  return !Flag.OPENCODE_PURE && !installDisabled() && needsDependencies(dir, plugins)
 }
 // altimate_change end
 
