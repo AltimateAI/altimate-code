@@ -1,7 +1,7 @@
 import path from "node:path"
 import { realpath } from "node:fs/promises"
 import { createHash } from "node:crypto"
-import { collectChangedFiles, gitRepoRoot, listFilesAt, listWorkingTreeFiles, resolveReviewBase } from "./git"
+import { collectChangedFiles, gitRepoRoot, listFilesAt, listWorkingTreeFiles, resolveCommit, resolveReviewBase } from "./git"
 import { reviewPullRequest, type ReviewPullRequestOptions } from "./run"
 import { applyMode, isOutsideProjectReason, signEnvelope, summarize, VerdictEnvelope, type PostingPolicy, type RiskTier, type Verdict } from "./verdict"
 import type { ChangedFile } from "./diff-filter"
@@ -102,6 +102,9 @@ function ancestorsUpToRoot(gitRootReal: string, dir: string): string[] {
 }
 
 export async function reviewAllProjects(opts: ReviewPullRequestOptions): Promise<VerdictEnvelope> {
+  // One commit for every read of `--head` (file list, project discovery, each project's review),
+  // so a branch that advances mid-run cannot mix two heads into one envelope.
+  if (opts.head) opts = { ...opts, head: (await resolveCommit(opts.head, opts.cwd)) ?? opts.head }
   const gitRoot = (await gitRepoRoot(opts.cwd)) ?? opts.cwd
   const gitRootReal = await canonical(gitRoot)
   const cwdReal = await canonical(opts.cwd)

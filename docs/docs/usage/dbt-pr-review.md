@@ -451,7 +451,9 @@ consumerColumnLists:
   head, or the merge commit a `pull_request` checkout builds from it
   (`refs/pull/N/merge`). When either the reviewed commit or the PR head cannot
   be determined, the block stays. Only reviews authored by a bot (or by the
-  token's own user) are dismissed.
+  token's own user) are dismissed. A blocking review posted before reviews
+  carried a project marker is cleared only by a run that covers the whole
+  repository; a project in a subdirectory dismisses such a review by hand once.
 
 ### Risk-tier path tokens
 

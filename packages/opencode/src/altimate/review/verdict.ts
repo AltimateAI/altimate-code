@@ -550,7 +550,12 @@ export function summarize(findings: Finding[], degraded: boolean): VerdictEnvelo
 /** An error as one bounded line, for envelope reasons and the PR comment. Credentials are
  *  masked in the whole message before it is cut, so none is left partly visible. */
 export function errorReason(err: unknown, max = 200): string {
-  return redactSecrets(err instanceof Error ? err.message : String(err)).replace(/\s+/g, " ").trim().slice(0, max)
+  return redactSecrets(err instanceof Error ? err.message : String(err))
+    // userinfo in a URL of any scheme (`postgresql://user:pass@host`); redactSecrets covers only http(s)
+    .replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi, "$1[REDACTED]@")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, max)
 }
 
 /** Prefix of the `scope.unverified` reason for a file whose review threw. */

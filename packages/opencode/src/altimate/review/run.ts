@@ -20,6 +20,7 @@ import {
   resolveCommit,
   commitParents,
   showAtRef,
+  workingTreeMatchesHead,
 } from "./git"
 import { makeCompiledResolver, dbtProjectName, dbtProjectLayout } from "./compiled"
 import { scopeToProject } from "./diff-filter"
@@ -261,10 +262,19 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
   // the diff, and every "old" file version, come from the commit the PR
   // branched from, so commits the target gained since never leak in as changes.
   const needGit = !opts.changedFiles || !opts.getContent
+  // `--head` is resolved to a commit once and every later read uses that SHA:
+  // a branch that advances mid-run must not leave the signed `headSha`
+  // describing content that was not reviewed. An unresolvable ref is passed on
+  // as given so the base resolution reports it as before.
+  const head = opts.head ? ((await resolveCommit(opts.head, opts.cwd)) ?? opts.head) : undefined
   const resolved: ResolvedBase | undefined = needGit
-    ? await resolveReviewBase({ cwd: opts.cwd, base: opts.base, head: opts.head })
+    ? await resolveReviewBase({ cwd: opts.cwd, base: opts.base, head })
     : undefined
-  const headSha = resolved ? await resolveCommit(opts.head ?? "HEAD", opts.cwd) : undefined
+  // Without `--head` the working tree is reviewed. With uncommitted edits to
+  // tracked files that is no commit at all, so none is recorded: the poster
+  // must not clear a block on the strength of edits that were never pushed.
+  const reviewsCommit = head !== undefined || (resolved !== undefined && (await workingTreeMatchesHead(opts.cwd)))
+  const headSha = resolved && reviewsCommit ? await resolveCommit(head ?? "HEAD", opts.cwd) : undefined
   // A `pull_request` checkout is the synthetic merge commit; record its parents
   // so the poster can tell it reviewed the PR head (one of them).
   const parents = headSha ? await commitParents(headSha, opts.cwd) : []
@@ -370,7 +380,7 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
     process.stderr.write(`ℹ️  review base: ${resolved.ref} (${resolved.source}), merge-base ${resolved.sha.slice(0, 12)}\n`)
   }
   const base = resolved?.sha ?? opts.base ?? ""
-  const collected = opts.changedFiles ?? (await collectChangedFiles({ base, head: opts.head, cwd: opts.cwd }))
+  const collected = opts.changedFiles ?? (await collectChangedFiles({ base, head, cwd: opts.cwd }))
   const scoped = scopeToProject(collected, projectRootRel, layout)
   const changedFiles = scoped.inScope
   let aiDisabledReason: string | undefined
@@ -417,7 +427,7 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
   const renames = new Map([...prRenames].filter(([p]) => !inScopePaths.has(p)))
   for (const f of changedFiles) if (f.status === "renamed" && f.oldPath) renames.set(f.path, f.oldPath)
   const getContent =
-    opts.getContent ?? makeContentResolver({ base, head: opts.head, cwd: opts.cwd, renames, gitRoot })
+    opts.getContent ?? makeContentResolver({ base, head, cwd: opts.cwd, renames, gitRoot })
 
   // Freshness check: detect (and warn — non-fatal) when the manifest predates
   // change-affecting files. Runs for both the pinned-head CI shape AND the
@@ -509,14 +519,14 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
     ? await loadConsumerLists({
         configs: config.consumerColumnLists,
         gitRoot,
-        head: opts.head,
+        head,
         read: (p) => getContent(p, "new"),
       })
     : []
 
   return runReview({
-    resourceNames: () => projectResourceNames(opts.cwd, opts.head, projectRootRel, dbtRoot),
-    packageDocNames: () => packageDocNames(opts.cwd, opts.head, projectRootRel, dbtRoot),
+    resourceNames: () => projectResourceNames(opts.cwd, head, projectRootRel, dbtRoot),
+    packageDocNames: () => packageDocNames(opts.cwd, head, projectRootRel, dbtRoot),
     changedFiles,
     config,
     rubric,
@@ -552,7 +562,7 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
         ? [...layout.dirs.model, ...layout.dirs.macro, ...layout.dirs.seed, ...layout.dirs.snapshot, ...layout.dirs.test]
         : ["models", "macros", "seeds", "snapshots", "tests"]
       const specs = projectGrepSpecs(projectRootRel, dirs, glob)
-      return specs ? grepFixedAt(gitRoot, opts.head, pattern, specs) : Promise.resolve(undefined)
+      return specs ? grepFixedAt(gitRoot, head, pattern, specs) : Promise.resolve(undefined)
     },
     prFiles: opts.prFiles ?? collected.map((f) => f.path),
     prRenames,
@@ -563,7 +573,7 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
     staleManifest,
     layout,
     suppressPortability: shouldSuppressPortability(config.portability, dialectKnown),
-    portabilityTargets: await projectAdapters(opts.cwd, opts.head, projectRootRel),
+    portabilityTargets: await projectAdapters(opts.cwd, head, projectRootRel),
     dialectKnown,
     consumerLists,
     policy: {
