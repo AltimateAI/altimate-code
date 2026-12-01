@@ -2799,7 +2799,9 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   }
   const proveNewTwin = (f: Finding) => {
     const ctx = ctxByPath.get(f.file)
-    if (!ctx || !hasOldSide(ctx.file) || ctx.engineOldSql) return false
+    // With both sides analysable the engine's own PII lanes decide. They need the head too:
+    // a readable base beside a head that is still raw Jinja leaves only this proof.
+    if (!ctx || !hasOldSide(ctx.file) || (ctx.engineOldSql && ctx.engineNewSql)) return false
     const result = (f.evidence?.result ?? {}) as { column?: string; line?: string; items?: SelectItemColumn[] }
     const hits = result.items?.length ? result.items : result.column ? [{ column: result.column, line: result.line ?? "" }] : []
     if (!hits.length || !rawBaseLacks(baseCode(f.file), hits.map((h) => h.column))) return false
@@ -2898,11 +2900,13 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     const rule = (f.evidence?.result as { rule?: string } | undefined)?.rule
     if (f.category !== "pii_exposure" || (rule !== "pii_into_mart" && rule !== "select-pii-columns")) continue
     const ctx = ctxByPath.get(f.file)
-    if (!ctx || !hasOldSide(ctx.file) || ctx.engineOldSql) continue
+    if (!ctx || !hasOldSide(ctx.file)) continue
     if (provenNewTwin(f)) {
       if (f.evidence) merged[i] = { ...f, evidence: { ...f.evidence, result: { ...(f.evidence.result as object), provenNew: true } } }
       continue
     }
+    // A readable base: the twin keeps its severity, as advice.
+    if (ctx.engineOldSql) continue
     merged[i] = { ...f, severity: f.severity === "critical" ? "warning" : f.severity, confidence: "unknown" }
   }
 
