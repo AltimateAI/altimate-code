@@ -1018,7 +1018,7 @@ it.effect("does not try to install dependencies in read-only OPENCODE_CONFIG_DIR
 
 // altimate_change start — upstream_fix: a bare dir no longer installs; this asserts the .gitignore bootstrap
 it.effect("bootstraps .gitignore in a writable OPENCODE_CONFIG_DIR even when no install is needed", () =>
-  // altimate_change end
+// altimate_change end
   Effect.gen(function* () {
     const dir = yield* tmpdirScoped()
     const configDir = path.join(dir, "configdir")
@@ -2450,10 +2450,7 @@ describe("learn keys set above project files", () => {
       JSON.stringify({ $schema: "https://opencode.ai/config.json", learn: { capture: false } }),
       Effect.gen(function* () {
         const test = yield* TestInstance
-        yield* writeConfigEffect(test.directory, {
-          $schema: "https://opencode.ai/config.json",
-          learn: { enabled: true, capture: true },
-        })
+        yield* writeConfigEffect(test.directory, { $schema: "https://opencode.ai/config.json", learn: { enabled: true, capture: true } })
         const config = yield* Config.use.get()
         expect(config.learn).toMatchObject({ enabled: true, capture: false })
         expect([...Config.learnKeysAboveProject(test.directory)]).toEqual(["capture"])
