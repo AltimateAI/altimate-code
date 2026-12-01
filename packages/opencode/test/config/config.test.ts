@@ -1063,6 +1063,17 @@ const loadConfigDirWithDependencies = (
 describe("config dir plugin dependency install", () => {
   const npmIt = testEffect(Layer.mergeAll(infra, FSUtil.defaultLayer))
 
+  // The suite's preload switches the background install off. These cases check when the app
+  // asks for one, through a recording installer that never reaches the network.
+  let installOff: string | undefined
+  beforeEach(() => {
+    installOff = process.env["ALTIMATE_DISABLE_DEPENDENCY_INSTALL"]
+    delete process.env["ALTIMATE_DISABLE_DEPENDENCY_INSTALL"]
+  })
+  afterEach(() => {
+    if (installOff !== undefined) process.env["ALTIMATE_DISABLE_DEPENDENCY_INSTALL"] = installOff
+  })
+
   npmIt.effect("skips the install in a bare writable config dir but still writes .gitignore", () =>
     Effect.gen(function* () {
       const npm = recordingNpm()

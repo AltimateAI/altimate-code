@@ -19,14 +19,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - case: registry-then-webfetch
-            args: test/tool/registry.test.ts test/tool/webfetch.test.ts
-          - case: shard-3-without-registry-test
-            args: --shard=3/4 --path-ignore-patterns=test/altimate/learn/cli.test.ts --path-ignore-patterns=test/altimate/learn/bootstrap-cli.test.ts --path-ignore-patterns=test/altimate/tool-cli/cli.test.ts --path-ignore-patterns=test/altimate/rules/host-cli.test.ts --path-ignore-patterns=test/upstream/bridge-merge-e2e.test.ts --path-ignore-patterns=test/tool/registry.test.ts
+          - case: shard-1
+            args: --shard=1/4 --path-ignore-patterns=test/altimate/learn/cli.test.ts --path-ignore-patterns=test/altimate/learn/bootstrap-cli.test.ts --path-ignore-patterns=test/altimate/tool-cli/cli.test.ts --path-ignore-patterns=test/altimate/rules/host-cli.test.ts --path-ignore-patterns=test/upstream/bridge-merge-e2e.test.ts
           - case: shard-2
             args: --shard=2/4 --path-ignore-patterns=test/altimate/learn/cli.test.ts --path-ignore-patterns=test/altimate/learn/bootstrap-cli.test.ts --path-ignore-patterns=test/altimate/tool-cli/cli.test.ts --path-ignore-patterns=test/altimate/rules/host-cli.test.ts --path-ignore-patterns=test/upstream/bridge-merge-e2e.test.ts
           - case: shard-3
             args: --shard=3/4 --path-ignore-patterns=test/altimate/learn/cli.test.ts --path-ignore-patterns=test/altimate/learn/bootstrap-cli.test.ts --path-ignore-patterns=test/altimate/tool-cli/cli.test.ts --path-ignore-patterns=test/altimate/rules/host-cli.test.ts --path-ignore-patterns=test/upstream/bridge-merge-e2e.test.ts
+          - case: shard-4
+            args: --shard=4/4 --path-ignore-patterns=test/altimate/learn/cli.test.ts --path-ignore-patterns=test/altimate/learn/bootstrap-cli.test.ts --path-ignore-patterns=test/altimate/tool-cli/cli.test.ts --path-ignore-patterns=test/altimate/rules/host-cli.test.ts --path-ignore-patterns=test/upstream/bridge-merge-e2e.test.ts
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:

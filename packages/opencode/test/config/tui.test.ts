@@ -93,8 +93,9 @@ const getTuiPluginOrigins = (directory: string) =>
 // altimate_change start — cover the TUI call site independently from server Config.
 for (const source of ["bare", "npm", "file", "tool", "node_modules", "outside"] as const) {
   for (const pure of [false, true]) {
+    // The suite's preload switches the install off; this gate is checked through a recording installer.
     it.instance(`tui dependency install gate: ${source}${pure ? " (PURE)" : ""}`, () =>
-      withEnv(
+      withEnv("ALTIMATE_DISABLE_DEPENDENCY_INSTALL", "0", withEnv(
         "OPENCODE_PURE",
         pure ? "1" : "0",
         withCleanState(
@@ -130,7 +131,7 @@ for (const source of ["bare", "npm", "file", "tool", "node_modules", "outside"] 
             expect(installs).toEqual(!pure && ["file", "tool", "node_modules"].includes(source) ? [local] : [])
           }),
         ),
-      ),
+      )),
     )
   }
 }
