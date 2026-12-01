@@ -74,6 +74,8 @@ function topLevelSplit(s: string): string[] {
 export function inlineConfig(sql: string | undefined): Record<string, string> {
   const out: Record<string, string> = {}
   if (!sql) return out
+  // A config() inside a Jinja comment never runs.
+  sql = sql.replace(/\{#[\s\S]*?#\}/g, " ")
   for (const m of sql.matchAll(/\{\{-?\s*config\s*\(/g)) {
     const open = m.index! + m[0].length - 1
     const close = closing(sql, open)
@@ -127,6 +129,8 @@ function inlineConfigChanged(
   const o = before[key]
   const n = after[key]
   if (o === undefined || norm(o) === norm(n)) return false
+  // Same value written differently (dict keys reordered).
+  if (n !== undefined && canonValue(inlineValue(o)) === canonValue(inlineValue(n))) return false
   const m = manifest?.[key]
   if (n === undefined && m !== undefined && m !== null && canonValue(inlineValue(o)) === canonValue(m)) return false
   return true
@@ -176,18 +180,21 @@ export function modelBody(sql: string): string {
     if (end < 0) break
     s = s.slice(0, m.index) + s.slice(end + 2)
   }
-  // Lowercase everything but string literals: `'paid'` → `'PAID'` is a change.
+  // Lowercase and collapse whitespace outside quotes only: `'paid'` → `'PAID'`,
+  // `'a  b'` → `'a b'` and `"Amount"` → `"amount"` (a case-sensitive name, or a
+  // string in BigQuery/Spark) are changes.
   return s
-    .replace(/\s+/g, " ")
-    .trim()
-    .split(/('(?:[^']|'')*')/)
-    .map((part, k) => (k % 2 ? part : part.toLowerCase()))
+    .split(/('(?:[^']|'')*'|"(?:[^"]|"")*")/)
+    .map((part, k) => (k % 2 ? part : part.replace(/\s+/g, " ").toLowerCase()))
     .join("")
+    .trim()
 }
 
 /** The body as a token stream, so formatting (spaces, line breaks, case) never counts as a change. */
 export function bodyTokens(sql: string): string {
-  return (modelBody(sql).match(/[a-z0-9_$]+|'(?:[^']|'')*'|[^\s\w]/gi) ?? []).join(" ")
+  // Jinja whitespace control (`{%-`, `-}}`) only changes rendered whitespace.
+  const body = modelBody(sql).replace(/\{([{%])-/g, "{$1").replace(/-([}%])\}/g, "$1}")
+  return (body.match(/[a-z0-9_$]+|'(?:[^']|'')*'|"(?:[^"]|"")*"|[^\s\w]/gi) ?? []).join(" ")
 }
 
 const CLAUSE_END = /^(group\s+by|order\s+by|select|union|limit|qualify|window|from|join|left|right|inner|full|cross|where|having|on|\{%)\b/i
@@ -217,9 +224,24 @@ function predicates(block: string): string[] {
 
 /** The predicates of the `{% if is_incremental() %}` branch(es): what each incremental run picks up. */
 export function incrementalFilter(sql: string): string {
-  const blocks = [...sql.matchAll(/\{%-?\s*if\s+is_incremental\(\)[^%]*-?%\}([\s\S]*?)\{%-?\s*endif\s*-?%\}/gi)].map(
-    (m) => m[1].split(/\{%-?\s*(?:else|elif)\b/i)[0],
-  )
+  const blocks: string[] = []
+  const open = /\{%-?\s*if\s+is_incremental\(\)[^%]*-?%\}/gi
+  for (let m = open.exec(sql); m; m = open.exec(sql)) {
+    // The branch ends at the `else`/`elif`/`endif` of this `if`, not of an `if` nested in it.
+    const tag = /\{%-?\s*(if|elif|else|endif)\b[\s\S]*?%\}/gi
+    tag.lastIndex = open.lastIndex
+    let depth = 0
+    for (let t = tag.exec(sql); t; t = tag.exec(sql)) {
+      const kind = t[1].toLowerCase()
+      if (kind === "if") depth++
+      else if (depth > 0) {
+        if (kind === "endif") depth--
+      } else {
+        blocks.push(sql.slice(open.lastIndex, t.index))
+        break
+      }
+    }
+  }
   return blocks.flatMap((b) => predicates(b).map((p) => bodyTokens(p))).join(" | ")
 }
 
@@ -393,7 +415,8 @@ export function snapshotFindings(input: {
   const before = inlineConfig(input.oldSql)
   const after = inlineConfig(input.newSql)
   const out: Finding[] = []
-  const changed = ["check_cols", "strategy"].filter((k) => inlineConfigChanged(k, before, after, input.manifestConfig))
+  // `unique_key` / `updated_at` decide which stored row a new row versions.
+  const changed = ["check_cols", "strategy", "unique_key", "updated_at"].filter((k) => inlineConfigChanged(k, before, after, input.manifestConfig))
   if (changed.length)
     out.push(
       finding(input, "snapshot-tracking-change", "warning", "materialization", `snapshot ${changed.map((k) => `\`${k}\``).join(" and ")} changed`,
@@ -432,7 +455,7 @@ export function snapshotYmlFindings(file: ChangedFile, oldContent?: string, newC
   for (const [name, cfg] of configs(newContent)) {
     const prev = before.get(name)
     if (!prev) continue
-    const changed = ["check_cols", "strategy"].filter(
+    const changed = ["check_cols", "strategy", "unique_key", "updated_at"].filter(
       (k) => prev[k] !== undefined && JSON.stringify(prev[k]) !== JSON.stringify(cfg[k]),
     )
     if (changed.length)

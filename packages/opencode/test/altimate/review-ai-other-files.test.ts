@@ -1,4 +1,4 @@
-import { describe, test, expect, afterEach } from "bun:test"
+import { describe, test, expect, afterEach, beforeEach, afterAll } from "bun:test"
 import { runReview, type ReviewRunner } from "../../src/altimate/review/orchestrate"
 import { DEFAULT_REVIEW_CONFIG } from "../../src/altimate/review/config"
 import { DEFAULT_RUBRIC } from "../../src/altimate/review/rubric"
@@ -12,6 +12,18 @@ import {
   type AiReviewInput,
   type AiLaneStatus,
 } from "../../src/altimate/review/ai-review"
+
+// Ambient ALTIMATE_REVIEW_* settings (an experiment shell's dry run, replay, quotas) must not steer these tests.
+// Cleared at load, before any describe block snapshots the environment; restored after the file.
+const ambientReviewEnv: Record<string, string | undefined> = {}
+for (const k of Object.keys(process.env).filter((k) => k.startsWith("ALTIMATE_REVIEW_"))) {
+  ambientReviewEnv[k] = process.env[k]
+  delete process.env[k]
+}
+afterAll(() => {
+  for (const k of Object.keys(process.env).filter((k) => k.startsWith("ALTIMATE_REVIEW_"))) delete process.env[k]
+  Object.assign(process.env, ambientReviewEnv)
+})
 
 // The `otherFiles` switch (ALTIMATE_REVIEW_AI_OTHER_FILES) sends changed other/analysis files to the AI lane.
 
@@ -51,8 +63,15 @@ const CHANGED: ChangedFile[] = [
 ]
 
 const OFF_ENV = ["ALTIMATE_REVIEW_AI_OTHER_FILES", "ALTIMATE_REVIEW_AI_QUOTA_OTHER"]
+let offSaved: Record<string, string | undefined> = {}
+beforeEach(() => {
+  offSaved = Object.fromEntries(OFF_ENV.map((k) => [k, process.env[k]]))
+})
 afterEach(() => {
-  for (const k of OFF_ENV) delete process.env[k]
+  for (const k of OFF_ENV) {
+    if (offSaved[k] === undefined) delete process.env[k]
+    else process.env[k] = offSaved[k]
+  }
 })
 
 async function lane(changed: ChangedFile[], opts: { flag?: boolean; layoutRoot?: string; finding?: string } = {}) {
@@ -289,6 +308,10 @@ describe("ALTIMATE_REVIEW_AI_OTHER_FILES: planner", () => {
     expect(on.sent.slice(0, off.sent.length)).toEqual(off.sent)
     expect(on.sent.slice(off.sent.length).map((f) => f.path)).toEqual(others.slice(0, 8).map((f) => f.path))
     expect(on.sent.length).toBe(off.sent.length + 8)
+    // Underfilled: the six other slots left unused go to no waiting model.
+    const few = selectAiFilesByQuota([...models, ...others.slice(0, 2)], quotas.quotas, quotas)
+    expect(few.sent.filter((f) => f.kind === "model_sql")).toEqual(off.sent)
+    expect(few.sent.length).toBe(off.sent.length + 2)
   })
 
   test("deleted other files are never sent", () => {

@@ -25,12 +25,22 @@ function unitTestsOf(doc: unknown): Map<string, UnitTest> {
   const list = (doc as { unit_tests?: unknown })?.unit_tests
   if (!Array.isArray(list)) return out
   for (const t of list) {
-    if (t && typeof t === "object" && typeof (t as UnitTest).name === "string") out.set((t as UnitTest).name!, t as UnitTest)
+    // dbt identifies a unit test by its model and name.
+    if (t && typeof t === "object" && typeof (t as UnitTest).name === "string")
+      out.set(`${(t as UnitTest).model ?? ""}\u0000${(t as UnitTest).name}`, t as UnitTest)
   }
   return out
 }
 
 const isDict = (f?: string) => f === undefined || f === "dict"
+
+/** JSON with mapping keys sorted (array order kept), so a key reorder is not a change. */
+function canonical(v: unknown): string {
+  if (Array.isArray(v)) return "[" + v.map(canonical).join(",") + "]"
+  if (v && typeof v === "object")
+    return "{" + Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${canonical((v as Record<string, unknown>)[k])}`).join(",") + "}"
+  return JSON.stringify(v) ?? "null"
+}
 
 export function detectUnitTestFixtures(file: ChangedFile, oldContent?: string, newContent?: string): Finding[] {
   if (file.status === "deleted" || !newContent) return []
@@ -44,9 +54,10 @@ export function detectUnitTestFixtures(file: ChangedFile, oldContent?: string, n
   }
   const before = unitTestsOf(oldDoc)
   const out: Finding[] = []
-  for (const [name, test] of unitTestsOf(newDoc)) {
-    const prev = before.get(name)
-    if (prev && JSON.stringify(prev) === JSON.stringify(test)) continue
+  for (const [id, test] of unitTestsOf(newDoc)) {
+    const name = test.name!
+    const prev = before.get(id)
+    if (prev && canonical(prev) === canonical(test)) continue
     const given = Array.isArray(test.given) ? test.given : []
     const allInputsEmpty = given.length > 0 && given.every((g) => isDict(g?.format) && Array.isArray(g?.rows) && g.rows.length === 0)
     const expectRows = test.expect?.rows

@@ -402,7 +402,9 @@ describe("round 3: rules-off, verification and explainable verdicts", () => {
     const ymlRule = base.findings.find((f) => f.file === "config/extra.yml")?.rule
     expect(ymlRule).toBeDefined()
     const seen: AiReviewInput[] = []
-    await run([model, yml], new Set([ymlRule!]), seen)
+    const env = await run([model, yml], new Set([ymlRule!]), seen)
+    // Not reviewed by the AI lane, so the rules-off filter leaves it posted.
+    expect(env.findings.some((f) => f.file === "config/extra.yml" && f.rule === ymlRule)).toBe(true)
     expect(seen[0].files.map((f) => f.path)).not.toContain("config/extra.yml")
     expect((seen[0].verifyRulesAfter ?? []).some((f) => f.file === "config/extra.yml")).toBe(true)
   })

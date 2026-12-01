@@ -3,6 +3,7 @@ import { createHmac, createHash } from "node:crypto"
 import { Finding, ReviewCategory, Severity, catalogRuleId, findingOrigin, normalizeRuleId } from "./finding"
 import { Rubric, DEFAULT_RUBRIC, blockingCategories } from "./rubric"
 import { CONVENTION_SOURCES } from "./conventions"
+import { redactSecrets } from "@/installation"
 
 /**
  * The verdict contract — the signed, replayable artifact that is altimate's
@@ -546,9 +547,10 @@ export function summarize(findings: Finding[], degraded: boolean): VerdictEnvelo
   return { critical: tally.critical, warning: tally.warning, suggestion: tally.suggestion, degraded }
 }
 
-/** An error as one bounded line, for envelope reasons and the PR comment. */
+/** An error as one bounded line, for envelope reasons and the PR comment. Credentials are
+ *  masked in the whole message before it is cut, so none is left partly visible. */
 export function errorReason(err: unknown, max = 200): string {
-  return (err instanceof Error ? err.message : String(err)).replace(/\s+/g, " ").trim().slice(0, max)
+  return redactSecrets(err instanceof Error ? err.message : String(err)).replace(/\s+/g, " ").trim().slice(0, max)
 }
 
 /** Prefix of the `scope.unverified` reason for a file whose review threw. */

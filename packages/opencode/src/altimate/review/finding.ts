@@ -248,6 +248,8 @@ function tieKey(f: Finding): string {
 }
 
 /** Deduplicate findings by fingerprint, keeping the highest-severity instance.
+ *  An instance the PR introduced beats a `preExisting` one first: the fingerprint
+ *  ignores lines, and a pre-existing survivor would drop the new one from the verdict.
  *  On equal severity a deterministic tie-break keeps output stable across runs. */
 export function dedupe(findings: Finding[]): Finding[] {
   const byId = new Map<string, Finding>()
@@ -257,8 +259,9 @@ export function dedupe(findings: Finding[]): Finding[] {
       byId.set(f.id, f)
       continue
     }
+    const byNew = Number(!f.preExisting) - Number(!existing.preExisting)
     const bySev = SEVERITY_ORDER[f.severity] - SEVERITY_ORDER[existing.severity]
-    if (bySev > 0 || (bySev === 0 && tieKey(f) < tieKey(existing))) {
+    if (byNew > 0 || (byNew === 0 && (bySev > 0 || (bySev === 0 && tieKey(f) < tieKey(existing))))) {
       byId.set(f.id, f)
     }
   }

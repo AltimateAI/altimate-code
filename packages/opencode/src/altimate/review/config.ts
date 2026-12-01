@@ -119,7 +119,10 @@ export const ReviewConfig = z.object({
    * `tool:*` glob: `inline` posts on the diff, `summary` keeps it to the
    * summary comment, `off` drops it. Overrides the shipped defaults in
    * rule-tiers.ts. Read from the base branch, so a PR cannot relax it.
-   * Engine rules that decide the verdict can be turned off only by exact id.
+   * Engine rules on the floor (`ENGINE_FLOOR` in rule-tiers.ts: equivalence,
+   * lineage, impact, PII, contracts, consumer lists, data diff) can be turned
+   * off only by exact id. A glob `off` drops other engine rules (e.g.
+   * `altimate_core.check:*`), and an `off` rule no longer counts toward the verdict.
    */
   rules: z.record(z.string(), z.enum(["inline", "summary", "off"])).default({}),
   /**
@@ -301,7 +304,15 @@ export async function loadReviewPolicy(opts: {
  * policy is inherited from another directory).
  */
 export async function headPolicyChanges(dir: string, applied: ReviewConfig, appliedText?: string): Promise<string[]> {
-  const headText = await readFirst((rel) => fs.readFile(path.join(dir, rel), "utf8").catch(() => undefined))
+  // Only a missing file is absent: an unreadable one is not a reset to the defaults.
+  let unreadable = ""
+  const headText = await readFirst((rel) =>
+    fs.readFile(path.join(dir, rel), "utf8").catch((e: NodeJS.ErrnoException) => {
+      if (e?.code !== "ENOENT" && e?.code !== "ENOTDIR" && !unreadable) unreadable = e?.code ?? String(e)
+      return undefined
+    }),
+  )
+  if (headText === undefined && unreadable) return [`(the PR's .altimate/review file could not be read: ${unreadable})`]
   if (headText === appliedText) return []
   try {
     const head = headText === undefined ? structuredClone(DEFAULT_REVIEW_CONFIG) : parseReviewConfig(headText)

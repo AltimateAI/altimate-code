@@ -1284,6 +1284,8 @@ async function reviewBatch(
         findings: [],
         state: "error",
         reason: `could not parse the model's answer: ${safeReason(parseRes.error ?? "no findings list")}`,
+        // The call was billed: keep its spend in the lane totals.
+        usage,
       }
     const parsed = parsedRaw as any[]
     const byFile = new Map(files.map((f) => [f.path, f]))

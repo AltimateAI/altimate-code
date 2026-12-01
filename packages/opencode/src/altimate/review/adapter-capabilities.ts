@@ -96,7 +96,8 @@ export const ADAPTER_CAPABILITIES: Record<string, AdapterCapability> = {
 }
 
 export function capabilityFor(dialect: string | undefined): AdapterCapability | undefined {
-  return dialect ? ADAPTER_CAPABILITIES[dialect.toLowerCase()] : undefined
+  // An explicit `dialect: spark` uses the databricks entry, as run.ts maps the spark adapter.
+  return dialect ? ADAPTER_CAPABILITIES[dialect.toLowerCase().replace(/^spark$/, "databricks")] : undefined
 }
 
 /** Display names of the engines where `int / int` truncates. */

@@ -538,7 +538,11 @@ const MOVED_HINT =
 function ledgerBlock(ledger: Array<{ path: string; reason: string }>, maxChars = Infinity): string[] {
   if (!ledger.length) return []
   const byReason = new Map<string, string[]>()
-  for (const e of ledger) byReason.set(e.reason, [...(byReason.get(e.reason) ?? []), e.path])
+  for (const e of ledger) {
+    const paths = byReason.get(e.reason)
+    if (paths) paths.push(e.path)
+    else byReason.set(e.reason, [e.path])
+  }
   const lines = [`<details><summary>Not reviewed: ${ledger.length} file(s)</summary>`, ""]
   // Room left after the opening, the closing and the "… and N more" line.
   let room = maxChars - lines.join("\n").length - 40
@@ -583,12 +587,20 @@ export const BODY_MAX_CHARS = 600
  *  left open by the cut is closed. */
 export function clampBody(body: string, max = BODY_MAX_CHARS): string {
   if (body.length <= max) return body
-  const head = body.slice(0, max - 1)
-  const sentence = Math.max(...[". ", "! ", "? ", ".\n", "\n\n"].map((t) => head.lastIndexOf(t)))
-  const word = head.search(/\s\S*$/)
-  const cut = sentence >= max / 2 ? sentence + 1 : word > 0 ? word : head.length
-  let out = head.slice(0, cut).trimEnd() + "…"
-  if ((out.match(/^```/gm) ?? []).length % 2) out += "\n```"
+  const cutTo = (limit: number) => {
+    const head = body.slice(0, limit - 1)
+    const sentence = Math.max(...[". ", "! ", "? ", ".\n", "\n\n"].map((t) => head.lastIndexOf(t)))
+    const word = head.search(/\s\S*$/)
+    const cut = sentence >= limit / 2 ? sentence + 1 : word > 0 ? word : head.length
+    return head.slice(0, cut).trimEnd() + "…"
+  }
+  const out = cutTo(max)
+  const FENCE = "\n```"
+  // The closing fence counts against the cap.
+  if ((out.match(/^```/gm) ?? []).length % 2) {
+    const shorter = cutTo(max - FENCE.length)
+    return (shorter.match(/^```/gm) ?? []).length % 2 ? shorter + FENCE : shorter
+  }
   return out
 }
 
@@ -723,7 +735,7 @@ function inlinePlan(
   // lead picked anew on a later push neither re-lists it nor re-emits its marker.
   // Grouping ignores the verifier's demotions and runs before findings are marked pre-existing,
   // so a finding is folded only when it could go inline itself (tier, verifier, pre-existing,
-  // severity floor); otherwise it keeps its own summary entry.
+  // severity floor, a line inside the PR's diff); otherwise it keeps its own summary entry.
   const foldable = env.findings.filter((f) => {
     const lead = f.groupedInto ? leads.get(f.groupedInto) : undefined
     return (
@@ -731,7 +743,7 @@ function inlinePlan(
       !alreadyPosted.has(f.id) &&
       !alreadyPosted.has(lead.id) &&
       inlineEligible(lead, posting, commentable) &&
-      inlineEligible(f, posting)
+      inlineEligible(f, posting, commentable)
     )
   })
   const foldableIds = new Set(foldable.map((f) => f.id))
@@ -772,7 +784,7 @@ export function inlineComments(
   const foldedInto = new Map<string, string[]>()
   for (const f of env.findings) if (collapsed.has(f.id)) foldedInto.set(f.groupedInto!, [...(foldedInto.get(f.groupedInto!) ?? []), f.id])
   const comments = posted.map((f): InlineComment => {
-    const parts = [`${SEVERITY_EMOJI[f.severity]} **${f.title}**`]
+    const parts = [`${SEVERITY_EMOJI[f.severity]} **${clipTitle(f.title, BULLET_TITLE_MAX)}**`]
     if (f.evidenceLine) parts.push(evidenceText(f))
     // A lead's list of folded files is its own part, after the clamp: a long body must not cut it
     // while the folded findings' markers below count them as posted.

@@ -70,10 +70,10 @@ describe("dbt-patterns detectors", () => {
   })
 
   test("a per-line SELECT * is not flagged (import CTEs and CTE chains are the dbt idiom; the catalog covers the final projection)", () => {
-    for (const sql of ["select *, 1 from x", "select * from {{ ref('x') }}"]) {
-      const f = detectModelPatterns(modelFile("models/marts/m.sql", sql, [sql]), "x", DEFAULT_RUBRIC)
-      expect(f.some((x) => /SELECT \* scans all columns/.test(x.title))).toBe(false)
-    }
+    const star = (sql: string) =>
+      detectModelPatterns(modelFile("models/marts/m.sql", sql, sql.split("\n")), sql, DEFAULT_RUBRIC).filter((x) => /select \*|select-star/i.test(`${x.rule} ${x.title}`))
+    expect(star("with src as (\n  select * from {{ ref('x') }}\n)\nselect id, name from src")).toEqual([])
+    expect(star("select * from {{ ref('x') }}").map((x) => x.rule)).toEqual(["rule-catalog:select-star-in-cte-final"])
   })
 
   test("ROW_NUMBER() dedup with NO order by → dedup warning; any order by → clean (tie-prone case is core L039)", () => {
@@ -1674,9 +1674,9 @@ describe("join predicate repeated from an earlier join", () => {
     const body = [
       "with x as (select * from e join a on e.region = a.target_region),",
       "y as (select * from e join s on e.id = s.id where 1 = 1)",
-      "select * from y join a on e.region = a.target_region",
+      "select * from y as e join a on e.region = a.target_region",
     ].join("\n")
-    expect(redundant(body, ["select * from y join a on e.region = a.target_region"])).toHaveLength(0)
+    expect(redundant(body, ["select * from y as e join a on e.region = a.target_region"])).toHaveLength(0)
   })
   test("an unaliased table-function join does not crash the detector and abstains", () => {
     for (const rel of ["unnest(a.arr)", "table(flatten(a.arr))"]) {

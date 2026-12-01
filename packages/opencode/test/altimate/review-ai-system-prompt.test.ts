@@ -2,6 +2,7 @@ import { describe, test, expect, spyOn, afterEach } from "bun:test"
 import path from "node:path"
 import os from "node:os"
 import { promises as fs, existsSync, mkdtempSync, rmSync } from "node:fs"
+import { execFileSync } from "node:child_process"
 import { finderSystemPrompt } from "../../src/altimate/review/ai-review"
 import { Dispatcher } from "../../src/altimate/native"
 import { tmpdir } from "../fixture/fixture"
@@ -160,7 +161,12 @@ describe("ALTIMATE_REVIEW_AI_SYSTEM_PROMPT_FILE", () => {
   test("a nested checkout does not hide the enclosing work tree", async () => {
     await using repo = await tmpdir({ git: true })
     const nested = path.join(repo.path, "vendor", "dbt")
-    await fs.mkdir(path.join(nested, ".git"), { recursive: true })
+    // A real nested repository, so git itself resolves `nested` as its top level.
+    await fs.mkdir(nested, { recursive: true })
+    execFileSync("git", ["init", "-q"], { cwd: nested })
+    expect(await fs.realpath(execFileSync("git", ["rev-parse", "--show-toplevel"], { cwd: nested, encoding: "utf8" }).trim())).toBe(
+      await fs.realpath(nested),
+    )
     const file = path.join(repo.path, "review-prompt.md")
     await fs.writeFile(file, "PR PROMPT")
     const cwd = process.cwd()

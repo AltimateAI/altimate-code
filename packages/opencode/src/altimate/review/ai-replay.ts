@@ -26,12 +26,14 @@ export function aiReplayPath(env: Record<string, string | undefined> = process.e
   return env.ALTIMATE_REVIEW_AI_REPLAY || undefined
 }
 
+// The envelope schema's bounds (verdict.ts): a stored value it would reject must fail here, inside
+// `runAiReplay`'s fail-safe, not when the final envelope is built.
 const Tokens = z.object({
-  input: z.number(),
-  inputTotal: z.number(),
-  output: z.number(),
-  reasoning: z.number(),
-  cacheRead: z.number(),
+  input: z.number().nonnegative(),
+  inputTotal: z.number().nonnegative(),
+  output: z.number().nonnegative(),
+  reasoning: z.number().nonnegative(),
+  cacheRead: z.number().nonnegative(),
 })
 
 /** The parts of an envelope replay reads; everything else is ignored. */
@@ -43,8 +45,8 @@ const ReplayEnvelope = z.object({
       reason: z.string().optional(),
       model: z.string().optional(),
       tokens: Tokens.optional(),
-      cost: z.number().optional(),
-      calls: z.number().optional(),
+      cost: z.number().nonnegative().optional(),
+      calls: z.number().int().nonnegative().optional(),
       failedFiles: z.array(z.string()).optional(),
       verifier: z
         .object({
@@ -104,7 +106,14 @@ export function replayFindings(raw: unknown): ReplayedLane {
   const out: Finding[] = []
   for (const item of env.findings) {
     const parsed = Finding.safeParse(item)
-    if (!parsed.success || parsed.data.evidence?.tool !== "ai-review") continue
+    if (!parsed.success) {
+      // Non-AI findings are ignored; a stored AI finding that no longer parses is a loss to report.
+      const raw = item as { id?: unknown; evidence?: { tool?: unknown } } | null
+      if (raw && typeof raw === "object" && raw.evidence?.tool === "ai-review")
+        warnings.push(`AI finding ${typeof raw.id === "string" ? raw.id : "(no id)"} is not a valid finding and was skipped`)
+      continue
+    }
+    if (parsed.data.evidence?.tool !== "ai-review") continue
     out.push(unverify(parsed.data))
   }
 
@@ -118,21 +127,26 @@ export function replayFindings(raw: unknown): ReplayedLane {
     }
     // The envelope does not keep a discarded finding's confidence; the verifier reads only whether it is low.
     const confidence = lowConfidence.get(d.id) ? ("low" as const) : ("medium" as const)
-    out.push(
-      makeFinding({
-        id: d.id,
-        severity: d.severity === "warning" ? "warning" : "suggestion",
-        category: category.data,
-        title: d.title,
-        body: d.body,
-        file: d.file,
-        model: modelNameFromPath(d.file),
-        ...(d.startLine ? { startLine: d.startLine, endLine: d.startLine } : {}),
-        confidence,
-        evidence: { tool: "ai-review", result: { confidence } },
-        rule: ruleId("ai-review", d.category),
-      }),
-    )
+    // One invalid entry (e.g. a non-positive line) is skipped and reported, not fatal to its siblings.
+    try {
+      out.push(
+        makeFinding({
+          id: d.id,
+          severity: d.severity === "warning" ? "warning" : "suggestion",
+          category: category.data,
+          title: d.title,
+          body: d.body,
+          file: d.file,
+          model: modelNameFromPath(d.file),
+          ...(d.startLine ? { startLine: d.startLine, endLine: d.startLine } : {}),
+          confidence,
+          evidence: { tool: "ai-review", result: { confidence } },
+          rule: ruleId("ai-review", d.category),
+        }),
+      )
+    } catch {
+      warnings.push(`discarded finding ${d.id} is not a valid finding and was skipped`)
+    }
   }
 
   const listed = v?.dropped?.length ?? 0

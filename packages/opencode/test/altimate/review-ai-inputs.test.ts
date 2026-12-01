@@ -1,4 +1,4 @@
-import { describe, test, expect, spyOn, mock, afterEach } from "bun:test"
+import { describe, test, expect, spyOn, mock, afterEach, afterAll } from "bun:test"
 import { runReview, type ReviewRunner } from "../../src/altimate/review/orchestrate"
 import { DEFAULT_REVIEW_CONFIG } from "../../src/altimate/review/config"
 import { DEFAULT_RUBRIC } from "../../src/altimate/review/rubric"
@@ -23,6 +23,7 @@ import {
   type AiReviewInput,
 } from "../../src/altimate/review/ai-review"
 import { renderContextCard, type ModelCard } from "../../src/altimate/review/ai-context-card"
+import { verifierTools } from "../../src/altimate/review/ai-verify"
 import { defaultPromptInput } from "./fixtures/review-ai-prompt-input"
 import { inlineComments, renderSummary } from "../../src/altimate/review/format"
 import { makeFinding } from "../../src/altimate/review/finding"
@@ -33,6 +34,18 @@ import { readFileSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import { tmpdir } from "../fixture/fixture"
 import type { ChangedFile } from "../../src/altimate/review/diff-filter"
+
+// Ambient ALTIMATE_REVIEW_* settings (an experiment shell's dry run, replay, quotas) must not steer these tests.
+// Cleared at load, before any describe block snapshots the environment; restored after the file.
+const ambientReviewEnv: Record<string, string | undefined> = {}
+for (const k of Object.keys(process.env).filter((k) => k.startsWith("ALTIMATE_REVIEW_"))) {
+  ambientReviewEnv[k] = process.env[k]
+  delete process.env[k]
+}
+afterAll(() => {
+  for (const k of Object.keys(process.env).filter((k) => k.startsWith("ALTIMATE_REVIEW_"))) delete process.env[k]
+  Object.assign(process.env, ambientReviewEnv)
+})
 
 /**
  * Defects in macros, singular tests and yml never show in a model diff, so the
@@ -221,7 +234,8 @@ describe("files sent to the advisory AI lane", () => {
       mode: "comment",
       runner,
       aiVerify: true,
-      getContent: async (f, side) => (side === "old" ? undefined : FILES[f]),
+      // The excluded paths have content, so a read that got through would show it.
+      getContent: async (f, side) => (side === "old" ? undefined : FILES[f] ?? `select 'SENTINEL ${f}'`),
       generatedAt: "2026-11-14T00:00:00Z",
       prFiles: ["models/marts/m.sql", "secrets/key.sql", "target/run/m.sql", "tests/unit/test_m.py"],
       aiReview: async (input) => {
@@ -231,6 +245,9 @@ describe("files sent to the advisory AI lane", () => {
     })
     expect(seen?.prFiles).toEqual(["models/marts/m.sql", "tests/unit/test_m.py"])
     expect(seen?.evidence?.prFiles).toEqual(["models/marts/m.sql", "tests/unit/test_m.py"])
+    const tools = verifierTools(seen!.evidence!)
+    for (const p of ["secrets/key.sql", "target/run/m.sql"]) expect(await tools.read_file.run({ path: p })).not.toContain("SENTINEL")
+    expect(await tools.read_file.run({ path: "models/marts/m.sql" })).toContain(FILES["models/marts/m.sql"].split("\n")[0])
   })
 })
 
@@ -971,6 +988,10 @@ describe("review feedback: input planning and card resolution", () => {
           "model.pkg.orders": { resource_type: "model", name: "orders", package_name: "pkg", original_file_path: "models/orders.sql", config: { materialized: "view" } },
           "model.shop.orders": { resource_type: "model", name: "orders", package_name: "shop", original_file_path: "models/marts/orders.sql", patch_path: "shop://models/marts/_marts.yml", config: { materialized: "table" } },
           "seed.shop.countries": { resource_type: "seed", name: "countries", package_name: "shop", original_file_path: "seeds/countries.csv", patch_path: "shop://seeds/_seeds.yml" },
+          // A path that selects a model other than the by-name one, and callers that tell the two date_spine macros apart.
+          "model.shop.orders_v2": { resource_type: "model", name: "orders_v2", package_name: "shop", original_file_path: "models/legacy/orders_v2.sql", config: { materialized: "incremental" } },
+          "model.shop.spine_user": { resource_type: "model", name: "spine_user", package_name: "shop", original_file_path: "models/spine_user.sql", depends_on: { macros: ["macro.shop.date_spine"] } },
+          "model.shop.pkg_spine_user": { resource_type: "model", name: "pkg_spine_user", package_name: "shop", original_file_path: "models/pkg_spine_user.sql", depends_on: { macros: ["macro.dbt_utils.date_spine"] } },
         },
         macros: {
           "macro.pkg.helpers": { name: "helpers", package_name: "pkg", original_file_path: "macros/helpers.sql" },
@@ -983,8 +1004,12 @@ describe("review feedback: input planning and card resolution", () => {
     const r = createDispatcherRunner({ manifestPath })
     expect((await r.modelCard!("orders"))?.materialized).toBe("table")
     expect((await r.modelCard!("orders", { path: "dbt/models/marts/orders.sql" }))?.materialized).toBe("table")
+    expect((await r.modelCard!("orders", { path: "dbt/models/legacy/orders_v2.sql" }))?.materialized).toBe("incremental")
     expect((await r.macroCard!("helpers", { path: "macros/helpers.sql" }))?.name).toBe("foo")
-    expect((await r.macroCard!("date_spine", { path: "macros/date_spine.sql" }))?.name).toBe("date_spine")
+    // The package macro's path is not a project file: the project's date_spine is the one described.
+    const spine = await r.macroCard!("date_spine", { path: "macros/date_spine.sql" })
+    expect(spine?.name).toBe("date_spine")
+    expect(spine?.callers).toEqual(["spine_user"])
     expect(await r.patchedModels!("dbt/models/marts/_marts.yml")).toEqual(["orders"])
     expect(await r.patchedModels!("models/other.yml")).toEqual([])
 
@@ -1109,6 +1134,8 @@ describe("focused batches for large PRs (opt-in ALTIMATE_REVIEW_AI_FOCUSED=1)", 
     expect(plan.focused).toBe(true)
     expect(plan.batches).toHaveLength(4)
     expect(plan.batches.flat()).toHaveLength(30)
+    // Every input file exactly once.
+    expect(plan.batches.flat().map((f) => f.path).sort()).toEqual(files.map((f) => f.path).sort())
     const chars = plan.batches.map((b) => b.reduce((n, f) => n + plan.input.find((r) => r.path === f.path)!.chars, 0))
     expect(Math.max(...chars) - Math.min(...chars)).toBeLessThan(Math.max(...chars) * 0.1)
     // Within a call, files keep input order.
@@ -1122,6 +1149,7 @@ describe("focused batches for large PRs (opt-in ALTIMATE_REVIEW_AI_FOCUSED=1)", 
     const plan = planAiInput({ grounding: [], files }, env)
     expect(plan.focused).toBe(true)
     expect(plan.batches.flat()).toHaveLength(30)
+    expect(plan.batches.flat().map((f) => f.path).sort()).toEqual(files.map((f) => f.path).sort())
     const chars = plan.batches.map((b) => b.reduce((n, f) => n + plan.input.find((r) => r.path === f.path)!.chars, 0))
     expect(Math.max(...chars)).toBeLessThanOrEqual(plan.budget.batchChars)
     expect(plan.batches.length).toBeGreaterThan(4)
@@ -1130,6 +1158,7 @@ describe("focused batches for large PRs (opt-in ALTIMATE_REVIEW_AI_FOCUSED=1)", 
     const budget = { ...aiInputBudget(FOCUSED), batchChars: 3_000 }
     const packed = packFocusedBatches(groupAiFiles(small), budget)
     expect(packed.flat()).toHaveLength(8)
+    expect(packed.flat().map((f) => f.path).sort()).toEqual(small.map((f) => f.path).sort())
     for (const b of packed) expect(b.length === 1 || b.reduce((n, f) => n + f.sql!.length, 0) <= 3_000).toBe(true)
   })
 

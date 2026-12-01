@@ -95,6 +95,8 @@ export function renderContextCard(card: ContextCard | ContextCard[], maxChars = 
 
 const MODEL_KINDS = new Set(["model_sql", "python_model", "snapshot", "seed"])
 const DECLARING_KINDS = new Set(["schema_yml", "source_yml", "test"])
+/** Parents of a test that get a model card: what `graphParents` returns besides sources and macros. */
+const CARD_PARENT_KINDS = new Set(["model", "snapshot", "seed"])
 
 interface CardSource {
   modelCard?(name: string, opts?: { path?: string }): Promise<ModelCard | undefined>
@@ -121,14 +123,21 @@ export async function attachContextCards(files: AiReviewFile[], runner: CardSour
       return macro ? [{ name: macro.name, macro }] : []
     }
     if (!DECLARING_KINDS.has(kind)) return []
+    // Each lookup recovers on its own, so one failing source does not discard the other's names.
     const [declared, parents] = await Promise.all([
-      runner.patchedModels?.(f.path) ?? Promise.resolve([]),
-      runner.graphParents?.([f.path]) ?? Promise.resolve([]),
+      Promise.resolve(runner.patchedModels?.(f.path)).catch(() => undefined),
+      Promise.resolve(runner.graphParents?.([f.path])).catch(() => undefined),
     ])
-    const tested = (parents ?? []).filter((p) => p.kind === "model").map((p) => p.name)
-    const names = [...new Set([...(declared ?? []), ...tested])].slice(0, 3)
-    const cards = await Promise.all(names.map(async (name) => ({ name, model: await runner.modelCard?.(name) })))
-    return cards.flatMap((c) => (c.model ? [{ name: c.name, model: c.model }] : []))
+    const tested = (parents ?? []).filter((p) => CARD_PARENT_KINDS.has(p.kind)).map((p) => p.name)
+    const names = [...new Set([...(declared ?? []), ...tested])]
+    // Priority order kept; a name without a card does not use up one of the three slots.
+    const cards: ContextCard[] = []
+    for (const name of names) {
+      if (cards.length >= 3) break
+      const model = await runner.modelCard?.(name).catch(() => undefined)
+      if (model) cards.push({ name, model })
+    }
+    return cards
   }
   await Promise.all(
     files.map(async (f) => {

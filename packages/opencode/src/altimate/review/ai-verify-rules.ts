@@ -76,6 +76,14 @@ export async function runRuleVerify(
   )
   const over = candidates.length - sent.length
   const note = `${over} of ${candidates.length} rule findings over the per-PR ceiling of ${cap} were not verified`
-  const verifier = over ? { ...v.status, reason: v.status.reason ? `${v.status.reason}; ${note}` : note } : v.status
+  // Findings over the ceiling are posted unchanged without a verdict: kept and unreviewed.
+  const verifier = over
+    ? {
+        ...v.status,
+        reason: v.status.reason ? `${v.status.reason}; ${note}` : note,
+        kept: v.status.kept + over,
+        unreviewed: v.status.unreviewed + over,
+      }
+    : v.status
   return done({ state: "ok", model: `${model.providerID}/${model.id}`, verifier })
 }

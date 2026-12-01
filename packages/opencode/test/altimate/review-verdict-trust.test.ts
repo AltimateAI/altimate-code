@@ -215,6 +215,11 @@ describe("policy comes from the base branch", () => {
     const tightened = await reviewPullRequest({ cwd: root, head: "HEAD", noAi: true, mode: "gate", severityThreshold: "suggestion" })
     expect(plain.policy?.hash).toMatch(/^[0-9a-f]{16}$/)
     expect(tightened.policy?.hash).not.toBe(plain.policy?.hash)
+    // Severity alone, mode fixed: a tightening threshold changes the policy, a relaxing one does not.
+    const severityOnly = await reviewPullRequest({ cwd: root, head: "HEAD", noAi: true, severityThreshold: "suggestion" })
+    expect(severityOnly.policy?.hash).not.toBe(plain.policy?.hash)
+    const relaxed = await reviewPullRequest({ cwd: root, head: "HEAD", noAi: true, severityThreshold: "critical" })
+    expect(relaxed.policy?.hash).toBe(plain.policy?.hash)
   }, 60_000)
 
   test("an unparsable base review.yml fails closed and names the recovery path", async () => {

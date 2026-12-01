@@ -155,29 +155,34 @@ const detectCrossJoin: Detector = (c) => {
   })
 }
 
-const INFLATING_AGGREGATE = /\b(sum|avg)\s*\(|\bcount\s*\(\s*(?!distinct\b)/i
+const INFLATING_AGGREGATE = /\b(sum|avg)\s*\(|\bcount\s*\((?!\s*distinct\b)/i
 const NULL_CONSUMING_CALL =
   /\b(sum|count|avg|min|max|any_value|array_agg|listagg|string_agg|count_if|bool_or|bool_and|coalesce|ifnull|nvl|nullif)\s*\(\s*(distinct\s+)?$/i
 
 /** The SELECT bodies of a query: each CTE body and each UNION branch, split at top level. */
-function selectScopes(sql: string): string[] {
-  const scopes: string[] = []
+function selectScopes(sql: string): { text: string; start: number; end: number }[] {
+  const scopes: { text: string; start: number; end: number }[] = []
   let depth = 0
   let start = 0
+  // Whether the open top-level parenthesis is a CTE body or subquery; a function
+  // call's parentheses (`on lower(a.k) = b.k`) stay inside the FROM … JOIN chain.
+  let queryParen = false
   const cut = (end: number) => {
     const s = sql.slice(start, end).trim()
-    if (s) scopes.push(s)
+    if (s) scopes.push({ text: s, start, end })
   }
   for (let i = 0; i < sql.length; i++) {
     const ch = sql[i]
     if (ch === "(") {
       depth++
+      if (depth === 1) queryParen = /^\(\s*(select|with)\b/i.test(sql.slice(i, i + 12))
       if (depth === 1 && /\bas\s*$/i.test(sql.slice(Math.max(0, i - 8), i))) {
+        queryParen = true
         cut(i)
         start = i + 1
       }
     } else if (ch === ")") {
-      if (depth === 1) {
+      if (depth === 1 && queryParen) {
         cut(i)
         start = i + 1
       }
@@ -191,8 +196,8 @@ function selectScopes(sql: string): string[] {
   return scopes
 }
 
-/** True when one relation is read twice in a scope's own FROM … JOIN chain. */
-function scopeJoinsItself(scope: string): boolean {
+/** Relations read twice in a scope's own FROM … JOIN chain. */
+function scopeSelfJoined(scope: string): string[] {
   // Mask nested parentheses so a subquery's FROM counts as its own scope.
   let depth = 0
   let flat = ""
@@ -203,7 +208,7 @@ function scopeJoinsItself(scope: string): boolean {
     if (ch === ")") depth = Math.max(0, depth - 1)
   }
   const rels = [...flat.matchAll(/\b(?:from|join)\s+(\{\{[^}]*\}\}|[\w."`]+)/gi)].map((m) => m[1].replace(/\s+/g, "").toLowerCase())
-  return /\bjoin\b/i.test(flat) && rels.some((r, i) => rels.indexOf(r) !== i)
+  return /\bjoin\b/i.test(flat) ? rels.filter((r, i) => rels.indexOf(r) !== i) : []
 }
 
 // 7. A new JOIN added into a model that aggregates → likely fan-out inflating SUM/COUNT.
@@ -777,10 +782,23 @@ const detectSelfJoin: Detector = (c) => {
   if (!hit) return null
   // A self-join reads one relation twice in the same FROM … JOIN chain. The same ref in two
   // CTEs, or in two UNION branches, is two separate reads, not a self-join.
-  const sql = stripComments(c.newSql).replace(/\{\{\s*(ref|source)\s*\(([^)]*)\)\s*\}\}/gi, (_, kind, args) =>
-    `__${kind}_${String(args).replace(/\W+/g, "_")}__`.toLowerCase(),
-  )
-  if (!selectScopes(sql).some(scopeJoinsItself)) return null
+  const relName = (s: string) =>
+    s.replace(/\{\{\s*(ref|source)\s*\(([^)]*)\)\s*\}\}/gi, (_, kind, args) => `__${kind}_${String(args).replace(/\W+/g, "_")}__`.toLowerCase())
+  const sql = relName(stripComments(c.newSql))
+  // The changed lines must touch the self-join: an added line inside the scope that names
+  // the twice-read relation. A self-join elsewhere in the model is not this change's.
+  const scopes = selectScopes(sql).map((s) => ({ ...s, dup: scopeSelfJoined(s.text) })).filter((s) => s.dup.length)
+  if (!scopes.length) return null
+  const esc = (r: string) => r.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+  const touches = c.added.find((l) => {
+    const line = relName(stripComments(l)).trim()
+    if (!line) return false
+    for (let at = sql.indexOf(line); at >= 0; at = sql.indexOf(line, at + 1))
+      if (scopes.some((s) => at < s.end && at + line.length > s.start && s.dup.some((r) => new RegExp(`(^|[^\\w."\`])${esc(r)}($|[^\\w."\`])`, "i").test(line))))
+        return true
+    return false
+  })
+  if (!touches) return null
   return pattern(
     c,
     "join_risk",
@@ -788,7 +806,7 @@ const detectSelfJoin: Detector = (c) => {
     "self-join",
     "self-join detected — verify it can't fan out",
     "The same relation is joined to itself. Self-joins are easy to get wrong (missing grain predicate → fan-out). Confirm the join keys keep it one-to-one.",
-    hit,
+    touches,
   )
 }
 
@@ -798,6 +816,8 @@ const detectWindowNoPartition: Detector = (c) => {
   const changed = c.added.map((l) => stripComments(l).trim()).filter((l) => /\bover\s*\(/i.test(l))
   const whole = stripComments(c.newSql ?? "")
   const sql = /\bover\s*\(/i.test(whole) ? whole : changed.join("\n")
+  // The added line holding the first window without PARTITION BY: the finding anchors there.
+  let matched: string | undefined
   const unpartitioned = [...sql.matchAll(/\bover\s*\(/gi)].some((m) => {
     const open = m.index! + m[0].length - 1
     let depth = 0
@@ -811,9 +831,10 @@ const detectWindowNoPartition: Detector = (c) => {
     }
     const lineStart = sql.lastIndexOf("\n", m.index!) + 1
     const head = sql.slice(lineStart, open + 1).trim()
-    return changed.some((l) => l.includes(head)) && !/partition\s+by/i.test(sql.slice(open, end))
+    matched = changed.find((l) => l.includes(head))
+    return matched !== undefined && !/partition\s+by/i.test(sql.slice(open, end))
   })
-  const hit = unpartitioned ? c.added.find((l) => stripComments(l).trim() === changed[0]) : undefined
+  const hit = unpartitioned ? c.added.find((l) => stripComments(l).trim() === matched) : undefined
   if (!hit) return null
   return pattern(
     c,
@@ -934,8 +955,9 @@ const JOIN_CLAUSE_END = /^(?:join|where|group\s+by|order\s+by|qualify|having|uni
  * literals (literal contents stay exact, so `'X'` and `'x'` differ), `a=b` with sides sorted.
  */
 function predKey(p: string): string {
+  // Double-quoted names keep their case: `a."ID"` and `a."id"` are different columns.
   const t = p
-    .split(/('(?:[^']|'')*')/)
+    .split(/('(?:[^']|'')*'|"(?:[^"]|"")*")/)
     .map((part, i) => (i % 2 ? part : part.replace(/\s+/g, "").toLowerCase()))
     .join("")
   const eq = /^([^=<>!]+)=([^=<>!]+)$/.exec(t)
@@ -1776,12 +1798,17 @@ export function detectSchemaYmlPatterns(
       // is no longer declared in the yml and exactly one newly declared column
       // on the same model carries the same test. Column existence comes from
       // the yml's `columns:` lists, not from which columns still have tests.
+      // The pairing must be one-to-one: one new test cannot cover two removed ones.
       const movedTo = (model: string, column: string, testField: string) =>
         !!column &&
         !newCols.get(model)?.has(column) &&
         [...newSet].filter((k) => {
           const [mod, col, tf] = k.split("\x00")
           return mod === model && tf === testField && !!col && !oldCols.get(model)?.has(col)
+        }).length === 1 &&
+        [...oldSet].filter((k) => {
+          const [mod, col, tf] = k.split("\x00")
+          return mod === model && tf === testField && !!col && !newCols.get(model)?.has(col) && !newSet.has(k)
         }).length === 1
       for (const key of oldSet) {
         if (newSet.has(key)) continue

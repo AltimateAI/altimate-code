@@ -3,8 +3,9 @@ import { realpath } from "node:fs/promises"
 import { createHash } from "node:crypto"
 import { collectChangedFiles, gitRepoRoot, listFilesAt, listWorkingTreeFiles, resolveReviewBase } from "./git"
 import { reviewPullRequest, type ReviewPullRequestOptions } from "./run"
-import { applyMode, isOutsideProjectReason, signEnvelope, summarize, VerdictEnvelope, type RiskTier, type Verdict } from "./verdict"
+import { applyMode, isOutsideProjectReason, signEnvelope, summarize, VerdictEnvelope, type PostingPolicy, type RiskTier, type Verdict } from "./verdict"
 import type { ChangedFile } from "./diff-filter"
+import { SEVERITY_ORDER } from "./finding"
 import { aiDryRunEnabled } from "./ai-review"
 
 /**
@@ -53,7 +54,9 @@ export function owningProject(p: string, roots: string[]): string | undefined {
   return best
 }
 
-/** Assign each changed file to the deepest project containing it (new path first, then the old path of a rename). */
+/** Assign each changed file to the deepest project containing it. A rename goes to the owner of
+ *  each of its paths: a move between projects is a deletion in one and an addition in the other
+ *  (`scopeToProject` rewrites it per project). */
 export function assignToProjects(
   files: ChangedFile[],
   roots: string[],
@@ -61,9 +64,13 @@ export function assignToProjects(
   const byProject = new Map<string, ChangedFile[]>()
   const unassigned: ChangedFile[] = []
   for (const f of files) {
-    const root = owningProject(f.path, roots) ?? (f.oldPath ? owningProject(f.oldPath, roots) : undefined)
-    if (root === undefined) unassigned.push(f)
-    else byProject.set(root, [...(byProject.get(root) ?? []), f])
+    const owners = new Set(
+      [owningProject(f.path, roots), f.oldPath ? owningProject(f.oldPath, roots) : undefined].filter(
+        (r): r is string => r !== undefined,
+      ),
+    )
+    if (!owners.size) unassigned.push(f)
+    for (const root of owners) byProject.set(root, [...(byProject.get(root) ?? []), f])
   }
   return { byProject, unassigned }
 }
@@ -133,7 +140,8 @@ export async function reviewAllProjects(opts: ReviewPullRequestOptions): Promise
     policyFallbackDirs: ancestorsUpToRoot(gitRootReal, path.join(gitRootReal, root)),
   })
 
-  if (touched.length === 1) {
+  // Not when an explicit --manifest belongs to another project: that one is not applied here.
+  if (touched.length === 1 && (!manifestAbs || manifestFor(touched[0]))) {
     // Invoked from inside the touched project: exactly the single-project review.
     const cwdRel = repoRel(gitRootReal, cwdReal)
     if (cwdRel !== undefined && owningProject(cwdRel + "/", roots) === touched[0]) return covered(await reviewPullRequest(inPlace))
@@ -316,8 +324,9 @@ export function mergeProjectEnvelopes(runs: ProjectRun[], coveredProjects?: stri
  *  comment never counts a finding it hides that the project's own comment would list. */
 function mergedSummary(findings: VerdictEnvelope["findings"], envs: VerdictEnvelope[], verdict: Verdict): VerdictEnvelope["summary"] {
   const out = summarize(findings, envs.some((e) => e.summary.degraded))
-  // Not deduplicated across projects like `withheld` is: each in-scope path belongs to exactly one
-  // project (`assignToProjects`), and files outside every project, though passed to each project,
+  // Not deduplicated across projects like `withheld` is: each in-scope path is reviewed by exactly one
+  // project (`assignToProjects`; a rename across projects is a deletion at its old path in one and an
+  // addition at its new path in the other), and files outside every project, though passed to each project,
   // are scoped out there and taken by one AI lane only, so no instance is counted by two projects.
   for (const e of envs) {
     const posted = summarize(e.findings, false)
@@ -377,7 +386,20 @@ function mergePolicy(envs: VerdictEnvelope[]): VerdictEnvelope["policy"] {
     source: all.map((p) => p.source).reduce((a, b) => (POLICY_SOURCE_RANK[b] > POLICY_SOURCE_RANK[a] ? b : a)),
     hash: createHash("sha256").update(all.map((p) => p.hash).join("\n")).digest("hex").slice(0, 16),
     changedInPr: changed.length ? changed : undefined,
-    posting: postings.every((x) => x === postings[0]) ? all[0].posting : undefined,
+    posting: postings.every((x) => x === postings[0]) ? all[0].posting : mergePosting(all.map((p) => p.posting)),
+  }
+}
+
+/** Differing posting policies: the fewest inline comments any project allows, at the highest
+ *  severity floor, and a comment on a clean run when any project wants one. Undefined (the
+ *  defaults) when a project recorded none. */
+function mergePosting(postings: Array<PostingPolicy | undefined>): PostingPolicy | undefined {
+  if (postings.some((p) => !p)) return undefined
+  const all = postings as PostingPolicy[]
+  return {
+    inlineBudget: Math.min(...all.map((p) => p.inlineBudget)),
+    inlineSeverityFloor: all.map((p) => p.inlineSeverityFloor).reduce((a, b) => (SEVERITY_ORDER[b] > SEVERITY_ORDER[a] ? b : a)),
+    silentWhenClean: all.every((p) => p.silentWhenClean),
   }
 }
 

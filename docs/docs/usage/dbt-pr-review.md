@@ -212,6 +212,8 @@ jobs:
 The action can build these for you with `dbt_prepare` (off by default):
 
 ```yaml
+      # `dbt_prepare` is newer than the release pinned above: pin the first release
+      # tag (or a commit SHA) that has it rather than a moving branch.
       - uses: AltimateAI/altimate-code/github/review@main
         with:
           dbt_prepare: compile        # none | compile | full

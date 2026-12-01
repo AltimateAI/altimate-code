@@ -371,6 +371,14 @@ export async function postGitHubReview(
   const onCurrentHead = reviewedPrHead(env.scope, commitId)
   const dismissStale = async () => {
     if (event !== "COMMENT" || !staleBlocking.length || !runCompleted(env) || !onCurrentHead) return
+    // A push while this run was posting leaves an unreviewed head: re-read it just before dismissing.
+    let headNow: string | undefined
+    try {
+      headNow = (await octo.rest.pulls.get({ owner, repo, pull_number: prNumber })).data.head.sha
+    } catch {
+      return
+    }
+    if (!reviewedPrHead(env.scope, headNow)) return
     let dismissed = 0
     for (const id of staleBlocking) {
       try {
@@ -405,6 +413,18 @@ export async function postGitHubReview(
     result.reviewSkipped = true
     await dismissStale()
     return result
+  }
+
+  // The summary listed inline findings as one-line pointers; when inline comments are
+  // dropped, rewrite it with every finding in full so none loses its body.
+  const rewriteSummaryInFull = async () => {
+    if (!comments.length || result.summaryCommentId === undefined) return
+    try {
+      const body = renderSummary(env, { alreadyPosted: posted, inline: false, allowSilent: false })
+      await octo.rest.issues.updateComment({ owner, repo, comment_id: result.summaryCommentId, body })
+    } catch {
+      /* the review still records the verdict */
+    }
   }
 
   try {
@@ -445,6 +465,7 @@ export async function postGitHubReview(
         result.reviewId = r.data.id
         result.inlineFellBack = false
         result.inlineDropped = comments.length - verified.length
+        await rewriteSummaryInFull()
         await dismissStale()
         return result
       } catch (e3: any) {
@@ -453,16 +474,7 @@ export async function postGitHubReview(
         if (!isPositioningError(e3)) result.postError = describeError(e3)
       }
     }
-    // The summary listed inline findings as one-line pointers; with the inline
-    // comments gone, rewrite it with every finding in full so none loses its body.
-    if (comments.length && result.summaryCommentId !== undefined) {
-      try {
-        const body = renderSummary(env, { alreadyPosted: posted, inline: false, allowSilent: false })
-        await octo.rest.issues.updateComment({ owner, repo, comment_id: result.summaryCommentId, body })
-      } catch {
-        /* the event-only review below still records the verdict */
-      }
-    }
+    await rewriteSummaryInFull()
     try {
       const r = await octo.rest.pulls.createReview({
         owner,

@@ -27,11 +27,11 @@ describe("action: dbt_prepare", () => {
     const prep = (action.runs.steps as Array<{ name: string; run?: string }>).find((s) => s.name === "Prepare dbt artifacts")!
     const run = prep.run!
     expect(run).toMatch(/docs generate[^\n]*\) \|\|\n\s*echo "::warning::/)
-    expect(run).toMatch(/git worktree add[^\n]*\|\| \{ echo "::warning::/)
+    expect(run).toMatch(/git worktree add[^\n]*\|\| \{ echo "::warning::[^\n]*"; exit 0; \}/)
     expect(run.indexOf('rm -rf "$PROJECT/target-base"')).toBeLessThan(run.indexOf('build "$WT/$REL"'))
   })
 
-  test("a mismatched head, an empty dbt_command or a failed head compile never builds the wrong artifacts or fails the job", async () => {
+  test("a mismatched head or a failed head compile skips preparation without failing the job; an empty dbt_command is an error", async () => {
     const action = YAML.parse(await fs.readFile(actionPath, "utf8"))
     const prep = (action.runs.steps as Array<{ name: string; run?: string; env?: Record<string, string> }>).find(
       (s) => s.name === "Prepare dbt artifacts",
@@ -42,7 +42,7 @@ describe("action: dbt_prepare", () => {
     expect(run).toMatch(/\$\{#DBT\[@\]\} -eq 0 \]\]; then echo "::error::/)
     // The head check runs before anything is compiled.
     expect(run.indexOf('"$IN_HEAD^{commit}"')).toBeLessThan(run.indexOf('build "$PROJECT"'))
-    expect(run).toMatch(/if ! build "\$PROJECT" "\$TARGET"; then\n\s*echo "::warning::/)
+    expect(run).toMatch(/if ! build "\$PROJECT" "\$TARGET"; then\n\s*echo "::warning::[^\n]*"\n\s*exit 0\n/)
     expect(run).toContain('TARGET="$(dirname "$MANIFEST")"')
     expect(run).toContain('cp "$PROJECT/profiles.yml" "$WT/$REL/profiles.yml"')
     expect(action.inputs.dbt_prepare.description).not.toContain("usually works offline")

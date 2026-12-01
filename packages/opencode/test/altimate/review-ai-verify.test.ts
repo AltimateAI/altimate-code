@@ -1003,7 +1003,14 @@ describe("runAiVerify: the bounded tool loop", () => {
     const f = aiFinding()
     const { llm } = scripted(() => toolStep([["read_file", { path: "models/fct.sql" }]]))
     // The read never settles; the deadline must still end the run.
-    const { findings, status } = await verify([f], llm, { readFile: () => new Promise<string>(() => {}) }, { timeoutMs: 20 })
+    let readStarted = false
+    const readFile = () => {
+      readStarted = true
+      return new Promise<string>(() => {})
+    }
+    const { findings, status } = await verify([f], llm, { readFile }, { timeoutMs: 200 })
+    // The deadline hit while the read was pending, not before it began.
+    expect(readStarted).toBe(true)
     expect(findings.map((x) => x.id)).toEqual([f.id])
     expect(status.state).toBe("timeout")
   })
@@ -1138,7 +1145,7 @@ describe("runAiVerify: the bounded tool loop", () => {
 
   test("grepFixedAt: no match is [], a git failure or empty pathspecs is undefined", async () => {
     await using tmp = await tmpdir()
-    const run = (...args: string[]) => execFileSync("git", args, { cwd: tmp.path })
+    const run = (...args: string[]) => execFileSync("git", ["-c", "commit.gpgsign=false", ...args], { cwd: tmp.path })
     run("init", "-q")
     mkdirSync(path.join(tmp.path, "models"))
     writeFileSync(path.join(tmp.path, "models", "a.sql"), "select amount from t\n")
@@ -1217,7 +1224,7 @@ describe("credential files: refused by name, by the path actually read, and by c
   })
 
   const git = (cwd: string, ...args: string[]) =>
-    execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...args], { cwd, stdio: "ignore" })
+    execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgsign=false", ...args], { cwd, stdio: "ignore" })
   const runner = {
     async impact() {
       return { hasManifest: true, severity: "SAFE", directCount: 0, transitiveCount: 0, testCount: 0 }
@@ -1241,7 +1248,7 @@ describe("credential files: refused by name, by the path actually read, and by c
     root: string,
     changedFiles: Changed,
     head?: string,
-    more: { prFiles?: string[]; prRenames?: Map<string, string>; grep?: boolean } = {},
+    more: { prFiles?: string[]; prRenames?: Map<string, string>; grep?: boolean; base?: string } = {},
   ) => {
     const renames = new Map([
       ...(more.prRenames ?? []),
@@ -1256,7 +1263,7 @@ describe("credential files: refused by name, by the path actually read, and by c
       runner,
       forceTier: "full",
       aiVerify: true,
-      getContent: makeContentResolver({ base: "HEAD~1", head, cwd: root, renames, gitRoot: root }),
+      getContent: makeContentResolver({ base: more.base ?? "HEAD~1", head, cwd: root, renames, gitRoot: root }),
       prFiles: more.prFiles ?? changedFiles.map((f) => f.path),
       prRenames: more.prRenames,
       grepProject: more.grep ? (pattern, glob) => grepFixedAt(root, head, pattern, [glob ?? "models"]) : undefined,
@@ -1357,7 +1364,8 @@ describe("credential files: refused by name, by the path actually read, and by c
     for (const head of ["HEAD", undefined]) {
       const files: Changed = head ? [{ path: ".env", oldPath: "warehouse.yml", status: "renamed", diff: "" }] : changed
       const p = files[0].path
-      const tools = verifierTools((await aiInputFor(root, files, head)).evidence!)
+      // The working-tree rename's old side (`.env`) exists at HEAD, not HEAD~1: read it there.
+      const tools = verifierTools((await aiInputFor(root, files, head, head ? {} : { base: "HEAD" })).evidence!)
       for (const side of ["new", "old"] as const) {
         const got = await tools.read_file.run({ path: p, side })
         expect(got).not.toContain(FAKE_PW)
@@ -1685,11 +1693,14 @@ describe("runAiVerify: findings left unreviewed when a batch stops", () => {
   test("timeout: the findings without a verdict go to the summary, not inline", async () => {
     const llm: VerifierLlm = (req) =>
       new Promise((_, reject) => req.abort.addEventListener("abort", () => reject(new Error("aborted"))))
-    const { findings, status } = await verify(two(), llm, {}, { timeoutMs: 20 })
+    const input = two()
+    const { findings, status } = await verify(input, llm, {}, { timeoutMs: 20 })
     expect(status.state).toBe("timeout")
     expect(status.unreviewed).toBe(2)
     expect(status.summary).toBe(2)
     expect(status.kept).toBe(0)
+    // Both findings survive; an empty result must not pass the loop below.
+    expect(findings.map((f) => f.id)).toEqual(input.map((f) => f.id))
     for (const f of findings) {
       expect(f.tier).toBe("summary")
       expect(inlineEligible({ ...f, tier: "inline" }, DEFAULT_POSTING_POLICY)).toBe(false)

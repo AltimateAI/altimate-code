@@ -1,4 +1,4 @@
-import { describe, test, expect, afterEach } from "bun:test"
+import { describe, test, expect, afterEach, afterAll } from "bun:test"
 import path from "node:path"
 import os from "node:os"
 import { promises as fs } from "node:fs"
@@ -11,6 +11,18 @@ import { aiInputBudget, planAiInput, selectAiFilesByQuota, type AiReviewFile, ty
 import { AI_PYTHON_KIND, isAiPythonFile } from "../../src/altimate/review/ai-python-files"
 import { mergeProjectEnvelopes, reviewAllProjects } from "../../src/altimate/review/multi-project"
 import { makeFinding, ruleId } from "../../src/altimate/review/finding"
+
+// Ambient ALTIMATE_REVIEW_* settings (an experiment shell's dry run, replay, quotas) must not steer these tests.
+// Cleared at load, before any describe block snapshots the environment; restored after the file.
+const ambientReviewEnv: Record<string, string | undefined> = {}
+for (const k of Object.keys(process.env).filter((k) => k.startsWith("ALTIMATE_REVIEW_"))) {
+  ambientReviewEnv[k] = process.env[k]
+  delete process.env[k]
+}
+afterAll(() => {
+  for (const k of Object.keys(process.env).filter((k) => k.startsWith("ALTIMATE_REVIEW_"))) delete process.env[k]
+  Object.assign(process.env, ambientReviewEnv)
+})
 
 // The `pythonFiles` switch (ALTIMATE_REVIEW_AI_PYTHON_FILES) sends changed .py files, inside or outside the dbt project, to the AI lane.
 
@@ -228,6 +240,13 @@ describe("ALTIMATE_REVIEW_AI_PYTHON_FILES: planner", () => {
     const on = selectAiFilesByQuota([...models, ...py], q.quotas, { pythonQuota: q.pythonQuota })
     expect(on.sent.slice(0, off.sent.length)).toEqual(off.sent)
     expect(on.sent.slice(off.sent.length).map((f) => f.path)).toEqual(py.slice(0, 6).map((f) => f.path))
+    // More models than the standard quotas take, fewer Python files than their quota: the unused
+    // Python slots go to no waiting model.
+    const many = Array.from({ length: 40 }, (_, i) => file(`models/w${i}.sql`, "model_sql"))
+    const manyOff = selectAiFilesByQuota(many, q.quotas)
+    const manyOn = selectAiFilesByQuota([...many, ...py.slice(0, 2)], q.quotas, { pythonQuota: q.pythonQuota })
+    expect(manyOn.sent.filter((f) => f.kind === "model_sql")).toEqual(manyOff.sent)
+    expect(manyOn.sent.length).toBe(manyOff.sent.length + 2)
   })
 })
 

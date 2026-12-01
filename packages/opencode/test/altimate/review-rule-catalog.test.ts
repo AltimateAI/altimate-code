@@ -268,6 +268,8 @@ describe("finalOutputs().raw", () => {
     // Two union branches alias their subquery `s`; the first holds an unaliased subquery.
     const sql = "select a from (select a from t where a in (select a from u)) s\nunion all\nselect a from (select a from v) s"
     const scopes = selectItems(sql).filter((i) => i.scope !== ROOT_SCOPE).map((i) => i.scope)
+    // Three nested selects, one item each: none may fall back to the root scope.
+    expect(scopes).toHaveLength(3)
     expect(new Set(scopes).size).toBe(scopes.length)
   })
   test("`null` / `true` / `false` items are constants, not raw columns", () => {

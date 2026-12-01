@@ -186,7 +186,11 @@ export function matchRule(rule: Rule, input: RuleInput): { line?: string } | nul
     let onLine: string | undefined
     for (const c of onClauses(input.newSql)) {
       if (!rule.onClause.test(c)) continue
-      onLine = changed.find(({ s }) => c.includes(s))?.raw
+      // The added line lies in the clause, or (`join b on lower(a.k) = b.k` on one line) the
+      // clause starts on it: some `on …` tail of the line is clause text.
+      onLine = changed.find(
+        ({ s }) => c.includes(s) || [...s.matchAll(/\bon\b/gi)].some((m) => /^on\b\s*\S/i.test(s.slice(m.index!)) && c.includes(s.slice(m.index!))),
+      )?.raw
       if (onLine !== undefined) break
     }
     if (onLine === undefined) return null
@@ -799,6 +803,14 @@ function parseSelects(sql: string): ParsedSelects {
         push(j)
         end = j
         break
+      }
+      // A quoted identifier (kept verbatim by the mask) is one token: `"account, id"` holds no delimiter.
+      if (d === '"' || d === "`") {
+        const close = s.indexOf(d, j + 1)
+        if (close > j) {
+          j = close
+          continue
+        }
       }
       if (d === "(") depth++
       else if (d === ")") depth--
@@ -2059,6 +2071,27 @@ export function onClauses(sql: string): string[] {
   return out
 }
 
+/** A CTE whose own top-level ORDER BY (not a top-N) is on an added line: the `order by …` tail of
+ *  an added line is that CTE's ORDER BY text, so an ORDER BY added to the outer query or to a
+ *  window does not pair with an unchanged CTE (unless its text is the same). */
+function orderByInCteAdded(sql: string, added: string[]): boolean {
+  const tails = added.flatMap((l) => {
+    const s = stripStrings(l)
+    const at = s.search(/\border\s+by\b/i)
+    return at < 0 ? [] : [s.slice(at).trim()]
+  })
+  for (const m of sql.matchAll(/\bas\s*(\()\s*select\b/gi)) {
+    const body = parenBody(sql, m.index! + m[0].indexOf("("))
+    const top = topLevel(body)
+    const at = top.search(/\border\s+by\b/i)
+    if (at < 0 || /\b(limit|top|qualify|fetch\s+first)\b/i.test(top)) continue
+    // The clause holds the tail (a line of it), or the tail runs on past the CTE's `)`.
+    const clause = body.slice(at).trim()
+    if (tails.some((t) => clause.includes(t) || t.startsWith(clause))) return true
+  }
+  return false
+}
+
 /** Deepest stack of parenthesised subqueries: `(select … (select …))` is 2; sibling CTEs are 1 each. */
 export function subqueryDepth(sql: string): number {
   const stack: boolean[] = []
@@ -2295,18 +2328,24 @@ function windowOrderRepeatsPartition(sql: string): boolean {
 
 /** A CASE with two WHEN branches whose conditions are identical: the second is unreachable. */
 function duplicateCaseWhen(sql: string): boolean {
-  for (const m of sql.matchAll(/\bcase\b/gi)) {
+  // Keywords are found with quoted text blanked (same offsets), so `'when A'` is no branch;
+  // the conditions are compared as written.
+  const masked = sql.replace(/'(?:[^']|'')*'|"(?:[^"]|"")*"/g, (q) => q[0] + " ".repeat(q.length - 2) + q[0])
+  for (const m of masked.matchAll(/\bcase\b/gi)) {
     // The CASE's own level: nested CASEs and calls are blanked by parens only, so cut at the matching END.
     let depth = 0
     const conds: string[] = []
     const re = /\b(case|end|when)\b([\s\S]*?)(?=\b(?:case|end|when|then)\b)/gi
     re.lastIndex = m.index!
-    for (let x = re.exec(sql); x; x = re.exec(sql)) {
+    for (let x = re.exec(masked); x; x = re.exec(masked)) {
       const kw = x[1].toLowerCase()
       if (kw === "case") depth++
       else if (kw === "end") {
         if (--depth === 0) break
-      } else if (depth === 1) conds.push(normalizeCondition(x[2]))
+      } else if (depth === 1) {
+        const from = x.index + x[1].length
+        conds.push(normalizeCondition(sql.slice(from, from + x[2].length)))
+      }
     }
     if (new Set(conds).size < conds.length) return true
   }
@@ -2355,7 +2394,11 @@ export function leftJoinNullifiedByWhere(sql: string, added?: string[]): boolean
         const ref = new RegExp(`\\b${a}\\.\\w+`, "i")
         if (
           conjuncts.some(
-            (c) => ref.test(c) && !/\bor\b|coalesce|ifnull|nvl/i.test(c) && !new RegExp(`\\b${a}\\.\\w+\\s+is\\s+null\\b`, "i").test(c),
+            // Predicates a NULL-extended row can pass (`is distinct from`, `is not true`, `is unknown`) keep it.
+            (c) =>
+              ref.test(c) &&
+              !/\bor\b|coalesce|ifnull|nvl|\bis\s+distinct\s+from\b|\bis\s+not\s+(?:true|false)\b|\bis\s+unknown\b/i.test(c) &&
+              !new RegExp(`\\b${a}\\.\\w+\\s+is\\s+null\\b`, "i").test(c),
           ) &&
           (!added || added.some((l) => ref.test(l) || new RegExp(`\\bleft\\s+(?:outer\\s+)?join\\b.*\\b${a}\\b`, "i").test(l)))
         )
@@ -2878,7 +2921,7 @@ const JOINS: Rule[] = [
     "join_risk",
     "warning",
     "OR in a join condition — explosive/slow",
-    "An OR in the ON clause can match one row through more than one alternative (duplicates downstream), and an OR between join keys leaves no single key to hash on. Add a uniqueness test on the output grain, or split into a UNION of one join per alternative.",
+    "An OR in the ON clause lets one row match different rows on the other side through different alternatives (extra rows downstream), and an OR between join keys leaves no single key to hash on. Add a uniqueness test on the output grain. A rewrite as one join per alternative must keep the unmatched rows and the row counts of the original.",
     // An open-ended interval guard (`b.valid_to is null or a.d < b.valid_to`) matches each
     // row once by design, so an OR whose disjunct is an IS [NOT] NULL test is excluded.
     {
@@ -3077,7 +3120,7 @@ const PERF: Rule[] = [
     "Ordering inside a CTE has no guaranteed effect downstream and just adds a sort cost.",
     // ORDER BY at a CTE's own top level (window/aggregate ORDER BYs sit in nested parens),
     // and not a top-N, where the order decides which rows are kept.
-    { added: /\border\s+by\b/i, check: (sql) => cteBodies(sql).some((b) => /\border\s+by\b/i.test(b) && !/\b(limit|top|qualify|fetch\s+first)\b/i.test(b)) },
+    { added: /\border\s+by\b/i, check: orderByInCteAdded },
     { add: "with x as (select a from t order by a) select * from x" },
     { add: "with x as (select a from t) select * from x" },
   ),
@@ -4199,10 +4242,10 @@ const MISC: Rule[] = [
     "`7 / 2` returns 3, not 3.5, on Postgres, Redshift, Trino/Athena and SQL Server (`count(…) / count(…)` too): " +
       "integer division drops the fraction. Cast one side to numeric for a real ratio.",
     {
-      // A count ratio already made numeric (`100.0 * count(…) / …`, a trailing
-      // `::float` cast on the divisor) does not truncate.
+      // A ratio already made numeric (`100.0 * count(…) / …`, a trailing `::float`
+      // cast on the divisor, `7 / 2::numeric`) does not truncate.
       added:
-        /(?<![\w.])\d[\d_]*\s*\/\s*\d[\d_]*(?![\d.])|(?<!\d*\.\d*\s*\*\s*)\bcount\s*\([^()]*\)\s*\/\s*(?:nullif\s*\(\s*count\s*\([^()]*\)\s*,[^()]*\)|count\s*\([^()]*\))(?!\s*::)/i,
+        /(?<![\w.])\d[\d_]*\s*\/\s*\d[\d_]*(?![\d.]|\s*::)|(?<!\d*\.\d*\s*\*\s*)\bcount\s*\([^()]*\)\s*\/\s*(?:nullif\s*\(\s*count\s*\([^()]*\)\s*,[^()]*\)|count\s*\([^()]*\))(?!\s*::)/i,
       dialectGate: "integerDivisionTruncates",
       ignoreStrings: true,
       portabilityBody:

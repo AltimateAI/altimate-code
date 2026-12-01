@@ -337,6 +337,8 @@ describe("posting: dedup, dismissal of a stale block, no repeat reviews", () => 
       tier: "full",
       mode: "gate",
       engineErrors: [{ method: "check", reason: "native core not loaded", count: 3 }],
+      // On the current head, so only the failure keeps the block.
+      scope: { headSha: "abc" },
     })
     const a = fakeClient({ reviews: blocking })
     await postGitHubReview(crashed, target, a.client)
@@ -346,7 +348,7 @@ describe("posting: dedup, dismissal of a stale block, no repeat reviews", () => 
       findings: [],
       tier: "full",
       mode: "gate",
-      scope: { unverified: [{ path: "models/m.sql", reason: "review failed for this file: boom" }] } as any,
+      scope: { headSha: "abc", unverified: [{ path: "models/m.sql", reason: "review failed for this file: boom" }] } as any,
     })
     const b = fakeClient({ reviews: blocking })
     await postGitHubReview(fileFailed, target, b.client)
@@ -359,7 +361,7 @@ describe("posting: dedup, dismissal of a stale block, no repeat reviews", () => 
       findings: [],
       tier: "full",
       mode: "gate",
-      scope: { unverified: [{ path: "models/m.sql", reason: "the PII check could not analyse this model", kind: "abstained" }] },
+      scope: { headSha: "abc", unverified: [{ path: "models/m.sql", reason: "the PII check could not analyse this model", kind: "abstained" }] },
     })
     expect(abstained.idealVerdict).toBe("COMMENT")
     const { client, calls } = fakeClient({ reviews: blocking })
@@ -491,7 +493,7 @@ describe("posting: dedup, dismissal of a stale block, no repeat reviews", () => 
   })
 
   test("the block is dismissed only after the replacement review is posted", async () => {
-    const env = buildEnvelope({ findings: [engineFinding(3)], tier: "lite", mode: "gate" })
+    const env = buildEnvelope({ findings: [engineFinding(3)], tier: "lite", mode: "gate", scope: { headSha: "abc" } })
     const { client, calls } = fakeClient({
       reviews: [{ id: 11, body: "🛑 Changes requested — 1 critical (full tier)", state: "CHANGES_REQUESTED", user: bot }],
     })

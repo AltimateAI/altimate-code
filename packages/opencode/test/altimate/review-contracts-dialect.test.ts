@@ -1,7 +1,6 @@
 import { describe, test, expect } from "bun:test"
 import { promises as fs } from "node:fs"
 import path from "node:path"
-import { tmpdir } from "node:os"
 import { execFile } from "node:child_process"
 import { promisify } from "node:util"
 import { evaluateCatalog } from "../../src/altimate/review/rule-catalog"
@@ -20,6 +19,7 @@ import { DEFAULT_RUBRIC } from "../../src/altimate/review/rubric"
 import { extractColumnList, extractColumnLists, listMirrorsModel, loadConsumerLists } from "../../src/altimate/review/consumer-lists"
 import { detectUnitTestFixtures } from "../../src/altimate/review/unit-tests"
 import { capabilityFor } from "../../src/altimate/review/adapter-capabilities"
+import { tmpdir } from "../fixture/fixture"
 
 /**
  * Checks that work on any dbt project from the manifest and the diff:
@@ -186,11 +186,12 @@ describe("consumers outside the DAG", () => {
 
   const optIn = { config: { ...DEFAULT_REVIEW_CONFIG, reviewers: ["lineage_breakage", "contract_violation"], checkContractColumns: true } }
 
-  test("opt-in: a new column missing from the enforced contract is reported, and never blocks", async () => {
+  test("opt-in: a new column missing from the enforced contract is reported, and does not affect the verdict by default", async () => {
     const env = await review({ exposures: [], contractEnforced: true, contractColumns: ["id", "email", "amount"] }, optIn)
     const f = env.findings.find((x) => x.title.includes("missing from the enforced contract"))
     expect(f?.body).toContain("`region`")
     expect(f?.origin).toBe("catalog")
+    expect(verdictEligible(f!, DEFAULT_RUBRIC)).toBe(false)
   })
 
   test("off by default (dbt build enforces it), and skipped when the PR declares the column in a changed yml", async () => {
@@ -367,7 +368,8 @@ describe("opt-in consumer column lists", () => {
   })
 
   test("lists are read from the head with git; a bad pattern is skipped", async () => {
-    const root = await fs.realpath(await fs.mkdtemp(path.join(tmpdir(), "review-lists-")))
+    await using dir = await tmpdir()
+    const root = dir.path
     const g = (...a: string[]) => exec("git", a, { cwd: root })
     await g("init", "-q", "-b", "main")
     await fs.mkdir(path.join(root, "loaders"), { recursive: true })
@@ -386,7 +388,8 @@ describe("opt-in consumer column lists", () => {
   })
 
   test("with a head ref the files are listed from that commit (ls-tree takes no glob magic)", async () => {
-    const root = await fs.realpath(await fs.mkdtemp(path.join(tmpdir(), "review-lists-head-")))
+    await using dir = await tmpdir()
+    const root = dir.path
     const g = (...a: string[]) => exec("git", a, { cwd: root })
     await g("init", "-q", "-b", "main")
     await fs.mkdir(path.join(root, "loaders", "nested"), { recursive: true })

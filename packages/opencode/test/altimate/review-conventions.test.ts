@@ -1,4 +1,4 @@
-import { describe, test, expect, spyOn, mock, afterEach } from "bun:test"
+import { describe, test, expect, spyOn, mock, afterEach, afterAll } from "bun:test"
 import path from "node:path"
 import os from "node:os"
 import { promises as fs } from "node:fs"
@@ -29,6 +29,18 @@ import { LLM } from "../../src/session/llm"
 import { Provider } from "../../src/provider/provider"
 import { resolveAiSwitches } from "../../src/altimate/review/ai-switches"
 import { makeFinding } from "../../src/altimate/review/finding"
+
+// Ambient ALTIMATE_REVIEW_* settings (an experiment shell's dry run, replay, quotas) must not steer these tests.
+// Cleared at load, before any describe block snapshots the environment; restored after the file.
+const ambientReviewEnv: Record<string, string | undefined> = {}
+for (const k of Object.keys(process.env).filter((k) => k.startsWith("ALTIMATE_REVIEW_"))) {
+  ambientReviewEnv[k] = process.env[k]
+  delete process.env[k]
+}
+afterAll(() => {
+  for (const k of Object.keys(process.env).filter((k) => k.startsWith("ALTIMATE_REVIEW_"))) delete process.env[k]
+  Object.assign(process.env, ambientReviewEnv)
+})
 
 // Team conventions (repo review instructions) from the base branch for the AI finder.
 

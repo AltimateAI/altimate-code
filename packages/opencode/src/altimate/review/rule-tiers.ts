@@ -160,6 +160,8 @@ const ENGINE_FLOOR = [
  *  `dbt_patterns:self_join` matches `dbt-patterns:self-join`. A trailing `*`
  *  glob is kept. */
 function normRuleKey(key: string): string {
+  // Trimmed first: a quoted `"tool:* "` key is still a glob.
+  key = key.trim()
   const glob = key.endsWith("*")
   const body = glob ? key.slice(0, -1) : key
   const i = body.indexOf(":")

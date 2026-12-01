@@ -1,5 +1,5 @@
-import { describe, test, expect, spyOn, mock, afterEach } from "bun:test"
-import { mkdtempSync, writeFileSync } from "node:fs"
+import { describe, test, expect, spyOn, mock, afterEach, afterAll } from "bun:test"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { replayFindings } from "../../src/altimate/review/ai-replay"
@@ -9,6 +9,18 @@ import { makeFinding, ruleId, type Finding } from "../../src/altimate/review/fin
 import { Dispatcher } from "../../src/altimate/native"
 import { LLM } from "../../src/session/llm"
 import { Provider } from "../../src/provider/provider"
+
+// Ambient ALTIMATE_REVIEW_* settings (an experiment shell's dry run, replay, quotas) must not steer these tests.
+// Cleared at load, before any describe block snapshots the environment; restored after the file.
+const ambientReviewEnv: Record<string, string | undefined> = {}
+for (const k of Object.keys(process.env).filter((k) => k.startsWith("ALTIMATE_REVIEW_"))) {
+  ambientReviewEnv[k] = process.env[k]
+  delete process.env[k]
+}
+afterAll(() => {
+  for (const k of Object.keys(process.env).filter((k) => k.startsWith("ALTIMATE_REVIEW_"))) delete process.env[k]
+  Object.assign(process.env, ambientReviewEnv)
+})
 
 /**
  * Replay mode (`ALTIMATE_REVIEW_AI_REPLAY`): the generator's findings come from
@@ -145,16 +157,20 @@ describe("replayFindings (envelope → the generator's findings)", () => {
 
 describe("runAiReview with ALTIMATE_REVIEW_AI_REPLAY", () => {
   const saved = { ...process.env }
+  const dirs: string[] = []
   afterEach(() => {
     mock.restore()
     for (const k of ["ALTIMATE_REVIEW_AI_REPLAY", "ALTIMATE_REVIEW_AI_VERIFY"]) {
       if (saved[k] === undefined) delete process.env[k]
       else process.env[k] = saved[k]
     }
+    for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true })
   })
 
   const write = (data: string) => {
-    const p = path.join(mkdtempSync(path.join(tmpdir(), "ai-replay-")), "stored.json")
+    const dir = mkdtempSync(path.join(tmpdir(), "ai-replay-"))
+    dirs.push(dir)
+    const p = path.join(dir, "stored.json")
     writeFileSync(p, data)
     return p
   }

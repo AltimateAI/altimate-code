@@ -1109,7 +1109,11 @@ async function consumerListLane(
   const { added, removed } = await columnDelta(ctx, runner, dialect)
   if (!added.length && !removed.length) return []
   const out: Finding[] = []
+  // Lists sharing a file are told apart by their order in it; the first keeps the file-only key.
+  const seenInFile = new Map<string, number>()
   for (const list of mirrors) {
+    const nth = seenInFile.get(list.path) ?? 0
+    seenInFile.set(list.path, nth + 1)
     const have = new Set(list.columns)
     const missing = added.filter((c) => !have.has(c))
     const stale = removed.filter((c) => have.has(c))
@@ -1129,7 +1133,7 @@ async function consumerListLane(
         model,
         confidence: "high",
         evidence: { tool: "consumer-column-list", result: { list: list.path, missing, stale } },
-        ruleKey: `lineage_breakage:consumer-list:${list.path}`,
+        ruleKey: `lineage_breakage:consumer-list:${list.path}${nth ? `#${nth}` : ""}`,
         rule: "consumer-column-list:stale",
       }),
     )
@@ -2632,8 +2636,12 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   for (const file of reviewable.filter((f) => f.kind === "project_config" && /(^|\/)dbt_project\.ya?ml$/.test(f.path))) {
     if (file.status !== "modified") continue
     touch([file])
-    const [oldContent, newContent] = await Promise.all([getContent?.(file.path, "old"), getContent?.(file.path, "new")])
-    all.push(detectThresholdLoosening(file, oldContent, newContent))
+    try {
+      const [oldContent, newContent] = await Promise.all([getContent?.(file.path, "old"), getContent?.(file.path, "new")])
+      all.push(detectThresholdLoosening(file, oldContent, newContent))
+    } catch (err) {
+      failedFile(file, err)
+    }
   }
 
   // Architectural dedup: the regex `dbt-patterns`/`rule-catalog` layer is a
@@ -2882,7 +2890,9 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   // top 40), so dropped or repeated findings don't crowd out real ones.
   const scopedFiles = [...input.changedFiles, ...(input.aiOutsideFiles ?? [])]
   const cleanFindings = (list: Finding[], merge = true): Finding[] => {
-    let out = dedupe(list)
+    // Pre-existing is marked before dedupe so a new instance survives over an unchanged-line twin.
+    // Outside-project files the AI lane reads are classified like in-project ones.
+    let out = dedupe(markPreExisting(anchorByEvidence(list, scopedFiles), scopedFiles))
       .filter((f) => !exclusionReason(f, input.rubric))
       .map((f) => {
         // The matched source text some lanes record, quoted as evidence.
@@ -2901,8 +2911,6 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     // project that runs on one known engine. Core's dialect-aware check (a
     // function missing on THIS engine) is a real error and is kept.
     if (input.suppressPortability) out = out.filter((f) => !isSuppressiblePortability(f, dialect, input.portabilityTargets))
-    // Outside-project files the AI lane reads are classified like in-project ones.
-    out = markPreExisting(anchorByEvidence(out, scopedFiles), scopedFiles)
     if (merge) out = mergeRepeats(out)
     return out.sort((a, b) => SEVERITY_ORDER[b.severity] - SEVERITY_ORDER[a.severity] || a.file.localeCompare(b.file))
   }
@@ -2916,6 +2924,8 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   // Files the AI lane sent, and those it reviewed (sent in a call that answered); outside-project ones apart.
   let aiSentPaths: string[] = []
   const aiReviewed = new Set<string>()
+  // Sent files that only the AI lane checks (see the coverage ledger).
+  let aiOnlyPaths: string[] = []
   let aiReviewedOutside: string[] = []
   // The rule verifier's verdict per posted rule finding (`verifyRules`), and whether it ran.
   const ruleVerdicts = new Map<string, RuleVerdictValue | null>()
@@ -3010,10 +3020,17 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     const aiSent = aiBudget.coverage
       ? selectAiFilesByQuota(aiFiles, aiBudget.coverage.quotas, aiBudget.coverage).sent
       : selectAiFiles(aiFiles, aiBudget.maxFiles)
+    // Files no deterministic lane received count as reviewed only once their AI call answers.
+    aiOnlyPaths = aiSent.map((f) => f.path).filter((p) => !touched.has(p))
     touch(aiSent)
     aiSentPaths = aiSent.map((f) => f.path)
     if (input.aiContextCard && anyManifest) await attachContextCards(aiFiles, input.runner)
-    const context = input.aiGraphContext ? await aiGraphContext(aiFiles.map((f) => f.path), input.runner, getContent) : undefined
+    // Unchanged parents pass the same credential screen as the changed files.
+    const context = input.aiGraphContext
+      ? (await aiGraphContext(aiFiles.map((f) => f.path), input.runner, getContent))?.filter(
+          (c) => !mayHoldCredentials(c.path) && !holdsCredentials(c.content),
+        )
+      : undefined
     // Files the PR changes that the AI may list and the verifier may read; never the user's exclusions or credentials.
     const prFiles = (input.prFiles ?? input.changedFiles.map((f) => f.path)).filter(
       (p) => !isExcludedPath(p, input.rubric.exclusions.excludeGlobs) && !mayHoldCredentials(p),
@@ -3271,6 +3288,9 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     ...reviewable
       .filter((f) => !touched.has(f.path))
       .map((f) => ({ path: f.path, reason: `no checks run for ${f.kind} files at the ${tier} tier` })),
+    ...reviewable
+      .filter((f) => aiOnlyPaths.includes(f.path) && !aiReviewed.has(f.path))
+      .map((f) => ({ path: f.path, reason: "its AI review did not complete" })),
     ...(manifestMissing && !anyManifest
       ? modelFiles.map((f) => ({ path: f.path, reason: "no dbt manifest: lineage, config and graph checks skipped" }))
       : []),

@@ -90,6 +90,14 @@ function violations(a: Spec, b: Spec): string[] {
   const vm = merged.verdict
   const listedIds = new Set((merged.withheld ?? []).map((w) => w.id))
   const out: string[] = []
+  // (0) The merged verdict is the worst project verdict, each with its own mode applied.
+  if (vm !== worst(ps.map((p) => p.env.verdict))) out.push(`(0) merged ${vm}, projects ${ps.map((p) => p.env.verdict).join("/")}`)
+  // (0b) Withheld findings here are all warnings: the critical and suggestion buckets are the
+  // posted findings alone, so a withheld warning counted in another bucket is caught.
+  for (const sev of ["critical", "suggestion"] as const) {
+    const posted = ps.reduce((n, p) => n + p.env.findings.filter((f) => f.severity === sev).length, 0)
+    if (merged.summary[sev] !== posted) out.push(`(0b) ${sev} ${merged.summary[sev]}, posted ${posted}`)
+  }
   // (i) A merged verdict that rests on withheld findings (lower without every project's) lists
   // them: every list of a project at that verdict is kept.
   if (RANK[worst(ps.map((p) => p.withoutWithheld))] < RANK[vm])

@@ -322,8 +322,8 @@ Output: ONLY a JSON array, one element per candidate id:
 
 export const VERIFY_SYSTEM_PROMPT = verifySystemPrompt()
 
-/** The first balanced `[...]` in `text`, skipping brackets inside JSON strings. */
-function firstJsonArray(text: string): string | undefined {
+/** The first balanced `[...]` in `text` that parses to an array `accept` takes, skipping brackets inside JSON strings. */
+function firstJsonArray(text: string, accept: (arr: unknown[]) => boolean): string | undefined {
   for (let start = text.indexOf("["); start >= 0; start = text.indexOf("[", start + 1)) {
     let depth = 0
     let inString = false
@@ -339,7 +339,8 @@ function firstJsonArray(text: string): string | undefined {
       else if (c === "]" && --depth === 0) {
         const candidate = text.slice(start, i + 1)
         try {
-          if (Array.isArray(JSON.parse(candidate))) return candidate
+          const parsed: unknown = JSON.parse(candidate)
+          if (Array.isArray(parsed) && accept(parsed)) return candidate
         } catch {
           // not JSON: try the next "["
         }
@@ -357,14 +358,17 @@ function oneOf<T extends string>(v: unknown, allowed: T[], fallback: T): T {
 
 /**
  * Parse the verifier's answer (tolerant): strips `<think>` blocks and code
- * fences, takes the first balanced JSON array, ignores unknown ids, and
+ * fences, takes the first balanced JSON array naming a requested id, ignores unknown ids, and
  * coerces bad values (`verdict` → unverifiable, `claim_type` → code_fact,
  * `value` → actionable). Ids missing from the result are unreviewed.
  */
 export function parseVerifierOutput(text: string, ids: Set<string>): Map<string, ModelFeatures> {
   const out = new Map<string, ModelFeatures>()
   const cleaned = text.replace(/<think>[\s\S]*?<\/think>/gi, "").replace(/```[a-z]*\n?/gi, "")
-  const json = firstJsonArray(cleaned)
+  // An array that names none of the requested ids (a column list quoted before the answer) is not the answer.
+  const namesId = (arr: unknown[]) =>
+    arr.some((x) => !!x && typeof x === "object" && ids.has(String((x as Record<string, unknown>).id ?? "").trim()))
+  const json = firstJsonArray(cleaned, namesId)
   if (!json) return out
   for (const item of JSON.parse(json) as unknown[]) {
     if (!item || typeof item !== "object") continue
@@ -669,7 +673,8 @@ export function applyTriage(
   const decisions: VerifierDecision[] = []
   const counts = { reviewed: 0, kept: 0, discarded: 0, summary: 0, unreviewed: 0 }
   findings.forEach((f, i) => {
-    const m = model[i]
+    // An answer without a valid verdict is no verdict (as in `ruleStatus`): the fail mode decides.
+    const m = model[i]?.verdictMissing ? undefined : model[i]
     if (m) counts.reviewed++
     else counts.unreviewed++
     const { decision, rule } = triage(f, ts[i], m, knobs, stopped[i] === true)

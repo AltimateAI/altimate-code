@@ -63,7 +63,7 @@ const DIFF = [
   "diff --git a/models/m.sql b/models/m.sql",
   "--- a/models/m.sql",
   "+++ b/models/m.sql",
-  "@@ -1,4 +1,5 @@",
+  "@@ -1,5 +1,6 @@",
   " select",
   "   id",
   "-  , old_col",

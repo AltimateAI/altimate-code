@@ -11,6 +11,7 @@ const CREDENTIAL_FILE = new RegExp(
       "\\.netrc",
       "\\.pgpass",
       "\\.npmrc",
+      "\\.yarnrc(\\.ya?ml)?", // Yarn 2+ keeps `npmAuthToken` here
       "\\.pypirc",
       "\\.git-credentials",
       "id_(rsa|dsa|ecdsa|ed25519)",
@@ -19,7 +20,8 @@ const CREDENTIAL_FILE = new RegExp(
       "credentials[^/]*\\.json",
       "\\.aws/credentials",
       "\\.docker/config\\.json",
-      "kubeconfig",
+      "kubeconfig[^/]*", // kubeconfig, kubeconfig.yaml, kubeconfig-prod
+      "\\.kube/config",
       "secrets?\\.(ya?ml|json)",
       "client_secret[^/]*\\.json",
       "[^/]+\\.(pem|key|p12|pfx|p8|tfvars|tfvars\\.json)",

@@ -42,7 +42,8 @@ export function extractColumnLists(content: string, pattern: RegExp): string[][]
       const name = token.replace(/^["'`]+|["'`]+$/g, "")
       if (IDENT.test(name)) out.add(name.toLowerCase())
     }
-    if (out.size) lists.push([...out])
+    // An explicitly empty list (`COLUMNS = []`) is a list too; a capture with no identifier in it is not.
+    if (out.size || (m[1] !== undefined && !m[1].trim())) lists.push([...out])
   }
   return lists
 }
@@ -77,13 +78,17 @@ export async function loadConsumerLists(opts: {
       process.stderr.write(`⚠️  consumerColumnLists: invalid pattern ${JSON.stringify(cfg.pattern)} (${String(e)}); skipped.\n`)
       continue
     }
-    if (!/\((?!\?)/.test(cfg.pattern.replace(/\\./g, "")))
+    // A plain `(` or a named `(?<name>` group captures; `(?:`, `(?=`, `(?<=` … do not.
+    if (!/\((?!\?)|\(\?<(?![=!])/.test(cfg.pattern.replace(/\\./g, "")))
       process.stderr.write(
         `⚠️  consumerColumnLists: pattern ${JSON.stringify(cfg.pattern)} has no capture group; it matches no list.\n`,
       )
     // `git ls-tree` rejects `:(glob)` pathspec magic, so list every file and
     // match the glob here, the same way for the head ref and the working tree.
-    const args = opts.head ? ["ls-tree", "-r", "-z", "--name-only", opts.head] : ["ls-files", "-z"]
+    // The working tree includes untracked, non-ignored files: a loader added but not yet staged.
+    const args = opts.head
+      ? ["ls-tree", "-r", "-z", "--name-only", opts.head]
+      : ["ls-files", "-z", "--cached", "--others", "--exclude-standard"]
     const glob = new Bun.Glob(cfg.files)
     let files: string[] = []
     try {

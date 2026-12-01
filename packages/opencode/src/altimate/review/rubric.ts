@@ -71,7 +71,11 @@ export function blockingCategories(rubric: Rubric): Set<string> {
 }
 
 /** Findings that break `dbt parse` for the whole project, so a dev/sandbox/scratch folder doesn't excuse them. */
-const PROJECT_BREAKING_RULES = new Set(["dbt-project-rules:yaml-parse-error", "dbt-project-rules:doc-block-missing"])
+const PROJECT_BREAKING_RULES = new Set([
+  "dbt-project-rules:yaml-parse-error",
+  "dbt-project-rules:doc-block-missing",
+  "dbt-project-rules:ref-target-missing",
+])
 
 /**
  * Apply the rubric's exclusion predicates. Returns the reason a finding should

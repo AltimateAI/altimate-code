@@ -117,6 +117,10 @@ export function isParseFailure(message: string): boolean {
 /** The engine could not parse the SQL: the check abstains on it. */
 class CoreParseError extends Error {}
 
+/** Core calls that parse no SQL: a parse-like message from them (a JSON parse of the
+ *  binary's output) is a fault, never an abstention. */
+const NON_SQL_METHODS = new Set(["altimate_core.review_lexical_scan", "altimate_core.classify_pii"])
+
 export interface DispatcherRunnerOptions {
   manifestPath: string
   /** Optional inline schema context to enable real equivalence proofs. */
@@ -147,7 +151,7 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
     const res: any = await Dispatcher.call(method, params, context)
     if (res?.success === false) {
       const message = res.error || `${method} failed`
-      throw isParseFailure(message) ? new CoreParseError(message) : new Error(message)
+      throw !NON_SQL_METHODS.has(method) && isParseFailure(message) ? new CoreParseError(message) : new Error(message)
     }
     return res
   }
@@ -546,7 +550,9 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
           if (n?.resource_type !== "test" || n.attached_node !== uid) continue
           const name = String(n.test_metadata?.name ?? "")
           const kw = n.test_metadata?.kwargs ?? {}
-          if (name === "unique" && n.column_name) keys.push([String(n.column_name)])
+          // A model-level test names its column only in kwargs (as the manifest parser reads it).
+          const column = n.column_name ?? kw.column_name
+          if (name === "unique" && column) keys.push([String(column)])
           const combo = kw.combination_of_columns ?? kw.arguments?.combination_of_columns
           if (name === "unique_combination_of_columns" && Array.isArray(combo)) keys.push(combo.map(String))
         }
@@ -876,13 +882,13 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
       }
     },
 
-    async detectPii(sql: string): Promise<{ columns: string[]; abstained?: boolean }> {
+    async detectPii(sql: string, dialect?: string): Promise<{ columns: string[]; abstained?: boolean }> {
       // Text-based PII comes from altimate_core.check (schema.detect_pii is
       // warehouse-based and unavailable in CI). Reuses the memoized check.
       // When core could not analyse the SQL (check did not run, or its PII
       // parser reported a parse error) the empty list means "unknown", not
       // "no PII": say so.
-      const result = await runCheck(sql)
+      const result = await runCheck(sql, dialect)
       return { columns: result.piiColumns ?? [], abstained: !result.ran || result.piiAbstained === true }
     },
 

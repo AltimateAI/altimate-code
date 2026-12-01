@@ -149,9 +149,10 @@ export function dbtProjectFindings(file: ChangedFile, oldContent: string | undef
     }
   }
 
-  const disabledNow = (newContent?.match(/^\s*\+?enabled\s*:\s*false\b/gim) ?? []).length
-  const disabledBefore = (oldContent?.match(/^\s*\+?enabled\s*:\s*false\b/gim) ?? []).length
-  if (disabledNow > disabledBefore && addedLines(file.diff).some((l) => /^\s*\+?enabled\s*:\s*false\b/i.test(l)))
+  // Which resources became disabled, not the net count: re-enabling one and disabling another still disables one.
+  const disabledBefore = disabledPaths(before)
+  const newlyDisabled = [...disabledPaths(now)].some((p) => !disabledBefore.has(p))
+  if (newlyDisabled && addedLines(file.diff).some((l) => /^\s*\+?enabled\s*:\s*false\b/i.test(l)))
     out.push(
       finding(
         file,
@@ -163,6 +164,16 @@ export function dbtProjectFindings(file: ChangedFile, oldContent: string | undef
         addedLine(file, /^\s*\+?enabled\s*:\s*false\b/i),
       ),
     )
+  return out
+}
+
+/** The key path of every `enabled: false` / `+enabled: false` under the given node. */
+function disabledPaths(node: any, at: string[] = [], out = new Set<string>()): Set<string> {
+  if (!node || typeof node !== "object") return out
+  for (const [k, v] of Object.entries(node)) {
+    if ((k === "enabled" || k === "+enabled") && v === false) out.add(at.join("."))
+    else disabledPaths(v, [...at, k], out)
+  }
   return out
 }
 
@@ -210,18 +221,16 @@ export function jinjaBalance(sql: string): string | undefined {
  *  (a multi-line signature changes on a parameter line, not the `{% macro`
  *  line), with its text; undefined when the PR added none of those lines. */
 function signatureAnchor(file: ChangedFile, sql: string, name: string): { line: number; text: string } | undefined {
-  const m = new RegExp(`\\{%-?\\s*macro\\s+${escapeRe(name)}\\s*\\([^)]*\\)`).exec(sql)
-  if (!m) return undefined
-  const first = sql.slice(0, m.index).split("\n").length
-  const last = first + m[0].split("\n").length - 1
-  const hit = [...walkDiffLines(file.diff)].find((r) => r.kind === "+" && r.line >= first && r.line <= last)
+  const sig = signatures(sql).get(name)
+  if (!sig || sig.test) return undefined
+  const hit = [...walkDiffLines(file.diff)].find((r) => r.kind === "+" && r.line >= sig.first && r.line <= sig.last)
   return hit && { line: hit.line, text: hit.text }
 }
 
+/** Each macro's parameter names, read by `signatures` so a default holding a call (`b=coalesce(x, y)`) does not cut the list. */
 const macroSignatures = (sql: string | undefined) => {
   const out = new Map<string, string[]>()
-  for (const m of (sql ?? "").matchAll(/\{%-?\s*macro\s+([\w.]+)\s*\(([^)]*)\)/g))
-    out.set(m[1], m[2].split(",").map((p) => p.split("=")[0].trim()).filter(Boolean))
+  for (const [name, sig] of signatures(sql)) if (!sig.test) out.set(name, sig.params.map((p) => p.name))
   return out
 }
 
@@ -535,6 +544,7 @@ export async function docRefFindings(
       `\`doc('${name}')\` has no docs block`,
       `No \`{% docs ${name} %}\` block exists in the project's \`.md\` files or its installed packages, while ${others.length ? "the other \`doc()\` references in this file resolve" : "the project defines its own docs blocks"}. dbt fails to parse the project on a \`doc()\` it can't resolve. Add the docs block, or fix the name.`,
       lines.get(name),
+      name,
     ),
   )
 }
@@ -587,13 +597,25 @@ function windows(line: string): { secs: number[]; shape: string } {
 export function testWindowFindings(file: ChangedFile): Finding[] {
   if (file.status !== "modified" || !/\.sql$/i.test(file.path)) return []
   const rows = [...walkDiffRows(file.diff)]
-  const removed = rows.filter((r) => r.kind === "-").map((r) => windows(r.text)).filter((w) => w.secs.length)
-  if (!removed.length) return []
-  for (const r of rows) {
-    if (r.kind !== "+") continue
-    const now = windows(r.text)
-    if (!now.secs.length) continue
-    const was = removed.find((w) => w.shape === now.shape && w.secs.length === now.secs.length)
+  // A change block: consecutive removed/added rows of one hunk. An edit is paired with a removed
+  // line of its own block only, so two hunks with the same predicate are not crossed.
+  let block = 0
+  const sides = rows.map((r, j) => ({
+    r,
+    block: r.kind === " " || (j > 0 && r.hunk !== rows[j - 1].hunk) ? ++block : block,
+    w: r.kind === " " ? undefined : windows(r.text),
+  }))
+  const pairable = (x: (typeof sides)[number], kind: "+" | "-", blk: number, now: { shape: string; secs: number[] }) =>
+    x.r.kind === kind && x.block === blk && x.w!.shape === now.shape && x.w!.secs.length === now.secs.length
+  if (!sides.some((x) => x.r.kind === "-" && x.w!.secs.length)) return []
+  for (const { r, block: blk, w: now } of sides) {
+    if (r.kind !== "+" || !now?.secs.length) continue
+    const cands = sides.filter((x) => pairable(x, "-", blk, now)).map((x) => x.w!)
+    const adds = sides.filter((x) => pairable(x, "+", blk, now))
+    // Several candidates: the same window in each, or paired in order when the counts match; else ambiguous.
+    const same = cands.every((c) => c.secs.join() === cands[0].secs.join())
+    const k = adds.findIndex((x) => x.r === r)
+    const was = !cands.length ? undefined : same ? cands[0] : cands.length === adds.length ? cands[k] : undefined
     const shrunk = was && now.secs.some((s, i) => s < was.secs[i])
     if (!was || !shrunk) continue
     const fmt = (s: number) => {
@@ -728,6 +750,12 @@ export function modelConfigFindings(
   const out: Finding[] = []
   const materialized = (unquote(cfg.materialized) || String(manifestConfig?.materialized ?? "")).toLowerCase()
   const strategy = (unquote(cfg.incremental_strategy) || String(manifestConfig?.incremental_strategy ?? "")).toLowerCase()
+  // Settings inherited from dbt_project.yml or a properties file come from the manifest (as JSON,
+  // which the parsers below read like the inline text); an inline setting wins.
+  const inherited = (k: string) => (manifestConfig?.[k] == null ? undefined : JSON.stringify(manifestConfig[k]))
+  const partitionBy = cfg.partition_by ?? inherited("partition_by")
+  const uniqueKey = cfg.unique_key ?? inherited("unique_key")
+  const batchSize = cfg.batch_size ?? inherited("batch_size")
 
   if (cfg.unique_key && (materialized === "table" || materialized === "view"))
     out.push(
@@ -748,10 +776,10 @@ export function modelConfigFindings(
   const cap = dialectKnown ? capabilityFor(dialect) : undefined
   const batchMustMatchPartition = cap
     ? !!cap.microbatchBatchSizeMatchesPartition
-    : /bigquery/i.test(dialect) || /['"]granularity['"]\s*:/.test(cfg.partition_by ?? "")
+    : /bigquery/i.test(dialect) || /['"]granularity['"]\s*:/.test(partitionBy ?? "")
   if (strategy === "microbatch" && batchMustMatchPartition) {
-    const sizes = valueLiterals(cfg.batch_size, newSql).filter((s) => ["hour", "day", "month", "year"].includes(s))
-    const gran = /['"]granularity['"]\s*:\s*['"](\w+)['"]/i.exec(cfg.partition_by ?? "")?.[1]?.toLowerCase() ?? (cfg.partition_by ? "day" : undefined)
+    const sizes = valueLiterals(batchSize, newSql).filter((s) => ["hour", "day", "month", "year"].includes(s))
+    const gran = /['"]granularity['"]\s*:\s*['"](\w+)['"]/i.exec(partitionBy ?? "")?.[1]?.toLowerCase() ?? (partitionBy ? "day" : undefined)
     const off = gran ? sizes.filter((s) => s !== gran) : []
     if (off.length)
       out.push(
@@ -768,8 +796,8 @@ export function modelConfigFindings(
   }
 
   if (materialized === "incremental") {
-    const parts = partitionColumns(cfg.partition_by)
-    const uk = literals(cfg.unique_key).length ? literals(cfg.unique_key) : cfg.unique_key ? [unquote(cfg.unique_key).toLowerCase()] : []
+    const parts = partitionColumns(partitionBy)
+    const uk = literals(uniqueKey).length ? literals(uniqueKey) : uniqueKey ? [unquote(uniqueKey).toLowerCase()] : []
     if (parts.length && uk.length && strategy === "merge" && !/bigquery/i.test(dialect)) {
       const missing = parts.filter((p) => !uk.includes(p))
       if (missing.length)
@@ -787,7 +815,7 @@ export function modelConfigFindings(
     }
     // BigQuery merges scan the whole target unless `incremental_predicates` bound it: the merge
     // condition alone never prunes target partitions. (`merge` is BigQuery's default strategy.)
-    const bigquery = dialectKnown ? /bigquery/i.test(dialect) : /['"]field['"]\s*:/.test(cfg.partition_by ?? "")
+    const bigquery = dialectKnown ? /bigquery/i.test(dialect) : /['"]field['"]\s*:/.test(partitionBy ?? "")
     const predicates = cfg.incremental_predicates ?? manifestConfig?.incremental_predicates
     const hasPredicates = Array.isArray(predicates) ? predicates.length > 0 : !!predicates && !/^\s*(none|\[\s*\])\s*$/i.test(String(predicates))
     if (bigquery && parts.length && uk.length && (strategy === "merge" || !strategy) && !hasPredicates)
@@ -972,7 +1000,11 @@ export function joinTargets(sql: string, added: string[]): JoinTarget[] {
  *  Empty when the model has a UNION: another branch may fill the column. A NULL set in a CTE is
  *  not counted, since a later layer may still populate the column. */
 export function literalNullColumns(sql: string): Set<string> {
-  const s = sql.replace(/--[^\n]*/g, " ").replace(/\{#[\s\S]*?#\}/g, " ")
+  // One left-to-right pass: comments dropped, string literal contents blanked, so
+  // `'… null as code'` is not a projection and a quote in a comment pairs with nothing.
+  const s = sql.replace(/--[^\n]*|\{#[\s\S]*?#\}|'(?:[^']|'')*'/g, (m) =>
+    m.startsWith("'") ? `'${m.slice(1, -1).replace(/[^\n]/g, " ")}'` : " ",
+  )
   const out = new Set<string>()
   if (/\bunion\b/i.test(s)) return out
   const top = topLevel(s)

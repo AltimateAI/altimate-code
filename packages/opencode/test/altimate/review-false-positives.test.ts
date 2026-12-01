@@ -83,6 +83,10 @@ describe("structural catalog checks", () => {
   test("CASE without END checks the whole model, so a multi-line CASE is fine", () => {
     const multi = "select\n  case\n    when a > 0 then 'pos'\n    else 'neg'\n  end as sign\nfrom t"
     expect(fires("case-when-no-end", multi, ["  case", "    when a > 0 then 'pos'"])).toBe(false)
+    // A changed `case when` line whose END is on a later line reaches the balance check.
+    const split = "select\n  case when a > 0 then 'pos'\n    else 'neg'\n  end as sign\nfrom t"
+    expect(fires("case-when-no-end", split, ["  case when a > 0 then 'pos'"])).toBe(false)
+    expect(fires("case-when-no-end", split.replace("  end as sign", "  as sign"), ["  case when a > 0 then 'pos'"])).toBe(true)
     expect(fires("case-when-no-end", "select case when a > 0 then 1 from t")).toBe(true)
     // Jinja branches can emit a CASE per branch with one shared END: abstain.
     const jinja = "select {% if x %}case when a then 1{% else %}case when b then 2{% endif %} end from t"
@@ -421,7 +425,9 @@ describe("whole-model shapes need the shape itself, not its words anywhere", () 
     expect(fires("unqualified-column-multi-table", sql, ["  name"])).toBe(true)
     expect(fires("unqualified-column-multi-table", "select\n  a.id,\n  b.name\nfrom a\njoin b on a.k = b.k", ["  b.name"])).toBe(false)
     // A bare column in a SELECT without a join, while another block joins with qualified columns.
-    expect(fires("unqualified-column-multi-table", "with s as (select id, name from t)\nselect s.id, u.x from s join u on s.id = u.id", ["with s as (select id, name from t)"])).toBe(false)
+    expect(fires("unqualified-column-multi-table", "with s as (\n  select id,\n  name\n  from t\n)\nselect s.id, u.x from s join u on s.id = u.id", ["  name"])).toBe(false)
+    // The same added bare line fires once its own block joins.
+    expect(fires("unqualified-column-multi-table", "with s as (\n  select t.id,\n  name\n  from t\n  join v on t.id = v.id\n)\nselect s.id, u.x from s join u on s.id = u.id", ["  name"])).toBe(true)
   })
 })
 

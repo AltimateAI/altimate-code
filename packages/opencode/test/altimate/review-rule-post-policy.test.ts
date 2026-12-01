@@ -99,9 +99,14 @@ describe("dropByRulePolicy", () => {
 
   test("AI findings are never dropped, whatever their verdict, severity or rule id", () => {
     const fs = [ai(1, "warning"), ai(2, "critical"), ai(3, "suggestion", NOISY)]
-    const r = dropByRulePolicy(fs, new Map())
+    // Deterministic controls with the same verdicts are dropped.
+    const controls = [rule(1, "warning"), rule(3, "suggestion", NOISY)]
+    const r = dropByRulePolicy(
+      [...fs, ...controls],
+      verdicts([[fs[0], "unverifiable"], [fs[2], "unverifiable"], [controls[0], "unverifiable"], [controls[1], "unverifiable"]]),
+    )
     expect(r.kept).toEqual(fs)
-    expect(r.dropped).toEqual({ unverifiable_high_sev: 0, noisy_type_not_confirmed: 0 })
+    expect(r.dropped).toEqual({ unverifiable_high_sev: 1, noisy_type_not_confirmed: 1 })
   })
 
   test("a custom noisy list replaces the default", () => {
@@ -215,6 +220,9 @@ interface RunOpts {
   finderState?: "ok" | "timeout" | "error"
   /** The rule run's single batch state (every verdict names batch 0). */
   batchState?: "ok" | "timeout" | "error" | "budget"
+  /** Several batches: the batch of each rule finding sent (by index) and each batch's state. */
+  batchAt?: (i: number) => number
+  batchStates?: Array<"ok" | "timeout" | "error" | "budget">
   mode?: "comment" | "gate"
 }
 
@@ -253,7 +261,7 @@ function run(o: RunOpts = {}, seen: AiReviewInput[] = []) {
                 evidence: v ? "quoted" : null,
                 toolsUsed: [],
                 noVerdict: !v,
-                batch: 0,
+                batch: o.batchAt?.(i) ?? 0,
               }
             })
             const reviewed = records.filter((r) => !r.noVerdict).length
@@ -275,6 +283,16 @@ function run(o: RunOpts = {}, seen: AiReviewInput[] = []) {
                   unreviewed: 0,
                   ...(state === "skipped" ? {} : { ruleVerdicts: records }),
                   ...(o.batchState ? { batches: [{ findings: rules.length, state: o.batchState, turns: 1, toolCalls: 0 }] } : {}),
+                  ...(o.batchStates
+                    ? {
+                        batches: o.batchStates.map((state, k) => ({
+                          findings: rules.filter((_, i) => (o.batchAt?.(i) ?? 0) === k).length,
+                          state,
+                          turns: 1,
+                          toolCalls: 0,
+                        })),
+                      }
+                    : {}),
                 },
                 ruleVerifier: {
                   state,
@@ -428,13 +446,25 @@ describe("round 2: rule noise fails open", () => {
     const seen: AiReviewInput[] = []
     const all = await run({ runner: critRunner }, seen)
     const sent = seen[0].verifyRulesAfter!
-    // One finding's batch answered; the warnings' batch failed (no verdict), run state ok.
-    const env = await run({ runner: critRunner, verdictAt: (i) => (sent[i].severity === "warning" ? undefined : "confirmed") })
     expect(sent.some((f) => f.severity === "warning")).toBe(true)
     expect(sent.some((f) => f.severity !== "warning")).toBe(true)
-    expect(env.rulePolicy?.applied).toBe(true)
-    expect(env.findings).toEqual(all.findings)
-    expect(env.rulePolicy?.dropped.unverifiable_high_sev).toBe(0)
+    // The warnings sit in batch 1, the rest in batch 0, which answered and refuted them.
+    const batchAt = (i: number) => (sent[i].severity === "warning" ? 1 : 0)
+    const answered = sent.filter((f) => f.severity !== "warning").map((f) => f.id)
+    // An errored batch returns no verdicts.
+    const errored = await run({
+      runner: critRunner,
+      batchAt,
+      batchStates: ["ok", "error"],
+      verdictAt: (i) => (batchAt(i) === 1 ? undefined : "refuted"),
+    })
+    expect(errored.rulePolicy?.applied).toBe(true)
+    expect(errored.findings.some((f) => answered.includes(f.id))).toBe(false)
+    expect(errored.findings.map((f) => f.id)).toEqual(all.findings.filter((f) => !answered.includes(f.id)).map((f) => f.id))
+    expect(errored.rulePolicy?.dropped.unverifiable_high_sev).toBe(0)
+    // A timed-out batch's verdicts count as none: its warnings stay even when marked refuted.
+    const timedOut = await run({ runner: critRunner, batchAt, batchStates: ["ok", "timeout"], verdictAt: () => "refuted" })
+    expect(timedOut.findings.map((f) => f.id)).toEqual(errored.findings.map((f) => f.id))
   })
 
   test("verdict: a refuted critical rule finding is posted and still blocks", async () => {

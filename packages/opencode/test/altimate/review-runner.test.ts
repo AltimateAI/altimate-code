@@ -282,9 +282,15 @@ describe("validation against a partial schema", () => {
         sources: {},
       }),
     )
-    dispatcherSpy = spyOn(Dispatcher, "call").mockImplementation((async () => notFound) as any)
+    const schemas: any[] = []
+    dispatcherSpy = spyOn(Dispatcher, "call").mockImplementation((async (_m: string, params: any) => {
+      schemas.push(params?.schema_context)
+      return notFound
+    }) as any)
     const runner = createDispatcherRunner({ manifestPath })
     expect((await runner.check("select id from stg", "duckdb")).issues?.some((i) => i.rule === "validate")).toBe(false)
+    // The manifest-derived schema reached the engine, so validation ran and the error was filtered.
+    expect(Object.keys(schemas[0]?.tables ?? {}).some((t) => t.includes("fct"))).toBe(true)
   })
 
   test("manifest-only schema: an undocumented column is not reported as missing", async () => {
@@ -300,9 +306,14 @@ describe("validation against a partial schema", () => {
       }),
     )
     const colNotFound = { data: { validation: { errors: [{ message: "Column 'name' not found in table 'fct'" }] } } }
-    dispatcherSpy = spyOn(Dispatcher, "call").mockImplementation((async () => colNotFound) as any)
+    const schemas: any[] = []
+    dispatcherSpy = spyOn(Dispatcher, "call").mockImplementation((async (_m: string, params: any) => {
+      schemas.push(params?.schema_context)
+      return colNotFound
+    }) as any)
     const runner = createDispatcherRunner({ manifestPath })
     expect((await runner.check("select id, name from fct", "duckdb")).issues?.some((i) => i.rule === "validate")).toBe(false)
+    expect(Object.keys(schemas[0]?.tables ?? {}).some((t) => t.includes("fct"))).toBe(true)
   })
 
   test("catalog schema: a missing table is still reported", async () => {

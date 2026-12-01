@@ -21,8 +21,9 @@ export function blankComments(sql: string): string {
       out += sql.slice(i, j + 1)
       i = j + 1
     } else if (c === "-" && sql[i + 1] === "-") {
-      const end = sql.indexOf("\n", i)
-      const stop = end < 0 ? sql.length : end
+      // A line comment ends at LF or a bare CR.
+      const end = sql.slice(i).search(/[\r\n]/)
+      const stop = end < 0 ? sql.length : i + end
       out += " ".repeat(stop - i)
       i = stop
     } else if (c === "/" && sql[i + 1] === "*") {
@@ -38,10 +39,11 @@ export function blankComments(sql: string): string {
   return out
 }
 
-/** Text with comments, quoted strings and parenthesized groups blanked, same length. */
+/** Text with comments, quoted strings, quoted identifiers and parenthesized groups blanked, same length. */
 function flatten(sql: string): string {
   let s = blankComments(sql)
-  s = s.replace(/'(?:[^']|'')*'/g, (m) => "'" + "_".repeat(m.length - 2) + "'")
+  // Quoted names too, so `"from"` or `"a,b"` is not read as a keyword or a comma.
+  s = s.replace(/'(?:[^']|'')*'|"(?:[^"]|"")*"|`[^`]*`/g, (m) => m[0] + "_".repeat(m.length - 2) + m[0])
   let out = ""
   let depth = 0
   for (const c of s) {
@@ -82,7 +84,8 @@ export function selectListNames(sql: string, opts: { complete?: boolean } = {}):
   const flat = flatten(sql)
   const start = finalSelectStart(flat)
   if (start === undefined) return null
-  const fromRel = flat.slice(start).search(/\b(from|union|intersect|except|minus)\b/i)
+  // A list ends at FROM, a set operator, or (no FROM) a clause that can follow it.
+  const fromRel = flat.slice(start).search(/\b(from|union|intersect|except|minus|where|group|having|order|limit)\b/i)
   const listFlat = flat.slice(start, fromRel < 0 ? undefined : start + fromRel)
   const listRaw = blankComments(sql).slice(start, fromRel < 0 ? undefined : start + fromRel)
   // Split on top-level commas (the flattened text has no nested commas).
@@ -91,11 +94,13 @@ export function selectListNames(sql: string, opts: { complete?: boolean } = {}):
   for (const piece of listFlat.split(",")) {
     const raw = listRaw.slice(pos, pos + piece.length)
     pos += piece.length + 1
-    const item = piece.replace(/^\s*(distinct|all)\s+/i, "").trim()
+    // `DISTINCT ON (…)` is blanked to `on ( )` in the flat text; skip the same length in the raw text.
+    const prefix = /^\s*(distinct\s+on\s*\(\s*\)\s*|(distinct|all)\s+)/i.exec(piece)?.[0].length ?? 0
+    const item = piece.slice(prefix).trim()
     if (!item) continue
     if (/(^|\.)\*$/.test(item)) return null
-    const rawItem = raw.trim().replace(/^(distinct|all)\s+/i, "")
-    const bare = /^(?:[A-Za-z_][A-Za-z0-9_$]*\.)*("[^"]+"|[A-Za-z_][A-Za-z0-9_$]*)$/.exec(rawItem)
+    const rawItem = raw.slice(prefix).trim()
+    const bare = /^(?:(?:"[^"]+"|`[^`]+`|[A-Za-z_][A-Za-z0-9_$]*)\.)*("[^"]+"|`[^`]+`|[A-Za-z_][A-Za-z0-9_$]*)$/.exec(rawItem)
     let name = bare ? unquote(bare[1]) : undefined
     if (!name) {
       const m = /\s(as\s+)?("[^"]+"|`[^`]+`|[A-Za-z_][A-Za-z0-9_$]*)\s*$/i.exec(rawItem)
@@ -129,9 +134,11 @@ export function finalSelectNames(sql: string, opts: { complete?: boolean } = {})
     const from = /^\s*\*\s+from\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:(?:where|order|limit|qualify)\b[\s\S]*)?;?\s*$/i.exec(tail)
     if (!from) return null
     // The CTE's body: the parenthesis after `<name> as`.
-    const def = new RegExp(`(?:\\bwith\\s+(?:recursive\\s+)?|,\\s*)${from[1]}\\s+as\\s*\\(`, "i").exec(text)
-    if (!def) return null
-    const open = def.index + def[0].length - 1
+    // A name defined more than once (a nested WITH reusing it) is ambiguous: unknown.
+    const defs = [...text.matchAll(new RegExp(`(?:\\bwith\\s+(?:recursive\\s+)?|,\\s*)${from[1]}\\s+as\\s*\\(`, "gi"))]
+    if (defs.length !== 1) return null
+    const def = defs[0]
+    const open = def.index! + def[0].length - 1
     let level = 0
     let close = -1
     for (let i = open; i < text.length && close < 0; i++) {

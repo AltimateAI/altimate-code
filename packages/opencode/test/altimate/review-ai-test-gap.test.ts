@@ -1,8 +1,20 @@
-import { describe, test, expect, spyOn, mock, afterEach, beforeAll } from "bun:test"
+import { describe, test, expect, spyOn, mock, afterEach, beforeAll, afterAll } from "bun:test"
 import { listedFiles, testGapFileList, TEST_GAP_INSTRUCTION, runAiReview, type AiReviewFile } from "../../src/altimate/review/ai-review"
 import { LLM } from "../../src/session/llm"
 import { Provider } from "../../src/provider/provider"
 import { registerAll as registerCoreHandlers } from "../../src/altimate/native/altimate-core"
+
+// Ambient ALTIMATE_REVIEW_* settings (an experiment shell's dry run, replay, quotas) must not steer these tests.
+// Cleared at load, before any describe block snapshots the environment; restored after the file.
+const ambientReviewEnv: Record<string, string | undefined> = {}
+for (const k of Object.keys(process.env).filter((k) => k.startsWith("ALTIMATE_REVIEW_"))) {
+  ambientReviewEnv[k] = process.env[k]
+  delete process.env[k]
+}
+afterAll(() => {
+  for (const k of Object.keys(process.env).filter((k) => k.startsWith("ALTIMATE_REVIEW_"))) delete process.env[k]
+  Object.assign(process.env, ambientReviewEnv)
+})
 
 // Another test file may have called `Dispatcher.reset()`: put the core handlers
 // back, so the lane can read its system prompt and parse the model's answer.
@@ -63,6 +75,8 @@ describe("test-gap instruction (ALTIMATE_REVIEW_AI_TEST_GAP=1)", () => {
       if (prev === undefined) delete process.env.ALTIMATE_REVIEW_AI_TEST_GAP
       else process.env.ALTIMATE_REVIEW_AI_TEST_GAP = prev
     }
+    // Both runs reached the model; a skipped lane would leave nothing to compare.
+    expect(seen).toHaveLength(2)
     const [off, on] = seen
     expect(off.system[0]).not.toContain(TEST_GAP_INSTRUCTION)
     expect(on.system[0].endsWith(TEST_GAP_INSTRUCTION)).toBe(true)

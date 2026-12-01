@@ -214,7 +214,10 @@ export function parseCoderabbit(text: string, path: string): Convention[] {
   let doc: unknown
   try {
     doc = YAML.parse(text)
-  } catch {
+  } catch (err) {
+    // Not fatal, but not silent: the team would otherwise lose every path instruction unnoticed.
+    const why = (err instanceof Error ? err.message : String(err)).split("\n")[0].slice(0, 200)
+    process.stderr.write(`altimate review: ${path} on the base branch is not valid YAML (${why}); its review instructions are ignored\n`)
     return []
   }
   if (!doc || typeof doc !== "object") return []
@@ -285,8 +288,9 @@ export interface LoadConventionsInput {
 /** Provider-prefixed tokens and cloud key ids: shapes ordinary prose never has. */
 const TOKEN_RE =
   /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{35}|npm_[A-Za-z0-9]{36}|(?:AKIA|ASIA)[A-Z0-9]{16})\b/g
-/** `scheme://user:password@`: the userinfo of a URL that carries a password. */
-const URL_USERINFO_RE = /\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+:[^\s/@]+@/gi
+/** `scheme://user:password@`: the userinfo of a URL that carries a password. The password may hold
+ *  an unescaped `@`, so it runs to the last `@` before the path. */
+const URL_USERINFO_RE = /\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+:[^\s/]+@/gi
 /** `key: value` / `key=value` where the key names a secret. */
 const SECRET_KV_RE =
   /\b([A-Za-z0-9_.-]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)[A-Za-z0-9_.-]*)(["']?[ \t]*[:=][ \t]*["']?)([^\s"',;)]+)/gi

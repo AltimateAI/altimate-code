@@ -2462,7 +2462,10 @@ describe("orchestrate", () => {
       if (reviewers[0] === "dbt_patterns" && twins === "none") continue
       const pii = env.findings.filter((f) => f.category === "pii_exposure")
       expect({ reviewers, reported: pii.length > 0 }).toEqual({ reviewers, reported: true })
-      if (reviewers[0] === "dbt_patterns" && twins === "warning") continue
+      if (reviewers[0] === "dbt_patterns" && twins === "warning") {
+        expect({ reviewers, severities: [...new Set(pii.map((f) => f.severity))] }).toEqual({ reviewers, severities: ["warning"] })
+        continue
+      }
       expect({ reviewers, critical: pii.some((f) => f.severity === "critical") }).toEqual({ reviewers, critical: true })
       // A regex twin alone is a pattern finding: it blocks only when proven new
       // without a compiled base (`provenNewPii`); otherwise only the engine blocks.

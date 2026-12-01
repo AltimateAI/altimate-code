@@ -45,6 +45,11 @@ function testsOf(doc: any): TestRef[] {
     for (const t of list) {
       if (typeof t === "string") out.push({ entity, column, test: t, args: {} })
       else if (t && typeof t === "object") {
+        // dbt's alternative form `{name: <alias>, test_name: <test>, …}` keeps its arguments beside the name.
+        if (typeof (t as any).test_name === "string") {
+          out.push({ entity, column, test: (t as any).test_name, args: t as Record<string, any> })
+          continue
+        }
         const [k] = Object.keys(t)
         if (k) out.push({ entity, column, test: k, args: (t as any)[k] ?? {} })
       }
@@ -56,6 +61,16 @@ function testsOf(doc: any): TestRef[] {
       read(e.data_tests ?? e.tests, e.name)
       for (const c of Array.isArray(e.columns) ? e.columns : [])
         if (typeof c?.name === "string") read(c.data_tests ?? c.tests, e.name, c.name)
+    }
+  }
+  for (const src of Array.isArray(doc?.sources) ? doc.sources : []) {
+    if (typeof src?.name !== "string") continue
+    for (const tbl of Array.isArray(src.tables) ? src.tables : []) {
+      if (typeof tbl?.name !== "string") continue
+      const entity = `${src.name}.${tbl.name}`
+      read(tbl.data_tests ?? tbl.tests, entity)
+      for (const c of Array.isArray(tbl.columns) ? tbl.columns : [])
+        if (typeof c?.name === "string") read(c.data_tests ?? c.tests, entity, c.name)
     }
   }
   return out
@@ -137,7 +152,12 @@ function segmentsOf(file: string, layout?: DbtProjectLayout): string[] {
   const rel = root && file.startsWith(root) ? file.slice(root.length) : file
   const parts = rel.split("/").slice(0, -1)
   const resourceDirs = layout ? Object.values(layout.dirs).flat() : ["models", "seeds", "snapshots", "tests"]
-  return resourceDirs.includes(parts[0]) ? parts.slice(1) : parts
+  // A resource path can have several segments (`warehouse/models`): strip the longest that matches.
+  const prefix = resourceDirs
+    .map((d) => d.replace(/^\.\/|\/$/g, "").split("/"))
+    .filter((d) => d.length <= parts.length && d.every((seg, i) => parts[i] === seg))
+    .sort((a, b) => b.length - a.length)[0]
+  return prefix ? parts.slice(prefix.length) : parts
 }
 
 export function detectTestAdequacy(input: {
@@ -159,10 +179,15 @@ export function detectTestAdequacy(input: {
     const name = shortName(t.test)
     // Different expressions on the same model are a valid invariant (e.g. sum of
     // line items equals the order total); only the same expression is circular.
+    // Literal contents stay exact: `'A'` and `'a'` can differ.
+    const exprKey = (v: unknown) =>
+      String(v ?? "")
+        .split(/('(?:[^']|'')*')/)
+        .map((part, i) => (i % 2 ? part : part.replace(/\s+/g, "").toLowerCase()))
+        .join("")
     const sameExpression =
       name !== "expect_table_aggregation_to_equal_other_table" ||
-      String(arg(t, "compare_expression") ?? arg(t, "expression") ?? "").replace(/\s+/g, "").toLowerCase() ===
-        String(arg(t, "expression") ?? "").replace(/\s+/g, "").toLowerCase()
+      exprKey(arg(t, "compare_expression") ?? arg(t, "expression")) === exprKey(arg(t, "expression"))
     // `cardinality_equality` compares this column with `field` on the other
     // model; against itself it is circular only when the field is the same column.
     const sameField =
@@ -195,7 +220,8 @@ export function detectTestAdequacy(input: {
           `They inherit \`severity: warn\` from \`dbt_project.yml\`${where}, so failures are reported but never fail \`dbt build\`. ` +
             "If a test should gate the build, set `config: {severity: error}` on it."),
       )
-    else if (inheritingThreshold.length && inherited.error_if && allowedFailures(inherited.error_if) !== 0)
+    // Independent: one test can inherit `warn` while another (local `severity: error`) inherits the threshold.
+    if (inheritingThreshold.length && inherited.error_if && allowedFailures(inherited.error_if) !== 0)
       out.push(
         finding(file, undefined, "test-inherits-threshold", "suggestion", `${inheritingThreshold.length} new test(s) in ${file.path} inherit \`error_if: ${inherited.error_if}\``,
           `They fail only when \`${inherited.error_if}\` rows fail, a threshold inherited from \`dbt_project.yml\`${where}. ` +

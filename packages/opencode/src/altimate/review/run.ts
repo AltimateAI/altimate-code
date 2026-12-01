@@ -696,7 +696,8 @@ export async function projectAdapters(
   const lines = await grepMatchesAt(cwd, head, `macro[[:space:]]+(${ADAPTERS.join("|")})__`, `${prefix}*.sql`)
   const seen = new Set<string>()
   for (const line of lines ?? []) {
-    if (line.includes("/dbt_packages/")) continue
+    // `HEAD:dbt_packages/…` or `:dbt_packages/…` for a project at the repository root.
+    if (/(^|[:/])dbt_packages\//.test(line)) continue
     const m = /macro\s+(\w+?)__$/.exec(line)
     if (m) seen.add(m[1] === "presto" ? "trino" : m[1])
   }
