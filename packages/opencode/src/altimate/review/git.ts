@@ -253,11 +253,11 @@ export async function grepFixedAt(
     failed = err.code !== 1
   }
   const hits: Array<{ path: string; line: number; text: string }> = []
-  for (const row of out.split("\n")) {
-    const rest = ref && row.startsWith(ref + ":") ? row.slice(ref.length + 1) : row
-    const m = /^([^\0]+)\0(\d+)\0(.*)$/.exec(rest)
-    if (!m) continue
-    hits.push({ path: m[1], line: Number(m[2]), text: m[3].slice(0, 300) })
+  // A record is `path NUL line NUL text LF`. Only the text is LF-free: a path may hold a newline,
+  // so records are matched whole rather than split on newlines.
+  for (const m of out.matchAll(/([^\0]+)\0(\d+)\0([^\n]*)(?:\n|$)/g)) {
+    const p = ref && m[1].startsWith(ref + ":") ? m[1].slice(ref.length + 1) : m[1]
+    hits.push({ path: p, line: Number(m[2]), text: m[3].slice(0, 300) })
     if (hits.length >= maxHits) break
   }
   return failed && !hits.length ? undefined : hits
@@ -330,6 +330,18 @@ async function fetchTargetHistory(
 ): Promise<boolean> {
   if (branch.startsWith("-")) return false
   const shallow = async () => (await git(["rev-parse", "--is-shallow-repository"], cwd)).trim() === "true"
+  // A fetch right after another one that rewrote `.git/shallow` can stop with
+  // "shallow file has changed since we read it" (git cannot tell the two
+  // writes apart within the file's timestamp resolution): wait and retry once.
+  const deepen = async (args: string[]) => {
+    try {
+      await git(args, cwd)
+    } catch (e) {
+      if (!/shallow file has changed/.test(String((e as { stderr?: unknown })?.stderr ?? e))) throw e
+      await new Promise((resolve) => setTimeout(resolve, 1100))
+      await git(args, cwd)
+    }
+  }
   try {
     // In a shallow checkout, fetch only recent target history; the loop below
     // deepens it. A full fetch would pull the target branch's whole history.
@@ -342,10 +354,17 @@ async function fetchTargetHistory(
   for (const depth of [50, 200, 1000]) {
     try {
       if (!(await shallow())) return false
-      // Deepen the history of the head being reviewed, which may differ from
-      // the checkout (`--head <ref>`).
+      // Deepen the target branch, then the head being reviewed, which may
+      // differ from the checkout (`--head <ref>`). They are two fetches: asked
+      // for with the head, git deepens only the head and leaves the branch as
+      // it was.
       const headSha = (await git(["rev-parse", "--verify", `${head}^{commit}`], cwd)).trim()
-      await git(["fetch", "--no-tags", `--deepen=${depth}`, "origin", `+refs/heads/${branch}:refs/remotes/origin/${branch}`, headSha], cwd)
+      const target = `+refs/heads/${branch}:refs/remotes/origin/${branch}`
+      await deepen(["fetch", "--no-tags", `--deepen=${depth}`, "origin", target])
+      if (await found()) return true
+      // A head the remote does not serve (a local commit, a fork's head) is not
+      // fatal: the target's own deepening may still reach the merge-base.
+      await deepen(["fetch", "--no-tags", `--deepen=${depth}`, "origin", target, headSha]).catch(() => undefined)
     } catch {
       return false
     }
@@ -442,7 +461,13 @@ export async function resolveReviewBase(opts: ResolveBaseOptions): Promise<Resol
  *  path does not exist there. `rel` is repository-relative, POSIX. */
 export async function showAtRef(cwd: string, ref: string, rel: string): Promise<string | undefined> {
   try {
-    return await git(["show", `${ref}:${rel}`], cwd)
+    // Untranslated messages: the absent-path check below matches git's English text.
+    const { stdout } = await exec("git", ["show", `${ref}:${rel}`], {
+      cwd,
+      maxBuffer: 64 * 1024 * 1024,
+      env: { ...process.env, LC_ALL: "C" },
+    })
+    return stdout
   } catch (err) {
     // Only "the path is not in that commit" means absent. Any other failure
     // (bad ref, corrupt object, git missing) must surface: callers such as the
