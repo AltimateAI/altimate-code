@@ -62,8 +62,10 @@ describe("fix 1: a reindent does not hide a changed FROM/JOIN source", () => {
       "select customer_id,\n    ssn\nfrom spouses",
       "-  ssn\n-from customers\n+    ssn\n+from spouses\n",
     )
-    expect(r.verdict).toBe("REQUEST_CHANGES")
+    // Reported as critical. Only the pattern check sees it here and the base is readable,
+    // so it is advice, not a block (see `provenNewPii`).
     expect(r.critical).toBe(true)
+    expect(r.verdict).toBe("COMMENT")
   })
 
   // With an `on` join the unqualified `ssn` resolves to `customers|spouses.ssn`,

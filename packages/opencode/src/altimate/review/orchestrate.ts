@@ -1757,12 +1757,17 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   // tell a new column from one the base already exposed: report them like the
   // other PII lanes, as a warning of unknown confidence that never blocks.
   // Unless the raw base proves the column new (`rawBaseLacks`): then the twin
-  // keeps its severity.
+  // keeps its severity and is marked, so it counts toward the verdict as the
+  // one pattern finding that blocks without being named in `blockingRules`.
   for (const [i, f] of merged.entries()) {
     const rule = (f.evidence?.result as { rule?: string } | undefined)?.rule
     if (f.category !== "pii_exposure" || (rule !== "pii_into_mart" && rule !== "select-pii-columns")) continue
     const ctx = ctxByPath.get(f.file)
-    if (!ctx || !hasOldSide(ctx.file) || ctx.engineOldSql || provenNewTwin(f)) continue
+    if (!ctx || !hasOldSide(ctx.file) || ctx.engineOldSql) continue
+    if (provenNewTwin(f)) {
+      if (f.evidence) merged[i] = { ...f, evidence: { ...f.evidence, result: { ...(f.evidence.result as object), provenNew: true } } }
+      continue
+    }
     merged[i] = { ...f, severity: f.severity === "critical" ? "warning" : f.severity, confidence: "unknown" }
   }
 

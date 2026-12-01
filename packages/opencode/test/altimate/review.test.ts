@@ -1,5 +1,6 @@
 import { describe, test, expect, spyOn } from "bun:test"
 import * as RuleCatalog from "../../src/altimate/review/rule-catalog"
+import { provenNewPii } from "../../src/altimate/review/verdict"
 import {
   makeFinding,
   fingerprint,
@@ -2365,7 +2366,8 @@ describe("orchestrate", () => {
           expect(intoMart.map((f) => (f.evidence?.result as any)?.column)).toEqual(["ssn"])
           expect(intoMart[0].severity).toBe("critical")
         }
-        expect(env.verdict).toBe("REQUEST_CHANGES")
+        // A regex twin judged against a base the engine could read is a pattern finding: it comments, and only the engine blocks.
+        expect(env.verdict).toBe(reviewers.length ? "COMMENT" : "REQUEST_CHANGES")
       }
     }
     // Control: only the alias changes, the source stays (`c.ssn as tax_ref` →
@@ -2449,7 +2451,10 @@ describe("orchestrate", () => {
       expect({ reviewers, reported: pii.length > 0 }).toEqual({ reviewers, reported: true })
       if (reviewers[0] === "dbt_patterns" && twins === "warning") continue
       expect({ reviewers, critical: pii.some((f) => f.severity === "critical") }).toEqual({ reviewers, critical: true })
-      expect({ reviewers, verdict: env.verdict }).toEqual({ reviewers, verdict: "REQUEST_CHANGES" })
+      // A regex twin alone is a pattern finding: it blocks only when proven new
+      // without a compiled base (`provenNewPii`); otherwise only the engine blocks.
+      const twinBlocks = reviewers[0] !== "dbt_patterns" || pii.some(provenNewPii)
+      expect({ reviewers, verdict: env.verdict }).toEqual({ reviewers, verdict: twinBlocks ? "REQUEST_CHANGES" : "COMMENT" })
       if (reviewers[0] === "pii_exposure") {
         const broad = env.findings.filter((f) => f.evidence?.tool === "schema.detect_pii")
         expect(broad.map((f) => (f.evidence?.result as any)?.columns)).toEqual([broadColumns])
@@ -3016,7 +3021,9 @@ describe("orchestrate", () => {
     })
     const intoMart = env.findings.filter((f) => (f.evidence?.result as any)?.rule === "pii_into_mart")
     expect(intoMart.map((f) => (f.evidence?.result as any)?.column)).toEqual(["ssn"])
-    expect(env.verdict).toBe("REQUEST_CHANGES")
+    expect(intoMart[0].severity).toBe("critical")
+    // A regex twin judged against a base the engine could read is a pattern finding: it comments, and only the engine blocks.
+    expect(env.verdict).toBe("COMMENT")
   })
 
   test("a pure reindent drops the regex twins even when base PII detection misses the column", async () => {
@@ -3143,7 +3150,8 @@ describe("orchestrate", () => {
       )
       expect(ssn.length).toBeGreaterThan(0)
       if (reviewers.length) expect((ssn[0].evidence?.result as any)?.rule).toBe("pii_into_mart")
-      expect(env.verdict).toBe("REQUEST_CHANGES")
+      // A regex twin judged against a base the engine could read is a pattern finding: it comments, and only the engine blocks.
+      expect(env.verdict).toBe(reviewers.length ? "COMMENT" : "REQUEST_CHANGES")
     }
   })
 

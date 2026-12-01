@@ -41,13 +41,27 @@ export const VCS_EVENT: Record<Verdict, "COMMENT" | "REQUEST_CHANGES"> = {
   REQUEST_CHANGES: "REQUEST_CHANGES",
 }
 
+/** A regex PII twin (`pii_into_mart`, `select-pii-columns`) that the review
+ *  marked as proven new without a compiled base. Only the orchestrator sets the
+ *  mark, and only on those two rules. */
+export function provenNewPii(f: Pick<Finding, "category" | "evidence">): boolean {
+  if (f.category !== "pii_exposure") return false
+  const result = f.evidence?.result as { rule?: unknown; provenNew?: unknown } | undefined
+  return result?.provenNew === true && (result.rule === "pii_into_mart" || result.rule === "select-pii-columns")
+}
+
 /** Whether a finding may influence the verdict: deterministic engine
  *  findings always; catalog (pattern) findings only when the rubric names the
- *  rule in `blockingRules`; advisory AI findings never. */
+ *  rule in `blockingRules`; advisory AI findings never.
+ *
+ *  One catalog finding counts without being named: a PII twin the review
+ *  proved new against a base it could not compile (`provenNewPii`). The engine
+ *  cannot decide that case, and an unreported new SSN is the costlier error. */
 export function verdictEligible(f: Finding, rubric: Rubric = DEFAULT_RUBRIC): boolean {
   const origin = findingOrigin(f)
   if (origin === "engine") return true
   if (origin === "ai") return false
+  if (provenNewPii(f)) return true
   const rule = catalogRuleId(f)
   if (!rule) return false
   const id = normalizeRuleId(rule)
