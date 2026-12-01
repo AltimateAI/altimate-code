@@ -269,11 +269,11 @@ altimate debug bundle
 
 This writes `altimate-debug-report-<time>.md` in the current folder (use `--output <path>` to choose another place). Run it from the project folder where the problem happens, so it reads that project's configuration. It lists the problems it detected first, then the evidence:
 
-- **Environment:** version and install method, operating system, terminal, Bun and Node.js versions, the Altimate account and free tier, and the telemetry machine id and last launch id, which let support find your events without asking for logs.
-- **Configuration:** each config file in the order it is merged and whether it loads, the `model` and `small_model` settings with the file that set each, the last model picked in the app, on/off settings, the permission mode, plugin names, and where skills and rules files are found, with counts.
-- **Credentials:** for each provider, where a credential was found (`auth.json`, an environment variable by name, or the config) and when a stored OAuth sign-in expires (API keys carry no expiry). Values are never read.
+- **Environment:** version and install method, operating system, terminal, Bun and Node.js versions, the Altimate account and free tier, and the telemetry machine id (left out when telemetry is off) and last launch id, which let support find your events without asking for logs.
+- **Configuration:** each config file in the order it is merged and whether it loads, the `model` and `small_model` settings with the file that set each, the last model picked in the app, on/off settings, the permission mode, plugin names, and where skills and rules files are found, with counts (skill counts do not follow symlinks).
+- **Credentials:** for each provider, where a credential was found (`auth.json`, an environment variable by name, or the config) and when a stored OAuth sign-in expires (API keys carry no expiry). Credential values are never included in the report.
 - **Warehouse connections:** names, types, sign-in method and which fields are set, never values.
-- **Workspace:** whether the project is linked to an Altimate workspace, and when its skills and memory last synced.
+- **Workspace:** whether the project is linked to an Altimate workspace, whether the link belongs to the account signed in now, and when its skills and memory last synced.
 - **Runtime health:** whether the native modules (the SQL engine, the file watcher, DuckDB) load, the size of the log, database and cache, free disk space, and a newer release if the app has seen one.
 - **Sessions (last 14 days):** how many sessions there were, how many kept the `New session - <time>` placeholder title, how many ended in an error, the median time to the first reply, and failed replies by error class and HTTP status. Titles and messages are never read into the report.
 - **Log:** MCP servers that failed to start, warehouse connection failures, failed session-title and prompt-enhancement requests (model, error class, HTTP status), and the last 300 log lines.
@@ -288,7 +288,7 @@ Passwords, keys, tokens and other secret settings (in `name=value`, JSON and con
 altimate debug probe
 ```
 
-Sends one short request, with tools off, to the chat model and to the model used for session titles, chosen the way a session chooses them (`small_model` when it is set). For each it prints the model, where it came from, and either the time it took or why it failed: the error class and HTTP status, for example `AI_APICallError, HTTP 401, class auth` for a rejected API key. The reply text is not printed, and the output goes through the same redaction as the bundle. Use it when chat works but session titles stay `New session - <time>`. Unlike `debug bundle` it starts your project and sends requests to your providers, so it is a separate command; it exits with status 1 when a request fails.
+Sends one short request, with tools off, to the chat model and to the model used for session titles, chosen the way a session chooses them: the default agent's own model or the default model for chat, and for titles a model set on the `title` agent, else `small_model`, else a small model picked from the chat model's provider, else the chat model. For each it prints the model, where it came from, and either the time it took or why it failed: the error class and HTTP status, for example `AI_APICallError, HTTP 401, class auth` for a rejected API key. The reply text is not printed, and the output goes through the same redaction as the bundle. Use it when chat works but session titles stay `New session - <time>`. Unlike `debug bundle` it starts your project and sends requests to your providers, so it is a separate command; it exits with status 1 when a request fails.
 
 ### Model catalogue
 

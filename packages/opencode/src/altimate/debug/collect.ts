@@ -123,9 +123,10 @@ async function accountFacts(): Promise<Facts["account"]> {
 /** The free tier's stored registration, read without refreshing or registering. */
 async function freeTierState(): Promise<Facts["account"]["freeTier"]> {
   try {
-    const { credentials } = await import("@/altimate/free/client")
+    const { credentials, gatewayUrl } = await import("@/altimate/free/client")
     const c = await credentials()
-    if (!c) return "not registered"
+    // A registration for another gateway is not used, as `credentialsForLoad` decides.
+    if (!c || c.baseURL !== gatewayUrl()) return "not registered"
     if (c.rejected) return "rejected"
     if (c.expiresAt && !(Date.parse(c.expiresAt) > Date.now())) return "expired"
     return "registered"
@@ -134,11 +135,18 @@ async function freeTierState(): Promise<Facts["account"]["freeTier"]> {
   }
 }
 
-/** Runs one collector; a failure leaves its section out rather than stopping the report. */
-async function guarded<T>(fn: () => Promise<T> | T): Promise<T | undefined> {
+/** Runs one collector; a failure leaves its section out rather than stopping the report, and is recorded in
+ * `failed` with the error's class so the report says the section is missing. */
+async function guarded<T>(
+  section: string,
+  failed: NonNullable<Facts["uncollected"]>,
+  fn: () => Promise<T> | T,
+): Promise<T | undefined> {
   try {
     return await fn()
-  } catch {
+  } catch (err) {
+    const name = (err as { name?: unknown } | undefined)?.name
+    failed.push({ section, error: typeof name === "string" && /^[A-Za-z0-9_.:-]{1,64}$/.test(name) ? name : "Error" })
     return undefined
   }
 }
@@ -461,14 +469,15 @@ export async function collect(opts: { network: boolean }): Promise<Facts> {
   }
   const { Database } = await import("@/storage/db")
   const dbPath = Database.Path
-  const config = await guarded(() => configFacts())
+  const uncollected: NonNullable<Facts["uncollected"]> = []
+  const config = await guarded("Configuration", uncollected, () => configFacts())
   const [credentials, workspace, runtimeHealth, sessions] = await Promise.all([
-    guarded(() =>
+    guarded("Credentials", uncollected, () =>
       readCredentialFacts(config?.providers ?? [], providersOf(config?.model?.value, config?.smallModel?.value, config?.lastPick)),
     ),
-    guarded(() => workspaceFacts()),
-    guarded(() => runtimeFacts(dbPath)),
-    guarded(() => (dbPath === ":memory:" ? undefined : sessionStats(dbPath))),
+    guarded("Workspace", uncollected, () => workspaceFacts()),
+    guarded("Runtime health", uncollected, () => runtimeFacts(dbPath)),
+    guarded("Sessions", uncollected, () => (dbPath === ":memory:" ? undefined : sessionStats(dbPath))),
   ])
   return {
     generatedAt: new Date().toISOString(),
@@ -495,6 +504,7 @@ export async function collect(opts: { network: boolean }): Promise<Facts> {
     runtimeHealth,
     sessions,
     machineId: readExistingMachineId() || undefined,
+    ...(uncollected.length ? { uncollected } : {}),
   }
 }
 // altimate_change end

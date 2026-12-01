@@ -8,12 +8,18 @@
 import fs from "fs"
 import path from "path"
 import { Global } from "@opencode-ai/core/global"
+import { Flag } from "@/flag/flag"
+import { Hash } from "@/util/hash"
 import type { CredentialFacts, ProviderCredential } from "./report"
 
 export interface CredentialInputs {
   /** Parsed auth.json: provider id → stored entry. */
   auth: Record<string, { type?: unknown; expires?: unknown }>
   authChangedAt?: string
+  /** Where the stored sign-ins came from when not `auth.json`: `OPENCODE_AUTH_CONTENT`, which replaces it. */
+  authSource?: string
+  /** The class of the error that stopped `auth.json` being read, when it exists but could not be used. */
+  authError?: string
   /** Provider id → the environment variables the catalogue lists for it. */
   catalogEnv: Record<string, string[]>
   env: NodeJS.ProcessEnv
@@ -22,6 +28,8 @@ export interface CredentialInputs {
   /** Providers the configured models name (`model`, `small_model`, the last pick), listed even with no credential. */
   wanted: string[]
 }
+
+const AUTH_TYPES = new Set(["oauth", "api", "wellknown"])
 
 /** Pure: the credential table from already-read inputs. */
 export function credentialFacts(i: CredentialInputs): CredentialFacts {
@@ -32,11 +40,12 @@ export function credentialFacts(i: CredentialInputs): CredentialFacts {
     return e
   }
   for (const [id, a] of Object.entries(i.auth)) {
-    const type = typeof a?.type === "string" ? a.type : "unknown"
+    // Only the types the auth store defines; any other text in the field is not copied.
+    const type = typeof a?.type === "string" && AUTH_TYPES.has(a.type) ? a.type : "unknown"
     const e = entry(id)
-    e.sources.push(`auth.json (${type})`)
-    if (type === "oauth" && typeof a.expires === "number" && a.expires > 0)
-      e.expiresAt = new Date(a.expires).toISOString()
+    e.sources.push(`${i.authSource ?? "auth.json"} (${type})`)
+    const expires = type === "oauth" && typeof a.expires === "number" && a.expires > 0 ? new Date(a.expires) : undefined
+    if (expires && Number.isFinite(expires.getTime())) e.expiresAt = expires.toISOString()
   }
   for (const [id, names] of Object.entries(i.catalogEnv)) {
     for (const n of names) if (i.env[n]) entry(id).sources.push(`env ${n}`)
@@ -49,13 +58,22 @@ export function credentialFacts(i: CredentialInputs): CredentialFacts {
   return {
     providers: [...out.values()].sort((a, b) => a.provider.localeCompare(b.provider)),
     authFileChangedAt: i.authChangedAt,
+    ...(i.authSource ? { authSource: i.authSource } : {}),
+    ...(i.authError ? { authFileError: i.authError } : {}),
   }
+}
+
+/** The catalogue file `ModelsDev` reads: `OPENCODE_MODELS_PATH`, else the cache file for the catalogue URL. */
+function catalogPath(): string {
+  if (Flag.OPENCODE_MODELS_PATH) return Flag.OPENCODE_MODELS_PATH
+  const source = Flag.OPENCODE_MODELS_URL || "https://models.dev"
+  return path.join(Global.Path.cache, source === "https://models.dev" ? "models.json" : `models-${Hash.fast(source)}.json`)
 }
 
 /** Provider id → env var names, from the cached model catalogue (no network). */
 function catalogEnv(): Record<string, string[]> {
   try {
-    const raw = JSON.parse(fs.readFileSync(path.join(Global.Path.cache, "models.json"), "utf-8")) as Record<
+    const raw = JSON.parse(fs.readFileSync(catalogPath(), "utf-8")) as Record<
       string,
       { env?: unknown }
     >
@@ -73,16 +91,31 @@ export function readCredentialFacts(
   configProviders: CredentialInputs["configProviders"],
   wanted: string[],
 ): CredentialFacts {
+  const asObject = (v: unknown) => (v && typeof v === "object" && !Array.isArray(v) ? (v as CredentialInputs["auth"]) : undefined)
+  // `Auth.all()` uses OPENCODE_AUTH_CONTENT instead of the file when it is set and parses.
+  const override = process.env["OPENCODE_AUTH_CONTENT"]
+  if (override) {
+    try {
+      const auth = asObject(JSON.parse(override))
+      if (auth) return credentialFacts({ auth, authSource: "OPENCODE_AUTH_CONTENT", catalogEnv: catalogEnv(), env: process.env, configProviders, wanted })
+    } catch {
+      // falls back to the file, as `Auth.all()` does
+    }
+  }
   const file = path.join(Global.Path.data, "auth.json")
   let auth: CredentialInputs["auth"] = {}
   let authChangedAt: string | undefined
+  let authError: string | undefined
   try {
-    const parsed = JSON.parse(fs.readFileSync(file, "utf-8"))
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) auth = parsed
+    const text = fs.readFileSync(file, "utf-8")
     authChangedAt = fs.statSync(file).mtime.toISOString()
-  } catch {
-    // no stored sign-ins
+    const parsed = asObject(JSON.parse(text))
+    if (parsed) auth = parsed
+    else authError = "not an object"
+  } catch (err) {
+    const e = err as { code?: unknown; name?: unknown }
+    if (e?.code !== "ENOENT") authError = typeof e?.code === "string" ? e.code : typeof e?.name === "string" ? e.name : "Error"
   }
-  return credentialFacts({ auth, authChangedAt, catalogEnv: catalogEnv(), env: process.env, configProviders, wanted })
+  return credentialFacts({ auth, authChangedAt, authError, catalogEnv: catalogEnv(), env: process.env, configProviders, wanted })
 }
 // altimate_change end

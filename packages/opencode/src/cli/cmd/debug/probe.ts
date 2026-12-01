@@ -10,12 +10,11 @@ export const ProbeCommand = effectCmd({
     "send one short request to the chat model and to the model used for session titles, and report status and latency (no reply text)",
   builder: (yargs) => yargs,
   handler: Effect.fn("Cli.debug.probe")(function* () {
-    const { probe, renderProbe } = yield* Effect.promise(() => import("@/altimate/debug/probe"))
-    const { redact } = yield* Effect.promise(() => import("@/altimate/debug/report"))
+    const { probe, printProbe } = yield* Effect.promise(() => import("@/altimate/debug/probe"))
     const { redactContext } = yield* Effect.promise(() => import("@/altimate/debug/collect"))
     process.stderr.write("Sending one test request to each model…\n")
     const results = yield* Effect.promise(() => probe())
-    process.stdout.write(redact(renderProbe(results), redactContext()))
+    process.stdout.write(printProbe(results, redactContext()))
     if (results.some((r) => !r.ok)) process.exitCode = 1
   }),
 })

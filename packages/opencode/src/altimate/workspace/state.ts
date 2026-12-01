@@ -1011,6 +1011,7 @@ export interface UnscopedRow {
   account: string
   datamateId: number
   linkedAt: number
+  adopted?: boolean
 }
 
 export function peekRowUnscoped(directory: string): UnscopedRow | null {
@@ -1025,10 +1026,19 @@ export function peekRowUnscoped(directory: string): UnscopedRow | null {
       account: cache.account,
       datamateId: row.datamateId,
       linkedAt: row.linkedAt,
+      adopted: row.adopted,
     }
   } catch {
     return null
   }
+}
+
+/** Whether the signed-in credentials are the ones `row` was cached under (`readLocalBinding`'s scope check),
+ * without reading or migrating the cache. `undefined` when no credentials resolve. */
+export async function rowMatchesCurrentAccount(row: UnscopedRow): Promise<boolean | undefined> {
+  const key = await accountKey()
+  if (!key) return undefined
+  return row.tenant === key.tenant && row.apiUrl === key.apiUrl && row.account === key.account
 }
 
 /** Whether this directory holds the approved (not adopted) row a `recordApprovedBinding` call wrote: `datamateId`

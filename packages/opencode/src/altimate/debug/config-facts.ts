@@ -1,8 +1,8 @@
 // altimate_change start — debug report: configuration facts, read without a project instance
 /**
  * The config sources in the loader's merge order (the same walk as `telemetry/config-state.ts`),
- * each parsed and validated with the loader's own `parseText` and `validateLoaded`, so a file
- * reported as failed is one the loader would reject. Only shape leaves this file: which source set
+ * each substituted, parsed and validated as `loadConfig` does (`ConfigVariable.substitute`, `ConfigParse.jsonc`,
+ * `validateLoaded`), so a file reported as failed is one the loader would reject. Only shape leaves this file: which source set
  * `model` and `small_model`, boolean toggles, permission actions, plugin names, and where skills
  * and rules are found with their counts. Remote and account configs need the network and are
  * listed as not inspected.
@@ -15,6 +15,8 @@ import { Flag, env as flagEnv, truthy as flagTruthy } from "@opencode-ai/core/fl
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { Global } from "@opencode-ai/core/global"
 import { ConfigPaths } from "@/config/paths"
+import { ConfigParse } from "@/config/parse"
+import { ConfigVariable } from "@/config/variable"
 import { ConfigManaged } from "@/config/managed"
 import { validateLoaded } from "@/config/config"
 import type { ConfigFacts, ConfigFileFact, SourcedValue } from "./report"
@@ -58,7 +60,11 @@ async function readSources(directory: string): Promise<{ files: ConfigFileFact[]
     // The loader skips only an empty file; whitespace still goes to its parser.
     if (!text) return files.push({ path: source, status: "parsed" })
     try {
-      const data = validateLoaded(await ConfigPaths.parseText(text, input, "error", { track: false }), source)
+      // The loader's substitution, not `ConfigPaths.parseText`: it leaves an unset `${VAR}` literal.
+      const expanded = await ConfigVariable.substitute(
+        typeof input === "string" ? { text, type: "path", path: input } : { text, type: "virtual", ...input },
+      )
+      const data = validateLoaded(ConfigParse.jsonc(expanded, source), source)
       files.push({ path: source, status: "parsed" })
       parsed.push({ source, data: data as Record<string, unknown> })
     } catch (err) {
@@ -78,14 +84,15 @@ async function readSources(directory: string): Promise<{ files: ConfigFileFact[]
   }
 
   for (const file of GLOBAL_FILES) await readFile(path.join(Global.Path.config, file))
+  // The legacy TOML file: the loader joins `provider` and `model` into one id, and skips the file when it fails.
   const legacy = path.join(Global.Path.config, "config")
   try {
-    const data = Bun.TOML.parse(await fsp.readFile(legacy, "utf-8"))
+    const { provider, model, ...rest } = Bun.TOML.parse(await fsp.readFile(legacy, "utf-8")) as Record<string, unknown>
     files.push({ path: legacy, status: "parsed" })
-    parsed.push({ source: legacy, data: data as Record<string, unknown> })
+    parsed.push({ source: legacy, data: provider && model ? { ...rest, model: `${provider}/${model}` } : rest })
   } catch (err) {
     if ((err as NodeJS.ErrnoException)?.code !== "ENOENT")
-      files.push({ path: legacy, status: "failed", error: errorName(err) })
+      files.push({ path: legacy, status: "failed", error: errorName(err), skippedOnError: true })
   }
   if (Flag.OPENCODE_CONFIG) await readFile(Flag.OPENCODE_CONFIG)
 
@@ -131,14 +138,28 @@ function booleanLeaves(data: Record<string, unknown>, out: Map<string, boolean>,
 /** A tool name (`bash`, `edit`, `webfetch`), as opposed to a command or path pattern (`rm *`), which is content. */
 const TOOL_KEY = /^[A-Za-z_][A-Za-z0-9_-]*$/
 
-/** Merges one source's `permission` (an action, or tool or pattern → action or rule set); later wins per key. */
-function mergePermission(into: Record<string, string>, perm: unknown): void {
+type Permission = Record<string, string | Record<string, unknown>>
+
+/** Merges one source's `permission` as the loader's deep merge does: an action replaces, a tool's pattern rules
+ * merge with the earlier ones by pattern. */
+function mergePermission(into: Permission, perm: unknown): void {
   if (typeof perm === "string") into["*"] = perm
   else if (perm && typeof perm === "object" && !Array.isArray(perm)) {
     for (const [k, v] of Object.entries(perm)) {
-      into[k] = typeof v === "string" ? v : v && typeof v === "object" ? `${Object.keys(v).length} rules` : "?"
+      const prev = into[k]
+      if (typeof v === "string") into[k] = v
+      else if (v && typeof v === "object" && !Array.isArray(v))
+        into[k] = { ...(prev && typeof prev === "object" ? prev : {}), ...(v as Record<string, unknown>) }
+      else into[k] = "?"
     }
   }
+}
+
+/** The merged permission as the summary reads it: each tool's pattern rules as a count. */
+function flattenPermission(merged: Permission): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(merged).map(([k, v]) => [k, typeof v === "string" ? v : `${Object.keys(v).length} rules`]),
+  )
 }
 
 /** The permission mode: the default action, each tool's action, and pattern rules only as counts per action. */
@@ -162,7 +183,8 @@ export function pluginName(spec: string): string {
   return bare.replace(/(?<=.)@[^@/]*$/, "")
 }
 
-/** How many SKILL.md files sit under `dir` (following no symlinks), up to the cap. */
+/** How many SKILL.md files sit under `dir` (following no symlinks), up to the cap. Entries are read one at a
+ * time, so a very wide folder is not listed in full before the cap applies. */
 export function countSkills(dir: string, cap = SKILL_COUNT_CAP): { skills: number; capped?: boolean } | undefined {
   if (!fs.existsSync(dir)) return undefined
   let skills = 0
@@ -170,17 +192,23 @@ export function countSkills(dir: string, cap = SKILL_COUNT_CAP): { skills: numbe
   const stack = [dir]
   while (stack.length) {
     const d = stack.pop()!
-    let entries: fs.Dirent[]
+    let handle: fs.Dir
     try {
-      entries = fs.readdirSync(d, { withFileTypes: true })
+      handle = fs.opendirSync(d)
     } catch {
       continue
     }
-    for (const e of entries) {
-      if (++seen > cap * 20) return { skills, capped: true }
-      if (e.isDirectory()) {
-        if (e.name !== "node_modules" && e.name !== ".git") stack.push(path.join(d, e.name))
-      } else if (e.isFile() && e.name === "SKILL.md" && ++skills >= cap) return { skills, capped: true }
+    try {
+      for (let e = handle.readSync(); e; e = handle.readSync()) {
+        if (++seen > cap * 20) return { skills, capped: true }
+        if (e.isDirectory()) {
+          if (e.name !== "node_modules" && e.name !== ".git") stack.push(path.join(d, e.name))
+        } else if (e.isFile() && e.name === "SKILL.md" && ++skills >= cap) return { skills, capped: true }
+      }
+    } catch {
+      // unreadable part way through: keep what was counted
+    } finally {
+      handle.closeSync()
     }
   }
   return { skills }
@@ -270,7 +298,7 @@ export async function configFacts(directory: string = process.cwd()): Promise<Co
   let smallModel: SourcedValue | undefined
   let telemetryDisabled: SourcedValue<boolean> | undefined
   const toggles = new Map<string, boolean>()
-  const permission: Record<string, string> = {}
+  const permission: Permission = {}
   const plugins = new Set<string>()
   const skillPaths: string[] = []
   let skillUrls = 0
@@ -283,7 +311,11 @@ export async function configFacts(directory: string = process.cwd()): Promise<Co
     if (typeof disabled === "boolean") telemetryDisabled = { value: disabled, source }
     booleanLeaves(data, toggles)
     mergePermission(permission, data.permission)
-    for (const p of Array.isArray(data.plugin) ? data.plugin : []) if (typeof p === "string") plugins.add(pluginName(p))
+    // A plugin is a spec, or `[spec, options]`; the options are not read.
+    for (const p of Array.isArray(data.plugin) ? data.plugin : []) {
+      const spec = typeof p === "string" ? p : Array.isArray(p) && typeof p[0] === "string" ? p[0] : undefined
+      if (spec) plugins.add(pluginName(spec))
+    }
     const skills = data.skills as { paths?: unknown; urls?: unknown } | undefined
     if (Array.isArray(skills?.paths)) skillPaths.push(...skills.paths.filter((p): p is string => typeof p === "string"))
     if (Array.isArray(skills?.urls)) skillUrls += skills.urls.length
@@ -292,7 +324,8 @@ export async function configFacts(directory: string = process.cwd()): Promise<Co
     if (prov && typeof prov === "object") {
       for (const [id, v] of Object.entries(prov)) {
         const key = (v as { options?: { apiKey?: unknown } } | undefined)?.options?.apiKey
-        providers.set(id, providers.get(id) === true || (typeof key === "string" && key !== ""))
+        // A later source that sets `apiKey`, even to "", replaces the earlier one; one that leaves it out keeps it.
+        providers.set(id, typeof key === "string" ? key !== "" : providers.get(id) === true)
       }
     }
   }
@@ -309,7 +342,7 @@ export async function configFacts(directory: string = process.cwd()): Promise<Co
     smallModel,
     lastPick: lastPick(),
     toggles: [...toggles.entries()].map(([k, v]) => `${k}=${v}`).sort(),
-    permission: summarizePermission(permission),
+    permission: summarizePermission(flattenPermission(permission)),
     telemetryDisabled,
     plugins: [...plugins].sort(),
     skillDirs: skillDirs({

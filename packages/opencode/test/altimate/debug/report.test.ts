@@ -65,6 +65,11 @@ describe("redact", () => {
     }
   })
 
+  test("removes a long key after a prefix or before a suffix", () => {
+    const key = ["Q7mZ2xR9", "kL4pV8nT1wY6bH3jD5sF0gAz"].join("")
+    for (const text of [`api_${key}`, `x_${key}`, `${key}-prod`]) expect(redact(text, ctx)).not.toContain(key)
+  })
+
   test("leaves model names, ids, hashes and timestamps alone", () => {
     const text = [
       "anthropic/claude-haiku-4-5",
@@ -418,9 +423,40 @@ describe("detectProblems: config, small-model, session and health findings", () 
     const f = fullFacts({ log: analyzeLog([]) })
     expect(detectProblems(f).map((x) => x.title)).toContain("7 of 10 sessions in the last 14 days kept the placeholder title")
   })
+
+  test("a title failure older than the session window does not hide the placeholder warning", () => {
+    const old = analyzeLog(parseLog(SMALL("2026-10-01T00:00:00.000Z", "errorType=AI_APICallError status=401")))
+    expect(detectProblems(fullFacts({ log: old })).map((x) => x.title)).toContain(
+      "7 of 10 sessions in the last 14 days kept the placeholder title",
+    )
+  })
+
+  test("small_model is named as the cause only when it is the model that failed", () => {
+    const f = fullFacts()
+    f.config!.smallModel = { value: "openai/gpt-5-mini", source: "/Users/jdoe/proj/opencode.json" }
+    const detail = detectProblems(f).find((x) => x.title.startsWith("Session titles failed"))?.detail
+    expect(detail).toContain("`small_model` is now set to openai/gpt-5-mini")
+    expect(detail).toContain("not to this model")
+  })
+
+  test("a broken legacy TOML file is skipped, not a startup failure", () => {
+    const f = fullFacts()
+    f.config!.files = [{ path: "/Users/jdoe/.config/altimate-code/config", status: "failed", error: "SyntaxError", skippedOnError: true }]
+    const x = detectProblems(f).find((y) => y.title.includes("/config"))
+    expect(x).toMatchObject({ severity: "warning", title: "Config file /Users/jdoe/.config/altimate-code/config is skipped (SyntaxError)" })
+  })
 })
 
 describe("renderReport: config, credential, workspace, health and session sections", () => {
+  test("telemetry off leaves the machine id out; a collector that failed is named", () => {
+    const f = fullFacts({ uncollected: [{ section: "Sessions", error: "SQLiteError" }] })
+    f.config!.telemetryDisabled = { value: true, source: "/Users/jdoe/.config/altimate-code/opencode.json" }
+    const md = renderReport(f, detectProblems(f))
+    expect(md).toContain("| Telemetry machine id | not shown (telemetry is off) |")
+    expect(md).not.toContain("1c8b833a-54b8-4918-9f50-08d4982834c1")
+    expect(md).toContain("These sections could not be collected and are missing below: Sessions (SQLiteError).")
+  })
+
   test("every new section renders, and after the bundle's redaction no home folder, user name or message text is left", () => {
     const f = fullFacts()
     const md = redact(renderReport(f, detectProblems(f)), { home: "/Users/jdoe", username: "jdoe" })

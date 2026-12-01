@@ -12,7 +12,18 @@ export const SMALL_MODEL_SERVICE = "small-model"
 
 export type SmallModelPurpose = "title" | "enhance_prompt"
 
-/** The error's class name (identifier-shaped, else a generic one) and HTTP status, if it has one. */
+/**
+ * The names an error class can have here: SDK and JS error classes (`AI_APICallError`, `TypeError`,
+ * `ProviderAuthError`), provider error types (`overloaded_error`), and this module's own labels. A provider can put
+ * any text in `name` or `type`, so anything else is written as `unrecognized`.
+ */
+const ERROR_TYPE = /^(?:[A-Za-z][A-Za-z0-9_]{0,60}(?:Error|Exception|_error)|Error|error|timeout|empty response|object|string|undefined)$/
+
+export function safeErrorType(value: unknown): string | undefined {
+  return typeof value === "string" && ERROR_TYPE.test(value) ? value : undefined
+}
+
+/** The error's class name (a recognised one, else a generic label) and HTTP status, if it has one. */
 export function errorShape(err: unknown): { errorType: string; status?: number } {
   const o = (err && typeof err === "object" ? err : {}) as {
     name?: unknown
@@ -22,8 +33,10 @@ export function errorShape(err: unknown): { errorType: string; status?: number }
     data?: { statusCode?: unknown }
   }
   const code = o.statusCode ?? o.lastError?.statusCode ?? o.data?.statusCode
-  const safe = (v: unknown) => (typeof v === "string" && /^[A-Za-z0-9_.:-]{1,64}$/.test(v) ? v : undefined)
-  const errorType = safe(o.name) ?? safe(o.type) ?? (err instanceof Error ? "Error" : typeof err)
+  const errorType =
+    safeErrorType(o.name) ??
+    safeErrorType(o.type) ??
+    (err instanceof Error || (err && typeof err === "object") ? "unrecognized" : typeof err)
   return { errorType, ...(typeof code === "number" ? { status: code } : {}) }
 }
 
@@ -50,7 +63,7 @@ export function logSmallModelFailure(input: {
     purpose: input.purpose,
     providerID: input.providerID,
     modelID: input.modelID,
-    errorType: input.errorType,
+    errorType: safeErrorType(input.errorType) ?? "unrecognized",
     errorClass: input.errorClass,
     status: input.status,
     attempt: input.attempt,

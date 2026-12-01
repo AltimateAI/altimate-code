@@ -4,7 +4,7 @@ import { Agent } from "../../../src/agent/agent"
 import { Config } from "../../../src/config/config"
 import { Provider } from "../../../src/provider/provider"
 import { LLM } from "../../../src/session/llm"
-import { probe, renderProbe } from "../../../src/altimate/debug/probe"
+import { printProbe, probe, renderProbe } from "../../../src/altimate/debug/probe"
 
 const model = (providerID: string, id: string) => ({ providerID, id }) as unknown as Provider.Model
 const chat = model("openai", "gpt-5")
@@ -25,15 +25,31 @@ function setup(opts: {
   smallModel?: string
   small?: Provider.Model
   smallError?: Error
+  agentModel?: { providerID: string; modelID: string }
+  chatError?: Error
   fail?: (m: Provider.Model) => unknown
 }) {
   spies.push(
     spyOn(Provider, "defaultModel").mockResolvedValue({ providerID: chat.providerID, modelID: chat.id } as never),
-    spyOn(Provider, "getModel").mockResolvedValue(chat),
+    spyOn(Provider, "getModel").mockImplementation(async (providerID, modelID) => {
+      if (opts.chatError) throw opts.chatError
+      return providerID === chat.providerID && modelID === chat.id ? chat : model(providerID, modelID)
+    }),
     opts.smallError
       ? spyOn(Provider, "getSmallModel").mockRejectedValue(opts.smallError)
       : spyOn(Provider, "getSmallModel").mockResolvedValue(opts.small as never),
-    spyOn(Agent, "get").mockResolvedValue({ name: "title", mode: "primary", options: {}, permission: [] } as never),
+    spyOn(Agent, "defaultAgent").mockResolvedValue("builder"),
+    spyOn(Agent, "get").mockImplementation(async (name: string) =>
+      name === "builder"
+        ? ({
+            name,
+            mode: "primary",
+            options: {},
+            permission: [],
+            ...(opts.agentModel ? { model: opts.agentModel } : {}),
+          } as never)
+        : ({ name: "title", mode: "primary", options: {}, permission: [] } as never),
+    ),
     spyOn(Config, "get").mockResolvedValue({ small_model: opts.smallModel } as never),
   )
   const calls: { model: Provider.Model; small: boolean; tools: unknown }[] = []
@@ -93,7 +109,36 @@ describe("debug probe", () => {
     })
   })
 
-  test("a small_model that cannot be resolved is a resolve failure, and a pasted key is only measured", async () => {
+  test("the default agent's own model is the chat model a new session uses", async () => {
+    const calls = setup({ agentModel: { providerID: "anthropic", modelID: "claude-opus-4" } })
+    const results = await probe()
+    expect(results[0]).toMatchObject({ model: "anthropic/claude-opus-4", source: "builder agent", ok: true })
+    expect(String(calls[0].model.id)).toBe("claude-opus-4")
+  })
+
+  test("a chat model that cannot be resolved is named in the failure", async () => {
+    setup({ chatError: Object.assign(new Error("model not found"), { name: "ModelNotFoundError" }) })
+    const results = await probe()
+    expect(results[0]).toMatchObject({
+      model: "openai/gpt-5",
+      ok: false,
+      failedAt: "resolve",
+      errorType: "ModelNotFoundError",
+    })
+  })
+
+  test("printed output goes through the bundle's redaction", () => {
+    const key = ["sk-proj-", "Ab3dEf6hIj9kLm2nOp5q"].join("")
+    const out = printProbe(
+      [{ role: "chat model", model: `openai/${key}`, source: "/Users/jdoe/proj/opencode.json", ok: true, ms: 5 }],
+      { home: "/Users/jdoe", username: "jdoe" },
+    )
+    expect(out).not.toContain(key)
+    expect(out).not.toContain("jdoe")
+    expect(out).toContain("ok in 5 ms")
+  })
+
+  test("a small_model that cannot be resolved is a resolve failure, and an unusual value is only measured by its length", async () => {
     setup({
       smallModel: "not a model id at all",
       smallError: Object.assign(new Error("model not found"), { name: "ModelNotFoundError" }),

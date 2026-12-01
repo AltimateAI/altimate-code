@@ -83,7 +83,15 @@ export async function isAutoEnhanceEnabled(): Promise<boolean> {
 /** Class, status and kind of a failed request, for the opencode.log line (no message text). */
 function failureOf(err: unknown) {
   const shape = errorShape(err)
-  const message = err instanceof Error ? err.message : ""
+  // The message is classified, never logged.
+  const message =
+    err instanceof Error
+      ? err.message
+      : typeof err === "string"
+        ? err
+        : err && typeof err === "object" && typeof (err as { message?: unknown }).message === "string"
+          ? (err as { message: string }).message
+          : ""
   return { ...shape, errorClass: errorKind(shape.status, Telemetry.classifyError(message)) }
 }
 
@@ -98,6 +106,8 @@ export async function enhancePrompt(text: string): Promise<string> {
 
   // The model the request went to, for the failure line in opencode.log.
   let model: Provider.Model | undefined
+  // Set once the request is sent: the 15 s budget can also run out during model lookup, which is not a timeout.
+  let requested = false
   try {
     const defaultModel = await Provider.defaultModel()
     model =
@@ -126,6 +136,7 @@ export async function enhancePrompt(text: string): Promise<string> {
       },
     }
 
+    requested = true
     const stream = await LLM.stream({
       agent,
       user,
@@ -157,7 +168,7 @@ export async function enhancePrompt(text: string): Promise<string> {
       providerID: model?.providerID,
       modelID: model?.id,
       // The 15 s budget aborts the request; named so it is not read as a provider failure.
-      ...(controller.signal.aborted ? { errorType: "timeout" } : failureOf(err)),
+      ...(requested && controller.signal.aborted ? { errorType: "timeout" } : failureOf(err)),
     })
     return text
   } finally {

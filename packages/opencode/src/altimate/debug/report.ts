@@ -41,10 +41,11 @@ const TOKEN_SHAPES = [
   /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g,
 ]
 /**
- * A run of 32+ letters and digits that mixes upper case, lower case and digits, the shape of most other API keys.
- * Hex hashes, UUIDs and the app's own ids (prefix and underscore, or one case) do not match.
+ * A run of 32+ letters and digits that mixes upper case, lower case and digits, the shape of most other API keys,
+ * also after a prefix (`api_…`) or before a suffix (`…-prod`). Hex hashes and UUIDs (one case) and the app's own
+ * ids (26 characters after the prefix) do not match.
  */
-const KEY_LIKE = /(?<![A-Za-z0-9_-])(?=[A-Za-z0-9]*[a-z])(?=[A-Za-z0-9]*[A-Z])(?=[A-Za-z0-9]*[0-9])[A-Za-z0-9]{32,}(?![A-Za-z0-9_-])/g
+const KEY_LIKE = /(?<![A-Za-z0-9])(?=[A-Za-z0-9]*[a-z])(?=[A-Za-z0-9]*[A-Z])(?=[A-Za-z0-9]*[0-9])[A-Za-z0-9]{32,}(?![A-Za-z0-9])/g
 
 function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
@@ -357,6 +358,8 @@ export interface Facts {
   sessions?: SessionStats
   /** The telemetry machine id, so support can find this machine's events. */
   machineId?: string
+  /** Sections whose collector failed, with the error's class, so a missing section is not read as healthy. */
+  uncollected?: Array<{ section: string; error: string }>
 }
 
 /** A config source in the loader's merge order. `failed`: the loader would reject it (and Altimate Code would not
@@ -366,6 +369,8 @@ export interface ConfigFileFact {
   status: "parsed" | "failed" | "unreadable"
   /** The error's class name, never its message. */
   error?: string
+  /** The loader skips this file when it fails (the legacy TOML file), rather than refusing to start. */
+  skippedOnError?: boolean
 }
 
 /** A setting and the source that set it last (the one that wins). */
@@ -415,6 +420,10 @@ export interface CredentialFacts {
   providers: ProviderCredential[]
   /** When auth.json last changed, ISO. */
   authFileChangedAt?: string
+  /** `OPENCODE_AUTH_CONTENT` when that variable replaced auth.json. */
+  authSource?: string
+  /** auth.json exists but could not be used: the error's class. */
+  authFileError?: string
 }
 
 export interface WorkspaceFacts {
@@ -422,6 +431,8 @@ export interface WorkspaceFacts {
   /** `linked`: by the user; `adopted`: found on the server for this project. */
   method?: "linked" | "adopted"
   linkedAt?: string
+  /** The link was made under another Altimate account or instance than the one signed in now, so it is not used. */
+  otherAccount?: boolean
   sync: Array<{ kind: string; status: string; items?: number | null; lastSucceededAt?: string; errorClass?: string }>
 }
 
@@ -593,7 +604,13 @@ export function detectProblems(f: Facts): Finding[] {
 function configFindings(f: Facts): Finding[] {
   const out: Finding[] = []
   for (const c of f.config?.files ?? []) {
-    if (c.status === "failed") {
+    if (c.status === "failed" && c.skippedOnError) {
+      out.push({
+        severity: "warning",
+        title: `Config file ${c.path} is skipped (${c.error ?? "error"})`,
+        detail: "Altimate Code ignores this file when it cannot read it, so its settings are not applied. The other config files still load.",
+      })
+    } else if (c.status === "failed") {
       out.push({
         severity: "problem",
         title: `Config file ${c.path} does not load (${c.error ?? "error"})`,
@@ -622,17 +639,21 @@ function smallModelFindings(f: Facts): Finding[] {
       .map((s) => `${s.errorType}${s.status ? ` (HTTP ${s.status})` : ""}${s.errorClass ? ` [${s.errorClass}]` : ""} ×${s.count}`)
       .join(", ")
     const small = f.config?.smallModel
+    // `small_model` is named as the cause only when it is the model that failed: the `title` agent's own model or a
+    // provider pick can be used instead.
     const setBy =
       purpose !== "title"
         ? ""
-        : small
+        : small && small.value === model
           ? ` \`small_model\` is set to ${modelRef(small.value)} in ${small.source}.`
-          : " \`small_model\` is not set, so titles use a small model picked from the session's provider, or the chat model."
+          : small
+            ? ` \`small_model\` is now set to ${modelRef(small.value)} in ${small.source}, not to this model: the failed requests used the \`title\` agent's model, a provider's pick, or an earlier setting.`
+            : " \`small_model\` is not set, so titles use the `title` agent's model, a small model picked from the session's provider, or the chat model."
     const stuck = purpose === "title" && f.sessions?.sessions ? ` ${f.sessions.placeholderTitles} of ${f.sessions.sessions} sessions in the last ${f.sessions.days} days still have the placeholder title.` : ""
     out.push({
       severity: count >= 3 ? "problem" : "warning",
       title: `${PURPOSE[purpose] ?? purpose} failed on ${model} (${count}×)`,
-      detail: `Errors: ${errors}. First ${first}, last ${last}.${setBy}${stuck} Run \`altimate debug probe\` to send one test request to this model.`,
+      detail: `Errors: ${errors}. First ${first}, last ${last}.${setBy}${stuck} Run \`altimate debug probe\` to test the chat and title models the current configuration picks.`,
     })
   }
   return out
@@ -642,7 +663,9 @@ function sessionFindings(f: Facts): Finding[] {
   const s = f.sessions
   if (!s || s.error) return []
   const out: Finding[] = []
-  const titleFailures = (f.log?.smallModelFailures ?? []).some((x) => x.purpose === "title")
+  // Only failures inside the session window explain these sessions.
+  const since = Date.parse(f.generatedAt) - s.days * 86_400_000
+  const titleFailures = (f.log?.smallModelFailures ?? []).some((x) => x.purpose === "title" && Date.parse(x.lastAt) >= since)
   if (!titleFailures && s.sessions >= 3 && s.placeholderTitles * 2 >= s.sessions) {
     out.push({
       severity: "warning",
@@ -748,7 +771,7 @@ function renderConfig(f: Facts, parts: string[]): void {
       [
         ["model", c.model ? modelRef(c.model.value) : "not set", c.model?.source ?? ""],
         ["small_model", c.smallModel ? modelRef(c.smallModel.value) : "not set", c.smallModel?.source ?? ""],
-        ["Last model picked in the app", c.lastPick ? modelRef(c.lastPick) : "none", c.model ? "used only when `model` is not set" : "used because `model` is not set"],
+        ["Last model picked in the app", c.lastPick ? modelRef(c.lastPick) : "none", c.model ? "not used, because `model` is set" : "`model` is not set, so the app uses the most recent pick that is still available"],
       ],
     ),
   )
@@ -766,7 +789,7 @@ function renderConfig(f: Facts, parts: string[]): void {
     ),
   )
   parts.push(`### Skill folders\n`)
-  parts.push(table(["Folder", "SKILL.md files"], c.skillDirs.map((d) => [d.dir, `${d.skills}${d.capped ? "+" : ""}`])))
+  parts.push(table(["Folder", "SKILL.md files (symlinks not followed)"], c.skillDirs.map((d) => [d.dir, `${d.skills}${d.capped ? "+" : ""}`])))
   if (c.skillUrls) parts.push(`Skills also load from ${c.skillUrls} URL${c.skillUrls === 1 ? "" : "s"} (not fetched here).\n`)
   parts.push(`### Rules files\n`)
   parts.push(table(["File"], c.rulesFiles.map((r) => [r])))
@@ -777,9 +800,11 @@ function renderCredentials(f: Facts, parts: string[]): void {
   const c = f.credentials
   if (!c) return
   parts.push(`## Credentials\n`)
-  parts.push("Where a credential was found for each provider. Values are never read into this report.\n")
+  parts.push("Where a credential was found for each provider. Credential values are never included in this report.\n")
   parts.push(`### Provider credentials\n`)
   parts.push(table(["Provider", "Credential found in", "Stored sign-in expires"], c.providers.map((p) => [p.provider, p.sources.join(", ") || "NONE", p.expiresAt ?? ""])))
+  if (c.authSource) parts.push(`Stored sign-ins come from ${c.authSource}, which replaces auth.json.\n`)
+  if (c.authFileError) parts.push(`auth.json exists but could not be read (${c.authFileError}), so no stored sign-in is used.\n`)
   if (c.authFileChangedAt) parts.push(`Stored sign-ins (auth.json) last changed ${c.authFileChangedAt}.\n`)
 }
 
@@ -788,7 +813,7 @@ function renderWorkspace(f: Facts, parts: string[]): void {
   if (!w) return
   parts.push(`## Workspace\n`)
   if (!w.linked) return void parts.push("This folder is not linked to an Altimate workspace.\n")
-  parts.push(`Linked${w.method ? ` (${w.method === "adopted" ? "found on the server for this project" : "by the user"})` : ""}${w.linkedAt ? ` on ${w.linkedAt}` : ""}.\n`)
+  parts.push(`Linked${w.method ? ` (${w.method === "adopted" ? "found on the server for this project" : "by the user"})` : ""}${w.linkedAt ? ` on ${w.linkedAt}` : ""}.${w.otherAccount ? " The link was made under a different Altimate account or instance than the one signed in now, so the app does not use it." : ""}\n`)
   parts.push(`### Workspace sync\n`)
   parts.push(table(["What syncs", "Status", "Items", "Last successful sync", "Error class"], w.sync.map((s) => [s.kind, s.status, s.items === null || s.items === undefined ? "" : String(s.items), s.lastSucceededAt ?? "never", s.errorClass ?? ""])))
 }
@@ -825,18 +850,25 @@ function renderSessions(f: Facts, parts: string[]): void {
   parts.push(table(["Error class", "HTTP status", "Count", "Last"], s.providerErrors.map((e) => [e.errorType, e.status === undefined ? "" : String(e.status), String(e.count), e.lastAt])))
 }
 
+/** Telemetry is off by an env variable or the config; then the machine id is left out of the report. */
+function telemetryOff(f: Facts): boolean {
+  return f.config?.telemetryDisabled?.value === true || (!f.telemetry.enabled && f.telemetry.checked !== false)
+}
+
 export function renderReport(f: Facts, findings: Finding[]): string {
   const icon = { problem: "PROBLEM", warning: "WARNING", info: "INFO" }
   const parts: string[] = []
   parts.push(`# Altimate Code debug report\n`)
   parts.push(
-    `Generated ${f.generatedAt} by Altimate Code ${f.version}. Passwords, keys, tokens, email addresses, URL parameters and your home folder and user name have been removed. It includes the telemetry machine id and the id of the last launch, which identify this machine's telemetry events. Please read it before sending.\n`,
+    `Generated ${f.generatedAt} by Altimate Code ${f.version}. Passwords, keys, tokens, email addresses, URL parameters and your home folder and user name have been removed. It includes the telemetry machine id (unless telemetry is off) and the id of the last launch, which identify this machine's telemetry events. Please read it before sending.\n`,
   )
 
   parts.push(`## Findings\n`)
   if (!findings.length) parts.push("No problems detected.\n")
   for (const x of findings) parts.push(`- **${icon[x.severity]}: ${x.title}.** ${x.detail}`)
   parts.push("")
+  if (f.uncollected?.length)
+    parts.push(`These sections could not be collected and are missing below: ${f.uncollected.map((u) => `${u.section} (${u.error})`).join(", ")}.\n`)
 
   parts.push(`## Environment\n`)
   parts.push(
@@ -859,7 +891,7 @@ export function renderReport(f: Facts, findings: Finding[]): string {
         ],
         ["Altimate account", f.account.configured ? `${f.account.instance ?? "?"} @ ${f.account.apiHost ?? "?"}` : "not configured"],
         ...(f.account.freeTier ? [["Altimate free tier", f.account.freeTier]] : []),
-        ["Telemetry machine id", f.machineId ?? "none"],
+        ["Telemetry machine id", telemetryOff(f) ? "not shown (telemetry is off)" : (f.machineId ?? "none")],
         ["Last launch id (telemetry)", f.log?.lastLaunch ? `${f.log.lastLaunch.id} (${f.log.lastLaunch.command}, ${f.log.lastLaunch.at})` : "not in the log"],
         ...(f.runtimeHealth?.updateAvailable ? [["Newer release seen", f.runtimeHealth.updateAvailable]] : []),
         ...Object.entries(f.terminal).map(([k, v]) => [`Terminal: ${k}`, v]),

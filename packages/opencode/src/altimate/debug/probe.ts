@@ -15,7 +15,7 @@ import { MessageV2 } from "@/session/message-v2"
 import { MessageID, SessionID } from "@/session/schema"
 import { Telemetry } from "@/altimate/telemetry"
 import { errorKind, errorShape } from "./small-model-log"
-import { modelRef } from "./report"
+import { modelRef, redact, type RedactContext } from "./report"
 
 export const PROBE_TIMEOUT_MS = 60_000
 
@@ -61,11 +61,18 @@ async function send(
   small: boolean,
 ): Promise<Pick<ProbeResult, "ok" | "ms" | "failedAt" | "status" | "errorType" | "errorClass">> {
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS)
+  // The timer also settles the probe when the request hangs before its stream starts (plugin hooks, sign-in).
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timedOut = new Promise<"timeout">((resolve) => {
+    timer = setTimeout(() => {
+      controller.abort()
+      resolve("timeout")
+    }, PROBE_TIMEOUT_MS)
+  })
   const started = Date.now()
   let failure: unknown
   let gotText = false
-  try {
+  const request = async () => {
     const user: MessageV2.User = {
       id: MessageID.ascending(),
       sessionID: SessionID.descending(),
@@ -91,6 +98,9 @@ async function send(
       if (part.type === "text-delta" && part.text) gotText = true
       else if (part.type === "error") failure = part.error
     }
+  }
+  try {
+    await Promise.race([request(), timedOut])
   } catch (err) {
     failure = err
   } finally {
@@ -108,27 +118,36 @@ const label = (m: { providerID: string; id: string }) => `${m.providerID}/${m.id
 export async function probe(): Promise<ProbeResult[]> {
   const out: ProbeResult[] = []
   let chat: Provider.Model | undefined
+  // A new session's model: the default agent's own model when it has one, else the default model.
+  let source = "default model"
+  let asked: string | undefined
   try {
-    const ref = await Provider.defaultModel()
+    const name = await Agent.defaultAgent()
+    const own = (await Agent.get(name))?.model
+    const ref = own
+      ? { providerID: ProviderID.make(own.providerID), modelID: ModelID.make(own.modelID) }
+      : await Provider.defaultModel()
+    if (own) source = `${name} agent`
+    asked = modelRef(`${ref.providerID}/${ref.modelID}`)
     chat = await Provider.getModel(ref.providerID, ref.modelID)
-    out.push({
-      role: "chat model",
-      model: label(chat),
-      source: "default model",
-      ...(await send(chat, PROBE_AGENT, false)),
-    })
+    out.push({ role: "chat model", model: label(chat), source, ...(await send(chat, PROBE_AGENT, false)) })
   } catch (err) {
-    out.push({ role: "chat model", source: "default model", ok: false, failedAt: "resolve", ...describe(err) })
+    out.push({ role: "chat model", model: asked, source, ok: false, failedAt: "resolve", ...describe(err) })
   }
 
   // The small model as the title request resolves it (session/prompt.ts): the title agent's own model, else
   // `small_model`, else one picked from the chat model's provider, else the chat model itself.
   const role = "small model (titles)" as const
-  const title = await Agent.get("title").catch(() => undefined)
+  let title: Agent.Info | undefined
+  try {
+    title = await Agent.get("title")
+  } catch (err) {
+    return [...out, { role, source: "title agent", ok: false, failedAt: "resolve", ...describe(err) }]
+  }
   if (!title)
     return [...out, { role, source: "title agent", ok: false, failedAt: "resolve", errorType: "no title agent" }]
-  let source = "picked from the chat model's provider"
-  let asked: string | undefined
+  source = "picked from the chat model's provider"
+  asked = undefined
   let small: Provider.Model | undefined
   try {
     if (title.model) {
@@ -143,8 +162,9 @@ export async function probe(): Promise<ProbeResult[]> {
       }
       // `getSmallModel` reads `small_model` itself; the provider only matters when it is not set.
       const providerID = chat?.providerID ?? (configured ? Provider.parseModel(configured).providerID : undefined)
-      small = (providerID ? await Provider.getSmallModel(providerID) : undefined) ?? chat
-      if (!configured && small && small === chat) source = "chat model (no small model found for the provider)"
+      const picked = providerID ? await Provider.getSmallModel(providerID) : undefined
+      small = picked ?? chat
+      if (!configured && !picked && small) source = "chat model (no small model found for the provider)"
     }
   } catch (err) {
     return [...out, { role, model: asked, source, ok: false, failedAt: "resolve", ...describe(err) }]
@@ -165,5 +185,10 @@ export function renderProbe(results: ProbeResult[]): string {
     return `${head}\n  ${where}: ${r.errorType ?? "error"}${status}${cls}${time}`
   })
   return lines.join("\n") + "\n"
+}
+
+/** What `debug probe` prints: the rendered results through the bundle's redaction. */
+export function printProbe(results: ProbeResult[], ctx: RedactContext): string {
+  return redact(renderProbe(results), ctx)
 }
 // altimate_change end

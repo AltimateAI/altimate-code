@@ -45,11 +45,12 @@ export function versionAbove(entry: string | undefined, name: string): string | 
   return undefined
 }
 
-/** Imports `name`; `optional` decides whether a failure means "not installed" rather than "does not load". */
+/** Imports `name`. A loader that resolves to `undefined` means "not installed" (`loadOptionalPackage` does this when
+ * the package is absent); any thrown error is a load failure, including a missing dependency of the package. */
 export async function nativeModule(
   name: string,
   load: () => Promise<unknown>,
-  opts: { optional?: boolean; version?: string } = {},
+  opts: { version?: string } = {},
 ): Promise<NativeModuleFact> {
   const version = opts.version ?? packageVersion(name)
   try {
@@ -57,18 +58,16 @@ export async function nativeModule(
     if (mod === undefined) return { name, loads: "not installed" }
     return { name, version, loads: "yes" }
   } catch (err) {
-    const code = errorName(err)
-    if (opts.optional && /MODULE_NOT_FOUND|ERR_MODULE_NOT_FOUND|ResolveMessage/.test(code))
-      return { name, loads: "not installed" }
-    return { name, version, loads: "no", error: code }
+    return { name, version, loads: "no", error: errorName(err) }
   }
 }
 
-/** Bytes in a file, or in a folder's files (walked without following symlinks, up to the cap). */
+/** Bytes in a file, or in a folder's files (walked without following symlinks below it, up to the cap). The target
+ * itself is followed when it is a symlink, so a linked log or database is measured, not the link. */
 export function sizeOf(target: string, cap = SIZE_WALK_CAP): number | undefined {
   let st: fs.Stats
   try {
-    st = fs.lstatSync(target)
+    st = fs.statSync(target)
   } catch {
     return undefined
   }
@@ -128,7 +127,6 @@ export async function runtimeFacts(dbPath: string): Promise<RuntimeHealthFacts> 
     // A warehouse driver installed on demand: absent until a DuckDB connection is first used.
     isDriverInstalled("duckdb")
       ? await nativeModule("duckdb", () => loadOptionalPackage("duckdb"), {
-          optional: true,
           version: versionAbove(resolveOptionalPackage("duckdb"), "duckdb"),
         })
       : { name: "duckdb", loads: "not installed" as const },

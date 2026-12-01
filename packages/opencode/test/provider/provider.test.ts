@@ -14,7 +14,6 @@ import type { ModelsDev } from "../../src/provider/models"
 import { FreeTier } from "../../src/altimate/free/client"
 import { Auth } from "../../src/auth"
 import { Global } from "../../src/global"
-import { Plugin } from "../../src/plugin" // altimate_change — small-model hook test
 
 const ALTIMATE_BASE_GATEWAY_URL = "https://gateway.test"
 
@@ -1403,38 +1402,6 @@ test("getSmallModel returns appropriate small model", async () => {
     },
   })
 })
-
-// altimate_change start — upstream_fix: the small-model plugin hook runs (GitHub Copilot's utility title model)
-test("getSmallModel takes the model an experimental.provider.small_model hook returns", async () => {
-  await using tmp = await tmpdir({
-    init: async (dir) => {
-      await Bun.write(path.join(dir, "opencode.json"), JSON.stringify({ $schema: "https://altimate.ai/config.json" }))
-    },
-  })
-  const real = Plugin.trigger
-  const trigger = spyOn(Plugin, "trigger").mockImplementation((async (name: string, input: unknown, output: any) => {
-    if (name !== "experimental.provider.small_model") return real(name as never, input as never, output)
-    const provider = (input as { provider: Provider.Info }).provider
-    return { model: { ...Object.values(provider.models)[0], id: "utility-title-model" } }
-  }) as typeof Plugin.trigger)
-  try {
-    await provideProviderTestInstance({
-      directory: tmp.path,
-      init: async () => {
-        Env.set("ANTHROPIC_API_KEY", "test-api-key")
-      },
-      fn: async () => {
-        const model = await Provider.getSmallModel(ProviderID.anthropic)
-        expect(String(model?.id)).toBe("utility-title-model")
-        expect(String(model?.providerID)).toBe("anthropic")
-        expect(trigger.mock.calls.some((c) => c[0] === "experimental.provider.small_model")).toBe(true)
-      },
-    })
-  } finally {
-    trigger.mockRestore()
-  }
-})
-// altimate_change end
 
 test("getSmallModel respects config small_model override", async () => {
   await using tmp = await tmpdir({

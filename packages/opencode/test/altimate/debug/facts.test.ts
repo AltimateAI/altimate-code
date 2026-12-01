@@ -1,5 +1,5 @@
 // altimate_change start — debug report: the config, credential, workspace, runtime and session collectors
-import { describe, expect, test } from "bun:test"
+import { afterAll, describe, expect, test } from "bun:test"
 import fs from "fs"
 import os from "os"
 import path from "path"
@@ -19,9 +19,15 @@ import { nativeModule, sizeOf, versionAbove } from "../../../src/altimate/debug/
 import { errorKind, errorShape, logSmallModelFailure } from "../../../src/altimate/debug/small-model-log"
 import { analyzeLog, parseLog } from "../../../src/altimate/debug/report"
 
+const made: string[] = []
 function tmp(): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), "debug-facts-"))
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "debug-facts-"))
+  made.push(dir)
+  return dir
 }
+afterAll(() => {
+  for (const dir of made) fs.rmSync(dir, { recursive: true, force: true })
+})
 
 describe("config facts", () => {
   test("project files in merge order; a file the loader rejects is failed; model and small_model name their file", async () => {
@@ -71,6 +77,41 @@ describe("config facts", () => {
     ])
     expect(f.instructions).toBe(1)
     expect(JSON.stringify(f)).not.toContain("not-a-real-key")
+  })
+
+  test("plugins with options, a later blank apiKey, merged permission rules and an unset ${VAR} follow the loader", async () => {
+    const dir = tmp()
+    fs.mkdirSync(path.join(dir, ".git"))
+    delete process.env["DEBUG_FACTS_UNSET_VAR"]
+    fs.writeFileSync(
+      path.join(dir, "opencode.json"),
+      JSON.stringify({
+        small_model: "anthropic/${DEBUG_FACTS_UNSET_VAR}",
+        plugin: [["tuple-plugin@2.0.0", { token: "an-option-value" }]],
+        provider: { anthropic: { options: { apiKey: "not-a-real-key" } }, openai: { options: { apiKey: "x" } } },
+        permission: { bash: { "rm *": "deny" } },
+      }),
+    )
+    fs.mkdirSync(path.join(dir, ".opencode"))
+    fs.writeFileSync(
+      path.join(dir, ".opencode", "opencode.json"),
+      JSON.stringify({
+        provider: { anthropic: { options: { apiKey: "" } }, openai: { options: {} } },
+        permission: { bash: { "git push *": "ask" } },
+      }),
+    )
+    const f = await configFacts(dir)
+    // The loader leaves an unset `${VAR}` literal rather than blanking it.
+    expect(f.smallModel?.value).toBe("anthropic/${DEBUG_FACTS_UNSET_VAR}")
+    expect(f.plugins).toEqual(["tuple-plugin"])
+    expect(JSON.stringify(f)).not.toContain("an-option-value")
+    // A later "" clears the key; a later source that leaves it out keeps it.
+    expect(f.providers).toEqual([
+      { id: "anthropic", apiKey: false },
+      { id: "openai", apiKey: true },
+    ])
+    // Pattern rules merge across files, as the loader's deep merge does.
+    expect(f.permission.bash).toBe("2 rules")
   })
 
   test("outside a git repository the project boundary is the no-project sentinel", async () => {
@@ -170,6 +211,23 @@ describe("config facts", () => {
 })
 
 describe("credential facts", () => {
+  test("an unknown entry type is not copied, and an out-of-range expiry is dropped without losing the row", () => {
+    const c = credentialFacts({
+      auth: {
+        a: { type: "sk-pasted-into-type" },
+        b: { type: "oauth", expires: 1e20 },
+      },
+      catalogEnv: {},
+      env: {},
+      configProviders: [],
+      wanted: [],
+    })
+    expect(c.providers).toEqual([
+      { provider: "a", sources: ["auth.json (unknown)"] },
+      { provider: "b", sources: ["auth.json (oauth)"] },
+    ])
+  })
+
   test("sources by name only; OAuth expiry kept; configured models' providers listed even without a credential", () => {
     const c = credentialFacts({
       auth: { anthropic: { type: "api" }, "github-copilot": { type: "oauth", expires: Date.UTC(2026, 0, 1) } },
@@ -274,6 +332,7 @@ describe("workspace facts", () => {
     const { cachePath } = await import("../../../src/altimate/workspace/state")
     const dir = fs.realpathSync(tmp())
     const linkedAt = Date.UTC(2026, 10, 1)
+    const saved = fs.existsSync(cachePath()) ? fs.readFileSync(cachePath()) : undefined
     fs.mkdirSync(path.dirname(cachePath()), { recursive: true })
     fs.writeFileSync(
       cachePath(),
@@ -301,26 +360,26 @@ describe("workspace facts", () => {
       expect(JSON.stringify(w)).not.toContain("Acme analytics")
       expect(await workspaceFacts(tmp())).toEqual({ linked: false, sync: [] })
     } finally {
-      fs.rmSync(cachePath(), { force: true })
+      // The cache file is shared by every test file in this process: put back what was there.
+      if (saved === undefined) fs.rmSync(cachePath(), { force: true })
+      else fs.writeFileSync(cachePath(), saved)
     }
   })
 })
 
 describe("runtime health", () => {
-  test("a module that loads, one that fails, and an optional one that is absent", async () => {
+  test("a module that loads, one that fails, one that is absent, and one missing a dependency", async () => {
     expect((await nativeModule("x", async () => ({}))).loads).toBe("yes")
     const broken = await nativeModule("y", async () => {
       throw Object.assign(new Error("dlopen failed: /home/me/lib.node"), { code: "ERR_DLOPEN_FAILED" })
     })
     expect(broken).toEqual({ name: "y", loads: "no", error: "ERR_DLOPEN_FAILED" })
-    const absent = await nativeModule(
-      "z",
-      async () => {
-        throw Object.assign(new Error("Cannot find module"), { code: "MODULE_NOT_FOUND" })
-      },
-      { optional: true },
-    )
-    expect(absent.loads).toBe("not installed")
+    // `loadOptionalPackage` resolves to undefined when the package is absent.
+    expect((await nativeModule("z", async () => undefined)).loads).toBe("not installed")
+    const missingDep = await nativeModule("duckdb", async () => {
+      throw Object.assign(new Error("Cannot find module 'node-gyp-build'"), { code: "MODULE_NOT_FOUND" })
+    })
+    expect(missingDep).toEqual({ name: "duckdb", loads: "no", error: "MODULE_NOT_FOUND" })
   })
 
   test("sizes of files and folders; the version of the package above an entry file", () => {
@@ -351,6 +410,13 @@ describe("small-model failure line", () => {
     expect(errorKind(undefined, "timeout")).toBe("timeout")
   })
 
+  test("a name or type that is not an error class is not kept", () => {
+    const key = ["AKIA", "IOSFODNN7EXAMPLE"].join("")
+    expect(errorShape({ name: key, statusCode: 400 })).toEqual({ errorType: "unrecognized", status: 400 })
+    expect(errorShape({ type: "overloaded_error" }).errorType).toBe("overloaded_error")
+    expect(errorShape("a thrown string").errorType).toBe("string")
+  })
+
   test("written to opencode.log and read back by the report, with no message text", () => {
     const file = path.join(Global.Path.log, "opencode.log")
     const before = fs.existsSync(file) ? fs.statSync(file).size : 0
@@ -363,7 +429,8 @@ describe("small-model failure line", () => {
       status: 401,
       attempt: 2,
     })
-    const written = fs.readFileSync(file, "utf-8").slice(before)
+    // `before` is a byte offset, so the buffer is sliced, not the decoded string.
+    const written = fs.readFileSync(file).subarray(before).toString("utf-8")
     const log = analyzeLog(parseLog(written))
     expect(log.smallModelFailures).toEqual([
       {

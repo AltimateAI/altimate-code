@@ -84,11 +84,13 @@ export function sessionStats(dbPath: string, now = Date.now(), days = SESSION_DA
     const latencies = db
       .query<{ ms: number | null }, { $since: number }>(
         `WITH first_user AS (
-           SELECT m.session_id, m.id, m.time_created
-             FROM message m
-            WHERE m.session_id IN (${top}) AND json_extract(m.data, '$.role') = 'user'
-              AND m.time_created = (SELECT min(u.time_created) FROM message u
-                                     WHERE u.session_id = m.session_id AND json_extract(u.data, '$.role') = 'user')
+           -- One message per session, ties on the millisecond broken by id, so a queued second turn is never used.
+           SELECT session_id, id, time_created FROM (
+             SELECT m.session_id, m.id, m.time_created,
+                    row_number() OVER (PARTITION BY m.session_id ORDER BY m.time_created, m.id) AS rn
+               FROM message m
+              WHERE m.session_id IN (${top}) AND json_extract(m.data, '$.role') = 'user'
+           ) WHERE rn = 1
          )
          SELECT min(p.time_created) - f.time_created AS ms
            FROM first_user f

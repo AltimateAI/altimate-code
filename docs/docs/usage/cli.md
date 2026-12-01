@@ -46,7 +46,7 @@ altimate --agent analyst
 | `trace`     | List and view session traces (recordings of agent sessions) |
 | `github`    | GitHub integration             |
 | `pr`        | Pull request tools             |
-| `debug`     | Troubleshooting tools -- `debug bundle` writes a diagnostic report to send to support, `debug probe` tests the chat and title models with one request each; see [Debug Mode](../reference/troubleshooting.md#debug-mode) |
+| `debug`     | Troubleshooting tools -- `debug bundle` writes a diagnostic report to send to support and sends no model requests; `debug probe` starts the project and sends one live request each to the chat and title models (counted as provider usage); see [Debug Mode](../reference/troubleshooting.md#debug-mode) |
 | `upgrade`   | Upgrade to latest version      |
 | `uninstall` | Uninstall altimate             |
 
