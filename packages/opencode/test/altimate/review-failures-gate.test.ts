@@ -221,7 +221,7 @@ describe("PII abstention", () => {
 
 describe("posting: dedup, dismissal of a stale block, no repeat reviews", () => {
   function fakeClient(state: {
-    reviewComments?: Array<{ body: string }>
+    reviewComments?: Array<{ body: string; user?: { login: string } }>
     reviews?: Array<{ id: number; body: string; state: string; user?: { type: string; login?: string } }>
     /** Author of the upserted summary comment (the token's login). */
     summaryLogin?: string
@@ -528,7 +528,8 @@ describe("posting: dedup, dismissal of a stale block, no repeat reviews", () => 
     const f = engineFinding(3)
     const env = buildEnvelope({ findings: [f], tier: "lite", mode: "comment" })
     const { client, calls } = fakeClient({
-      reviewComments: [{ body: `⚠️ old\n\n${findingMarker(f.id)}` }],
+      // Only this bot's own comments count as already posted.
+      reviewComments: [{ body: `⚠️ old\n\n${findingMarker(f.id)}`, user: { login: "altimate[bot]" } }],
       reviews: [
         {
           id: 5,
