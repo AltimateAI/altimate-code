@@ -62,8 +62,10 @@ describe("fix 1: a reindent does not hide a changed FROM/JOIN source", () => {
       "select customer_id,\n    ssn\nfrom spouses",
       "-  ssn\n-from customers\n+    ssn\n+from spouses\n",
     )
-    expect(r.verdict).toBe("REQUEST_CHANGES")
+    // Reported as critical. Only the pattern check sees it here and the base is readable,
+    // so it is advice, not a block (see `provenNewPii`).
     expect(r.critical).toBe(true)
+    expect(r.verdict).toBe("COMMENT")
   })
 
   // With an `on` join the unqualified `ssn` resolves to `customers|spouses.ssn`,
@@ -189,5 +191,31 @@ describe("fix 2: a column merged by USING / NATURAL comes from every joined sour
     const r = await both(baseSql, "select\n  d.ssn\nfrom customers c\nfull outer join contacts d on c.id = d.id")
     expect(r.verdict).toBe("REQUEST_CHANGES")
     expect(r.critical).toBe(true)
+  })
+})
+
+// A plain-SQL base is readable, but a head that is still raw Jinja gives the engine's
+// PII lanes nothing to analyse. The raw-base proof must decide there, or a new column
+// would only ever be advice.
+describe("a readable base with a head that is not compiled", () => {
+  const twins = (base: string, head: string, diff: string) => run({ base, head, diff, reviewers: ["dbt_patterns"] })
+
+  test("a column the base provably lacks blocks", async () => {
+    const r = await twins(
+      "select customer_id\nfrom customers",
+      "select customer_id,\n  ssn\nfrom {{ ref('customers') }}",
+      "-from customers\n+  ssn\n+from {{ ref('customers') }}\n",
+    )
+    expect(r.critical).toBe(true)
+    expect(r.verdict).toBe("REQUEST_CHANGES")
+  })
+
+  test("control: a column the base already selects does not block", async () => {
+    const r = await twins(
+      "select customer_id,\n  ssn\nfrom customers",
+      "select customer_id,\n  ssn,\n  1 as one\nfrom {{ ref('customers') }}",
+      "-  ssn\n-from customers\n+  ssn,\n+  1 as one\n+from {{ ref('customers') }}\n",
+    )
+    expect(r.verdict).not.toBe("REQUEST_CHANGES")
   })
 })
