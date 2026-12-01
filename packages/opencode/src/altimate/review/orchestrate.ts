@@ -57,6 +57,7 @@ import {
   SILENT_JINJA_TAG,
   normalizeSelectLine,
   selectItems,
+  selectSources,
 } from "./rule-catalog"
 import { listMirrorsModel, type ConsumerColumnList } from "./consumer-lists"
 import { detectUnitTestFixtures } from "./unit-tests"
@@ -2700,9 +2701,18 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   // same item, in the same query scope (CTE, nested query or final select), in the
   // base. Matching a removed line elsewhere is not enough: `email,` moved from a
   // CTE into the final select, or `ssn` left behind when `sha2(\n ssn\n) as x`
-  // is unwrapped, exposes something new.
-  const reindentByFile = new Map<string, { removed: Set<string>; head: SelectItem[]; headLines: string[]; base: Set<string> }>()
-  const itemKey = (i: SelectItem) => `${i.scope}#${i.branch}\u0000${i.text.toLowerCase()}`
+  // is unwrapped, exposes something new. The item's FROM/JOIN sources must be
+  // unchanged too: `ssn` reindented while `from customers` became `from
+  // spouses` reads another table's column. Sources the parser cannot name never
+  // match.
+  const reindentByFile = new Map<
+    string,
+    { removed: Set<string>; head: SelectItem[]; headLines: string[]; base: Set<string>; headSources: ReturnType<typeof selectSources> }
+  >()
+  const itemKey = (i: SelectItem, sourcesOf: ReturnType<typeof selectSources>) => {
+    const src = sourcesOf(i.scope, i.branch)
+    return src === undefined ? undefined : `${i.scope}#${i.branch}\u0000${i.text.toLowerCase()}\u0000${src}`
+  }
   const reindentInfo = (file: string) => {
     const ctx = ctxByPath.get(file)
     if (!ctx?.newSql) return undefined
@@ -2713,7 +2723,15 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
         // One parse of the head serves the reindent check and the reach analysis.
         head: headReach(file)!.items,
         headLines: ctx.newSql.split("\n").map(normalizeSelectLine),
-        base: new Set(ctx.oldSql ? selectItems(ctx.oldSql).map(itemKey) : []),
+        base: new Set<string>(),
+        headSources: selectSources(ctx.newSql),
+      }
+      if (ctx.oldSql) {
+        const baseSources = selectSources(ctx.oldSql)
+        for (const i of selectItems(ctx.oldSql)) {
+          const key = itemKey(i, baseSources)
+          if (key !== undefined) r.base.add(key)
+        }
       }
       reindentByFile.set(file, r)
     }
@@ -2735,7 +2753,10 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     const r = reindentInfo(file)
     if (!r || !ctxByPath.get(file)?.oldSql || !r.removed.has(normalizeSelectLine(line))) return false
     const items = headItemsOnLine(file, line)
-    return items.length > 0 && items.every((i) => r.base.has(itemKey(i)))
+    return items.length > 0 && items.every((i) => {
+      const key = itemKey(i, r.headSources)
+      return key !== undefined && r.base.has(key)
+    })
   }
   // Without a compiled base every other PII lane is undecided (an unknown-
   // confidence warning). A regex twin whose source columns the raw base cannot

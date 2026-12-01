@@ -498,6 +498,13 @@ interface ParsedSelects {
    *  names, aliases and table-function or `pivot`/`unpivot` arguments, without
    *  the bodies of FROM subqueries and without join conditions. */
   sourceText: Map<string, string>
+  /** As `sourceText`, with Jinja expressions, literals and quoted identifiers as
+   *  written (`ref('a')` and `ref('b')` differ) and words lowercased, for telling
+   *  whether a select's sources changed between base and head. */
+  sourceExact: Map<string, string>
+  /** Per `scope#branch`, the columns its `using (…)` joins merge, or `"all"`
+   *  for a `natural` join: such a column takes values from every joined source. */
+  merged: Map<string, Set<string> | "all">
   /** `scope#branch` selects with a source the parser could not name: a
    *  parenthesised join, a Jinja expression other than `ref`/`source`/`this`, a
    *  comma-joined source after a join condition, or no source at all in a
@@ -571,6 +578,10 @@ function parseSelects(sql: string): ParsedSelects {
   const items: SelectItem[] = []
   const sources = new Map<string, Source[]>()
   const sourceText = new Map<string, string>()
+  const sourceExact = new Map<string, string>()
+  const merged = new Map<string, Set<string> | "all">()
+  // Comments and Jinja statements blanked, everything else as written (offsets kept).
+  const exactView = sql.replace(MASKED_TOKEN, (m) => (/^(?:\{\{|'|")/.test(m) ? m : m.replace(/[^\n]/g, " ")))
   const unknownSources = new Set<string>()
   const predicates = new Set<string>()
   const jinjaItems = new Set<SelectItem>()
@@ -852,11 +863,13 @@ function parseSelects(sql: string): ParsedSelects {
     // The source list's own text, one segment per source: from after `from`,
     // `join` or `,` to the next of them or the word that ends the list.
     let text = ""
+    let exact = ""
     let segment = -1
     const closeSegment = (stop: number) => {
       if (segment >= 0) {
         const part = s.slice(segment, stop)
         text += ` ${part}`
+        exact += ` ${exactView.slice(segment, stop)}`
         // Without the white space around it, so the range holds no line it only touches.
         if (part.trim()) sourceRanges.push([segment + part.length - part.trimStart().length, segment + part.trimEnd().length])
       }
@@ -929,6 +942,13 @@ function parseSelects(sql: string): ParsedSelects {
         // `unnest(x) with offset` is part of a source, not the end of the
         // list: what follows it is not read as a source.
         if (inFrom && /^offset\b/i.test(s.slice(j, j + 7)) && wordBefore(j) === "with") unknownSources.add(key)
+        const using = (inFrom || inCondition) && /^using\s*\(/i.exec(s.slice(j, j + 40))
+        if (using) {
+          const open = j + using[0].length - 1
+          const cols = merged.get(key) ?? new Set<string>()
+          if (cols !== "all") for (const c of s.slice(open + 1, closingParen(s, open)).split(",")) if (c.trim()) cols.add(unquote(c.trim()))
+          merged.set(key, cols)
+        }
         closeSegment(j)
         inCondition = inFrom || inCondition ? /^(?:on|using)\b/i.test(s.slice(j, j + 6)) : false
         inFrom = false
@@ -939,10 +959,18 @@ function parseSelects(sql: string): ParsedSelects {
     if (!read.length && /(?<![\w$])_{4,}(?![\w$])/.test(s.slice(start, j))) unknownSources.add(key)
     sources.set(key, read)
     sourceText.set(key, text)
+    sourceExact.set(
+      key,
+      exact
+        .replace(/'(?:[^']|'')*'|"(?:[^"]|"")*"|[^'"]+/g, (m) => (/^['"]/.test(m) ? m : m.toLowerCase().replace(/\s+/g, " ")))
+        .trim(),
+    )
+    // `natural join` merges every same-named column of its sources.
+    if (/(?<![\w$."\x60])natural\b/i.test(text)) merged.set(key, "all")
   }
   // Every CTE and the final query hold a select (not `table c`, `values`, a macro).
   if (!selectScopes.has(ROOT_SCOPE) || [...cteNames].some((name) => !selectScopes.has(name))) unmodelled = true
-  return { items, sources, sourceText, unknownSources, predicates, unmodelled, misread, jinjaItems, jinjaCalls, sourceRanges, scopeOpen, scopeParent }
+  return { items, sources, sourceText, sourceExact, merged, unknownSources, predicates, unmodelled, misread, jinjaItems, jinjaCalls, sourceRanges, scopeOpen, scopeParent }
 }
 
 /**
@@ -953,6 +981,34 @@ function parseSelects(sql: string): ParsedSelects {
  */
 export function selectItems(sql: string): SelectItem[] {
   return parseSelects(sql).items
+}
+
+/**
+ * Per select (`scope`, `branch`), the text of every FROM/JOIN source it reads
+ * (`ParsedSelects.sourceExact`), followed through the CTEs and FROM subqueries
+ * it reads, so a table swapped upstream changes it too. `undefined` when any
+ * select on the way has a source the parser could not name: such sources can
+ * never be shown unchanged.
+ */
+export function selectSources(sql: string): (scope: string, branch: number) => string | undefined {
+  const { sourceExact, sources, unknownSources } = parseSelects(sql)
+  const branchesOf = new Map<string, string[]>()
+  for (const key of sourceExact.keys()) {
+    const scope = key.slice(0, key.lastIndexOf("#"))
+    branchesOf.set(scope, [...(branchesOf.get(scope) ?? []), key])
+  }
+  return (scope, branch) => {
+    const parts: string[] = []
+    const seen = new Set<string>()
+    const walk = (key: string): boolean => {
+      if (seen.has(key)) return true
+      seen.add(key)
+      if (unknownSources.has(key) || !sourceExact.has(key)) return false
+      parts.push(`${key}\u0000${sourceExact.get(key)}`)
+      return (sources.get(key) ?? []).every((src) => (branchesOf.get(src.name) ?? []).every(walk))
+    }
+    return walk(`${scope}#${branch}`) ? parts.join("\u0001") : undefined
+  }
 }
 
 const STAR = new RegExp(String.raw`^(?:${SEGMENT}\.)*\*$`)
@@ -1050,7 +1106,8 @@ function sameTable(h: string, b: string, env?: RelationPrefixes): boolean {
 /**
  * `ref` is one of the `exposed` source columns. An unqualified column read over
  * several tables (`customers|orders.email`, see `FinalOutputs.raw`) comes from
- * exactly one of them (the query would be ambiguous otherwise), so it is
+ * exactly one of them (the query would be ambiguous otherwise; a column merged
+ * by `using`/`natural` resolves to one ref per source instead), so it is
  * covered by a single-table ref to one of its members. The reverse is not: a
  * base combined ref does not say which table the column came from, so a head
  * read pinned to one of them (`s.ssn`) may be new. Two combined refs match only
@@ -1082,7 +1139,7 @@ const lowerOutsideLiterals = (sql: string) =>
 /** The model's final output: every name it resolves, the source columns each
  *  exposes raw (`raw`), and how each is computed. */
 export function finalOutputs(sql: string): FinalOutputs {
-  const { items, sources } = parseSelects(sql)
+  const { items, sources, merged } = parseSelects(sql)
   const byScope = new Map<string, SelectItem[]>()
   for (const item of items) {
     const list = byScope.get(item.scope)
@@ -1148,6 +1205,16 @@ export function finalOutputs(sql: string): FinalOutputs {
       const src =
         srcs.find((x) => x.alias === qualifier) ?? srcs.find((x) => !x.alias && named(x)) ?? srcs.find(named)
       return src ? fromSource(src) : same(unresolved(col))
+    }
+    // A column merged by `using (…)` / `natural join` takes values from every
+    // joined source (`full outer`, `right`), so it resolves to one ref per
+    // source that may hold it, as a `*` does, never to a combined ref.
+    const mergedCols = merged.get(`${scope}#${branch}`)
+    if (mergedCols === "all" || mergedCols?.has(col)) {
+      const holders = srcs.filter((x) =>
+        isDerived(x, scope, seen) ? resolve(x.name, inner).names.has(col) || resolve(x.name, inner).stars.length > 0 : !byScope.has(x.name),
+      )
+      return holders.length ? unionRefs(holders.map(fromSource)) : same(unresolved(col))
     }
     const named = srcs.filter((x) => isDerived(x, scope, seen) && resolve(x.name, inner).names.has(col))
     if (named.length) return unionRefs(named.map(fromSource))
