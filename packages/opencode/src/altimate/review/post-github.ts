@@ -130,25 +130,33 @@ type ReviewLike = { body?: string | null; user?: { type?: string; login?: string
  *  review that quotes the bot's body, marker included, is never the bot's.
  *  The marker then scopes it to a project, so in a monorepo one project's run
  *  never touches another project's review. A bot review without the marker
- *  (posted before it existed) matches every project. */
+ *  (posted before it existed) may belong to any project, so only a run of the
+ *  repository-root project, which covers the whole repository, claims it. */
 function isBotReview(r: ReviewLike, projectRoot: string | undefined, selfLogin: string | undefined): boolean {
   const body = r.body ?? ""
   if (!BOT_REVIEW_RE.test(body)) return false
   const byBot = r.user?.type === "Bot" || (!!selfLogin && r.user?.login === selfLogin)
   if (!byBot) return false
   const marker = BOT_REVIEW_MARKER_RE.exec(body)
-  if (!marker) return true
+  if (!marker) return !projectRoot
   return markerProject(marker[1]) === (projectRoot ?? "")
 }
 
 /** True only when the run is known to have reviewed the PR's current head:
- *  the reviewed commit is the head itself, or the merge commit a `pull_request`
- *  checkout builds from it (`refs/pull/N/merge`, whose second parent is the
- *  head). Unknown on either side means "not proven", so a block is kept. */
-export function reviewedPrHead(scope: VerdictEnvelope["scope"], prHeadSha: string | undefined): boolean {
+ *  the reviewed commit is the head itself, or GitHub's own test merge of it
+ *  (`refs/pull/N/merge`, the `merge_commit_sha` of the same `pulls.get`, whose
+ *  second parent is the head). Any other merge with the head as a parent (a
+ *  local merge) can carry content the PR does not, so it does not count.
+ *  Unknown on either side means "not proven", so a block is kept. */
+export function reviewedPrHead(
+  scope: VerdictEnvelope["scope"],
+  prHeadSha: string | undefined,
+  mergeCommitSha?: string | null,
+): boolean {
   const headSha = scope?.headSha
   if (!headSha || !prHeadSha) return false
-  return headSha === prHeadSha || (scope?.headParents ?? []).slice(1).includes(prHeadSha)
+  if (headSha === prHeadSha) return true
+  return !!mergeCommitSha && headSha === mergeCommitSha && (scope?.headParents ?? []).slice(1).includes(prHeadSha)
 }
 
 /** The Octokit surface the poster uses; injectable so the posting rules
@@ -302,9 +310,11 @@ export async function postGitHubReview(
   // Anchor inline comments to the PR head commit. Without commit_id, GitHub's
   // line-positioning is fragile and can 422 even on valid lines.
   let commitId: string | undefined
+  let mergeCommitSha: string | null | undefined
   try {
     const pr = await octo.rest.pulls.get({ owner, repo, pull_number: prNumber })
     commitId = pr.data.head.sha
+    mergeCommitSha = pr.data.merge_commit_sha
   } catch {
     /* fall back to default head resolution */
   }
@@ -317,7 +327,7 @@ export async function postGitHubReview(
   // blocking finding may simply not have been produced. Only a run proven to
   // have reviewed the PR's current head clears a block: a run on an older push,
   // or one whose reviewed commit or PR head is unknown, keeps it.
-  const onCurrentHead = reviewedPrHead(env.scope, commitId)
+  const onCurrentHead = reviewedPrHead(env.scope, commitId, mergeCommitSha)
   const dismissStale = async () => {
     if (event !== "COMMENT" || !staleBlocking.length || !runCompleted(env) || !onCurrentHead) return
     let dismissed = 0

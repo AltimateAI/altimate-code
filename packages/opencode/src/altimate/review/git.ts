@@ -367,6 +367,17 @@ export async function resolveCommit(ref: string, cwd: string): Promise<string | 
   }
 }
 
+/** True when no tracked file differs from HEAD (nothing staged or unstaged).
+ *  A git failure counts as "has changes": the caller then claims no commit. */
+export async function workingTreeMatchesHead(cwd: string): Promise<boolean> {
+  try {
+    await git(["diff", "--quiet", "HEAD", "--"], cwd)
+    return true
+  } catch {
+    return false
+  }
+}
+
 /** Parents of a commit, read from the commit object itself so a shallow
  *  checkout (whose grafts hide them from rev-parse) still reports them. */
 export async function commitParents(sha: string, cwd: string): Promise<string[]> {

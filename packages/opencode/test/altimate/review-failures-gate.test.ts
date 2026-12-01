@@ -226,6 +226,8 @@ describe("posting: dedup, dismissal of a stale block, no repeat reviews", () => 
     /** Author of the upserted summary comment (the token's login). */
     summaryLogin?: string
     files?: Array<{ filename: string; patch?: string }>
+    /** `merge_commit_sha` of the PR (GitHub's test merge). */
+    mergeSha?: string
   }) {
     const summaryData = { id: 1, user: state.summaryLogin ? { login: state.summaryLogin } : undefined }
     const calls: Record<string, any[]> = { createReview: [], dismissReview: [], createComment: [], updateComment: [] }
@@ -254,7 +256,7 @@ describe("posting: dedup, dismissal of a stale block, no repeat reviews", () => 
           listReviews: () => {},
           listFiles: () => {},
           async get() {
-            return { data: { head: { sha: "abc" } } }
+            return { data: { head: { sha: "abc" }, merge_commit_sha: state.mergeSha ?? null } }
           },
           async createReview(a: any) {
             calls.createReview.push(a)
@@ -413,7 +415,7 @@ describe("posting: dedup, dismissal of a stale block, no repeat reviews", () => 
       mode: "gate",
       scope: { headSha: "merge1", headParents: ["base1", "abc"] },
     })
-    const a = fakeClient({ reviews: blocking })
+    const a = fakeClient({ reviews: blocking, mergeSha: "merge1" })
     await postGitHubReview(merge, target, a.client)
     expect(a.calls.dismissReview.map((c) => c.review_id)).toEqual([11])
 
@@ -424,7 +426,7 @@ describe("posting: dedup, dismissal of a stale block, no repeat reviews", () => 
       mode: "gate",
       scope: { headSha: "merge0", headParents: ["base1", "old"] },
     })
-    const b = fakeClient({ reviews: blocking })
+    const b = fakeClient({ reviews: blocking, mergeSha: "merge1" })
     await postGitHubReview(stale, target, b.client)
     expect(b.calls.dismissReview).toHaveLength(0)
   })
@@ -462,13 +464,14 @@ describe("posting: dedup, dismissal of a stale block, no repeat reviews", () => 
     expect(calls.dismissReview).toHaveLength(0)
   })
 
-  test("a pre-marker bot review of a project below the root is still matched; a project with spaces round-trips", async () => {
+  test("a pre-marker bot review is not cleared by a project below the root; a project with spaces round-trips", async () => {
     const legacy = buildEnvelope({ findings: [], tier: "lite", mode: "gate", scope: { projectRoot: "projects/a", headSha: "abc" } })
     const a = fakeClient({
       reviews: [{ id: 41, body: "🛑 Changes requested — 1 critical (full tier)", state: "CHANGES_REQUESTED", user: bot }],
     })
     await postGitHubReview(legacy, target, a.client)
-    expect(a.calls.dismissReview.map((c) => c.review_id)).toEqual([41])
+    // It may belong to any project: only a whole-repository (root) run clears it.
+    expect(a.calls.dismissReview).toHaveLength(0)
 
     const spaced = buildEnvelope({
       findings: [engineFinding(3)],

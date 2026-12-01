@@ -2,6 +2,7 @@ import z from "zod"
 import { createHmac, createHash } from "node:crypto"
 import { Finding, type Severity, catalogRuleId, findingOrigin, normalizeRuleId } from "./finding"
 import { Rubric, DEFAULT_RUBRIC, blockingCategories } from "./rubric"
+import { redactSecrets } from "@/installation"
 
 /**
  * The verdict contract — the signed, replayable artifact that is altimate's
@@ -280,9 +281,17 @@ function summarize(findings: Finding[], degraded: boolean): VerdictEnvelope["sum
   return { critical: tally.critical, warning: tally.warning, suggestion: tally.suggestion, degraded }
 }
 
-/** An error as one bounded line, for envelope reasons and the PR comment. */
+/** An error as one bounded line, for envelope reasons and the PR comment.
+ *  Reasons are public (envelope, PR comment) and a driver error can quote a
+ *  connection string, so credentials are masked before the cut: truncating
+ *  first could split a secret past the pattern that recognises it. */
 export function errorReason(err: unknown, max = 200): string {
-  return (err instanceof Error ? err.message : String(err)).replace(/\s+/g, " ").trim().slice(0, max)
+  return redactSecrets(err instanceof Error ? err.message : String(err))
+    // userinfo in a URL of any scheme (`postgresql://user:pass@host`); redactSecrets covers only http(s)
+    .replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi, "$1[REDACTED]@")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, max)
 }
 
 /** Prefix of the `scope.unverified` reason for a file whose review threw. */
