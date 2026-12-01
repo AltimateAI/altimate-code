@@ -8,19 +8,19 @@ import { afterAll, describe, expect, test } from "bun:test"
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs"
 import os from "os"
 import path from "path"
-import { nodeOnlyStubCount } from "../../script/aws-node-resolve"
+import { nodeOnlyStubCount, nodeOnlyStubInputs } from "../../script/aws-node-resolve"
 
 const dir = mkdtempSync(path.join(os.tmpdir(), "aws-node-resolve-"))
 afterAll(() => rmSync(dir, { recursive: true, force: true }))
 
 const builder = path.join(import.meta.dir, "..", "fixture", "aws-credential-chain-build.ts")
 
-/** Bundles the fixture in its own process, with or without awsNodeResolvePlugin; returns the bundle's path. */
-function bundle(mode: "plugin" | "plain"): string {
+/** Bundles the fixture in its own process, with or without awsNodeResolvePlugin. */
+function bundle(mode: "plugin" | "plain"): { file: string; stubInputs: string[] } {
   const run = Bun.spawnSync([process.execPath, builder, path.join(dir, mode), mode])
   expect(run.stderr.toString()).toBe("")
   expect(run.exitCode).toBe(0)
-  return run.stdout.toString().trim()
+  return JSON.parse(run.stdout.toString().trim())
 }
 
 /** Runs a bundled credential chain with a fake profile; only the scratch AWS files are visible to it. */
@@ -43,9 +43,11 @@ function resolveFakeProfile(file: string) {
 }
 
 describe("the AWS credential chain under the release build's browser condition", () => {
-  test("with awsNodeResolvePlugin, the bundle has no node-only stub and reads the profile", () => {
-    const file = bundle("plugin")
-    expect(nodeOnlyStubCount(readFileSync(file))).toBe(0)
+  test("with awsNodeResolvePlugin, no bundled module has a node-only stub and the bundle reads the profile", () => {
+    const { file, stubInputs } = bundle("plugin")
+    expect(stubInputs).toEqual([])
+    // The one marker left is the embedded note's, which the check does not count as a stub.
+    expect(nodeOnlyStubCount(readFileSync(file))).toBe(1)
     const run = resolveFakeProfile(file)
     expect(run.stderr).not.toContain("parseKnownFiles")
     expect(run.exitCode).toBe(0)
@@ -53,22 +55,25 @@ describe("the AWS credential chain under the release build's browser condition",
   }, 60_000)
 
   test("without it, the same bundle gets the browser stubs and the chain fails as it did in the binary", () => {
-    const file = bundle("plain")
-    expect(nodeOnlyStubCount(readFileSync(file))).toBeGreaterThan(0)
+    const { file, stubInputs } = bundle("plain")
+    expect(stubInputs.length).toBeGreaterThan(0)
+    for (const input of stubInputs) expect(input).toMatch(/node_modules\/@(smithy|aws-sdk)\//)
     const run = resolveFakeProfile(file)
     expect(run.exitCode).not.toBe(0)
     expect(run.stderr).toContain("parseKnownFiles is not a function")
   }, 60_000)
 
-  test("the release build registers the plugin and refuses a binary with a node-only stub", () => {
+  test("the release build registers the plugin and checks its bundled modules for node-only stubs", () => {
     const build = readFileSync(path.join(import.meta.dir, "..", "..", "script", "build.ts"), "utf8")
     expect(build).toMatch(/plugins: \[[^\]]*\bawsNodeResolvePlugin\b[^\]]*\]/)
-    expect(build).toContain("nodeOnlyStubCount(fs.readFileSync(builtBinary))")
+    expect(build).toContain("metafile: true")
+    expect(build).toContain("nodeOnlyStubInputs(bundled.metafile)")
   })
 
-  test("nodeOnlyStubCount counts every stub", () => {
+  test("nodeOnlyStubCount counts every stub, and the check refuses to run without a metafile", () => {
     const stub = 'Symbol.for("node-only")'
     expect(nodeOnlyStubCount(Buffer.from(`a ${stub} b ${stub}${stub}`))).toBe(3)
     expect(nodeOnlyStubCount(Buffer.from("leader-node-only function"))).toBe(0)
+    expect(() => nodeOnlyStubInputs(undefined)).toThrow("no metafile")
   })
 })

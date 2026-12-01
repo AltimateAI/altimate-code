@@ -23,7 +23,7 @@ import pkg from "../package.json"
 import { walkInputs } from "./stamp-inputs"
 import { assertUsableCatalog, catalogDiagnosticOrigin, formatCatalogSummary } from "./models-catalog"
 // altimate_change start — resolve the AWS SDK's node entries under the browser condition (aws-node-resolve.ts)
-import { awsNodeResolvePlugin, nodeOnlyStubCount } from "./aws-node-resolve"
+import { awsNodeResolvePlugin, nodeOnlyStubInputs } from "./aws-node-resolve"
 // altimate_change end
 import { FreeTierUrl } from "../src/altimate/free/url"
 
@@ -624,11 +624,13 @@ for (const item of targets) {
     },
   }
 
-  await Bun.build({
+  // altimate_change — keep the result: its metafile feeds the node-only stub check below
+  const bundled = await Bun.build({
     conditions: ["browser"],
     tsconfig: "./tsconfig.json",
     // altimate_change start — awsNodeResolvePlugin: the AWS SDK's node entries, not its browser stubs
     plugins: [solidPlugin, altimateCoreResolverPlugin, awsNodeResolvePlugin],
+    metafile: true,
     // altimate_change end
     sourcemap: "external",
     // IMPORTANT: Without code splitting, Bun inlines dynamic import() targets
@@ -666,21 +668,20 @@ for (const item of targets) {
     },
   })
 
-  // Staging dir is no longer needed once Bun has embedded the shim + .node.
-  await $`rm -rf dist/${name}/.altimate-core-staged`
-
-  // altimate_change start — refuse a binary that carries a node-only stub (aws-node-resolve.ts)
+  // altimate_change start — refuse a build that bundled a node-only stub (aws-node-resolve.ts)
   // A browser entry's stub in place of a node export fails only at run time, on the path that calls it (the
-  // Bedrock credential chain did). Checked on the compiled file, since that is what ships.
-  const builtBinary = `dist/${name}/bin/altimate${item.os === "win32" ? ".exe" : ""}`
-  const stubs = nodeOnlyStubCount(fs.readFileSync(builtBinary))
-  if (stubs > 0) {
+  // Bedrock credential chain did).
+  const stubbed = nodeOnlyStubInputs(bundled.metafile)
+  if (stubbed.length > 0) {
     throw new Error(
-      `${builtBinary} contains ${stubs} Symbol.for("node-only") stub(s): a package resolved to its browser entry. ` +
-        "Add it to NODE_RESOLVED_PACKAGES in script/aws-node-resolve.ts.",
+      `${name}: ${stubbed.length} bundled module(s) carry a Symbol.for("node-only") stub, so a package resolved to ` +
+        `its browser entry. Add it to NODE_RESOLVED_PACKAGES in script/aws-node-resolve.ts:\n${stubbed.join("\n")}`,
     )
   }
   // altimate_change end
+
+  // Staging dir is no longer needed once Bun has embedded the shim + .node.
+  await $`rm -rf dist/${name}/.altimate-core-staged`
 
   // Create backward-compatible altimate-code alias inside the platform package.
   // The npm wrapper (`packages/opencode/bin/altimate`) looks for `bin/altimate-code`
