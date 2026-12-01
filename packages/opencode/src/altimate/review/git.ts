@@ -216,6 +216,18 @@ async function fetchTargetHistory(
 ): Promise<boolean> {
   if (branch.startsWith("-")) return false
   const shallow = async () => (await git(["rev-parse", "--is-shallow-repository"], cwd)).trim() === "true"
+  // A fetch right after another one that rewrote `.git/shallow` can stop with
+  // "shallow file has changed since we read it" (git cannot tell the two
+  // writes apart within the file's timestamp resolution): wait and retry once.
+  const deepen = async (args: string[]) => {
+    try {
+      await git(args, cwd)
+    } catch (e) {
+      if (!/shallow file has changed/.test(String((e as { stderr?: unknown })?.stderr ?? e))) throw e
+      await new Promise((resolve) => setTimeout(resolve, 1100))
+      await git(args, cwd)
+    }
+  }
   try {
     // In a shallow checkout, fetch only recent target history; the loop below
     // deepens it. A full fetch would pull the target branch's whole history.
@@ -228,10 +240,17 @@ async function fetchTargetHistory(
   for (const depth of [50, 200, 1000]) {
     try {
       if (!(await shallow())) return false
-      // Deepen the history of the head being reviewed, which may differ from
-      // the checkout (`--head <ref>`).
+      // Deepen the target branch, then the head being reviewed, which may
+      // differ from the checkout (`--head <ref>`). They are two fetches: asked
+      // for with the head, git deepens only the head and leaves the branch as
+      // it was.
       const headSha = (await git(["rev-parse", "--verify", `${head}^{commit}`], cwd)).trim()
-      await git(["fetch", "--no-tags", `--deepen=${depth}`, "origin", `+refs/heads/${branch}:refs/remotes/origin/${branch}`, headSha], cwd)
+      const target = `+refs/heads/${branch}:refs/remotes/origin/${branch}`
+      await deepen(["fetch", "--no-tags", `--deepen=${depth}`, "origin", target])
+      if (await found()) return true
+      // A head the remote does not serve (a local commit, a fork's head) is not
+      // fatal: the target's own deepening may still reach the merge-base.
+      await deepen(["fetch", "--no-tags", `--deepen=${depth}`, "origin", target, headSha]).catch(() => undefined)
     } catch {
       return false
     }
