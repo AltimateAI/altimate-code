@@ -4,7 +4,7 @@ import { ConfigPluginV1 } from "@opencode-ai/core/v1/config/plugin"
 import { fileURLToPath, pathToFileURL } from "url"
 import { existsSync, realpathSync } from "fs"
 import { FSUtil } from "@opencode-ai/core/fs-util"
-import { Flag, env, killSwitchSet } from "@opencode-ai/core/flag/flag"
+import { Flag } from "@opencode-ai/core/flag/flag"
 // altimate_change end
 import { isPathPluginSpec, parsePluginSpecifier, resolvePathPluginTarget } from "@/plugin/shared"
 import path from "path"
@@ -81,17 +81,12 @@ export function needsDependencies(dir: string, plugins: readonly ConfigPluginV1.
 // PURE mode skips dependency installs entirely: isolated-HOME environments and subprocess tests run
 // with no package cache, so the install attempt fails, npm retries, and the process hangs past exit.
 // Fold that check in here so both call sites (Config and TuiConfig) stay in sync.
-/** `ALTIMATE_DISABLE_DEPENDENCY_INSTALL=1` skips the install. The test suite sets it: an install
- *  started by one test is not awaited, outlives the test, and runs inside the test process. */
-function installDisabled(): boolean {
-  return killSwitchSet(env("ALTIMATE_DISABLE_DEPENDENCY_INSTALL"))
-}
-
+// `ALTIMATE_DISABLE_DEPENDENCY_INSTALL` skips it the same way (see the flag).
 export function shouldInstallDependencies(
   dir: string,
   plugins: readonly ConfigPluginV1.Spec[] | undefined,
 ): boolean {
-  return !Flag.OPENCODE_PURE && !installDisabled() && needsDependencies(dir, plugins)
+  return !Flag.OPENCODE_PURE && !Flag.ALTIMATE_DISABLE_DEPENDENCY_INSTALL && needsDependencies(dir, plugins)
 }
 // altimate_change end
 

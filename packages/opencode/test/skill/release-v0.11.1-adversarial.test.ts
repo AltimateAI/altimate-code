@@ -42,7 +42,7 @@
  *     check via a different branch than the existing `ftp://` test (plain `http://` and an
  *     embedded-credentials `https://` URL).
  */
-import { afterEach, describe, expect, spyOn, test } from "bun:test"
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test"
 import * as fs from "fs"
 import * as os from "os"
 import * as path from "path"
@@ -228,18 +228,27 @@ describe("needsDependencies — glob source-detection edge cases", () => {
 })
 
 describe("shouldInstallDependencies — Flag.OPENCODE_PURE fold", () => {
-  const ENV_KEY = "OPENCODE_PURE"
-  let saved: string | undefined
+  const PURE = "OPENCODE_PURE"
+  const OFF = "ALTIMATE_DISABLE_DEPENDENCY_INSTALL"
+  const saved: Record<string, string | undefined> = {}
+  // The suite's preload sets OFF; every case here starts with both switches unset.
+  beforeEach(() => {
+    for (const key of [PURE, OFF]) {
+      saved[key] = process.env[key]
+      delete process.env[key]
+    }
+  })
   afterEach(() => {
-    if (saved === undefined) delete process.env[ENV_KEY]
-    else process.env[ENV_KEY] = saved
+    for (const key of [PURE, OFF]) {
+      if (saved[key] === undefined) delete process.env[key]
+      else process.env[key] = saved[key]
+    }
   })
 
   test("OPENCODE_PURE=1 suppresses installation even when needsDependencies would be true", () => {
     const dir = tmp()
     fs.mkdirSync(path.join(dir, "node_modules"))
-    saved = process.env[ENV_KEY]
-    process.env[ENV_KEY] = "1"
+    process.env[PURE] = "1"
     expect(ConfigPlugin.needsDependencies(dir, undefined)).toBe(true)
     expect(ConfigPlugin.shouldInstallDependencies(dir, undefined)).toBe(false)
   })
@@ -247,37 +256,20 @@ describe("shouldInstallDependencies — Flag.OPENCODE_PURE fold", () => {
   test("without OPENCODE_PURE, shouldInstallDependencies matches needsDependencies", () => {
     const dir = tmp()
     fs.mkdirSync(path.join(dir, "node_modules"))
-    saved = process.env[ENV_KEY]
-    delete process.env[ENV_KEY]
-    // The suite's preload switches the install off; this case is about the product default.
-    const off = process.env["ALTIMATE_DISABLE_DEPENDENCY_INSTALL"]
-    delete process.env["ALTIMATE_DISABLE_DEPENDENCY_INSTALL"]
-    try {
-      expect(ConfigPlugin.shouldInstallDependencies(dir, undefined)).toBe(true)
-    } finally {
-      if (off !== undefined) process.env["ALTIMATE_DISABLE_DEPENDENCY_INSTALL"] = off
-    }
+    expect(ConfigPlugin.shouldInstallDependencies(dir, undefined)).toBe(true)
   })
 
   test("ALTIMATE_DISABLE_DEPENDENCY_INSTALL suppresses installation; `0` and `false` leave it on", () => {
     const dir = tmp()
     fs.mkdirSync(path.join(dir, "node_modules"))
-    saved = process.env[ENV_KEY]
-    delete process.env[ENV_KEY]
-    const off = process.env["ALTIMATE_DISABLE_DEPENDENCY_INSTALL"]
-    try {
-      expect(ConfigPlugin.needsDependencies(dir, undefined)).toBe(true)
-      for (const value of ["1", "true", "yes"]) {
-        process.env["ALTIMATE_DISABLE_DEPENDENCY_INSTALL"] = value
-        expect(ConfigPlugin.shouldInstallDependencies(dir, undefined)).toBe(false)
-      }
-      for (const value of ["0", "false", ""]) {
-        process.env["ALTIMATE_DISABLE_DEPENDENCY_INSTALL"] = value
-        expect(ConfigPlugin.shouldInstallDependencies(dir, undefined)).toBe(true)
-      }
-    } finally {
-      if (off === undefined) delete process.env["ALTIMATE_DISABLE_DEPENDENCY_INSTALL"]
-      else process.env["ALTIMATE_DISABLE_DEPENDENCY_INSTALL"] = off
+    expect(ConfigPlugin.needsDependencies(dir, undefined)).toBe(true)
+    for (const value of ["1", "true", "yes"]) {
+      process.env[OFF] = value
+      expect(ConfigPlugin.shouldInstallDependencies(dir, undefined)).toBe(false)
+    }
+    for (const value of ["0", "false", ""]) {
+      process.env[OFF] = value
+      expect(ConfigPlugin.shouldInstallDependencies(dir, undefined)).toBe(true)
     }
   })
 })
