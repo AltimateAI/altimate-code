@@ -259,14 +259,26 @@ describe("shouldInstallDependencies — Flag.OPENCODE_PURE fold", () => {
     }
   })
 
-  test("ALTIMATE_DISABLE_DEPENDENCY_INSTALL=1 suppresses installation, as the test suite's preload does", () => {
+  test("ALTIMATE_DISABLE_DEPENDENCY_INSTALL suppresses installation; `0` and `false` leave it on", () => {
     const dir = tmp()
     fs.mkdirSync(path.join(dir, "node_modules"))
     saved = process.env[ENV_KEY]
     delete process.env[ENV_KEY]
-    expect(process.env["ALTIMATE_DISABLE_DEPENDENCY_INSTALL"]).toBe("1")
-    expect(ConfigPlugin.needsDependencies(dir, undefined)).toBe(true)
-    expect(ConfigPlugin.shouldInstallDependencies(dir, undefined)).toBe(false)
+    const off = process.env["ALTIMATE_DISABLE_DEPENDENCY_INSTALL"]
+    try {
+      expect(ConfigPlugin.needsDependencies(dir, undefined)).toBe(true)
+      for (const value of ["1", "true", "yes"]) {
+        process.env["ALTIMATE_DISABLE_DEPENDENCY_INSTALL"] = value
+        expect(ConfigPlugin.shouldInstallDependencies(dir, undefined)).toBe(false)
+      }
+      for (const value of ["0", "false", ""]) {
+        process.env["ALTIMATE_DISABLE_DEPENDENCY_INSTALL"] = value
+        expect(ConfigPlugin.shouldInstallDependencies(dir, undefined)).toBe(true)
+      }
+    } finally {
+      if (off === undefined) delete process.env["ALTIMATE_DISABLE_DEPENDENCY_INSTALL"]
+      else process.env["ALTIMATE_DISABLE_DEPENDENCY_INSTALL"] = off
+    }
   })
 })
 
