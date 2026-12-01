@@ -38,12 +38,19 @@ export function nodeOnlyStubCount(bytes: Uint8Array): number {
 /**
  * The bundled modules, from a Bun.build metafile, whose source carries a node-only stub. The check reads the
  * modules rather than the compiled binary: CHANGELOG.md, builtin skills and migrations are embedded verbatim and
- * may quote the marker.
+ * may quote the marker. A module it cannot read fails the check, so it never passes without having looked.
  */
 export function nodeOnlyStubInputs(metafile: { inputs: Record<string, unknown> } | undefined): string[] {
   if (!metafile) throw new Error("Bun.build returned no metafile, so the node-only stub check cannot run")
-  return Object.keys(metafile.inputs).filter((input) => {
-    const file = path.resolve(input)
-    return fs.existsSync(file) && nodeOnlyStubCount(fs.readFileSync(file)) > 0
-  })
+  const inputs = Object.keys(metafile.inputs)
+  if (inputs.length === 0) throw new Error("Bun.build's metafile lists no inputs, so the node-only stub check cannot run")
+  // Metafile inputs are relative to the build's working directory.
+  const unreadable = inputs.filter((input) => !fs.existsSync(path.resolve(input)))
+  if (unreadable.length > 0) {
+    throw new Error(
+      `The node-only stub check cannot read ${unreadable.length} bundled module(s) from ${process.cwd()}:\n` +
+        unreadable.join("\n"),
+    )
+  }
+  return inputs.filter((input) => nodeOnlyStubCount(fs.readFileSync(path.resolve(input))) > 0)
 }

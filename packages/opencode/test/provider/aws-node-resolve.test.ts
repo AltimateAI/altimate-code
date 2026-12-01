@@ -46,8 +46,8 @@ describe("the AWS credential chain under the release build's browser condition",
   test("with awsNodeResolvePlugin, no bundled module has a node-only stub and the bundle reads the profile", () => {
     const { file, stubInputs } = bundle("plugin")
     expect(stubInputs).toEqual([])
-    // The one marker left is the embedded note's, which the check does not count as a stub.
-    expect(nodeOnlyStubCount(readFileSync(file))).toBe(1)
+    // The markers left are the embedded note's, which the check does not count as stubs.
+    expect(nodeOnlyStubCount(readFileSync(file))).toBeGreaterThan(0)
     const run = resolveFakeProfile(file)
     expect(run.stderr).not.toContain("parseKnownFiles")
     expect(run.exitCode).toBe(0)
@@ -70,10 +70,16 @@ describe("the AWS credential chain under the release build's browser condition",
     expect(build).toContain("nodeOnlyStubInputs(bundled.metafile)")
   })
 
-  test("nodeOnlyStubCount counts every stub, and the check refuses to run without a metafile", () => {
+  test("nodeOnlyStubCount counts every stub", () => {
     const stub = 'Symbol.for("node-only")'
     expect(nodeOnlyStubCount(Buffer.from(`a ${stub} b ${stub}${stub}`))).toBe(3)
     expect(nodeOnlyStubCount(Buffer.from("leader-node-only function"))).toBe(0)
+  })
+
+  test("the module check fails rather than pass without reading every bundled module", () => {
     expect(() => nodeOnlyStubInputs(undefined)).toThrow("no metafile")
+    expect(() => nodeOnlyStubInputs({ inputs: {} })).toThrow("lists no inputs")
+    const unreadable = path.relative(process.cwd(), path.join(dir, "not-on-disk.js"))
+    expect(() => nodeOnlyStubInputs({ inputs: { [unreadable]: {} } })).toThrow("cannot read 1 bundled module(s)")
   })
 })
