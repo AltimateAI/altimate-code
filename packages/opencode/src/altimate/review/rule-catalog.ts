@@ -1775,6 +1775,17 @@ export function rawReach(sql: string): RawReach {
     const at = layout?.spans.get(item)?.indexOf(column)
     return layout && at !== undefined && at >= 0 ? nameAt(sel, layout.offsets.get(item)! + at, carried) : carried
   }
+  // The names a `*` item's column leaves its select under: the star's own, and,
+  // when the star gives it a new name (`rename (ssn as k)`, `replace (… as
+  // note)`), those of any item of the same select reading that name by its
+  // alias (`coalesce(k, '') as la2`), as `leavesAs` follows a plain alias.
+  const starLeavesAs = (sel: Select | undefined, item: SelectItem, column: string, carried: string) => {
+    const names: Array<string | undefined> = [sel ? starName(sel, item, column, carried) : carried]
+    if (!sel || carried === column) return names
+    for (const other of itemsNaming(sel, carried))
+      if (columnUses(exprOf(other), carried).some((use) => !use.qualifier)) names.push(...leavesAs(other))
+    return names
+  }
   // The selects that can read a scope: those naming it in FROM/JOIN, those
   // nested in one that does (a correlated read), those whose source list names
   // it without parsing it as a source, and those whose sources did not parse.
@@ -1833,7 +1844,8 @@ export function rawReach(sql: string): RawReach {
         // `x.*` over a struct column named like the output expands its fields.
         if (star.qualifier === name && !scopeNames.has(name)) return true
         if (star.opaque) return true
-        if (star.carries(name).some((carried) => reach(sel.scope, starName(sel, item, name, carried), seen))) return true
+        if (star.carries(name).some((carried) => starLeavesAs(sel, item, name, carried).some((as) => reach(sel.scope, as, seen))))
+          return true
       }
       // The name read where its value is kept: raw, in an expression outside
       // masking calls, or as the head of a field or method (`tax.v`,
@@ -1887,7 +1899,7 @@ export function rawReach(sql: string): RawReach {
     // `ssn.*` expands a struct column's fields under names of their own.
     if (star.opaque || (star.qualifier === column && !sel?.own.some((src) => naming(src).includes(column))))
       return opaque || reachMemo(item.scope, undefined)
-    return star.carries(column).some((name) => opaque || reachMemo(item.scope, sel ? starName(sel, item, column, name) : name))
+    return star.carries(column).some((name) => opaque || starLeavesAs(sel, item, column, name).some((as) => reachMemo(item.scope, as)))
   }
   const exposeMemo = new Map<string, boolean>()
   const mayExpose = (column: string) => {

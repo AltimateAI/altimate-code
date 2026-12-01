@@ -9,6 +9,7 @@ import {
   dedupe,
   findingOrigin,
   mergeRepeats,
+  normalizeRuleId,
   repeatGroupId,
   SEVERITY_ORDER,
 } from "./finding"
@@ -2895,9 +2896,11 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     let out = dedupe(markPreExisting(anchorByEvidence(list, scopedFiles), scopedFiles))
       .filter((f) => !exclusionReason(f, input.rubric))
       .map((f) => {
-        // The matched source text some lanes record, quoted as evidence.
+        // The matched source text some lanes record, quoted as evidence. A credential
+        // finding's line holds the secret: it is not copied into the posted comment.
         const line = (f.evidence?.result as { line?: unknown } | undefined)?.line
-        return typeof line === "string" && line.trim() && !f.evidenceLine
+        const secret = normalizeRuleId(f.rule ?? "") === "rule-catalog:hardcoded-credential"
+        return typeof line === "string" && line.trim() && !f.evidenceLine && !secret
           ? { ...f, evidenceLine: line.trim().slice(0, 200) }
           : f
       })
