@@ -1,4 +1,5 @@
 import { describe, test, expect } from "bun:test"
+import { rawRelationsMatch } from "../../src/altimate/review/rule-catalog"
 import { runReview, DEFAULT_RUBRIC, DEFAULT_REVIEW_CONFIG, type ReviewRunner, type ChangedFile } from "../../src/altimate/review"
 
 // The PII check reports only columns a change NEWLY exposes, and is one-sided:
@@ -137,7 +138,7 @@ describe("1: a UNION branch that computes PII under a name the first branch had"
   })
 })
 
-describe("2:a schema-only source swap is a different table unless the raw code names it the same way", () => {
+describe("2: a schema-only source swap is a different table unless the raw code names it the same way", () => {
   const runner = () => piiRunner(["ssn"])
 
   test("a literal `masked.customers` → `raw.customers` swap is new exposure", async () => {
@@ -220,6 +221,15 @@ describe("2:a schema-only source swap is a different table unless the raw code n
       for (const reviewers of [["pii_exposure", "dbt_patterns"], ["pii_exposure"]]) expectBlocks(await run({ ...c, reviewers, runner: runner() }), { label, reviewers })
   })
 
+  test("a macro that emits the whole query proves no relation unchanged", () => {
+    // The parser lists no relation for either side, so "nothing changed" would be vacuous.
+    expect(rawRelationsMatch("{{ customer_rows('masked') }}", "{{ customer_rows('raw') }}")("customers")).toBe(false)
+    expect(rawRelationsMatch("{{ customer_rows('masked') }}", "{{ customer_rows('masked') }}")("customers")).toBe(false)
+    // A fully read model whose calls are unchanged still explains an aliased name.
+    const same = "select id from {{ ref('customers', v=2) }}"
+    expect(rawRelationsMatch(same, same)("customers_v2")).toBe(true)
+  })
+
   test("a swapped Jinja prefix is a different table, whatever its length", async () => {
     const cases = {
       "same length": sides("{{ var('masked') }}.customers", "{{ var('raw_db') }}.customers", "analytics.pii_masked.customers", "analytics.pii_raw.customers", "-x\n+y\n"),
@@ -287,6 +297,9 @@ describe("3: without a compiled base, a column the raw base provably lacks block
     const h = `select customer_id,\n  email\nfrom ${ref}`
     const bases = {
       regex: `select customer_id, COLUMNS('^e')\nfrom ${ref}`,
+      // No select list: every column is selected.
+      table: `table ${ref}`,
+      fromFirst: `from ${ref}`,
       lambda: `select customer_id, columns(c -> c like 'e%')\nfrom ${ref}`,
       all: `select columns(*)\nfrom ${ref}`,
       like: `select * like 'e%'\nfrom ${ref}`,

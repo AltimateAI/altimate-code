@@ -1156,7 +1156,10 @@ function rawBaseCode(oldSql: string | undefined): string | undefined {
   if (!oldSql) return undefined
   if (!(oldSql.match(/\{\{[\s\S]*?\}\}/g) ?? []).every((e) => RAW_BASE_PLAIN_EXPR.test(e))) return undefined
   if (!(oldSql.match(/\{%[\s\S]*?%\}/g) ?? []).every((t) => SILENT_JINJA_TAG.test(t))) return undefined
-  if (selectItems(oldSql).some((i) => RAW_BASE_STAR.test(i.text.replace(/\bcount\s*\(\s*\*\s*\)/gi, " ")))) return undefined
+  const items = selectItems(oldSql)
+  // No select list at all (`table customers`, a DuckDB `from customers`) selects every column.
+  if (!items.length) return undefined
+  if (items.some((i) => RAW_BASE_STAR.test(i.text.replace(/\bcount\s*\(\s*\*\s*\)/gi, " ")))) return undefined
   // Comments out, literals and quoted identifiers kept (one pass, so `--` inside
   // `'…'` or `"…"` is not a comment).
   return oldSql.replace(/\{#[\s\S]*?#\}|\/\*[\s\S]*?\*\/|--[^\n]*|'(?:[^']|'')*'|"(?:[^"]|"")*"/g, (m) =>

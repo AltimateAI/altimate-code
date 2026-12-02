@@ -345,7 +345,8 @@ rubric:
   columns the base already surfaced. A table read under another schema is the
   same table only when the model's own code reads it the same way on both sides,
   compiled into another environment: the same `ref` or `source` call or table
-  name (quote style and spacing aside). A model whose compiled table name is not
+  name (the quote style and spacing inside a `ref` or `source` call aside; a
+  quoted SQL name is compared as written). A model whose compiled table name is not
   the name in its `ref` (an `alias`, a version such as `ref('customers', v=2)`,
   a custom alias macro) counts as the same table only when no `ref`, `source` or
   table name in the model's code changed. A changed schema, `source`, `var` or
@@ -358,7 +359,7 @@ rubric:
   the base file's own SQL cannot have exposed that output column name: then it
   is reported as new, as with a compiled base, and can block. The base cannot
   have exposed the name when it does not name it anywhere outside comments
-  (string literals count), selects no `*` and no dynamic column selector
+  (string literals count), has a select list with no `*` and no dynamic column selector
   (`COLUMNS(…)`), and holds no Jinja but `ref`, `source`, `config`, `this` and
   `if`/`for`/`set` tags (a macro call, a variable or an `{% include %}` could
   emit any column). The proof is about the output name, so a renamed PII output

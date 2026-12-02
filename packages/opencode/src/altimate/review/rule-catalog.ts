@@ -1057,7 +1057,7 @@ function relationOwnName(text: string): string {
 /** Per own name, the normalised relation texts `sql` reads tables by, and
  *  whether every source was named (`complete`). */
 function relationTexts(sql: string): { byName: Map<string, Set<string>>; all: Set<string>; complete: boolean } {
-  const { items, sources, unknownSources } = parseSelects(sql)
+  const { items, sources, unknownSources, unmodelled, misread } = parseSelects(sql)
   const scopes = new Set(items.map((i) => i.scope))
   const byName = new Map<string, Set<string>>()
   const all = new Set<string>()
@@ -1073,7 +1073,9 @@ function relationTexts(sql: string): { byName: Map<string, Set<string>>; all: Se
       if (texts) texts.add(text)
       else byName.set(own, new Set([text]))
     }
-  return { byName, all, complete: unknownSources.size === 0 }
+  // A query the parser does not model (a macro that emits the whole query, say) may read
+  // relations it never lists: the relation set then proves nothing.
+  return { byName, all, complete: unknownSources.size === 0 && !unmodelled && !misread }
 }
 
 /** Whether a compiled table own name may differ by prefix between base and head
