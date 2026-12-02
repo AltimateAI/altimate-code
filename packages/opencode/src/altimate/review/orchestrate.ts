@@ -1167,30 +1167,53 @@ interface ModelContext {
  */
 const RAW_BASE_PLAIN_EXPR = /^\{\{-?\s*(?:(?:ref|source|config)\s*\([^{}]*\)|this)\s*-?\}\}$/
 const RAW_BASE_STAR = /(?:^|[\s.(])\*(?=\s|$|[a-z(),])|(?<![\w$."`])columns\s*\(/i
+/** One left-to-right pass over a raw base, so each construct is read by one
+ *  grammar: Jinja comments, expressions and tags, SQL comments (`--`, block, and a
+ *  Snowflake `//` one only at the start of a line: elsewhere it may divide),
+ *  single-quoted literals (`''` and backslash escapes), double-quoted and
+ *  backtick names, and dollar-quoted strings. */
+const RAW_BASE_TOKEN =
+  /\{#[\s\S]*?#\}|\{\{[\s\S]*?\}\}|\{%[\s\S]*?%\}|\/\*[\s\S]*?\*\/|--[^\n]*|^[ \t]*\/\/[^\n]*|'(?:[^'\\]|''|\\[\s\S])*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`|(?<![\w$])\$([A-Za-z_]\w*)?\$[\s\S]*?\$\1\$/gm
+/** Text outside every `RAW_BASE_TOKEN` that opens one it never closes. */
+const RAW_BASE_UNCLOSED = /['"`]|\/\*|\{[{#%]|(?<![\w$])\$(?:[A-Za-z_]\w*)?\$/
+/** From that pass: the base's `code` (comments blanked; literals, quoted names,
+ *  Jinja and a `//` line kept, as each may name a column) and the `readable`
+ *  text the select-list parser reads (also without the `//` line, with literal
+ *  contents emptied and parentheses in quoted names blanked, so `'it\'s'`,
+ *  `$$x$$` and `"total (usd)"` parse). `undefined` when a construct is left
+ *  unclosed: the pass cannot tell where it ends. */
+function rawBaseTexts(sql: string): { code: string; readable: string } | undefined {
+  let code = ""
+  let readable = ""
+  let at = 0
+  for (const m of sql.matchAll(RAW_BASE_TOKEN)) {
+    const gap = sql.slice(at, m.index)
+    if (RAW_BASE_UNCLOSED.test(gap)) return undefined
+    const token = m[0]
+    const comment = /^(?:\{#|\/\*|--)/.test(token)
+    const slashes = !comment && /^[ \t]*\/\//.test(token)
+    code += gap + (comment ? " " : token)
+    readable +=
+      gap +
+      (comment || slashes ? " " : /^\{[{%]/.test(token) ? token : /^['$]/.test(token) ? "''" : token.replace(/[()]/g, "_"))
+    at = m.index + token.length
+  }
+  const rest = sql.slice(at)
+  return RAW_BASE_UNCLOSED.test(rest) ? undefined : { code: code + rest, readable: readable + rest }
+}
 /** What `rawBaseLacks` reads from a raw base, parsed once per file: its code
  *  without comments, or `undefined` when the base is undecided for every column. */
 function rawBaseCode(oldSql: string | undefined): string | undefined {
   if (!oldSql) return undefined
   if (!(oldSql.match(/\{\{[\s\S]*?\}\}/g) ?? []).every((e) => RAW_BASE_PLAIN_EXPR.test(e))) return undefined
   if (!(oldSql.match(/\{%[\s\S]*?%\}/g) ?? []).every((t) => SILENT_JINJA_TAG.test(t))) return undefined
-  // Comments out (a Snowflake `//` one only at the start of a line: elsewhere it
-  // may divide), literals and quoted identifiers kept (one pass, so `--` inside
-  // `'…'`, `"…"`, `` `…` `` or `$$…$$` is not a comment).
-  const code = oldSql
-    .replace(
-      /\{#[\s\S]*?#\}|\/\*[\s\S]*?\*\/|--[^\n]*|'(?:[^']|'')*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`|\$([A-Za-z_]\w*)?\$[\s\S]*?\$\1\$/g,
-      (m) => (/^['"`$]/.test(m) ? m : " "),
-    )
-    .replace(/^[ \t]*\/\/[^\n]*/gm, " ")
+  const texts = rawBaseTexts(oldSql)
+  if (!texts) return undefined
+  const { code, readable } = texts
   // Only the final query's own select lists can prove a column absent: a CTE's
   // list does not (`with u as (select id from c) table c`), nor a final query
   // without one, nor a whole row or a struct expansion (`select c`, `unnest(s)`).
-  // Read with literals outside Jinja emptied and parentheses in quoted names
-  // blanked, so `'it\'s'`, `$$x$$` and `"total (usd)"` parse; the base must be
-  // read fully.
-  const readable = code.replace(/\{\{[\s\S]*?\}\}|'(?:[^'\\]|''|\\.)*'|\$([A-Za-z_]\w*)?\$[\s\S]*?\$\1\$|"(?:[^"]|"")*"|`(?:[^`]|``)*`/g, (m) =>
-    m.startsWith("{{") ? m : /^['$]/.test(m) ? "''" : m.replace(/[()]/g, "_"),
-  )
+  // The base must be read fully.
   if (!explicitProjection(readable)) return undefined
   // A Unicode-escaped name (`U&"e\006Dail"` is `email`) is not searched as written.
   if (/(?<![\w$])U&["']/i.test(oldSql)) return undefined
@@ -1204,9 +1227,10 @@ function rawBaseLacks(code: string | undefined, names: string[]): boolean {
 }
 
 /** A changed `schema:`/`database:`/`identifier:` key: block style (a column-0
- *  list item too), quoted, or inside a flow mapping (`- {name: crm, schema: raw}`). */
+ *  list item too), quoted, or inside a flow mapping (`- {name: crm, schema: raw}`;
+ *  a comma outside one, `description: raw rows, schema: x`, is text). */
 const SOURCE_KEY_EDIT =
-  /^[+-](?:\s*-)?\s*["']?(?:schema|database|identifier)["']?\s*:|^[+-].*[{,]\s*["']?(?:schema|database|identifier)["']?\s*:/
+  /^[+-](?:\s*-)?\s*["']?(?:schema|database|identifier)["']?\s*:|^[+-][^{]*\{(?:[^{}]*,)?\s*["']?(?:schema|database|identifier)["']?\s*:/
 
 /** The pull request may have moved a source: `file` is a source YAML (its
  *  content or diff declares `sources:`, or no content is available, the
@@ -1480,24 +1504,17 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
       const exposed = baseRawPii(file)
       const reads = head.reads.get(name)
       if (reads && [...reads].every((ref) => refCovered(ref, exposed, env))) return true
-      // The same computation counts only over the same source columns: the
-      // signature holds the item text and derived-query bodies, not the tables
-      // (`lower(email)` from `customers` → from `spouses` is new), and each
-      // lineage record pairs a computation with the columns it reads (`md5`
-      // and `lower` swapped between two tables' `email` is new). Refs no
-      // source explains are left to the signature.
+      // The same computation counts only over the same source columns: each
+      // lineage record pairs a computation with the columns it reads
+      // (`lower(email)` from `customers` → from `spouses` is new, and so is
+      // `md5` and `lower` swapped between two tables' `email`). A column read
+      // that no source explains keeps its text in the computation.
       const baseReads = base.reads.get(name) ?? new Set<string>()
       const sameReads = [...(reads ?? [])]
         .filter((ref) => !ref.startsWith("?"))
         .every((ref) => refCovered(ref, baseReads, env))
-      const baseSigs = base.signatures.get(name)
       const baseLineage = base.lineage.get(name)
-      return (
-        sameReads &&
-        !!baseSigs &&
-        [...(head.signatures.get(name) ?? [])].every((sig) => baseSigs.has(sig)) &&
-        [...(head.lineage.get(name) ?? [])].every((sig) => lineageCovered(sig, baseLineage, env))
-      )
+      return sameReads && [...(head.lineage.get(name) ?? [])].every((record) => lineageCovered(record, baseLineage, env))
     }
     // Unresolved only through a plain `*`: a shape the parser does not model (a
     // parenthesised top-level union, `* except (…)`) is reported. A `*` the
@@ -1572,7 +1589,7 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
           diffScopedPiiCompletedFiles.add(currentCtx.file.path)
           classifiedPiiColumnsByFile.set(currentCtx.file.path, diffScopedPii.classifiedColumns)
         }
-        if (diffScopedPii.findings.length) diffScopedPiiFindingFiles.add(currentCtx.file.path)
+        if (diffScopedPii.findings.some((f) => f.confidence !== "unknown")) diffScopedPiiFindingFiles.add(currentCtx.file.path)
         flaggedPiiColumnsByFile.set(
           currentCtx.file.path,
           new Set(diffScopedPii.findings.map((f) => String((f.evidence?.result as any)?.column ?? "").toLowerCase())),
@@ -1711,8 +1728,12 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   // regex still covers functions core didn't flag (dialect-suppressed / not in
   // core's set) plus reserved words / types / operators that L033 doesn't do.
   const flat = all.flat()
+  // An undecided (unknown-confidence) finding never stands in for another: it
+  // may not block, so a regex twin it dropped could hide a blocking exposure.
   const schemaPiiFiles = new Set(
-    flat.filter((f) => f.category === "pii_exposure" && f.evidence?.tool === "schema.detect_pii").map((f) => f.file),
+    flat
+      .filter((f) => f.category === "pii_exposure" && f.evidence?.tool === "schema.detect_pii" && f.confidence !== "unknown")
+      .map((f) => f.file),
   )
   // Per file, the output columns an engine PII lane reported as new (not
   // undecided), at the highest severity it gave each. A regex twin for such a

@@ -351,25 +351,33 @@ rubric:
   name may be another table. A model whose compiled table name is not the name
   in its `ref` (an `alias`, a version such as `ref('customers', v=2)`, a custom
   alias macro, a source `identifier:`) counts as the same table when no
-  relation in the model's code was added or replaced (removing a join is
-  fine). When a relation was replaced, even an unrelated join, the compiled
+  relation in the model's code was added or replaced (removing a join to a
+  table with another name is fine). When a relation was replaced, even an unrelated join, the compiled
   name cannot be tied to the unchanged call, so it counts as a different table
   and can block; this also holds for a table read through an ephemeral model
   (its compiled CTE reads a table the model's code never names). A changed
-  schema, `source`, `var`, package (`ref('a', 'm')` → `ref('b', 'm')`) or
-  `{% set %}` variable a relation is built from (`{{ s }}.customers`) is a
-  different table, and so, under another schema, is a quoted name whose case
-  changed. When the code cannot decide (such a model only gained a relation;
-  its SQL is a shape the review does not fully parse and no relation in it was
-  replaced, where a `config()` or select-list Jinja edit does not count; it
-  reads two different relations with one table name, such as two `source()`
-  calls for `customers`, or a second one was added or removed beside an
-  unchanged one; a `ref` gained or lost a package argument; or another
-  `{% set %}` variable changed while a relation is built from Jinja), the
-  column is reported as a non-blocking warning that may predate the PR.
-  Renaming a CTE or a subquery alias, or turning a CTE into a subquery, is not
-  a change: a computed PII column (`lower(email) as email`) is compared by how
-  it is computed from the source columns, not by what its CTEs are called. A source whose schema changes only in YAML
+  schema, `source`, `var` or package (`ref('a', 'm')` → `ref('b', 'm')`) a
+  relation is built from is a different table, and so is one built from a
+  `{% set %}` variable (`{{ s }}.customers`) when a plain string value of that
+  variable was replaced by another (`'masked'` → `"raw"`, in any of its
+  assignments; the quote style and `{# … #}` comments do not count), and,
+  under another schema, a quoted name whose case changed. When the code cannot
+  decide (such a model only gained a relation; its SQL is a shape the review
+  does not fully parse and no relation it lists was replaced, or it lists none,
+  as when a macro emits the query; it reads two different relations with one
+  table name, such as two `source()` calls for `customers`, or a second one was
+  added or removed beside an unchanged one; a `ref` gained or lost a package
+  argument; a `{% set %}` the relation names changed in another way, such as an
+  expression, a block or an added assignment; or another `{% set %}` variable
+  changed while a relation is built from Jinja), the column is reported as a
+  non-blocking warning that may predate the PR. Renaming a CTE or a subquery
+  alias, turning a CTE into a subquery, qualifying a column (`email`,
+  `l.email`, `leads.email`), adding a join, or reading a CTE through `select *`
+  instead of naming its columns, is not a change: a computed PII column
+  (`lower(email) as email`) is compared by how it is computed from the source
+  columns, not by how they are written or what its CTEs are called. Which
+  column sits in which argument does count (`coalesce(m.email, r.email)`
+  reversed, where `m` masks the column, is reported). A source whose schema changes only in YAML
   is flagged the same way when the same PR edits a `schema:`, `database:` or
   `identifier:` key in a source YAML (a YAML file that declares `sources:`; a
   deleted one counts; a schema set through a YAML anchor or a folded
@@ -384,12 +392,12 @@ rubric:
   column it lands in (`select *, 'web' as channel from c` puts `channel` after
   all of `c`'s columns). After a `*` over a table, a `ref()`, a CTE that
   itself selects `*`, or a `using`/`natural` join (which outputs each merged
-  column once), the columns are unknown: a later-branch column is matched only
-  by its position among the first branch's select items, which the `*` throws
-  off. A new later-branch column past the last of those items is reported as a
-  non-blocking warning; one that lands on another item's name, and any column
-  of a later branch that itself selects `*` (`… union all select * from s`),
-  is not reliably detected yet. That
+  column once), the columns are unknown, so any later-branch column (raw or
+  computed) at or after that `*`'s position may go unreported: it is matched
+  only by its position among the first branch's select items, which the `*`
+  throws off (one past the last of them is a non-blocking warning). Any column
+  of a later branch that itself selects `*` (`… union all select * from s`)
+  is not reliably detected yet either. That
   comparison needs the base version's SQL; when it can't be compiled, a PII
   column is reported as a non-blocking warning that may predate the PR, unless
   the base file's own SQL cannot have exposed that output column name: then it
@@ -402,8 +410,9 @@ rubric:
   `U&"e\006Dail"`; a final `table c` or `from c` selects
   every column), the review reads that base query fully (comments, string
   literals and quoted names aside; a CTE column list such as `with x(a, b) as`,
-  a parenthesised UNION, an integer division `//` or a column named like an
-  unaliased `ref` leave it undecided), and it holds no Jinja but `ref`, `source`, `config`, `this` and
+  a parenthesised UNION, an integer division `//`, a column named like an
+  unaliased `ref`, or a quote, block comment or dollar tag left unclosed leave
+  it undecided), and it holds no Jinja but `ref`, `source`, `config`, `this` and
   `if`/`for`/`set` tags (a macro call, a variable or an `{% include %}` could
   emit any column). The proof is about the output name, so a renamed PII output
   (`email as contact`) is reported as new. The pattern check also blocks

@@ -2,10 +2,12 @@ import { describe, test, expect } from "bun:test"
 import { runReview, DEFAULT_RUBRIC, DEFAULT_REVIEW_CONFIG, type ReviewRunner, type ChangedFile } from "../../src/altimate/review"
 
 // Property: an edit that cannot change which PII a model exposes never gets a
-// blocking PII finding, whatever the lanes, with the base and the head compiled
-// into different schemas (prod vs a CI schema) or with no compiled base. The
-// exposure edits at the end are the controls: they must still be reported, so
-// the property cannot hold by the check going silent.
+// blocking PII finding, whatever the lanes, in each of three compile modes: the
+// base compiled into another schema than the head (prod vs a CI schema, which
+// also flips the sort order of a ref's and a source's schemas), the base
+// compiled into the head's schema, and no compiled base. The exposure edits at
+// the end are the controls: they must still be reported, so the property cannot
+// hold by the check going silent.
 
 const PII = ["email", "ssn"]
 // Output names a PII column reaches: its aliases, else the column itself.
@@ -41,13 +43,20 @@ const runnerFor = (classify: boolean): ReviewRunner =>
   }) as any
 
 // dbt compile into one environment: a `ref` to `analytics.<env>.<model>` (a
-// version to `<model>_v<n>`), a `source` to `analytics.<env>_<source>.<table>`.
-const compile = (raw: string, env: string) =>
-  raw
+// version to `<model>_v<n>`), a `source` to `analytics.<source>_<env>.<table>`
+// (so `crm_prod` < `prod` but `ci` < `crm_ci`), and `{{ s }}` to the last
+// `{% set s %}` literal, else `<env>_db.analytics`.
+const compile = (raw: string, env: string) => {
+  const code = raw.replace(/\{#[\s\S]*?#\}/g, "")
+  const literal = [...code.matchAll(/\{%\s*set\s+s\s*=\s*'([^']*)'\s*%\}/g)].pop()?.[1]
+  return code
+    .replace(/\{%[\s\S]*?%\}\n?/g, "")
+    .replace(/\{\{\s*s\s*\}\}/g, literal ?? `${env}_db.analytics`)
     .replace(/\{\{-?\s*config\([^}]*\)\s*-?\}\}\n?/g, "")
     .replace(/\{\{\s*ref\(\s*(['"])(\w+)\1\s*,\s*v(?:ersion)?\s*=\s*(\d+)\s*\)\s*\}\}/g, (_m, _q, m, v) => `analytics.${env}.${m}_v${v}`)
     .replace(/\{\{\s*ref\(\s*(?:(['"])\w+\1\s*,\s*)?(['"])(\w+)\2\s*\)\s*\}\}/g, (_m, _p, _q, m) => `analytics.${env}.${m}`)
-    .replace(/\{\{\s*source\(\s*(['"])(\w+)\1\s*,\s*(['"])(\w+)\3\s*\)\s*\}\}/g, (_m, _q, s, _q2, t) => `analytics.${env}_${s}.${t}`)
+    .replace(/\{\{\s*source\(\s*(['"])(\w+)\1\s*,\s*(['"])(\w+)\3\s*\)\s*\}\}/g, (_m, _q, s, _q2, t) => `analytics.${s}_${env}.${t}`)
+}
 
 const STG = "{{ ref('stg_customers') }}"
 const BASES: Record<string, string> = {
@@ -71,6 +80,17 @@ const BASES: Record<string, string> = {
   computedUnionStar: `with leads as (\n  select * from {{ ref('stg_leads') }}\n)\nselect customer_id, email from ${STG}\nunion all\nselect customer_id, lower(email) as email from leads`,
   computedUnionExplicit: `with leads as (\n  select customer_id, email from {{ ref('stg_leads') }}\n)\nselect customer_id, email from ${STG}\nunion all\nselect customer_id, trim(email) as email from leads`,
   sameNamedJoin: `select c.customer_id, lower(c.email) as email, s.signup_channel\nfrom ${STG} c\nleft join {{ source('crm', 'stg_customers') }} s on s.customer_id = c.customer_id`,
+  // A computed UNION branch over a table, a computed CTE column behind `*`, a
+  // computation qualified by its CTE's alias, one over a ref and a source, and
+  // a relation built from a `{% set %}` variable.
+  computedUnionPlain: `select customer_id, email from ${STG}\nunion all\nselect customer_id, lower(email) as email from {{ ref('stg_leads') }}`,
+  computedCteStar: `with c as (\n  select customer_id, lower(email) as email from ${STG}\n)\nselect * from c`,
+  computedCteExplicit: `with c as (\n  select customer_id, lower(email) as email from ${STG}\n)\nselect customer_id, email from c`,
+  qualifiedCte: `with customers as (\n  select customer_id, email from ${STG}\n)\nselect c.customer_id, lower(c.email) as email from customers c`,
+  refAndSource: `select c.customer_id, lower(c.email || s.email) as email\nfrom ${STG} c\njoin {{ source('crm', 'contacts') }} s on s.customer_id = c.customer_id`,
+  setRelation: `{% set s = target.database ~ '.analytics' %}\nselect customer_id, ssn\nfrom {{ s }}.customers`,
+  // A later branch past a `*` whose columns are unknown maps to no output name.
+  starRefUnion: `select * from ${STG}\nunion all\nselect customer_id, email from {{ ref('stg_leads') }}`,
   twoCtes: `with cust as (\n  select customer_id, email from ${STG}\n),\nord as (\n  select customer_id, count(*) as n from {{ ref('stg_orders') }} group by 1\n)\nselect cust.customer_id, cust.email, ord.n\nfrom cust\nleft join ord on ord.customer_id = cust.customer_id`,
 }
 
@@ -92,6 +112,8 @@ const SPECIFIC: Record<string, Record<string, string>> = {
   },
   config: { "change materialized": BASES.config.replace("'table'", "'view'") },
   stagingRenamed: {
+    "final `*` to explicit columns": BASES.stagingRenamed.replace("select * from renamed", "select customer_id, email, first_name from renamed"),
+    "add a `final as (select * from renamed)` layer": BASES.stagingRenamed.replace("\n)\nselect * from renamed", "\n),\nfinal as (\n  select * from renamed\n)\nselect * from final"),
     "rename the final CTE": BASES.stagingRenamed.replace(/\brenamed\b/g, "final"),
     "rename the import CTE": BASES.stagingRenamed.replace("source as (", "src as (").replace("from source\n", "from src\n"),
   },
@@ -113,6 +135,30 @@ const SPECIFIC: Record<string, Record<string, string>> = {
   computedUnionExplicit: {
     "rename the CTE": BASES.computedUnionExplicit.replace(/\bleads\b/g, "lead_rows"),
     "CTE to a subquery": `select customer_id, email from ${STG}\nunion all\nselect customer_id, trim(email) as email from (\n  select customer_id, email from {{ ref('stg_leads') }}\n) leads`,
+  },
+  computedUnionPlain: {
+    "qualify the computed branch's columns": BASES.computedUnionPlain.replace("select customer_id, lower(email) as email from {{ ref('stg_leads') }}", "select l.customer_id, lower(l.email) as email from {{ ref('stg_leads') }} l"),
+    "add a non-PII join to the computed branch": BASES.computedUnionPlain.replace(
+      "select customer_id, lower(email) as email from {{ ref('stg_leads') }}",
+      "select l.customer_id, lower(l.email) as email from {{ ref('stg_leads') }} l\njoin {{ ref('regions') }} r on r.id = l.region_id",
+    ),
+  },
+  computedCteStar: {
+    "repeat the computed CTE output explicitly after `*`": `${BASES.computedCteStar}\nunion all\nselect customer_id, email from c`,
+    "repeat its computation over the table after `*`": `${BASES.computedCteStar}\nunion all\nselect customer_id, lower(email) as email from ${STG}`,
+    "final `*` to explicit columns": BASES.computedCteExplicit,
+    "add a `final as (select * from c)` layer": BASES.computedCteStar.replace("\n)\nselect * from c", "\n),\nfinal as (\n  select * from c\n)\nselect * from final"),
+  },
+  computedCteExplicit: { "final explicit columns to `*`": BASES.computedCteStar },
+  qualifiedCte: {
+    "rename the CTE, keeping the alias": BASES.qualifiedCte.replace(/\bcustomers\b/g, "src"),
+    "rename the alias": BASES.qualifiedCte.replace(/\bc\./g, "cu.").replace("customers c", "customers cu"),
+    "qualify by the CTE's name": BASES.qualifiedCte.replace(/\bc\./g, "customers.").replace("customers c", "customers"),
+  },
+  setRelation: {
+    "quote style in the `{% set %}`": BASES.setRelation.replace("'.analytics'", '".analytics"'),
+    "parentheses in the `{% set %}`": BASES.setRelation.replace("target.database ~ '.analytics'", "(target.database ~ '.analytics')"),
+    "a commented-out `{% set %}`": BASES.setRelation.replace("%}\n", "%}\n{# {% set s = 'raw' %} #}\n"),
   },
   sameNamedJoin: {
     "remove the same-named relation": `select c.customer_id, lower(c.email) as email\nfrom ${STG} c`,
@@ -158,15 +204,35 @@ const CONTROLS: Record<string, [string, string]> = {
     BASES.computedUnionExplicit.replace(/\bleads\b/g, "lead_rows"),
   ],
   "computed branch after explicit columns": [BASES.union, `${BASES.union}\nunion all\nselect customer_id, lower(ssn) as email\nfrom {{ ref('secrets') }}`],
+  "computed branch unmasked while qualified": [
+    BASES.computedUnionPlain.replace("lower(email)", "md5(email)"),
+    BASES.computedUnionPlain.replace("select customer_id, lower(email) as email from {{ ref('stg_leads') }}", "select l.customer_id, lower(l.email) as email from {{ ref('stg_leads') }} l"),
+  ],
+  "`{% set %}` literal swapped for raw": [
+    "{% set s = 'masked' %}\nselect customer_id, ssn\nfrom {{ s }}.customers",
+    "{% set s = 'raw' %}\nselect customer_id, ssn\nfrom {{ s }}.customers",
+  ],
 }
 
 const P = "models/marts/m.sql"
 const LANES = [["pii_exposure", "dbt_patterns"], ["pii_exposure"], []]
-// A line diff: enough for the lanes that read the added lines.
+// The removed and added lines of a longest-common-subsequence line diff, in
+// order: a reordered or repeated line counts.
 const lineDiff = (a: string, b: string) => {
-  const old = new Set(a.split("\n"))
-  const neu = new Set(b.split("\n"))
-  return [...a.split("\n").filter((l) => !neu.has(l)).map((l) => `-${l}`), ...b.split("\n").filter((l) => !old.has(l)).map((l) => `+${l}`)].join("\n") + "\n"
+  const x = a.split("\n")
+  const y = b.split("\n")
+  const lcs = Array.from({ length: x.length + 1 }, () => new Array<number>(y.length + 1).fill(0))
+  for (let i = x.length - 1; i >= 0; i--)
+    for (let j = y.length - 1; j >= 0; j--) lcs[i][j] = x[i] === y[j] ? lcs[i + 1][j + 1] + 1 : Math.max(lcs[i + 1][j], lcs[i][j + 1])
+  const out: string[] = []
+  let i = 0
+  let j = 0
+  while (i < x.length || j < y.length) {
+    if (i < x.length && j < y.length && x[i] === y[j]) (i++, j++)
+    else if (j < y.length && (i === x.length || lcs[i][j + 1] >= lcs[i + 1][j])) out.push(`+${y[j++]}`)
+    else out.push(`-${x[i++]}`)
+  }
+  return out.join("\n") + "\n"
 }
 // The compiled base: in prod while the head is in a CI schema, in the head's schema, or none.
 type CompiledBase = "prod" | "same" | false
@@ -179,7 +245,7 @@ const review = async (base: string, head: string, reviewers: string[], compiledB
     runner: runnerFor(classify),
     getContent: async (_f: string, side: "old" | "new") => (side === "new" ? head : base),
     getCompiled: async (_f: string, side: "old" | "new") =>
-      side === "new" ? compile(head, "dbt_ci_42") : compiledBase ? compile(base, compiledBase === "prod" ? "dbt_prod" : "dbt_ci_42") : undefined,
+      side === "new" ? compile(head, "ci") : compiledBase ? compile(base, compiledBase === "prod" ? "prod" : "ci") : undefined,
   })
   const pii = env.findings.filter((f) => f.category === "pii_exposure")
   return {
@@ -209,6 +275,21 @@ describe("an edit that cannot change which PII is exposed", () => {
               failures.push({ base: c.base, edit: c.edit, lanes: reviewers, compiledBase, classify, baseSql: BASES[c.base], head: c.head, findings: r.pii })
           }
     expect(failures).toEqual([])
+  })
+
+  test("a reformatted or commented `*`-over-a-ref union gets no engine finding, not even a warning", async () => {
+    // Its later branch maps to no output name (an `unmapped` lineage record),
+    // which the base has too. The regex lanes, which read reformatted lines,
+    // are left out.
+    const found: unknown[] = []
+    for (const edit of ["reformat", "add comments"])
+      for (const reviewers of LANES.slice(0, 2))
+        for (const compiledBase of ["prod", "same"] as const) {
+          const r = await review(BASES.starRefUnion, GENERIC[edit](BASES.starRefUnion)!, reviewers, compiledBase, true)
+          const engine = r.pii.filter((f) => !/\/(dbt-patterns|rule-catalog):/.test(f))
+          if (engine.length) found.push({ edit, reviewers, compiledBase, findings: engine })
+        }
+    expect(found).toEqual([])
   })
 
   test("while an exposure edit is still reported", async () => {
