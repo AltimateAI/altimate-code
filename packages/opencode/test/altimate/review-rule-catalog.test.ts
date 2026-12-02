@@ -239,7 +239,7 @@ describe("finalOutputs().raw", () => {
     const prod = new Set(["analytics.dbt_prod.customers.ssn"])
     // Different environments: the head reads under `analytics.dbt_ci_pr_42`, which the base never read.
     // `sameRelation`: the raw model code reads `customers` by the same relation text on both sides.
-    const sameRelation = new Set(["customers"])
+    const sameRelation = (table: string) => table === "customers"
     const envs = { base: new Set(["analytics.dbt_prod"]), sameRelation }
     expect(refCovered("analytics.dbt_ci_pr_42.customers.ssn", prod, envs)).toBe(true)
     expect(refCovered("analytics.dbt_ci_pr_42.spouses.ssn", prod, envs)).toBe(false)

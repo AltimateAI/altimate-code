@@ -993,6 +993,8 @@ async function piiClassifyLane(
   ctx: ModelContext,
   runner: ReviewRunner,
   dialect: string,
+  /** The file's raw base as `rawBaseCode` reads it, parsed once per file. */
+  baseCode: () => string | undefined,
 ): Promise<{ findings: Finding[]; classifiedColumns: Set<string>; completed: boolean }> {
   const empty = { findings: [], classifiedColumns: new Set<string>(), completed: false }
   if (!runner.classifyPii) return empty
@@ -1041,14 +1043,13 @@ async function piiClassifyLane(
   // pre-existing column can't be told apart: never escalate to critical then,
   // unless the raw base provably lacks the output name (it cannot have exposed it).
   const baseUnknown = hasOldSide(file) && !ctx.engineOldSql
-  const rawBase = baseUnknown ? rawBaseCode(ctx.oldSql) : undefined
   for (const p of pii) {
     const classification = String(p.classification ?? "")
     const lowRiskClass = PII_LOW_RISK_CLASS.test(classification)
     const minConfidence = lowRiskClass ? PII_LOW_RISK_MIN_CONFIDENCE : PII_DEFAULT_MIN_CONFIDENCE
     if (p.confidence < minConfidence || !p.column) continue
     const col = p.column.toLowerCase()
-    const undecided = baseUnknown && !rawBaseLacks(rawBase, [col])
+    const undecided = baseUnknown && !rawBaseLacks(baseCode(), [col])
     const highConfidence = p.confidence >= 0.9
     const severity: Severity = highExposureLayer && highConfidence && !lowRiskClass && !undecided ? "critical" : "warning"
     out.push(
@@ -1142,11 +1143,13 @@ interface ModelContext {
  * column, so any other tag proves nothing. String literals still count as
  * evidence: a JSON path (`payload:ssn`, `'$.ssn'`) can expose the column.
  * A `*` is any `*` token not preceded by a word (`*`, `c.*`, `*except(email)`,
- * `as struct *`, `object_construct(*)`); `count(*)` reads no column. Spaced
- * multiplication (`a * b`) also matches, which only leaves the base undecided.
+ * `as struct *`, `object_construct(*)`, `* like 'e%'`); `count(*)` reads no
+ * column. Spaced multiplication (`a * b`) also matches, which only leaves the
+ * base undecided. A DuckDB `COLUMNS(…)` selector picks columns by a pattern or
+ * a lambda (`COLUMNS('^e')`), so it counts like a `*`.
  */
 const RAW_BASE_PLAIN_EXPR = /^\{\{-?\s*(?:(?:ref|source|config)\s*\([^{}]*\)|this)\s*-?\}\}$/
-const RAW_BASE_STAR = /(?:^|[\s.(])\*(?=\s|$|[a-z(),])/i
+const RAW_BASE_STAR = /(?:^|[\s.(])\*(?=\s|$|[a-z(),])|(?<![\w$."`])columns\s*\(/i
 /** What `rawBaseLacks` reads from a raw base, parsed once per file: its code
  *  without comments, or `undefined` when the base is undecided for every column. */
 function rawBaseCode(oldSql: string | undefined): string | undefined {
@@ -1309,12 +1312,10 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     if (!env) {
       const ctx = ctxByPath.get(file)
       // Parsed only when a prefix difference needs it: it re-parses both raw sides.
-      let same: Set<string> | undefined
+      let same: ((table: string) => boolean) | undefined
       env = {
         base: outputs(file, "old").prefixes,
-        get sameRelation() {
-          return (same ??= rawRelationsMatch(ctx?.oldSql, ctx?.newSql))
-        },
+        sameRelation: (table) => (same ??= rawRelationsMatch(ctx?.oldSql, ctx?.newSql))(table),
       }
       envByFile.set(file, env)
     }
@@ -1380,8 +1381,21 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
       if (![...rawColumns].every(covered)) return false
       // A later UNION branch may compute the name from other columns (base raw
       // `email` → head adds `lower(ssn) as email`): the raw match alone is not
-      // proof, so uncovered reads fall through to the comparison below.
-      if ([...(head.reads.get(name) ?? [])].every(covered)) return true
+      // proof. A read the base exposed raw is covered; so is one the base also
+      // read for this name, when the name is computed as in the base through
+      // the columns it follows (`lineage`), so an unrelated edit to a CTE the
+      // branch reads changes nothing. Anything else falls through.
+      const reads = [...(head.reads.get(name) ?? [])]
+      if (reads.every(covered)) return true
+      const base = outputs(file, "old")
+      const baseReads = base.reads.get(name) ?? new Set<string>()
+      const baseLineage = base.lineage.get(name)
+      if (
+        reads.every((ref) => covered(ref) || refCovered(ref, baseReads, envOf(file))) &&
+        !!baseLineage &&
+        [...(head.lineage.get(name) ?? [])].every((sig) => baseLineage.has(sig))
+      )
+        return true
     }
     if (!basePii.has(name)) return false
     const base = outputs(file, "old")
@@ -1408,6 +1422,13 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     const starRefs = head.starRaw(name)
     const exposed = baseRawPii(file)
     return starRefs.size > 0 && [...starRefs].every((ref) => refCovered(ref, exposed, envOf(file)))
+  }
+  // The raw base as `rawBaseLacks` reads it, parsed once per file and only when
+  // a PII lane needs it (the engine lanes and the regex twins share it).
+  const rawBaseCodeByFile = new Map<string, string | undefined>()
+  const baseCode = (file: string) => {
+    if (!rawBaseCodeByFile.has(file)) rawBaseCodeByFile.set(file, rawBaseCode(ctxByPath.get(file)?.oldSql))
+    return rawBaseCodeByFile.get(file)
   }
   for (const ctx of ctxByPath.values()) {
     const tasks: Promise<Finding[]>[] = []
@@ -1445,7 +1466,7 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     const currentCtx = ctx
     tasks.push(
       (async () => {
-        const diffScopedPii = await piiClassifyLane(currentCtx, input.runner, dialect)
+        const diffScopedPii = await piiClassifyLane(currentCtx, input.runner, dialect, () => baseCode(currentCtx.file.path))
         if (diffScopedPii.completed) {
           diffScopedPiiCompletedFiles.add(currentCtx.file.path)
           classifiedPiiColumnsByFile.set(currentCtx.file.path, diffScopedPii.classifiedColumns)
@@ -1482,9 +1503,12 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
           // Without a compiled base a column is undecided unless the raw base
           // provably lacks that output name.
           const baseUnknown = hasOldSide(currentCtx.file) && !currentCtx.engineOldSql
-          const rawBase = baseUnknown ? rawBaseCode(currentCtx.oldSql) : undefined
           findings.push(
-            ...piiLane(currentCtx.file, fallbackPii, (col) => baseUnknown && !rawBaseLacks(rawBase, [col.toLowerCase()])),
+            ...piiLane(
+              currentCtx.file,
+              fallbackPii,
+              (col) => baseUnknown && !rawBaseLacks(baseCode(currentCtx.file.path), [col.toLowerCase()]),
+            ),
           )
         }
         return findings
@@ -1586,6 +1610,27 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   const schemaPiiFiles = new Set(
     flat.filter((f) => f.category === "pii_exposure" && f.evidence?.tool === "schema.detect_pii").map((f) => f.file),
   )
+  // Per file, the output columns an engine PII lane reported as new (not
+  // undecided), at the highest severity it gave each. A regex twin for such a
+  // column at no higher severity only repeats that finding.
+  const enginePiiByFile = new Map<string, Map<string, Severity>>()
+  for (const f of flat) {
+    if (f.category !== "pii_exposure" || f.confidence === "unknown") continue
+    const result = (f.evidence?.result ?? {}) as { column?: string; columns?: string[] }
+    const tool = f.evidence?.tool
+    const columns = tool === "altimate_core.classify_pii" ? [result.column] : tool === "schema.detect_pii" ? (result.columns ?? []) : []
+    for (const c of columns) {
+      if (!c) continue
+      const perFile = enginePiiByFile.get(f.file) ?? new Map<string, Severity>()
+      const prev = perFile.get(c.toLowerCase())
+      if (!prev || SEVERITY_ORDER[f.severity] > SEVERITY_ORDER[prev]) perFile.set(c.toLowerCase(), f.severity)
+      enginePiiByFile.set(f.file, perFile)
+    }
+  }
+  const engineReported = (twin: Finding, output: string) => {
+    const severity = enginePiiByFile.get(twin.file)?.get(output.toLowerCase())
+    return !!severity && SEVERITY_ORDER[severity] >= SEVERITY_ORDER[twin.severity]
+  }
   // Per file, the concatenated rule names core's AST lint actually emitted —
   // so we suppress a regex twin only when core genuinely covered that concern.
   const coreRulesByFile = new Map<string, string>()
@@ -1695,11 +1740,6 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     }
     return headReachByFile.get(file)
   }
-  const rawBaseCodeByFile = new Map<string, string | undefined>()
-  const baseCode = (file: string) => {
-    if (!rawBaseCodeByFile.has(file)) rawBaseCodeByFile.set(file, rawBaseCode(ctxByPath.get(file)?.oldSql))
-    return rawBaseCodeByFile.get(file)
-  }
   // Asked for each twin in the dedup and again for its severity: kept per finding
   // (per-token twins share a fingerprint, so the finding itself is the key).
   const provenByFinding = new WeakMap<Finding, boolean>()
@@ -1757,6 +1797,7 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
         // its alias and the line. A reindented base line exposes nothing new.
         if (result.line && isReindented(f.file, result.line)) return false
         if (!result.column) return !diffScopedPiiCompletedFiles.has(f.file)
+        if (engineReported(f, result.alias ?? result.column)) return false
         // Suppress when core's classifier actually CONSIDERED that column (flagged
         // or deliberately muted). A column core never classified falls through.
         // A proven-new twin is dropped only when core muted the column, not when
@@ -1772,6 +1813,7 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
       // drop it when each one is a reindented base line or already base-exposed.
       const items = result.items ?? []
       if (items.length && items.every((i) => isReindented(f.file, i.line) || isBaseExposed(f.file, i.column, i.alias, i.line))) return false
+      if (items.length && items.every((i) => engineReported(f, i.alias ?? i.column))) return false
       // Otherwise suppress only when a precise detector actually EMITTED a PII
       // finding for the file (so the exposure is reported by the better source,
       // not silently dropped).

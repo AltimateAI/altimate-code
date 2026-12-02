@@ -321,8 +321,9 @@ rubric:
   "What the PR comment shows"). The advisory AI lane never blocks.
 - **Upgrading a `gate` setup.** Before this policy, any critical finding in a
   `blockOn` category could block, including pattern rules such as the regex
-  PII check. Now pattern-rule findings comment but don't block. To keep a
-  pattern rule blocking, add its id to `rubric.blockingRules`.
+  PII check. Now pattern-rule findings comment but don't block, except the one
+  highly sensitive PII finding described in the previous bullet. To keep
+  another pattern rule blocking, add its id to `rubric.blockingRules`.
 
 ### What the PR comment shows
 
@@ -342,18 +343,30 @@ rubric:
   review only updates the summary.
 - **PII:** flagged only for PII columns the change newly exposes, not for
   columns the base already surfaced. A table read under another schema is the
-  same table only when the model's own code reads it the same way on both sides
-  (the same `ref` or `source` call, compiled into another environment); a
-  changed schema or `source` in the code is a different table. That comparison
-  needs the base version's SQL; when it can't be compiled, a PII column is
-  reported as a non-blocking warning that may predate the PR, unless the base
-  file's own SQL cannot have exposed that output column (it does not name it,
-  select `*`, or call a macro): then it is reported as new, as with a
-  compiled base, and can block. The pattern check also blocks without a compiled
-  base when the diff adds a highly sensitive column (an SSN, a passport or card
-  number, a date of birth) to a `marts/` or `reporting/` model, the base file's
-  own SQL cannot expose it (it does not name the column, select `*`, or call a
-  macro), and the column reaches the model's output unmasked, directly or
+  same table only when the model's own code reads it the same way on both sides,
+  compiled into another environment: the same `ref` or `source` call or table
+  name (quote style and spacing aside). A model whose compiled table name is not
+  the name in its `ref` (an `alias`, a version such as `ref('customers', v=2)`,
+  a custom alias macro) counts as the same table only when no `ref`, `source` or
+  table name in the model's code changed. A changed schema, `source`, `var` or
+  package argument in the code is a different table, and so, under another
+  schema, is a quoted name whose case changed. A source whose schema changes
+  only in `sources.yml` or in a var, with the model's code unchanged, is not
+  detected as a swap. That
+  comparison needs the base version's SQL; when it can't be compiled, a PII
+  column is reported as a non-blocking warning that may predate the PR, unless
+  the base file's own SQL cannot have exposed that output column name: then it
+  is reported as new, as with a compiled base, and can block. The base cannot
+  have exposed the name when it does not name it anywhere outside comments
+  (string literals count), selects no `*` and no dynamic column selector
+  (`COLUMNS(…)`), and holds no Jinja but `ref`, `source`, `config`, `this` and
+  `if`/`for`/`set` tags (a macro call, a variable or an `{% include %}` could
+  emit any column). The proof is about the output name, so a renamed PII output
+  (`email as contact`) is reported as new. The pattern check also blocks
+  without a compiled base when the diff adds a highly sensitive column (an SSN,
+  a passport or card number, a date of birth) to a `marts/` or `reporting/`
+  model, the base file's own SQL cannot expose that column (by the same test),
+  and the column reaches the model's output unmasked, directly or
   through CTEs and subqueries, from the added line or from anywhere else in the
   model. A column that is hashed, masked or dropped everywhere it is read
   (`sha2(ssn)`, `right(ssn, 4)`, `* exclude (ssn)`) stays a warning; one that
