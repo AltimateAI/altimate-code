@@ -8,7 +8,14 @@ import {
   dedupe,
   SEVERITY_ORDER,
 } from "./finding"
-import { type ChangedFile, type DbtProjectLayout, filterChangedFiles, hasOldSide } from "./diff-filter"
+import {
+  type ChangedFile,
+  type DbtProjectLayout,
+  classifyDbtFile,
+  filterChangedFiles,
+  hasOldSide,
+  looksLikeSourceYml,
+} from "./diff-filter"
 import { classifyPR, compilePathTokenResolver, TIER_LANES } from "./risk-tier"
 import { type Rubric, exclusionReason, clampSeverity } from "./rubric"
 import { type ReviewConfig } from "./config"
@@ -25,6 +32,7 @@ import {
   explicitProjection,
   rawRelationsMatch,
   type RelationMatch,
+  lineageCovered,
   refCovered,
   ROOT_SCOPE,
   SILENT_JINJA_TAG,
@@ -1169,6 +1177,8 @@ function rawBaseCode(oldSql: string | undefined): string | undefined {
   // list does not (`with u as (select id from c) table c`), nor a final query
   // without one, nor a whole row or a struct expansion (`select c`, `unnest(s)`).
   if (!explicitProjection(oldSql)) return undefined
+  // A Unicode-escaped name (`U&"e\006Dail"` is `email`) is not searched as written.
+  if (/(?<![\w$])U&["']/i.test(oldSql)) return undefined
   if (selectItems(oldSql).some((i) => RAW_BASE_STAR.test(i.text.replace(/\bcount\s*\(\s*\*\s*\)/gi, " "))))
     return undefined
   // Comments out, literals and quoted identifiers kept (one pass, so `--` inside
@@ -1181,6 +1191,35 @@ function rawBaseCode(oldSql: string | undefined): string | undefined {
 function rawBaseLacks(code: string | undefined, names: string[]): boolean {
   if (code === undefined || !names.length) return false
   return names.every((n) => !new RegExp(`(?<![\\w$])${n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w$])`, "i").test(code))
+}
+
+/** A changed `schema:`/`database:`/`identifier:` key: block style (a column-0
+ *  list item too), quoted, or inside a flow mapping (`- {name: crm, schema: raw}`). */
+const SOURCE_KEY_EDIT =
+  /^[+-](?:\s*-)?\s*["']?(?:schema|database|identifier)["']?\s*:|^[+-].*[{,]\s*["']?(?:schema|database|identifier)["']?\s*:/
+
+/** The pull request may have moved a source: `file` is a source YAML (its
+ *  content or diff declares `sources:`, or no content is available, the
+ *  one-sided choice; never `dbt_project.yml`, whose `sources:` block holds
+ *  configs) and it changed a `SOURCE_KEY_EDIT` key, was deleted, or has no
+ *  diff to read. */
+async function sourceYamlEdited(
+  file: ChangedFile,
+  getContent: OrchestrateInput["getContent"],
+  layout?: DbtProjectLayout,
+): Promise<boolean> {
+  if (!/\.ya?ml$/i.test(file.path) || classifyDbtFile(file.path, layout) === "project_config") return false
+  const read = (path: string, side: "old" | "new") => Promise.resolve(getContent?.(path, side)).catch(() => undefined)
+  const contents = (
+    await Promise.all([
+      file.status !== "deleted" ? read(file.path, "new") : undefined,
+      file.status !== "added" ? read(file.oldPath ?? file.path, "old") : undefined,
+    ])
+  ).filter((c): c is string => !!c?.trim())
+  const declaresSources = contents.some((c) => /^["']?sources["']?\s*:/m.test(c)) || looksLikeSourceYml(file.diff)
+  if (contents.length && !declaresSources) return false
+  if (file.status === "deleted" || !file.diff?.trim()) return true
+  return file.diff.split("\n").some((line) => !/^(?:\+\+\+|---)(?:\s|$)/.test(line) && SOURCE_KEY_EDIT.test(line))
 }
 
 export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelope> {
@@ -1321,11 +1360,9 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   // another environment (prod `target-base`, a `+schema` change) reads the same
   // tables under different prefixes, which `refCovered` then ignores, but only
   // for tables the raw model code names the same way on both sides.
-  // A YAML edit to a `schema:`/`database:`/`identifier:` line may move a
-  // `source()` whose text in the model is unchanged.
-  const sourcesEdited = input.changedFiles.some(
-    (f) =>
-      /\.ya?ml$/i.test(f.path) && /^[+-](?![+-])\s*(?:-\s*)?(?:schema|database|identifier)\s*:/m.test(f.diff ?? ""),
+  // A source YAML edit may move a `source()` whose text in the model is unchanged.
+  const sourcesEdited = (await Promise.all(input.changedFiles.map((f) => sourceYamlEdited(f, getContent, input.layout)))).some(
+    Boolean,
   )
   // Parsed only when a prefix difference needs it: it re-parses both raw sides.
   const relationMatchByFile = new Map<string, (table: string) => RelationMatch>()
@@ -1337,14 +1374,17 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     }
     return matchesRaw(table)
   }
-  // `unknownAs`: whether a prefix difference the raw code cannot decide counts
-  // as the same table; `seen.unknown` records that one was asked.
-  const envOf = (file: string, unknownAs = false, seen?: { unknown: boolean }): RelationPrefixes => ({
+  // `unknownAsSame`: whether a prefix difference the raw code cannot decide
+  // counts as the same table; `unknownAsked` records that one was asked.
+  const envOf = (
+    file: string,
+    opts: { unknownAsSame?: boolean; unknownAsked?: { value: boolean } } = {},
+  ): RelationPrefixes => ({
     base: outputs(file, "old").prefixes,
     sameRelation: (table) => {
       const match = relationMatch(file, table)
-      if (match === "unknown" && seen) seen.unknown = true
-      return match === "same" || (match === "unknown" && unknownAs)
+      if (match === "unknown" && opts.unknownAsked) opts.unknownAsked.value = true
+      return match === "same" || (match === "unknown" && !!opts.unknownAsSame)
     },
   })
   // `source.column` refs the base exposed raw under a name its PII detection
@@ -1420,7 +1460,7 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
       if (
         reads.every((ref) => covered(ref) || refCovered(ref, baseReads, env)) &&
         !!baseLineage &&
-        [...(head.lineage.get(name) ?? [])].every((sig) => baseLineage.has(sig))
+        [...(head.lineage.get(name) ?? [])].every((sig) => lineageCovered(sig, baseLineage, env))
       )
         return true
     }
@@ -1432,14 +1472,22 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
       if (reads && [...reads].every((ref) => refCovered(ref, exposed, env))) return true
       // The same computation counts only over the same source columns: the
       // signature holds the item text and derived-query bodies, not the tables
-      // (`lower(email)` from `customers` → from `spouses` is new). Refs no
+      // (`lower(email)` from `customers` → from `spouses` is new), and each
+      // lineage record pairs a computation with the columns it reads (`md5`
+      // and `lower` swapped between two tables' `email` is new). Refs no
       // source explains are left to the signature.
       const baseReads = base.reads.get(name) ?? new Set<string>()
       const sameReads = [...(reads ?? [])]
         .filter((ref) => !ref.startsWith("?"))
         .every((ref) => refCovered(ref, baseReads, env))
       const baseSigs = base.signatures.get(name)
-      return sameReads && !!baseSigs && [...(head.signatures.get(name) ?? [])].every((sig) => baseSigs.has(sig))
+      const baseLineage = base.lineage.get(name)
+      return (
+        sameReads &&
+        !!baseSigs &&
+        [...(head.signatures.get(name) ?? [])].every((sig) => baseSigs.has(sig)) &&
+        [...(head.lineage.get(name) ?? [])].every((sig) => lineageCovered(sig, baseLineage, env))
+      )
     }
     // Unresolved only through a plain `*`: a shape the parser does not model (a
     // parenthesised top-level union, `* except (…)`) is reported. A `*` the
@@ -1452,10 +1500,14 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   }
   // Exposed whatever the undecided prefix differences are; `undecided` when only
   // reading them as environment changes makes it exposed; else `new`.
+  // Short-circuiting (`every`) may skip some prefix checks, so `unknownAsked`
+  // can miss one: harmless, since a check that fails without asking about an
+  // undecided prefix fails the same way when undecided prefixes count as same.
   const baseExposure = (file: string, name: string, basePii: Set<string>) => {
-    const seen = { unknown: false }
-    if (isBaseExposedOutput(file, name, basePii, envOf(file, false, seen))) return "exposed"
-    return seen.unknown && isBaseExposedOutput(file, name, basePii, envOf(file, true)) ? "undecided" : "new"
+    const unknownAsked = { value: false }
+    if (isBaseExposedOutput(file, name, basePii, envOf(file, { unknownAsked }))) return "exposed"
+    if (!unknownAsked.value) return "new"
+    return isBaseExposedOutput(file, name, basePii, envOf(file, { unknownAsSame: true })) ? "undecided" : "new"
   }
   // The raw base as `rawBaseLacks` reads it, parsed once per file and only when
   // a PII lane needs it (the engine lanes and the regex twins share it).
@@ -1751,10 +1803,11 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
       return key !== undefined && r.base.has(key)
     })
   }
-  // Without a compiled base every other PII lane is undecided (an unknown-
-  // confidence warning). A regex twin whose source columns the raw base cannot
-  // expose (`rawBaseLacks`) is proven new, so those undecided findings must not
-  // stand in for it: it survives their dedup and keeps its severity below.
+  // Without a compiled base the other PII lanes are undecided (an unknown-
+  // confidence warning) unless `rawBaseLacks` proves the output name new. A
+  // regex twin whose source columns the raw base cannot expose (`rawBaseLacks`)
+  // is proven new, so undecided findings must not stand in for it: it survives
+  // their dedup and keeps its severity below.
   // The proof is withheld only on evidence, from the head's raw SQL, that the
   // column does not reach the model's output unmasked. Both must hold:
   //  - on the twin's line: it lies inside select items and each reads the column

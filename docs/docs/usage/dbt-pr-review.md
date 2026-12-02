@@ -346,19 +346,38 @@ rubric:
   same table only when the model's own code reads it the same way on both sides,
   compiled into another environment: the same `ref` or `source` call or table
   name (the quote style and spacing inside a `ref` or `source` call aside; a
-  quoted SQL name is compared as written). A model whose compiled table name is not
-  the name in its `ref` (an `alias`, a version such as `ref('customers', v=2)`,
-  a custom alias macro, a source `identifier:`) counts as the same table only
-  when no `ref`, `source` or table name in the model's code changed. A changed
-  schema, `source`, `var` or package argument in the code is a different table,
-  and so, under another schema, is a quoted name whose case changed. When the
-  code cannot decide (such a model only gained a relation, or its SQL is a
-  shape the review does not parse and no Jinja expression in it changed), the
-  column is reported as a non-blocking warning that may predate the PR. A
-  source whose schema changes only in YAML is flagged the same way when the PR
-  edits a `schema:`, `database:` or `identifier:` line in a YAML file;
-  otherwise (a schema set by a var, or changed outside the PR) it is not
-  detected. That
+  quoted SQL name is compared as written). So qualifying a raw table name
+  (`from customers` → `from analytics.customers`) is reported: the qualified
+  name may be another table. A model whose compiled table name is not the name
+  in its `ref` (an `alias`, a version such as `ref('customers', v=2)`, a custom
+  alias macro, a source `identifier:`) counts as the same table when no
+  relation in the model's code was added or replaced (removing a join is
+  fine). When a relation was replaced, even an unrelated join, the compiled
+  name cannot be tied to the unchanged call, so it counts as a different table
+  and can block. A changed schema, `source`, `var` or package argument in the
+  code is a different table, and so, under another schema, is a quoted name
+  whose case changed. When the code cannot decide (such a model only gained a
+  relation; its SQL is a shape the review does not fully parse and no relation
+  in it was replaced, where a `config()` or select-list Jinja edit does not
+  count; or it reads two different relations with one table name, such as two
+  `source()` calls for `customers`), the column is reported as a non-blocking
+  warning that may predate the PR. A source whose schema changes only in YAML
+  is flagged the same way when the same PR edits a `schema:`, `database:` or
+  `identifier:` key in a source YAML (a YAML file that declares `sources:`; a
+  deleted one counts) and also changes a model that reads a source; the warning
+  then covers every `source()` the reviewed models read, not only the edited
+  source. A PR that edits only the YAML gets no PII finding, and a `+schema`
+  set for sources in `dbt_project.yml`, a schema from `var()` or `env_var()`,
+  and changes made outside the PR are not detected. A UNION branch that
+  computes PII under a name the base already exposed (`lower(ssn) as email`) is
+  reported. After a first branch that selects `*` from a CTE or subquery whose
+  columns are all known, each later-branch column is matched to the output
+  column it lands in (`select *, 'web' as channel from c` puts `channel` after
+  all of `c`'s columns). After a `*` over a table, a `ref()` or a CTE that
+  itself selects `*`, the columns are unknown: a later-branch column is matched
+  only by its position among the first branch's select items, which the `*`
+  throws off, so a computed PII read at or after that `*` is not reliably
+  detected yet. That
   comparison needs the base version's SQL; when it can't be compiled, a PII
   column is reported as a non-blocking warning that may predate the PR, unless
   the base file's own SQL cannot have exposed that output column name: then it
@@ -367,7 +386,8 @@ rubric:
   (string literals count), its final query has its own select list naming each
   column (no `*`, no dynamic column selector such as `COLUMNS(…)`, no source
   selected as a whole row such as `select c` or `to_json(c)`, no struct or array
-  expansion such as `unnest(payload)`; a final `table c` or `from c` selects
+  expansion such as `unnest(payload)`, no Unicode-escaped name such as
+  `U&"e\006Dail"`; a final `table c` or `from c` selects
   every column), and it holds no Jinja but `ref`, `source`, `config`, `this` and
   `if`/`for`/`set` tags (a macro call, a variable or an `{% include %}` could
   emit any column). The proof is about the output name, so a renamed PII output
