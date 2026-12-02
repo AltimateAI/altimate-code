@@ -88,9 +88,45 @@ export interface PostResult {
 
 /** True when every check ran (no engine error, no failed file, no abstained
  *  check, no model without compiled head SQL), so missing findings mean
- *  "fixed", not "not checked". */
+ *  "fixed", not "not checked". What the run had to check with is judged
+ *  separately, against each earlier block (`runCapabilities`). */
 export function runCompleted(env: VerdictEnvelope): boolean {
   return !reviewIncomplete(env)
+}
+
+/** Inputs a run had to check with. A rerun clears an earlier block only if it
+ *  had every input the blocking run had: a rerun that could check less (its
+ *  `dbt compile` failed, the base was not compiled, the build is stale) may
+ *  simply not have produced the blocking finding. Runs that never had an input
+ *  (the default Action never compiles the base) still clear each other. */
+export type RunCapability = "manifest" | "base" | "fresh"
+const ALL_CAPABILITIES: readonly RunCapability[] = ["manifest", "base", "fresh"]
+
+/** `manifest`: a manifest was available (not lint-only: no manifest while model
+ *  files changed). `base`: no changed model lacks compiled base SQL. `fresh`:
+ *  the manifest was not older than the changed files. An `--all-projects`
+ *  envelope merges `summary.degraded` and `staleManifest` with "any project" and
+ *  concatenates `scope.unverified`, so a merged run has a capability only when
+ *  every project's run had it (the intersection). */
+export function runCapabilities(env: VerdictEnvelope): Set<RunCapability> {
+  const caps = new Set<RunCapability>()
+  if (!env.summary.degraded) caps.add("manifest")
+  if (!(env.scope?.unverified ?? []).some((u) => u.kind === "not_compiled" && u.side === "base")) caps.add("base")
+  if (!env.staleManifest) caps.add("fresh")
+  return caps
+}
+
+/** Bases resolved from the CI provider's PR target branch (see git.ts `resolveReviewBase`). */
+const PR_TARGET_SOURCES = new Set(["github_event", "github_env", "gitlab_env"])
+
+/** True when the reviewed range starts at the PR's own branch point, so the run
+ *  covered every commit of the PR: the base came from the PR's target branch, or
+ *  (an explicit `--base`, a default-branch guess) its merge-base is the PR
+ *  target's current tip. A narrowed `--base` (a later PR commit, the head
+ *  itself) reviews only part of the PR. */
+export function reviewedWholePr(scope: VerdictEnvelope["scope"], prBaseSha: string | undefined): boolean {
+  if (scope?.baseSource && PR_TARGET_SOURCES.has(scope.baseSource)) return true
+  return !!scope?.baseSha && scope.baseSha === prBaseSha
 }
 
 /** Only a 422 that is actually about line POSITIONING justifies silently
@@ -112,15 +148,31 @@ const BOT_REVIEW_RE = /(Approved|Reviewed with comments|Changes requested)\b.*\(
  *  dbt project below the repository root also name it (`project=<dir>`,
  *  URI-encoded so a directory with spaces stays one token). An `--all-projects`
  *  review names every project it covers (`projects=<dir>,<dir>`, each
- *  URI-component-encoded, "." for the repository root). */
-const BOT_REVIEW_MARKER_RE = /<!-- altimate-code-review:verdict(?: project=(\S+)| projects=(\S+))? -->/
+ *  URI-component-encoded, "." for the repository root). A blocking review also
+ *  lists the capabilities of the run that posted it (`caps=<a,b,...>`,
+ *  comma-separated `RunCapability` names, possibly empty), after the project
+ *  field, e.g. `<!-- altimate-code-review:verdict project=dbt caps=manifest,fresh -->`.
+ *  A marker without `caps=` reads as every capability (the strictest). */
+const BOT_REVIEW_MARKER_RE = /<!-- altimate-code-review:verdict(?: project=(\S+)| projects=(\S+))?(?: caps=([a-z,]*))? -->/
 
-function botReviewMarker(projectRoot: string | undefined, coveredProjects: string[] | undefined): string {
-  if (coveredProjects?.length)
-    return `<!-- altimate-code-review:verdict projects=${coveredProjects.map((r) => encodeURIComponent(r || ".")).join(",")} -->`
-  return projectRoot
-    ? `<!-- altimate-code-review:verdict project=${encodeURI(projectRoot)} -->`
-    : "<!-- altimate-code-review:verdict -->"
+function botReviewMarker(
+  projectRoot: string | undefined,
+  coveredProjects: string[] | undefined,
+  caps?: Set<RunCapability>,
+): string {
+  const project = coveredProjects?.length
+    ? ` projects=${coveredProjects.map((r) => encodeURIComponent(r || ".")).join(",")}`
+    : projectRoot
+      ? ` project=${encodeURI(projectRoot)}`
+      : ""
+  const capField = caps ? ` caps=${ALL_CAPABILITIES.filter((c) => caps.has(c)).join(",")}` : ""
+  return `<!-- altimate-code-review:verdict${project}${capField} -->`
+}
+
+/** Capabilities recorded in a review's marker; every capability when none is recorded. */
+export function markerCapabilities(body: string): Set<string> {
+  const field = BOT_REVIEW_MARKER_RE.exec(body)?.[3]
+  return new Set(field === undefined ? ALL_CAPABILITIES : field.split(",").filter(Boolean))
 }
 
 function markerProjects(encoded: string): string[] {
@@ -154,7 +206,8 @@ type ReviewLike = { body?: string | null; user?: { type?: string; login?: string
  *  project it names is in `covered` (one project's root, or every project an
  *  `--all-projects` run covers). A bot review without the marker (posted
  *  before it existed) may belong to any project, so only a run that covers the
- *  whole repository (`wholeRepo`) claims it. */
+ *  whole repository (`wholeRepo`) counts it, and only for the repeated-headline
+ *  skip: no run dismisses it (see `staleBlocking`). */
 function isBotReview(r: ReviewLike, covered: Set<string>, wholeRepo: boolean, selfLogin: string | undefined): boolean {
   const body = r.body ?? ""
   if (!BOT_REVIEW_RE.test(body)) return false
@@ -188,17 +241,6 @@ export function reviewedPrHead(
  *  optional: it only resolves the token's login for non-bot tokens. */
 export type GitHubClient = Pick<Octokit, "paginate"> & {
   rest: Pick<Octokit["rest"], "issues" | "pulls"> & Partial<Pick<Octokit["rest"], "users">>
-}
-
-/** Login of the token's user, needed only when a marked review has a non-bot
- *  author (a personal token posts as a User). The Actions GITHUB_TOKEN cannot
- *  call this endpoint; its reviews are authored by a Bot anyway. */
-async function tokenLogin(octo: GitHubClient): Promise<string | undefined> {
-  try {
-    return (await octo.rest.users?.getAuthenticated())?.data.login
-  } catch {
-    return undefined
-  }
 }
 
 const statusOf = (e: any): number | undefined => e?.status ?? e?.response?.status
@@ -341,12 +383,19 @@ export async function postGitHubReview(
   // and never skip (no own-review headline to compare).
   const needsLogin =
     !botLogin && reviews.some((r) => r.user?.type !== "Bot" && BOT_REVIEW_MARKER_RE.test(r.body ?? ""))
-  const reviewerLogin = botLogin ?? (needsLogin ? await tokenLogin(octo) : undefined)
+  // Needed only when a marked review has a non-bot author (a personal token
+  // posts as a User); a failed lookup leaves only Bot-authored reviews as ours.
+  const reviewerLogin = botLogin ?? (needsLogin ? await authenticatedLogin(octo).catch(() => undefined) : undefined)
   const botReviews = reviews.filter(
     (r) => isBotReview(r, covered, wholeRepo, reviewerLogin) && (!botLogin || r.user?.login === botLogin),
   )
   const lastBotHeadline = botLogin ? botReviews.at(-1)?.body?.replace(BOT_REVIEW_MARKER_RE, "").trim() : undefined
-  const staleBlocking = botReviews.filter((r) => r.state === "CHANGES_REQUESTED").map((r) => r.id)
+  // Which project an unmarked (pre-marker) block was for is unknown, so none
+  // is dismissed automatically, not even by a whole-repository run: it is
+  // dismissed by hand once.
+  const staleBlocking = botReviews
+    .filter((r) => r.state === "CHANGES_REQUESTED" && BOT_REVIEW_MARKER_RE.test(r.body ?? ""))
+    .map((r) => ({ id: r.id, body: r.body ?? "" }))
 
   // 3. Post a review. `env.verdict` arrives already mode-gated from
   //    buildEnvelope (comment mode softened REQUEST_CHANGES → COMMENT upstream);
@@ -354,7 +403,8 @@ export async function postGitHubReview(
   //    COMMENT event — the bot must never submit a formal GitHub approval.
   const event = VCS_EVENT[env.verdict]
   const headline = verdictHeadline(env)
-  const reviewBody = `${headline}\n\n${botReviewMarker(projectRoot, coveredProjects)}`
+  const caps = runCapabilities(env)
+  const reviewBody = `${headline}\n\n${botReviewMarker(projectRoot, coveredProjects, event === "REQUEST_CHANGES" ? caps : undefined)}`
   const { comments } = inlineComments(env, posted, commentable)
   const posting = postingPolicy(env)
   result.inlineSkippedAsPosted = env.findings.filter(
@@ -365,10 +415,12 @@ export async function postGitHubReview(
   // line-positioning is fragile and can 422 even on valid lines.
   let commitId: string | undefined
   let mergeCommitSha: string | null | undefined
+  let prBaseSha: string | undefined
   try {
     const pr = await octo.rest.pulls.get({ owner, repo, pull_number: prNumber })
     commitId = pr.data.head.sha
     mergeCommitSha = pr.data.merge_commit_sha
+    prBaseSha = pr.data.base?.sha
   } catch {
     /* fall back to default head resolution */
   }
@@ -380,10 +432,15 @@ export async function postGitHubReview(
   // or a file failed, a check abstained, or a model had no compiled SQL, the
   // blocking finding may simply not have been produced. Only a run proven to
   // have reviewed the PR's current head clears a block: a run on an older push,
-  // or one whose reviewed commit or PR head is unknown, keeps it.
+  // or one whose reviewed commit or PR head is unknown, keeps it. So does a
+  // run over part of the PR (a narrowed `--base`), and a blocking verdict that
+  // `--mode comment` softened to COMMENT. Each block is then judged on its
+  // own: only a run that had every capability the blocking run had clears it.
   const onCurrentHead = reviewedPrHead(env.scope, commitId, mergeCommitSha)
+  const wholePr = reviewedWholePr(env.scope, prBaseSha)
   const dismissStale = async () => {
-    if (event !== "COMMENT" || !staleBlocking.length || !runCompleted(env) || !onCurrentHead) return
+    if (event !== "COMMENT" || env.idealVerdict === "REQUEST_CHANGES" || !staleBlocking.length) return
+    if (!runCompleted(env) || !onCurrentHead || !wholePr) return
     // A push while this run was posting leaves an unreviewed head: re-read it just before dismissing.
     let headNow: string | undefined
     let mergeNow: string | null | undefined
@@ -396,7 +453,8 @@ export async function postGitHubReview(
     }
     if (!reviewedPrHead(env.scope, headNow, mergeNow)) return
     let dismissed = 0
-    for (const id of staleBlocking) {
+    for (const { id, body } of staleBlocking) {
+      if (![...markerCapabilities(body)].every((c) => caps.has(c as RunCapability))) continue
       try {
         await octo.rest.pulls.dismissReview({
           owner,

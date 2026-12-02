@@ -200,16 +200,28 @@ describe("engine handlers that report failure instead of throwing", () => {
 })
 
 describe("isParseFailure", () => {
-  test("separates parse/dialect errors from engine faults", () => {
+  test("separates core's SQL parser errors from engine faults", () => {
+    // Shapes altimate-core 0.9 emits (check/validation, column lineage, metadata).
     for (const m of [
       "sql parser error: Expected: ), found: ::",
-      "ParseError: unexpected token",
+      "Syntax error: sql parser error: Expected: an SQL statement, found: def at Line: 1, Column: 1",
+      "Parse error: Parse error at line 1, column 11: Unexpected token: Comma",
+      "Error: Parse error at line 1, column 11: Invalid expression / Unexpected token",
       "Failed to parse query 1: syntax error at or near",
-      "Error: cannot parse this dialect's SQL",
-      "unsupported dialect feature: LATERAL FLATTEN",
+      "Failed to parse MERGE statement",
+      "Unsupported statement FLUSH",
     ])
       expect(isParseFailure(m)).toBe(true)
-    for (const m of ["Error: native core not loaded", "Failed to parse schema: missing tables", "TypeError: x is undefined", "timeout after 30000ms"])
+    for (const m of [
+      "Error: native core not loaded",
+      "Failed to parse schema: missing tables",
+      "TypeError: x is undefined",
+      "timeout after 30000ms",
+      // Generic wording that is not a SQL parse failure.
+      "expected 2 arguments, got 1",
+      "JSON Parse error: Unexpected token <",
+      "Failed to parse JSON schema: missing field",
+    ])
       expect(isParseFailure(m)).toBe(false)
   })
 })

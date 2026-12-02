@@ -463,7 +463,7 @@ describe("mergeProjectEnvelopes", () => {
     } as unknown as GitHubClient
     // Comment mode: the run has something to say but does not block, so it may clear earlier blocks.
     const clean = (root: string) =>
-      signEnvelope(buildEnvelope({ findings: [finding(`${root}/models/y.sql`, "critical", "rule-catalog")], tier: "lite", mode: "comment", scope: { projectRoot: root, headSha: "h", notReviewed: [] } }))
+      signEnvelope(buildEnvelope({ findings: [finding(`${root}/models/y.sql`, "critical", "rule-catalog")], tier: "lite", mode: "comment", scope: { projectRoot: root, headSha: "h", baseSource: "github_event", notReviewed: [] } }))
     const merged = mergeProjectEnvelopes([
       { root: "a", paths: [], env: clean("a") },
       { root: "b", paths: [], env: clean("b") },

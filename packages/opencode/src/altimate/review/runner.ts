@@ -106,9 +106,13 @@ function lintCategory(rule: string, code: string): string | undefined {
   return undefined // → sql_quality default downstream
 }
 
-/** Core error text for SQL it could not parse (unsupported dialect syntax). */
+/** Core's own SQL parser errors (altimate-core 0.9): `sql parser error: Expected: …`,
+ *  `Parse error at line 1, column 11: …`, `Syntax error: …` / `Syntax error at line …`,
+ *  `Failed to parse query …` / `Failed to parse MERGE statement`, `Unsupported statement …`.
+ *  Generic phrases (`expected 2 arguments, got 1`, `JSON Parse error: Unexpected token`)
+ *  are engine faults, not abstentions. */
 const PARSE_FAILURE_RE =
-  /\bparse ?error\b|\bparser error\b|(cannot|could not|failed to|unable to) parse (?!(the )?(schema|manifest|dbt|ya?ml|json|policy)\b)|\bsyntax error\b|unsupported (dialect|syntax|statement)|\bunexpected token\b|\bexpected\b[^\n]*\b(found|got)\b/i
+  /\bsql parser error\b|\b(parse|syntax) error at line \d|\bsyntax error:|\bparser error:|\bfailed to parse (query\b|ddl\b|template sql\b|[a-z][a-z _/]* statement\b)|\bunsupported statement\b/i
 
 export function isParseFailure(message: string): boolean {
   return PARSE_FAILURE_RE.test(message)
@@ -120,6 +124,28 @@ class CoreParseError extends Error {}
 /** Core calls that parse no SQL: a parse-like message from them (a JSON parse of the
  *  binary's output) is a fault, never an abstention. */
 const NON_SQL_METHODS = new Set(["altimate_core.review_lexical_scan", "altimate_core.classify_pii"])
+
+/** Checks whose parse abstention is reported per file (see `abstentions`). `check`
+ *  reports its own as `ran:false` / a PII abstention. */
+const PER_FILE_ABSTAIN = new Set(["structuralDiff", "dbtConfigDiff", "columnLineage", "lexicalScan"])
+
+/** `data.diff` found no warehouse or driver to run on: the lane skips, as before. */
+const NO_WAREHOUSE_RE =
+  /no default warehouse configured|connection "[^"]*" not found|unsupported database type|no static import available for driver|napi module unavailable|cannot find (module|package)/i
+
+/** A fixed `data.diff` failure reason: driver messages can quote warehouse row
+ *  values (`invalid input syntax for type integer: "<a customer's email>"`), and
+ *  reasons are public, so only the error class is kept. */
+function dataDiffReason(message: string): string {
+  const kind = /timed? ?out|timeout|etimedout/i.test(message)
+    ? "timeout"
+    : /connect|econnrefused|enotfound|authenticat|login|password|ssl|tls|socket|network|host/i.test(message)
+      ? "connection"
+      : /sql|syntax|query|column|relation|table|does not exist|invalid input|execution/i.test(message)
+        ? "query"
+        : "unknown"
+  return `data.diff failed (${kind} error)`
+}
 
 export interface DispatcherRunnerOptions {
   manifestPath: string
@@ -134,11 +160,17 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
   // failures are reported (envelope `engineErrors`, the comment, telemetry)
   // instead of reading as "no findings".
   const failures = new Map<string, { reason: string; count: number }>()
+  // Parse abstentions of the per-file checks, in call order; the orchestrator
+  // attributes the ones recorded while a file's lanes ran to that file.
+  const abstentions: Array<{ method: string }> = []
   function fail(method: string, err: unknown) {
     // The engine could not parse this SQL (dialect syntax it does not support):
     // the check abstains on that model, it did not fail. Each method still
     // returns its "unknown" result (`check` reports ran:false, so PII abstains).
-    if (err instanceof CoreParseError) return
+    if (err instanceof CoreParseError) {
+      if (PER_FILE_ABSTAIN.has(method)) abstentions.push({ method })
+      return
+    }
     const reason = errorReason(err)
     const prev = failures.get(method)
     failures.set(method, { reason: prev?.reason ?? reason, count: (prev?.count ?? 0) + 1 })
@@ -780,7 +812,9 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
         })
         const r = res as any
         if (r?.success === false) {
-          fail("dataDiff", r.error ?? "data.diff failed")
+          // No warehouse/driver configured: skip. Any other failure is an engine error.
+          const message = String(r.error ?? "")
+          if (!NO_WAREHOUSE_RE.test(message)) fail("dataDiff", dataDiffReason(message))
           return null
         }
         if (!r) return null
@@ -792,7 +826,8 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
           summary: o.summary ?? r.summary,
         }
       } catch (err) {
-        fail("dataDiff", err)
+        const message = err instanceof Error ? err.message : String(err)
+        if (!NO_WAREHOUSE_RE.test(message)) fail("dataDiff", dataDiffReason(message))
         return null
       }
     },
@@ -801,6 +836,10 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
       const lineage = async (schema_context: Record<string, any> | undefined) => {
         const res = await callCore("altimate_core.column_lineage", { sql, schema_path: "", schema_context, dialect })
         const data = (res.data ?? {}) as Record<string, any>
+        // Core reports a lineage parse failure in `errors` with success:true: an
+        // empty lineage then means "could not parse", not "no columns".
+        const parseError = asArray(data.errors).map(String).find(isParseFailure)
+        if (!asArray(data.column_lineage).length && parseError) throw new CoreParseError(parseError)
         return asArray<any>(data.column_lineage).map((e) => ({
           source: String(e.source ?? ""),
           target: String(e.target ?? ""),
@@ -894,6 +933,10 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
 
     failures() {
       return [...failures].map(([method, f]) => ({ method, reason: f.reason, count: f.count }))
+    },
+
+    abstentions() {
+      return [...abstentions]
     },
   }
 }

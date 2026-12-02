@@ -426,7 +426,9 @@ const WITHHELD_RENDER_CAP = 10
 export function coverageNotes(env: VerdictEnvelope, maxChars = Infinity): string[] {
   const notes: string[] = []
   // Diagnostic reasons are clipped only in a budgeted comment; local output is whole.
-  const reasonOf = (text: string) => (maxChars === Infinity ? text : clip(text, 200))
+  const clipReason = (text: string) => (maxChars === Infinity ? text : clip(text, 200))
+  // Engine and unverified reasons quote engine error text: shown as code spans.
+  const reasonOf = (text: string) => codeSpan(clipReason(text))
   const undecided = env.findings.filter((f) => f.degraded).length
   if (undecided) notes.push(`${undecided} finding(s) could not be decided by the engine and are marked _unverified_.`)
   const unverified = env.scope?.unverified ?? []
@@ -483,11 +485,11 @@ export function coverageNotes(env: VerdictEnvelope, maxChars = Infinity): string
     const what = { skipped: "skipped", timeout: "timed out", error: "failed" }[env.ai.state]
     // A lane that was skipped is a plain note; one that timed out or failed goes with the failures.
     ;(env.ai.state === "skipped" ? notes : failures).push(
-      `Advisory AI review ${what}${env.ai.reason ? `: ${reasonOf(env.ai.reason)}` : ""}.`,
+      `Advisory AI review ${what}${env.ai.reason ? `: ${clipReason(env.ai.reason)}` : ""}.`,
     )
   } else if (env.ai?.reason) {
     // Some calls answered and some failed: the files in the failed calls were not reviewed by the AI.
-    failures.push(`Advisory AI review partly failed: ${reasonOf(env.ai.reason)}.`)
+    failures.push(`Advisory AI review partly failed: ${clipReason(env.ai.reason)}.`)
   }
   // Files over the AI coverage quotas still went through the deterministic checks,
   // so they are a note on the AI lane, not entries in the "Not reviewed" ledger.

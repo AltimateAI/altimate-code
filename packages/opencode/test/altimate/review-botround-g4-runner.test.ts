@@ -45,7 +45,8 @@ describe("engine faults on calls that do not parse SQL", () => {
     writeFileSync(manifestPath, JSON.stringify({ metadata: { adapter_type: "duckdb" }, nodes: {}, sources: {} }))
     const spy = spyOn(Dispatcher, "call").mockImplementation((async (method: string) => {
       if (method === "altimate_core.review_lexical_scan") return { success: false, error: "JSON Parse error: Unexpected token" }
-      if (method === "altimate_core.grade") return { success: false, error: "syntax error at or near QUALIFY" }
+      // A shape core's SQL parser emits (a generic "syntax error at or near" is not one).
+      if (method === "altimate_core.grade") return { success: false, error: "sql parser error: Expected: end of statement, found: QUALIFY" }
       return { success: true, data: {} }
     }) as any)
     try {

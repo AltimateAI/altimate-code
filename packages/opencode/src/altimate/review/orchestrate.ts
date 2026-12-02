@@ -211,6 +211,8 @@ export interface ReviewRunner {
   detectPii(sql: string, dialect: string): Promise<{ columns: string[]; abstained?: boolean }>
   /** Engine calls that threw during this review (method, first reason, count). */
   failures?(): Array<{ method: string; reason: string; count: number }>
+  /** Checks that could not parse their input, in call order (method per call). */
+  abstentions?(): Array<{ method: string }>
   /**
    * Lexical scan (reserved-word aliases + dialect operators) — the curated lists
    * and detection live in the compiled core; this passes raw added diff lines.
@@ -276,8 +278,9 @@ export interface ReviewRunner {
   ): Promise<Array<{ code: string; rule: string; severity?: string; message: string; suggestion?: string }>>
   /**
    * Run a base-vs-head DATA diff (core DataParity over a warehouse connection):
-   * actual row/value deltas. Returns null when no warehouse/driver is available
-   * (the lane then skips — data-diff is a CI capability, not always present).
+   * actual row/value deltas. Returns null when no warehouse/driver is configured
+   * (the lane then skips — data-diff is a CI capability, not always present) or
+   * when the diff failed (also reported through `failures`).
    */
   dataDiff?(
     baseSql: string,
@@ -841,6 +844,9 @@ async function columnBreakageLane(
   const oldCols = new Set((await runner.columnLineage(engineOldSql, dialect)).map((e) => e.target.toLowerCase()).filter(Boolean))
   if (!oldCols.size) return []
   const newCols = new Set((await runner.columnLineage(engineNewSql, dialect)).map((e) => e.target.toLowerCase()).filter(Boolean))
+  // An empty head lineage (failed, or a `select *` it cannot resolve) says nothing
+  // about which columns remain: abstain rather than report every base column removed.
+  if (!newCols.size) return []
   const removed = [...oldCols].filter((c) => !newCols.has(c))
   if (!removed.length) return []
   const removedSet = new Set(removed)
@@ -1195,7 +1201,9 @@ async function dataDiffLane(
   const keys = [...new Set(cols.filter((c) => c === "id" || /_id$/.test(c)))].slice(0, 1)
   if (!keys.length) return [] // no inferable key → can't data-diff
   const diff = await runner.dataDiff(engineOldSql, engineNewSql, keys, cfg.warehouse || undefined)
-  if (!diff) return [] // no warehouse/driver → skip
+  // null: no warehouse/driver configured (a skip), or a failed diff, which the
+  // runner records as an engine error so the run is not complete.
+  if (!diff) return []
   const base = diff.rowsOnlyInBase ?? 0
   const head = diff.rowsOnlyInHead ?? 0
   const changed = diff.rowsChanged ?? 0
@@ -1977,6 +1985,14 @@ function rawBaseLacks(code: string | undefined, names: string[]): boolean {
   return names.every((n) => !new RegExp(`(?<![\\w$])${n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w$])`, "i").test(code))
 }
 
+/** Names of the per-file checks in a parse-abstention reason. */
+const ABSTAIN_CHECK_NAME: Record<string, string> = {
+  structuralDiff: "structural diff",
+  dbtConfigDiff: "dbt config diff",
+  columnLineage: "column lineage",
+  lexicalScan: "lexical scan",
+}
+
 export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelope> {
   const { reviewable, dropped } = partitionChangedFiles(
     input.changedFiles,
@@ -2032,6 +2048,12 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
           file.status !== "deleted" ? getCompiled?.(file.path, "new") : Promise.resolve(undefined),
           withOld ? getCompiled?.(oldRef, "old") : Promise.resolve(undefined),
         ])
+        // The content resolvers return undefined on a git or filesystem error. A
+        // side the diff says exists but that could not be read was not reviewed.
+        if (getContent) {
+          if (file.status !== "deleted" && newSql === undefined) failedFile(file, "the head version could not be read")
+          if (withOld && oldSql === undefined) failedFile(file, "the base version could not be read")
+        }
         // Engine lanes need dbt-compiled SQL. Raw SQL is used only when it holds
         // no Jinja: the AST engine reads `{{ config() }}` as an injection attempt
         // and a mixed raw-vs-compiled pair can never be proven equivalent, so a
@@ -2057,7 +2079,9 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
         const impact = await input.runner.impact(model)
         if (impact.hasManifest) anyManifest = true
         const piiRes = engineNewSql ? await input.runner.detectPii(engineNewSql, dialect) : { columns: [] }
-        if (piiRes.abstained)
+        // A Python model is not SQL: the SQL PII parser always abstains on it, which
+        // would mark every PR touching one "not fully verified".
+        if (piiRes.abstained && file.kind !== "python_model")
           unverified.push({ path: file.path, reason: "the PII check could not analyse this model", kind: "abstained" })
         const pii = piiRes.columns
         const complex = engineNewSql && input.runner.isComplex ? await input.runner.isComplex(engineNewSql) : false
@@ -2392,6 +2416,10 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     // A lane that throws drops only its own findings for this file, recorded
     // as unverified — never the whole review.
     let laneFailed = false
+    // Files run one at a time, so a parse abstention recorded while this file's
+    // lanes run (its base, head, or a downstream model it is compared with)
+    // belongs to this file.
+    const abstainedBefore = input.runner.abstentions?.().length ?? 0
     const settled = await Promise.all(
       tasks.map((t) =>
         t.catch((err) => {
@@ -2402,6 +2430,15 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
       ),
     )
     all.push(...settled)
+    // Python models are not SQL; the SQL checks' abstentions say nothing about them.
+    if (ctx.file.kind !== "python_model") {
+      for (const method of new Set((input.runner.abstentions?.() ?? []).slice(abstainedBefore).map((a) => a.method)))
+        unverified.push({
+          path: ctx.file.path,
+          reason: `the ${ABSTAIN_CHECK_NAME[method] ?? method} check could not parse the SQL`,
+          kind: "abstained",
+        })
+    }
   }
 
   // PR-level: cross-model sibling filter-consistency (divergent filters on a

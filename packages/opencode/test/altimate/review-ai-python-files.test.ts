@@ -459,7 +459,8 @@ describe("outside-project Python files the AI lane reviewed are not listed as no
       layout: { root: "dbt", dirs: DEFAULT_DBT_DIRS },
       aiOutsideFiles: [mod("airflow/load.py")],
       scope: outsideScope(listed),
-      getContent: async (f, side) => (side === "old" ? undefined : `x`),
+      // Both sides readable: a modified model whose base cannot be read is marked failed (unverified).
+      getContent: async () => `x`,
       generatedAt: "2026-11-25T00:00:00Z",
       aiReview: async () => ({
         findings: [],

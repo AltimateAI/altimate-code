@@ -91,7 +91,7 @@ describe("dismissing an earlier blocking review", () => {
     user: { login: BOT, type: "Bot" },
   }
   const run = async (heads: string[]) => {
-    const env = buildEnvelope({ findings: [], tier: "lite", mode: "gate", scope: { headSha: "abc", notReviewed: [] } })
+    const env = buildEnvelope({ findings: [], tier: "lite", mode: "gate", scope: { headSha: "abc", baseSource: "github_event", notReviewed: [] } })
     const dismissed: number[] = []
     let gets = 0
     const octo = {

@@ -14,7 +14,7 @@ import { tmpdir } from "../fixture/fixture"
  * What lets a run clear an earlier blocking review, and what a public engine
  * error reason may say: an error never quotes credentials, a working-tree run
  * claims no commit, only GitHub's own test merge counts as the PR head, and an
- * unmarked (pre-marker) review is cleared only by a whole-repository run.
+ * unmarked (pre-marker) review is never cleared automatically.
  */
 
 let spy: ReturnType<typeof spyOn> | undefined
@@ -24,9 +24,10 @@ afterEach(() => {
 })
 
 const BLOCK = "🛑 Changes requested — 1 critical (full tier)"
+const MARKED_BLOCK = `${BLOCK}\n\n<!-- altimate-code-review:verdict -->`
 const target = { token: "t", owner: "o", repo: "r", prNumber: 7 }
 
-function fakeClient(state: { reviews: any[]; head?: string; mergeSha?: string | null }) {
+function fakeClient(state: { reviews: any[]; head?: string; mergeSha?: string | null; base?: string }) {
   const calls: Record<string, any[]> = { createReview: [], dismissReview: [] }
   const client: any = {
     async paginate(fn: any) {
@@ -47,7 +48,9 @@ function fakeClient(state: { reviews: any[]; head?: string; mergeSha?: string | 
         listReviews() {},
         listFiles() {},
         async get() {
-          return { data: { head: { sha: state.head ?? "abc" }, merge_commit_sha: state.mergeSha ?? null } }
+          return {
+            data: { head: { sha: state.head ?? "abc" }, base: { sha: state.base ?? "base0" }, merge_commit_sha: state.mergeSha ?? null },
+          }
         },
         async createReview(a: any) {
           calls.createReview.push(a)
@@ -63,8 +66,10 @@ function fakeClient(state: { reviews: any[]; head?: string; mergeSha?: string | 
   return { client: client as GitHubClient, calls }
 }
 
-const blocking = (id: number, body = BLOCK) => ({ id, body, state: "CHANGES_REQUESTED", user: { type: "Bot" } })
-const clean = (scope: Record<string, unknown>) => buildEnvelope({ findings: [], tier: "lite", mode: "gate", scope })
+const blocking = (id: number, body = MARKED_BLOCK) => ({ id, body, state: "CHANGES_REQUESTED", user: { type: "Bot" } })
+// The standard Action run's base comes from the PR event unless the scope says otherwise.
+const clean = (scope: Record<string, unknown>) =>
+  buildEnvelope({ findings: [], tier: "lite", mode: "gate", scope: { baseSource: "github_event", ...scope } })
 
 describe("engine error reasons carry no credentials", () => {
   test("a failed data.diff quoting a connection string is masked in the envelope and the comment", async () => {
@@ -86,10 +91,9 @@ describe("engine error reasons carry no credentials", () => {
       expect(serialized).not.toContain(secret)
       expect(summary).not.toContain(secret)
     }
-    // The reason still says what failed.
+    // The reason is fixed: the method and an error class, never the driver's text.
     expect(env.engineErrors?.[0]?.method).toBe("dataDiff")
-    expect(env.engineErrors?.[0]?.reason).toContain("SQL execution failed")
-    expect(env.engineErrors?.[0]?.reason).toContain("db.example")
+    expect(env.engineErrors?.[0]?.reason).toBe("data.diff failed (connection error)")
   })
 
   test("errorReason masks URL userinfo of any scheme before truncating", () => {
@@ -142,7 +146,8 @@ describe("a working-tree review claims no commit", () => {
     spy = spyOn(Dispatcher, "call").mockImplementation((async () => ({ success: true, data: {} })) as any)
     const env = await reviewPullRequest({ cwd: r.dir, base: r.base, noAi: true })
     expect(env.scope?.headSha).toBe(r.head)
-    const { client, calls } = fakeClient({ reviews: [blocking(62)], head: r.head })
+    // `--base` names the PR's target: its merge-base is the target's tip.
+    const { client, calls } = fakeClient({ reviews: [blocking(62)], head: r.head, base: env.scope?.baseSha })
     await postGitHubReview(clean({ ...env.scope }), target, client)
     expect(calls.dismissReview.map((c) => c.review_id)).toEqual([62])
 
@@ -178,23 +183,23 @@ describe("only GitHub's test merge counts as the PR head", () => {
   })
 })
 
-describe("an unmarked blocking review is cleared only by a whole-repository run", () => {
+describe("an unmarked blocking review is never cleared automatically", () => {
   test("a subdirectory project's clean run keeps it", async () => {
-    const { client, calls } = fakeClient({ reviews: [blocking(81)] })
+    const { client, calls } = fakeClient({ reviews: [blocking(81, BLOCK)] })
     await postGitHubReview(clean({ projectRoot: "projects/b", headSha: "abc" }), target, client)
     expect(calls.dismissReview).toHaveLength(0)
   })
 
-  test("a repository-root run clears it", async () => {
-    const { client, calls } = fakeClient({ reviews: [blocking(82)] })
+  test("a repository-root run keeps it too (its project is unknown)", async () => {
+    const { client, calls } = fakeClient({ reviews: [blocking(82, BLOCK)] })
     await postGitHubReview(clean({ headSha: "abc" }), target, client)
-    expect(calls.dismissReview.map((c) => c.review_id)).toEqual([82])
+    expect(calls.dismissReview).toHaveLength(0)
   })
 
-  test("an --all-projects run, which covers every dbt project of the repository, clears it", async () => {
-    const { client, calls } = fakeClient({ reviews: [blocking(84)] })
+  test("an --all-projects run, which covers every dbt project of the repository, keeps it too", async () => {
+    const { client, calls } = fakeClient({ reviews: [blocking(84, BLOCK)] })
     await postGitHubReview(clean({ coveredProjects: ["projects/a", "projects/b"], headSha: "abc" }), target, client)
-    expect(calls.dismissReview.map((c) => c.review_id)).toEqual([84])
+    expect(calls.dismissReview).toHaveLength(0)
   })
 
   test("a review marked for another project is still not the root run's", async () => {
