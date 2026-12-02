@@ -1008,11 +1008,16 @@ function splitTable(table: string): { prefix: string; name: string } {
  *  asks only whether the base already read tables under the head's prefix. */
 export interface RelationPrefixes {
   base: Set<string>
-  /** The compiled table own name may differ by prefix as an environment change:
-   *  the RAW (uncompiled) model code reads it the same way on both sides
-   *  (`rawRelationsMatch`). */
+  /** The compiled table's own name may differ by prefix as an environment
+   *  change: the RAW (uncompiled) model code reads it the same way on both
+   *  sides (`rawRelationsMatch`). Without it, a prefix difference is always a
+   *  different table. */
   sameRelation?: (table: string) => boolean
 }
+
+/** Whether a prefix difference is an environment change (`same`), a change in
+ *  the model's code (`different`), or cannot be told from the raw code. */
+export type RelationMatch = "same" | "different" | "unknown"
 
 /** A relation as the raw code writes it, for comparing two sides: a Jinja call
  *  without white space, its strings in one quote style (`{{ ref("a") }}` =
@@ -1026,7 +1031,8 @@ function normalizeRelation(text: string): string {
     const flat = call.replace(/'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|\s+/g, (t) =>
       t.startsWith("'") || t.startsWith('"') ? `'${t.slice(1, -1)}'` : "",
     )
-    return `{{${flat}}}`
+    // `version=2` is spelled `v=2` too.
+    return `{{${flat.replace(/'[^']*'|(?<![\w$])version=/g, (t) => (t.startsWith("'") ? t : "v="))}}}`
   })
 }
 
@@ -1078,24 +1084,44 @@ function relationTexts(sql: string): { byName: Map<string, Set<string>>; all: Se
   return { byName, all, complete: unknownSources.size === 0 && !unmodelled && !misread }
 }
 
-/** Whether a compiled table own name may differ by prefix between base and head
- *  as an environment change, judged from the raw model code. A name the raw code
- *  reads (`ref('customers')`, `analytics.customers`) must be read by the same
- *  relation texts on both sides. A name it never writes (a model with an
- *  `alias`, a version, a custom alias macro: `ref('customers', v=2)` compiles
- *  to `customers_v2`) cannot be tied to one call, so every relation text must
- *  be unchanged and every source named. A missing side proves nothing. */
-export function rawRelationsMatch(oldSql: string | undefined, newSql: string | undefined): (table: string) => boolean {
-  if (!oldSql || !newSql) return () => false
+/** Whether a compiled table's own name may differ by prefix between base and
+ *  head as an environment change, judged from the raw model code. A name the
+ *  raw code reads (`ref('customers')`, `analytics.customers`) is `same` when the
+ *  same relation texts read it on both sides, else `different`. A name it never
+ *  writes (a model with an `alias`, a version, a source `identifier:`:
+ *  `ref('customers', v=2)` compiles to `customers_v2`) cannot be tied to one
+ *  call: `same` when every source is named and none changed; `different` when a
+ *  relation the base read is gone, or when the parse is incomplete and the
+ *  model's Jinja expressions changed (a macro that emits the whole query, its
+ *  arguments changed); otherwise (relations only added, or an incomplete parse
+ *  with no change seen) `unknown`. A `source()` read while the pull request
+ *  edits a `schema:`/`database:`/`identifier:` line in YAML (`sourcesEdited`) is
+ *  at best `unknown`: the swap may be there. A missing side proves nothing. */
+export function rawRelationsMatch(
+  oldSql: string | undefined,
+  newSql: string | undefined,
+  sourcesEdited = false,
+): (table: string) => RelationMatch {
+  if (!oldSql || !newSql) return () => "different"
   const base = relationTexts(oldSql)
   const head = relationTexts(newSql)
   const sameSet = (a: Set<string> | undefined, b: Set<string> | undefined) =>
     !!a && !!b && a.size === b.size && [...a].every((t) => b.has(t))
-  const unchanged = base.complete && head.complete && sameSet(base.all, head.all)
+  const unchanged = (texts: Set<string>): RelationMatch =>
+    sourcesEdited && [...texts].some((t) => t.startsWith("{{source(")) ? "unknown" : "same"
+  const complete = base.complete && head.complete
+  const jinja = (sql: string) => new Set((sql.match(/\{\{[\s\S]*?\}\}/g) ?? []).map(normalizeRelation))
+  const untied: RelationMatch =
+    [...base.all].some((t) => !head.all.has(t)) || (!complete && !sameSet(jinja(oldSql), jinja(newSql)))
+      ? "different"
+      : complete && sameSet(base.all, head.all)
+        ? unchanged(base.all)
+        : "unknown"
   return (table) => {
     const a = base.byName.get(table)
     const b = head.byName.get(table)
-    return a || b ? sameSet(a, b) : unchanged
+    if (!a && !b) return untied
+    return sameSet(a, b) ? unchanged(a!) : "different"
   }
 }
 
@@ -1188,6 +1214,11 @@ export function finalOutputs(sql: string): FinalOutputs {
   }
   const isDerived = (src: Source, scope: string, seen: Set<string>) =>
     src.name !== scope && byScope.has(src.name) && !seen.has(src.name)
+  // The source a qualifier names: by alias, else by the table's last segment.
+  const sourceNamed = (srcs: Source[], qualifier: string) => {
+    const named = (x: Source) => x.name === qualifier || x.short === qualifier
+    return srcs.find((x) => x.alias === qualifier) ?? srcs.find((x) => !x.alias && named(x)) ?? srcs.find(named)
+  }
   // The `source.column` refs a column read in `scope#branch` resolves to: those
   // it exposes raw (`raw`; a column a CTE computes is none), and every one its
   // value is computed from (`reads`).
@@ -1221,10 +1252,7 @@ export function finalOutputs(sql: string): FinalOutputs {
       return same(unresolved(col))
     }
     if (qualifier) {
-      // A qualifier names its source by alias, else by the table's last segment.
-      const named = (x: Source) => x.name === qualifier || x.short === qualifier
-      const src =
-        srcs.find((x) => x.alias === qualifier) ?? srcs.find((x) => !x.alias && named(x)) ?? srcs.find(named)
+      const src = sourceNamed(srcs, qualifier)
       return src ? fromSource(src) : same(unresolved(col))
     }
     // A column merged by `using (…)` / `natural join` takes values from every
@@ -1283,6 +1311,7 @@ export function finalOutputs(sql: string): FinalOutputs {
     }
     const scopeItems = byScope.get(scope) ?? []
     const firstNames = new Map(scopeItems.filter((i) => i.branch === 0).map((i) => [i.position, i.name]))
+    const firstStar = scopeItems.find((i) => i.branch === 0 && STAR.test(i.text))?.position
     const readBodies = new Set<string>()
     for (const item of scopeItems) {
       const derived = (sources.get(`${scope}#${item.branch}`) ?? []).filter((src) => isDerived(src, scope, seen))
@@ -1304,33 +1333,57 @@ export function finalOutputs(sql: string): FinalOutputs {
         continue
       }
       const name = item.branch === 0 ? item.name : firstNames.get(item.position)
-      if (!name) continue
-      names.add(name)
+      // A later branch's item at or after a `*` of the first branch has no known
+      // name: its reads count toward every name the scope outputs, so the `*`
+      // does not hide a computed read (`select * from c union all select
+      // lower(email) as email from secrets`). Never a raw exposure.
+      const targets = name
+        ? [name]
+        : item.branch > 0 && firstStar !== undefined && item.position >= firstStar
+          ? [...names]
+          : []
+      if (!targets.length) continue
+      if (name) names.add(name)
       const text = signatureText(item, scope)
-      addTo(signatures, name, [`${text}\u0001${bodies.join("\u0002")}`])
-      const columns = item.rawColumn ? [item.rawColumn] : (item.reads ?? []).map((r) => r.column)
-      const upstream = derived
-        .map((src) => {
-          const out = resolve(src.name, inner)
-          const of = (c: string) =>
-            out.names.has(c) ? [...(out.lineage.get(c) ?? [])].sort().join("\u0005") : out.stars.length ? out.body : ""
-          return `${src.name}:${columns.map(of).join("\u0006")}`
+      // Each read follows only the CTE or subquery it comes from: a qualifier
+      // names one source; an unqualified read may come from any that has it.
+      const srcs = sources.get(`${scope}#${item.branch}`) ?? []
+      const itemReads = item.rawColumn ? [{ qualifier: item.rawQualifier, column: item.rawColumn }] : (item.reads ?? [])
+      const upstream = itemReads
+        .flatMap(({ qualifier, column }) => {
+          const named = qualifier ? sourceNamed(srcs, qualifier) : undefined
+          const from = named ? [named].filter((src) => derived.includes(src)) : derived
+          return from
+            .map((src) => ({ src, out: resolve(src.name, inner) }))
+            .filter(({ out }) => named || out.names.has(column) || out.stars.length)
+            .map(({ src, out }) => {
+              const of = out.names.has(column)
+                ? [...(out.lineage.get(column) ?? [])].sort().join("\u0005")
+                : out.stars.length
+                  ? out.body
+                  : ""
+              return `${src.name}.${column}:${of}`
+            })
         })
         .sort()
       // A digest, so a column computed from several upstream columns at every
       // level of a CTE chain does not grow its key exponentially.
-      addTo(lineage, name, [createHash("sha1").update(`${text}\u0001${upstream.join("\u0002")}`).digest("base64")])
-      if (item.rawColumn) {
-        const refs = resolveRef(scope, item.branch, item.rawQualifier, item.rawColumn, seen)
-        addTo(raw, name, refs.raw)
-        addTo(reads, name, refs.reads)
-      } else {
-        reads.set(name, reads.get(name) ?? new Set())
-        for (const r of item.reads ?? []) addTo(reads, name, resolveRef(scope, item.branch, r.qualifier, r.column, seen).reads)
-        // An expression whose column reads parse to nothing is not known to read
-        // nothing: it is never "already exposed" by its reads (the signature may
-        // still match). Only a constant reads nothing.
-        if (!item.reads?.length && !item.constant) addTo(reads, name, unresolved(name))
+      const digest = createHash("sha1").update(`${text}\u0001${upstream.join("\u0002")}`).digest("base64")
+      const refs = item.rawColumn
+        ? resolveRef(scope, item.branch, item.rawQualifier, item.rawColumn, seen)
+        : {
+            raw: new Set<string>(),
+            reads: union((item.reads ?? []).map((r) => resolveRef(scope, item.branch, r.qualifier, r.column, seen).reads)),
+          }
+      // An expression whose column reads parse to nothing is not known to read
+      // nothing: it is never "already exposed" by its reads (the signature may
+      // still match). Only a constant reads nothing.
+      if (!item.rawColumn && !item.reads?.length && !item.constant) refs.reads = unresolved(name ?? "")
+      for (const target of targets) {
+        addTo(signatures, target, [`${text}\u0001${bodies.join("\u0002")}`])
+        addTo(lineage, target, [digest])
+        if (name) addTo(raw, target, refs.raw)
+        addTo(reads, target, refs.reads)
       }
     }
     for (const [n, cols] of raw) if (!cols.size) raw.delete(n)
@@ -1464,6 +1517,38 @@ function namesRow(expr: string, name: string): boolean {
   const e = expr.replace(TYPED_LITERAL, (literal) => " ".repeat(literal.length))
   return columnUses(e, name).some(
     (use) => !use.qualifier && !use.path && !NOT_A_ROW_BEFORE.test(e.slice(0, use.at)) && !/^["\x60]?[\w$]+["\x60]?'/.test(e.slice(use.at)),
+  )
+}
+
+/** Calls that output columns the SQL never names: a struct or array expanded
+ *  (`unnest(payload)`, `untuple(t)`, `inline(arr)`), a name or position
+ *  resolved at run time (`identifier($col)`, `$2`). */
+const UNNAMED_COLUMNS = /(?<![\w$."`])(?:unnest|untuple|inline(?:_outer)?|identifier)\s*\(|(?<![\w$])\$\d+/i
+
+/**
+ * Every output column of the final query is named by a select item the parser
+ * understood: the SQL is modelled and read as written (a final query without a
+ * select list, `table c` or `from c`, is unmodelled), and no item of any
+ * branch of the root scope is Jinja that may stand for columns, a source as a
+ * whole row (`select c`, `to_json(c)`, as `namesRow` reads it), or a call that
+ * outputs unnamed columns (`UNNAMED_COLUMNS`). A `*` is left to the caller.
+ */
+export function explicitProjection(sql: string): boolean {
+  const { items, sources, unmodelled, misread, jinjaItems } = parseSelects(sql)
+  if (unmodelled || misread) return false
+  const root = items.filter((i) => i.scope === ROOT_SCOPE)
+  return (
+    root.length > 0 &&
+    root.every((item) => {
+      if (jinjaItems.has(item) || UNNAMED_COLUMNS.test(item.text)) return false
+      // A source's alias, name, and for an unaliased `ref`/`source` its model.
+      const rows = (sources.get(`${ROOT_SCOPE}#${item.branch}`) ?? []).flatMap((src) => {
+        const model = !src.alias && /["']([^"']+)["'][^"']*$/.exec(src.short ?? src.name)?.[1]
+        return [src.alias, src.name, src.short, model || undefined].filter((x): x is string => !!x)
+      })
+      const { expr } = splitAlias(item.text)
+      return !rows.some((row) => namesRow(expr, row))
+    })
   )
 }
 

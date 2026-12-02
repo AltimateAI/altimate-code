@@ -51,14 +51,16 @@ const run = async (o: {
   reviewers: string[]
   runner: ReviewRunner
   compiled?: (side: "old" | "new") => string | undefined
+  /** Other files the pull request changes (a `sources.yml`, say). */
+  others?: ChangedFile[]
 }) => {
   const env = await runReview({
-    changedFiles: [{ path: P, status: "modified", diff: o.diff } as ChangedFile],
+    changedFiles: [{ path: P, status: "modified", diff: o.diff } as ChangedFile, ...(o.others ?? [])],
     config: { ...DEFAULT_REVIEW_CONFIG, reviewers: o.reviewers },
     rubric: DEFAULT_RUBRIC,
     mode: "gate",
     runner: o.runner,
-    getContent: async (_f: string, side: "old" | "new") => (side === "new" ? o.head : o.base),
+    getContent: async (f: string, side: "old" | "new") => (f !== P ? "" : side === "new" ? o.head : o.base),
     getCompiled: o.compiled ? async (_f: string, side: "old" | "new") => o.compiled!(side) : undefined,
   })
   const pii = env.findings.filter((f) => f.category === "pii_exposure")
@@ -222,12 +224,13 @@ describe("2: a schema-only source swap is a different table unless the raw code 
   })
 
   test("a macro that emits the whole query proves no relation unchanged", () => {
-    // The parser lists no relation for either side, so "nothing changed" would be vacuous.
-    expect(rawRelationsMatch("{{ customer_rows('masked') }}", "{{ customer_rows('raw') }}")("customers")).toBe(false)
-    expect(rawRelationsMatch("{{ customer_rows('masked') }}", "{{ customer_rows('masked') }}")("customers")).toBe(false)
+    // The parser lists no relation for either side, so "nothing changed" would be
+    // vacuous: changed arguments are a change, unchanged ones leave it unknown.
+    expect(rawRelationsMatch("{{ customer_rows('masked') }}", "{{ customer_rows('raw') }}")("customers")).toBe("different")
+    expect(rawRelationsMatch("{{ customer_rows('masked') }}", "{{ customer_rows('masked') }}")("customers")).toBe("unknown")
     // A fully read model whose calls are unchanged still explains an aliased name.
     const same = "select id from {{ ref('customers', v=2) }}"
-    expect(rawRelationsMatch(same, same)("customers_v2")).toBe(true)
+    expect(rawRelationsMatch(same, same)("customers_v2")).toBe("same")
   })
 
   test("a swapped Jinja prefix is a different table, whatever its length", async () => {
@@ -355,5 +358,130 @@ describe("3: without a compiled base, a column the raw base provably lacks block
         await run({ base: b, head: h, diff: "-  email\n+  email as contact\n", reviewers, runner: piiRunner(["email"], classifyAll(/email|contact/)), compiled: compiledHead(h) }),
         reviewers,
       )
+  })
+})
+
+// Undecided: reported as a warning of unknown confidence, which never blocks.
+const expectUndecided = (r: Awaited<ReturnType<typeof run>>, label: unknown) =>
+  expect({
+    label,
+    reported: r.pii.length > 0,
+    critical: r.critical,
+    blocks: r.verdict === "REQUEST_CHANGES",
+    unknown: r.pii.every((f) => f.confidence === "unknown"),
+  }).toEqual({ label, reported: true, critical: false, blocks: false, unknown: true })
+
+describe("review round: lineage follows each read to its own source", () => {
+  test("editing a joined CTE the branch does not read keeps an already-exposed name quiet", async () => {
+    // `s` and `d` both expose `email`; the branch reads `s.email` only.
+    const sql = (d: string) =>
+      `with s as (select email from secrets),\n     d as (select ${d} as email from other)\nselect email from customers\nunion all\nselect lower(s.email) as email from s cross join d`
+    for (const reviewers of REVIEWER_SETS)
+      expectQuiet(
+        await run({ base: sql("md5(email)"), head: sql("email"), diff: "-     d as (select md5(email) as email from other)\n+     d as (select email as email from other)\n", reviewers, runner: piiRunner(["email"]) }),
+        reviewers,
+      )
+  })
+
+  test("unmasking the CTE a qualified read names is still new exposure", async () => {
+    const sql = (s: string) =>
+      `with s as (select ${s} as email from secrets),\n     d as (select email from other)\nselect email from customers\nunion all\nselect lower(s.email) as email from s cross join d`
+    for (const reviewers of [["pii_exposure", "dbt_patterns"], ["pii_exposure"]])
+      expectBlocks(
+        await run({ base: sql("md5(email)"), head: sql("email"), diff: "-with s as (select md5(email) as email from secrets),\n+with s as (select email as email from secrets),\n", reviewers, runner: piiRunner(["email"]) }),
+        reviewers,
+      )
+  })
+})
+
+describe("review round: only the final query's explicit projection proves a column absent", () => {
+  const ref = "{{ ref('stg_customers') }}"
+  const h = `select customer_id,\n  email\nfrom ${ref}`
+  const compiledHead = (side: "old" | "new") => (side === "new" ? h.replace(ref, "analytics.stg_customers") : undefined)
+
+  test("a base whose final query selects every column, or a whole row or struct, leaves the column undecided", async () => {
+    const bases = {
+      "CTE then table": `with unused as (select customer_id from ${ref})\ntable ${ref}`,
+      "CTE then FROM-only": `with unused as (select customer_id from ${ref})\nfrom ${ref}`,
+      unnest: `select unnest(payload)\nfrom ${ref}`,
+      "whole row": `select c\nfrom ${ref} c`,
+      "row as JSON": `select to_json(t) as payload\nfrom ${ref} t`,
+    }
+    for (const [kind, b] of Object.entries(bases))
+      for (const reviewers of [["pii_exposure", "dbt_patterns"], ["pii_exposure"], []])
+        expectUndecided(
+          await run({ base: b, head: h, diff: "+  email\n", reviewers, runner: piiRunner(["email"], classifyAll(/email/)), compiled: compiledHead }),
+          { kind, reviewers },
+        )
+  })
+
+  test("a quoted identifier or dollar-quoted string holding `--` does not hide a mention", async () => {
+    const bases = {
+      backtick: `select customer_id, \`a--b\`.email\nfrom ${ref} as \`a--b\``,
+      dollar: `select customer_id, $q$--$q$ || email as note\nfrom ${ref}`,
+    }
+    for (const [kind, b] of Object.entries(bases))
+      for (const reviewers of [["pii_exposure", "dbt_patterns"], ["pii_exposure"], []])
+        expectUndecided(
+          await run({ base: b, head: h, diff: "+  email\n", reviewers, runner: piiRunner(["email"], classifyAll(/email/)), compiled: compiledHead }),
+          { kind, reviewers },
+        )
+  })
+})
+
+describe("review round: a prefix difference the raw code cannot explain is undecided", () => {
+  const runner = () => piiRunner(["ssn"])
+  const compiledFrom = (b: string, h: string, fromBase: string, fromHead: string) => (side: "old" | "new") =>
+    side === "old" ? b.replace(/\{\{ source\('crm', 'cust'\) \}\}|\{\{ ref\('customers'\) \}\}/, fromBase) : h.replace(/\{\{ source\('crm', 'cust'\) \}\}|\{\{ ref\('customers'\) \}\}/, fromHead).replace("{{ ref('regions') }}", "analytics.dbt_ci.regions")
+
+  test("a source with `identifier:` plus an added join, across environments", async () => {
+    // `cust` compiles to `customers` (`identifier:`), so the compiled name is tied to no call.
+    const b = "select c.customer_id,\n  c.ssn\nfrom {{ source('crm', 'cust') }} c"
+    const h = "select c.customer_id, r.region,\n  c.ssn\nfrom {{ source('crm', 'cust') }} c\njoin {{ ref('regions') }} r on r.id = c.region_id"
+    const compiled = compiledFrom(b, h, "analytics.dbt_prod.customers", "analytics.dbt_ci.customers")
+    for (const reviewers of REVIEWER_SETS)
+      expectUndecided(await run({ base: b, head: h, diff: "+join {{ ref('regions') }} r on r.id = c.region_id\n", reviewers, runner: runner(), compiled }), reviewers)
+  })
+
+  test("an unmodelled raw parse with no relation change, across environments", async () => {
+    // Two Jinja alternatives of one body: the parser does not model the raw query.
+    const alt = (cols: string) =>
+      `{% if var('full', false) %}\nselect ${cols}\nfrom {{ ref('customers') }}\n{% else %}\nselect ${cols}\nfrom {{ ref('customers') }}\nwhere active\n{% endif %}`
+    const b = alt("customer_id,\n  ssn")
+    const h = alt("customer_id, region,\n  ssn")
+    const compiled = (side: "old" | "new") =>
+      side === "old" ? "select customer_id,\n  ssn\nfrom analytics.dbt_prod.customers_v2" : "select customer_id, region,\n  ssn\nfrom analytics.dbt_ci.customers_v2"
+    for (const reviewers of REVIEWER_SETS)
+      expectUndecided(await run({ base: b, head: h, diff: "-select customer_id,\n+select customer_id, region,\n", reviewers, runner: runner(), compiled }), reviewers)
+  })
+
+  test("`version=` and `v=` name the same model version", () => {
+    expect(rawRelationsMatch("select id from {{ ref('customers', version=2) }}", "select id from {{ ref('customers', v=2) }}")("customers_v2")).toBe("same")
+  })
+
+  test("a schema swap made in `sources.yml` is undecided when the pull request edits it", async () => {
+    const b = "select customer_id,\n  ssn\nfrom {{ source('crm', 'customers') }}"
+    const h = b.replace("select customer_id,", "select customer_id, region,")
+    const compiled = (side: "old" | "new") =>
+      (side === "old" ? b : h).replace("{{ source('crm', 'customers') }}", `analytics.${side === "old" ? "masked" : "raw"}.customers`)
+    const yml = (diff: string) => [{ path: "models/staging/sources.yml", status: "modified", diff } as ChangedFile]
+    const diff = "-select customer_id,\n+select customer_id, region,\n"
+    for (const reviewers of REVIEWER_SETS) {
+      expectUndecided(
+        await run({ base: b, head: h, diff, reviewers, runner: runner(), compiled, others: yml("@@ -3,1 +3,1 @@\n-    schema: masked\n+    schema: raw\n") }),
+        reviewers,
+      )
+      // A `sources.yml` edit that moves no relation leaves the environment difference quiet.
+      expectQuiet(await run({ base: b, head: h, diff, reviewers, runner: runner(), compiled, others: yml("@@ -5,1 +5,1 @@\n-    description: old\n+    description: new\n") }), reviewers)
+    }
+  })
+})
+
+describe("review round: a `*` first branch does not hide a later branch's computed read", () => {
+  test("`lower(email)` from another table in a branch after `select * from c` is new exposure", async () => {
+    const b = "with c as (select email from customers)\nselect * from c"
+    const h = `${b}\nunion all\nselect lower(email) as email from secrets`
+    for (const reviewers of [["pii_exposure", "dbt_patterns"], ["pii_exposure"]])
+      expectBlocks(await run({ base: b, head: h, diff: "+union all\n+select lower(email) as email from secrets\n", reviewers, runner: piiRunner(["email"]) }), reviewers)
   })
 })

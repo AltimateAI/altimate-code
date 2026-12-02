@@ -348,19 +348,27 @@ rubric:
   name (the quote style and spacing inside a `ref` or `source` call aside; a
   quoted SQL name is compared as written). A model whose compiled table name is not
   the name in its `ref` (an `alias`, a version such as `ref('customers', v=2)`,
-  a custom alias macro) counts as the same table only when no `ref`, `source` or
-  table name in the model's code changed. A changed schema, `source`, `var` or
-  package argument in the code is a different table, and so, under another
-  schema, is a quoted name whose case changed. A source whose schema changes
-  only in `sources.yml` or in a var, with the model's code unchanged, is not
-  detected as a swap. That
+  a custom alias macro, a source `identifier:`) counts as the same table only
+  when no `ref`, `source` or table name in the model's code changed. A changed
+  schema, `source`, `var` or package argument in the code is a different table,
+  and so, under another schema, is a quoted name whose case changed. When the
+  code cannot decide (such a model only gained a relation, or its SQL is a
+  shape the review does not parse and no Jinja expression in it changed), the
+  column is reported as a non-blocking warning that may predate the PR. A
+  source whose schema changes only in YAML is flagged the same way when the PR
+  edits a `schema:`, `database:` or `identifier:` line in a YAML file;
+  otherwise (a schema set by a var, or changed outside the PR) it is not
+  detected. That
   comparison needs the base version's SQL; when it can't be compiled, a PII
   column is reported as a non-blocking warning that may predate the PR, unless
   the base file's own SQL cannot have exposed that output column name: then it
   is reported as new, as with a compiled base, and can block. The base cannot
   have exposed the name when it does not name it anywhere outside comments
-  (string literals count), has a select list with no `*` and no dynamic column selector
-  (`COLUMNS(…)`), and holds no Jinja but `ref`, `source`, `config`, `this` and
+  (string literals count), its final query has its own select list naming each
+  column (no `*`, no dynamic column selector such as `COLUMNS(…)`, no source
+  selected as a whole row such as `select c` or `to_json(c)`, no struct or array
+  expansion such as `unnest(payload)`; a final `table c` or `from c` selects
+  every column), and it holds no Jinja but `ref`, `source`, `config`, `this` and
   `if`/`for`/`set` tags (a macro call, a variable or an `{% include %}` could
   emit any column). The proof is about the output name, so a renamed PII output
   (`email as contact`) is reported as new. The pattern check also blocks

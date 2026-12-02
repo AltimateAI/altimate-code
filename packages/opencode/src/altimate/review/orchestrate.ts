@@ -22,7 +22,9 @@ import {
   type SelectItemColumn,
   finalOutputs,
   rawReach,
+  explicitProjection,
   rawRelationsMatch,
+  type RelationMatch,
   refCovered,
   ROOT_SCOPE,
   SILENT_JINJA_TAG,
@@ -1084,32 +1086,39 @@ function piiLane(
   undecided: (column: string) => boolean = () => false,
 ): Finding[] {
   if (file.status === "deleted" || !columns.length) return []
-  const proven = columns.filter((c) => !undecided(c))
-  const open = columns.filter((c) => undecided(c))
+  const provenColumns = columns.filter((c) => !undecided(c))
+  const undecidedColumns = columns.filter((c) => undecided(c))
   return [
-    ...piiLaneFinding(file, proven, false, "pii:exposure"),
-    // Its own key when beside a proven finding, so dedup keeps both.
-    ...piiLaneFinding(file, open, true, proven.length ? "pii:exposure:undecided" : "pii:exposure"),
+    ...piiLaneFinding(file, provenColumns, false, "pii:exposure"),
+    // Its own key when beside a proven finding: findings with one fingerprint
+    // are merged into one. The finding has no line, so it is never an inline
+    // comment and no later run matches it by fingerprint.
+    ...piiLaneFinding(file, undecidedColumns, true, provenColumns.length ? "pii:exposure:undecided" : "pii:exposure"),
   ]
 }
-function piiLaneFinding(file: ChangedFile & { kind: string }, columns: string[], baseUnknown: boolean, ruleKey: string): Finding[] {
+function piiLaneFinding(
+  file: ChangedFile & { kind: string },
+  columns: string[],
+  undecided: boolean,
+  ruleKey: string,
+): Finding[] {
   if (!columns.length) return []
   const model = modelNameFromPath(file.path)
   return [
     makeFinding({
-      severity: baseUnknown ? "warning" : "critical",
+      severity: undecided ? "warning" : "critical",
       category: "pii_exposure",
       title: `${model}: exposes PII column${columns.length !== 1 ? "s" : ""} (${columns.join(", ")})`,
       body:
         `This model surfaces PII-classified column(s): ${columns.map((c) => `\`${c}\``).join(", ")}.` +
         ` Confirm masking/access policy before merging to a non-restricted schema.` +
-        (baseUnknown
-          ? " The base version could not be compiled, so these columns may already be exposed before this PR."
+        (undecided
+          ? " These columns may already be exposed before this PR: the base version could not be compiled, or it read a table under another schema that the model's code does not explain."
           : ""),
       file: file.path,
       model,
       // `unknown`: undecided exposure never counts toward the warning pattern.
-      confidence: baseUnknown ? "unknown" : "high",
+      confidence: undecided ? "unknown" : "high",
       evidence: { tool: "schema.detect_pii", result: { columns } },
       ruleKey,
     }),
@@ -1156,14 +1165,17 @@ function rawBaseCode(oldSql: string | undefined): string | undefined {
   if (!oldSql) return undefined
   if (!(oldSql.match(/\{\{[\s\S]*?\}\}/g) ?? []).every((e) => RAW_BASE_PLAIN_EXPR.test(e))) return undefined
   if (!(oldSql.match(/\{%[\s\S]*?%\}/g) ?? []).every((t) => SILENT_JINJA_TAG.test(t))) return undefined
-  const items = selectItems(oldSql)
-  // No select list at all (`table customers`, a DuckDB `from customers`) selects every column.
-  if (!items.length) return undefined
-  if (items.some((i) => RAW_BASE_STAR.test(i.text.replace(/\bcount\s*\(\s*\*\s*\)/gi, " ")))) return undefined
+  // Only the final query's own select lists can prove a column absent: a CTE's
+  // list does not (`with u as (select id from c) table c`), nor a final query
+  // without one, nor a whole row or a struct expansion (`select c`, `unnest(s)`).
+  if (!explicitProjection(oldSql)) return undefined
+  if (selectItems(oldSql).some((i) => RAW_BASE_STAR.test(i.text.replace(/\bcount\s*\(\s*\*\s*\)/gi, " "))))
+    return undefined
   // Comments out, literals and quoted identifiers kept (one pass, so `--` inside
-  // `'…'` or `"…"` is not a comment).
-  return oldSql.replace(/\{#[\s\S]*?#\}|\/\*[\s\S]*?\*\/|--[^\n]*|'(?:[^']|'')*'|"(?:[^"]|"")*"/g, (m) =>
-    m.startsWith("'") || m.startsWith('"') ? m : " ",
+  // `'…'`, `"…"`, `` `…` `` or `$$…$$` is not a comment).
+  return oldSql.replace(
+    /\{#[\s\S]*?#\}|\/\*[\s\S]*?\*\/|--[^\n]*|'(?:[^']|'')*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`|\$([A-Za-z_]\w*)?\$[\s\S]*?\$\1\$/g,
+    (m) => (/^['"`$]/.test(m) ? m : " "),
   )
 }
 function rawBaseLacks(code: string | undefined, names: string[]): boolean {
@@ -1309,21 +1321,32 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   // another environment (prod `target-base`, a `+schema` change) reads the same
   // tables under different prefixes, which `refCovered` then ignores, but only
   // for tables the raw model code names the same way on both sides.
-  const envByFile = new Map<string, RelationPrefixes>()
-  const envOf = (file: string): RelationPrefixes => {
-    let env = envByFile.get(file)
-    if (!env) {
+  // A YAML edit to a `schema:`/`database:`/`identifier:` line may move a
+  // `source()` whose text in the model is unchanged.
+  const sourcesEdited = input.changedFiles.some(
+    (f) =>
+      /\.ya?ml$/i.test(f.path) && /^[+-](?![+-])\s*(?:-\s*)?(?:schema|database|identifier)\s*:/m.test(f.diff ?? ""),
+  )
+  // Parsed only when a prefix difference needs it: it re-parses both raw sides.
+  const relationMatchByFile = new Map<string, (table: string) => RelationMatch>()
+  const relationMatch = (file: string, table: string) => {
+    let matchesRaw = relationMatchByFile.get(file)
+    if (!matchesRaw) {
       const ctx = ctxByPath.get(file)
-      // Parsed only when a prefix difference needs it: it re-parses both raw sides.
-      let same: ((table: string) => boolean) | undefined
-      env = {
-        base: outputs(file, "old").prefixes,
-        sameRelation: (table) => (same ??= rawRelationsMatch(ctx?.oldSql, ctx?.newSql))(table),
-      }
-      envByFile.set(file, env)
+      relationMatchByFile.set(file, (matchesRaw = rawRelationsMatch(ctx?.oldSql, ctx?.newSql, sourcesEdited)))
     }
-    return env
+    return matchesRaw(table)
   }
+  // `unknownAs`: whether a prefix difference the raw code cannot decide counts
+  // as the same table; `seen.unknown` records that one was asked.
+  const envOf = (file: string, unknownAs = false, seen?: { unknown: boolean }): RelationPrefixes => ({
+    base: outputs(file, "old").prefixes,
+    sameRelation: (table) => {
+      const match = relationMatch(file, table)
+      if (match === "unknown" && seen) seen.unknown = true
+      return match === "same" || (match === "unknown" && unknownAs)
+    },
+  })
   // `source.column` refs the base exposed raw under a name its PII detection
   // reported: named in its final select, or passed through its plain `*`
   // (`select * from customers` exposes `customers.ssn` when `ssn` is base PII).
@@ -1360,6 +1383,7 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     const exposed = baseRawPii(file)
     return names.every((name) => {
       const refs = [...(head.get(name) ?? [])].filter((r) => r.endsWith(`.${column}`))
+      // An undecided prefix difference is not the same table: it never drops a twin.
       return refs.length > 0 && refs.every((r) => refCovered(r, exposed, envOf(file)))
     })
   }
@@ -1375,12 +1399,12 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   // resolve counts as base-exposed only when the head passes it through a plain
   // `*` and every source column that `*` resolves it to was exposed raw by a
   // base PII output (named, or through the base's own `*`).
-  const isBaseExposedOutput = (file: string, name: string, basePii: Set<string>) => {
+  const isBaseExposedOutput = (file: string, name: string, basePii: Set<string>, env: RelationPrefixes) => {
     const head = outputs(file, "new")
     const rawColumns = head.raw.get(name)
     if (rawColumns?.size) {
       const exposed = baseRawPii(file)
-      const covered = (ref: string) => refCovered(ref, exposed, envOf(file))
+      const covered = (ref: string) => refCovered(ref, exposed, env)
       if (![...rawColumns].every(covered)) return false
       // A later UNION branch may compute the name from other columns (base raw
       // `email` → head adds `lower(ssn) as email`): the raw match alone is not
@@ -1394,7 +1418,7 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
       const baseReads = base.reads.get(name) ?? new Set<string>()
       const baseLineage = base.lineage.get(name)
       if (
-        reads.every((ref) => covered(ref) || refCovered(ref, baseReads, envOf(file))) &&
+        reads.every((ref) => covered(ref) || refCovered(ref, baseReads, env)) &&
         !!baseLineage &&
         [...(head.lineage.get(name) ?? [])].every((sig) => baseLineage.has(sig))
       )
@@ -1405,7 +1429,7 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     if (head.names.has(name)) {
       const exposed = baseRawPii(file)
       const reads = head.reads.get(name)
-      if (reads && [...reads].every((ref) => refCovered(ref, exposed, envOf(file)))) return true
+      if (reads && [...reads].every((ref) => refCovered(ref, exposed, env))) return true
       // The same computation counts only over the same source columns: the
       // signature holds the item text and derived-query bodies, not the tables
       // (`lower(email)` from `customers` → from `spouses` is new). Refs no
@@ -1413,7 +1437,7 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
       const baseReads = base.reads.get(name) ?? new Set<string>()
       const sameReads = [...(reads ?? [])]
         .filter((ref) => !ref.startsWith("?"))
-        .every((ref) => refCovered(ref, baseReads, envOf(file)))
+        .every((ref) => refCovered(ref, baseReads, env))
       const baseSigs = base.signatures.get(name)
       return sameReads && !!baseSigs && [...(head.signatures.get(name) ?? [])].every((sig) => baseSigs.has(sig))
     }
@@ -1424,7 +1448,14 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     if (!head.passthrough) return false
     const starRefs = head.starRaw(name)
     const exposed = baseRawPii(file)
-    return starRefs.size > 0 && [...starRefs].every((ref) => refCovered(ref, exposed, envOf(file)))
+    return starRefs.size > 0 && [...starRefs].every((ref) => refCovered(ref, exposed, env))
+  }
+  // Exposed whatever the undecided prefix differences are; `undecided` when only
+  // reading them as environment changes makes it exposed; else `new`.
+  const baseExposure = (file: string, name: string, basePii: Set<string>) => {
+    const seen = { unknown: false }
+    if (isBaseExposedOutput(file, name, basePii, envOf(file, false, seen))) return "exposed"
+    return seen.unknown && isBaseExposedOutput(file, name, basePii, envOf(file, true)) ? "undecided" : "new"
   }
   // The raw base as `rawBaseLacks` reads it, parsed once per file and only when
   // a PII lane needs it (the engine lanes and the regex twins share it).
@@ -1500,9 +1531,10 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
             ? currentCtx.pii.filter((col) => !diffScopedPii.classifiedColumns.has(col.toLowerCase()))
             : currentCtx.pii
           // The fallback reports only columns the base did not already expose.
-          fallbackPii = fallbackPii.filter(
-            (col) => !isBaseExposedOutput(currentCtx.file.path, col.toLowerCase(), basePii),
+          const exposure = new Map(
+            fallbackPii.map((col) => [col, baseExposure(currentCtx.file.path, col.toLowerCase(), basePii)]),
           )
+          fallbackPii = fallbackPii.filter((col) => exposure.get(col) !== "exposed")
           // Without a compiled base a column is undecided unless the raw base
           // provably lacks that output name.
           const baseUnknown = hasOldSide(currentCtx.file) && !currentCtx.engineOldSql
@@ -1510,7 +1542,9 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
             ...piiLane(
               currentCtx.file,
               fallbackPii,
-              (col) => baseUnknown && !rawBaseLacks(baseCode(currentCtx.file.path), [col.toLowerCase()]),
+              (col) =>
+                exposure.get(col) === "undecided" ||
+                (baseUnknown && !rawBaseLacks(baseCode(currentCtx.file.path), [col.toLowerCase()])),
             ),
           )
         }
