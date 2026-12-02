@@ -1173,20 +1173,30 @@ function rawBaseCode(oldSql: string | undefined): string | undefined {
   if (!oldSql) return undefined
   if (!(oldSql.match(/\{\{[\s\S]*?\}\}/g) ?? []).every((e) => RAW_BASE_PLAIN_EXPR.test(e))) return undefined
   if (!(oldSql.match(/\{%[\s\S]*?%\}/g) ?? []).every((t) => SILENT_JINJA_TAG.test(t))) return undefined
+  // Comments out (a Snowflake `//` one only at the start of a line: elsewhere it
+  // may divide), literals and quoted identifiers kept (one pass, so `--` inside
+  // `'…'`, `"…"`, `` `…` `` or `$$…$$` is not a comment).
+  const code = oldSql
+    .replace(
+      /\{#[\s\S]*?#\}|\/\*[\s\S]*?\*\/|--[^\n]*|'(?:[^']|'')*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`|\$([A-Za-z_]\w*)?\$[\s\S]*?\$\1\$/g,
+      (m) => (/^['"`$]/.test(m) ? m : " "),
+    )
+    .replace(/^[ \t]*\/\/[^\n]*/gm, " ")
   // Only the final query's own select lists can prove a column absent: a CTE's
   // list does not (`with u as (select id from c) table c`), nor a final query
   // without one, nor a whole row or a struct expansion (`select c`, `unnest(s)`).
-  if (!explicitProjection(oldSql)) return undefined
+  // Read with literals outside Jinja emptied and parentheses in quoted names
+  // blanked, so `'it\'s'`, `$$x$$` and `"total (usd)"` parse; the base must be
+  // read fully.
+  const readable = code.replace(/\{\{[\s\S]*?\}\}|'(?:[^'\\]|''|\\.)*'|\$([A-Za-z_]\w*)?\$[\s\S]*?\$\1\$|"(?:[^"]|"")*"|`(?:[^`]|``)*`/g, (m) =>
+    m.startsWith("{{") ? m : /^['$]/.test(m) ? "''" : m.replace(/[()]/g, "_"),
+  )
+  if (!explicitProjection(readable)) return undefined
   // A Unicode-escaped name (`U&"e\006Dail"` is `email`) is not searched as written.
   if (/(?<![\w$])U&["']/i.test(oldSql)) return undefined
   if (selectItems(oldSql).some((i) => RAW_BASE_STAR.test(i.text.replace(/\bcount\s*\(\s*\*\s*\)/gi, " "))))
     return undefined
-  // Comments out, literals and quoted identifiers kept (one pass, so `--` inside
-  // `'…'`, `"…"`, `` `…` `` or `$$…$$` is not a comment).
-  return oldSql.replace(
-    /\{#[\s\S]*?#\}|\/\*[\s\S]*?\*\/|--[^\n]*|'(?:[^']|'')*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`|\$([A-Za-z_]\w*)?\$[\s\S]*?\$\1\$/g,
-    (m) => (/^['"`$]/.test(m) ? m : " "),
-  )
+  return code
 }
 function rawBaseLacks(code: string | undefined, names: string[]): boolean {
   if (code === undefined || !names.length) return false
@@ -1505,7 +1515,12 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   // undecided prefix fails the same way when undecided prefixes count as same.
   const baseExposure = (file: string, name: string, basePii: Set<string>) => {
     const unknownAsked = { value: false }
-    if (isBaseExposedOutput(file, name, basePii, envOf(file, { unknownAsked }))) return "exposed"
+    if (isBaseExposedOutput(file, name, basePii, envOf(file, { unknownAsked }))) {
+      // A new UNION branch item whose output name cannot be told may compute this one.
+      const unmapped = outputs(file, "old").unmapped
+      const env = envOf(file)
+      return [...outputs(file, "new").unmapped].every((r) => lineageCovered(r, unmapped, env)) ? "exposed" : "undecided"
+    }
     if (!unknownAsked.value) return "new"
     return isBaseExposedOutput(file, name, basePii, envOf(file, { unknownAsSame: true })) ? "undecided" : "new"
   }

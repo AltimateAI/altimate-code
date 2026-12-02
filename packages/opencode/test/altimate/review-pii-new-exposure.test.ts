@@ -575,7 +575,8 @@ describe("the same table across environments when the compiled name is tied to n
     // A Jinja relation that is not a `ref`/`source` leaves the parse incomplete.
     const joined = (col: string) => `select c.id, ${col}\nfrom {{ ref('customers', v=2) }} c\njoin {{ lookup_table() }} l on l.id = c.id`
     expect(rawRelationsMatch(joined("c.ssn"), joined("{{ mask('c.ssn') }} as ssn"))("customers_v2")).toBe("unknown")
-    // A whole-query macro whose arguments changed is still a swap.
+    // A whole-query macro: a changed `config()` beside it is no evidence, changed arguments are a swap.
+    expect(rawRelationsMatch("{{ config(materialized='view') }}\n{{ customer_rows('masked') }}", "{{ config(materialized='table') }}\n{{ customer_rows('masked') }}")("customers")).toBe("unknown")
     expect(rawRelationsMatch("{{ customer_rows('masked') }}", "{{ customer_rows('raw') }}")("customers")).toBe("different")
   })
 
@@ -623,7 +624,8 @@ describe("a source YAML edit that may move a `source()`", () => {
 
   test("a `schema:` edit outside a source YAML does not", async () => {
     const files = {
-      project: yml("dbt_project.yml", "-    +schema: masked\n+    +schema: raw\n-    schema: a\n+    schema: b\n", { old: "name: p\n", new: "name: p\n" }),
+      // `dbt_project.yml`'s `sources:` block holds configs, not sources.
+      project: yml("dbt_project.yml", "-    +schema: masked\n+    +schema: raw\n-    schema: a\n+    schema: b\n", { old: "name: p\nsources:\n  p:\n    +schema: a\n", new: "name: p\nsources:\n  p:\n    +schema: b\n" }),
       ci: yml(".github/workflows/ci.yml", "-      schema: dbt_prod\n+      schema: dbt_ci\n", { old: "jobs:\n", new: "jobs:\n" }),
       schemaYml: yml("models/marts/_models.yml", "-    schema: a\n+    schema: b\n", { old: "version: 2\nmodels:\n", new: "version: 2\nmodels:\n" }),
     }
@@ -652,5 +654,105 @@ describe("absence proof from a raw base", () => {
         await run({ base: b, head: h, diff: '-  value as U&"e\\006Dail"\n+  email\n', reviewers, runner: piiRunner(["email"], classifyAll(/email/)), compiled: compiledHead }),
         reviewers,
       )
+  })
+})
+
+describe("a raw base read through comments and literals", () => {
+  const ref = "{{ ref('stg_customers') }}"
+  const go = (b: string, h: string, reviewers: string[]) =>
+    run({ base: b, head: h, diff: "+  ssn\n", reviewers, runner: piiRunner(["ssn"], classifyAll(/ssn/)), compiled: (side) => (side === "new" ? h.replace(ref, "analytics.stg_customers") : undefined) })
+  const shape = (prefix: string, item: string) => [`${prefix}select customer_id,\n  ${item}\nfrom ${ref}`, `${prefix}select customer_id,\n  ${item},\n  ssn\nfrom ${ref}`]
+
+  test("a commented-out line, a block comment with Jinja, a quoted literal or name: a column the base lacks blocks", async () => {
+    const cases = {
+      "commented-out config": shape("-- {{ config(materialized='table') }}\n", "region"),
+      "block comment with a ref": shape("/* depends on {{ ref('x') }} */\n", "region"),
+      "Snowflake `//` comment line": shape("// legacy\n", "region"),
+      "dollar-quoted literal": shape("", "$$x$$ as tag"),
+      "backslash-escaped quote": shape("", "'it\\'s' as tag"),
+      "parentheses in a quoted name": shape("", '"total (usd)"'),
+    }
+    for (const [label, [b, h]] of Object.entries(cases))
+      for (const reviewers of [["pii_exposure", "dbt_patterns"], ["pii_exposure"], []]) expectBlocks(await go(b, h, reviewers), { label, reviewers })
+  })
+
+  test("a base the parser does not read fully stays undecided", async () => {
+    const cases = {
+      "CTE column list": [`with x(customer_id, region) as (select customer_id, region from ${ref})\nselect customer_id,\n  region\nfrom x`, `with x(customer_id, region) as (select customer_id, region from ${ref})\nselect customer_id,\n  region,\n  ssn\nfrom x`],
+      "integer division `//`": shape("", "age // 10 as decade"),
+      "parenthesised union": [`(select customer_id,\n  region\nfrom ${ref})\nunion all\n(select customer_id, region from {{ ref('leads') }})`, `(select customer_id,\n  region,\n  ssn\nfrom ${ref})\nunion all\n(select customer_id, region, ssn from {{ ref('leads') }})`],
+      // `region` may be the whole row of the model `region`.
+      "column named like its unaliased ref": [`select customer_id,\n  region\nfrom {{ ref('region') }}`, `select customer_id,\n  region,\n  ssn\nfrom {{ ref('region') }}`],
+    }
+    for (const [label, [b, h]] of Object.entries(cases))
+      for (const reviewers of [["pii_exposure"], []]) expectUndecided(await go(b, h, reviewers), { label, reviewers })
+  })
+})
+
+describe("relation texts: only a replacement is a swap", () => {
+  const STG = "{{ ref('stg_customers') }}"
+  const one = `select c.customer_id, c.email\nfrom ${STG} c`
+  const two = `${one}\nleft join {{ source('crm', 'stg_customers') }} s on s.customer_id = c.customer_id`
+
+  test("adding or removing a second relation with the same table name is undecided", () => {
+    expect(rawRelationsMatch(one, two)("stg_customers")).toBe("unknown")
+    expect(rawRelationsMatch(two, one)("stg_customers")).toBe("unknown")
+    // Every text replaced is a swap.
+    expect(rawRelationsMatch(one, `select c.customer_id, c.email\nfrom {{ source('crm', 'stg_customers') }} c`)("stg_customers")).toBe("different")
+  })
+
+  test("a package argument on a ref is undecided, a version change is a swap", () => {
+    const pkg = one.replace(STG, "{{ ref('core', 'stg_customers') }}")
+    expect(rawRelationsMatch(one, pkg)("stg_customers")).toBe("unknown")
+    expect(rawRelationsMatch(pkg, one)("stg_customers")).toBe("unknown")
+    expect(rawRelationsMatch(pkg, pkg.replace("'core'", "'raw_pkg'"))("stg_customers")).toBe("different")
+    expect(rawRelationsMatch("select id from {{ ref('customers', v=1) }}", "select id from {{ ref('customers', v=2) }}")("customers")).toBe("different")
+  })
+
+  test("a relation built from a changed `{% set %}` variable is a swap", async () => {
+    const sql = (v: string) => `{% set s = '${v}' %}\nselect customer_id,\n  ssn\nfrom {{ s }}.customers`
+    expect(rawRelationsMatch(sql("masked"), sql("raw"))("customers")).toBe("different")
+    expect(rawRelationsMatch(sql("masked"), sql("masked"))("customers")).toBe("same")
+    // Another changed variable leaves the relation's Jinja undecided.
+    const other = (v: string) => `{% set t = '${v}' %}\n${sql("masked")}`
+    expect(rawRelationsMatch(other("a"), other("b"))("customers")).toBe("unknown")
+    const compiled = (side: "old" | "new") => `select customer_id,\n  ssn\nfrom analytics.${side === "old" ? "masked" : "raw"}.customers`
+    for (const reviewers of [["pii_exposure", "dbt_patterns"], ["pii_exposure"]])
+      expectBlocks(await run({ base: sql("masked"), head: sql("raw"), diff: "-{% set s = 'masked' %}\n+{% set s = 'raw' %}\n", reviewers, runner: piiRunner(["ssn"]), compiled }), reviewers)
+  })
+})
+
+describe("a first-branch `*` over a `using` or `natural` join", () => {
+  const ctes = "with a as (select customer_id, region from x), b as (select customer_id, email from y)\n"
+  const go = (join: string, branch: string, reviewers: string[]) => {
+    const b = `${ctes}select * from a ${join}\nunion all\nselect ${branch.replace("lower(ssn)", "email")} from leads`
+    const h = `${ctes}select * from a ${join}\nunion all\nselect ${branch} from secrets`
+    return run({ base: b, head: h, diff: `-select ${branch.replace("lower(ssn)", "email")} from leads\n+select ${branch} from secrets\n`, reviewers, runner: piiRunner(["email"]) })
+  }
+
+  test("outputs a merged column once, so a later computed branch is undecided", async () => {
+    for (const join of ["join b using (customer_id)", "natural join b"])
+      for (const reviewers of [["pii_exposure", "dbt_patterns"], ["pii_exposure"]]) expectUndecided(await go(join, "customer_id, region, lower(ssn)", reviewers), { join, reviewers })
+  })
+
+  test("an `on` join keeps both columns and still blocks", async () => {
+    for (const reviewers of [["pii_exposure", "dbt_patterns"], ["pii_exposure"]])
+      expectBlocks(await go("join b on a.customer_id = b.customer_id", "customer_id, region, customer_id, lower(ssn)", reviewers), reviewers)
+  })
+})
+
+describe("an ephemeral upstream model (a known false block)", () => {
+  test("replacing an unrelated ref beside it still blocks: the compiled table is tied to no raw call", async () => {
+    // `ref('eph_customers')` compiles to a `__dbt__cte__` CTE reading `raw_customers`, a
+    // name the raw code never writes; like an aliased model, it cannot be told from a swap.
+    const raw = (orders: string) => `select\n  c.customer_id,\n  c.ssn,\n  o.order_total\nfrom {{ ref('eph_customers') }} c\njoin {{ ref('${orders}') }} o using (customer_id)`
+    const compiled = (side: "old" | "new") => {
+      const env = side === "old" ? "dbt_prod" : "dbt_ci_42"
+      return `with __dbt__cte__eph_customers as (\n  select * from analytics.${env}.raw_customers\n)\n${raw(side === "old" ? "stg_orders" : "int_orders").replace("{{ ref('eph_customers') }}", "__dbt__cte__eph_customers").replace(/\{\{ ref\('(\w+)'\) \}\}/, `analytics.${env}.$1`)}`
+    }
+    expectBlocks(
+      await run({ base: raw("stg_orders"), head: raw("int_orders"), diff: "-join {{ ref('stg_orders') }} o using (customer_id)\n+join {{ ref('int_orders') }} o using (customer_id)\n", reviewers: ["pii_exposure"], runner: piiRunner(["ssn"]), compiled }),
+      "ephemeral",
+    )
   })
 })

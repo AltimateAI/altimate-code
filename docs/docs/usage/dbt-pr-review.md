@@ -354,17 +354,26 @@ rubric:
   relation in the model's code was added or replaced (removing a join is
   fine). When a relation was replaced, even an unrelated join, the compiled
   name cannot be tied to the unchanged call, so it counts as a different table
-  and can block. A changed schema, `source`, `var` or package argument in the
-  code is a different table, and so, under another schema, is a quoted name
-  whose case changed. When the code cannot decide (such a model only gained a
-  relation; its SQL is a shape the review does not fully parse and no relation
-  in it was replaced, where a `config()` or select-list Jinja edit does not
-  count; or it reads two different relations with one table name, such as two
-  `source()` calls for `customers`), the column is reported as a non-blocking
-  warning that may predate the PR. A source whose schema changes only in YAML
+  and can block; this also holds for a table read through an ephemeral model
+  (its compiled CTE reads a table the model's code never names). A changed
+  schema, `source`, `var`, package (`ref('a', 'm')` → `ref('b', 'm')`) or
+  `{% set %}` variable a relation is built from (`{{ s }}.customers`) is a
+  different table, and so, under another schema, is a quoted name whose case
+  changed. When the code cannot decide (such a model only gained a relation;
+  its SQL is a shape the review does not fully parse and no relation in it was
+  replaced, where a `config()` or select-list Jinja edit does not count; it
+  reads two different relations with one table name, such as two `source()`
+  calls for `customers`, or a second one was added or removed beside an
+  unchanged one; a `ref` gained or lost a package argument; or another
+  `{% set %}` variable changed while a relation is built from Jinja), the
+  column is reported as a non-blocking warning that may predate the PR.
+  Renaming a CTE or a subquery alias, or turning a CTE into a subquery, is not
+  a change: a computed PII column (`lower(email) as email`) is compared by how
+  it is computed from the source columns, not by what its CTEs are called. A source whose schema changes only in YAML
   is flagged the same way when the same PR edits a `schema:`, `database:` or
   `identifier:` key in a source YAML (a YAML file that declares `sources:`; a
-  deleted one counts) and also changes a model that reads a source; the warning
+  deleted one counts; a schema set through a YAML anchor or a folded
+  multi-line value is not recognised) and also changes a model that reads a source; the warning
   then covers every `source()` the reviewed models read, not only the edited
   source. A PR that edits only the YAML gets no PII finding, and a `+schema`
   set for sources in `dbt_project.yml`, a schema from `var()` or `env_var()`,
@@ -373,11 +382,14 @@ rubric:
   reported. After a first branch that selects `*` from a CTE or subquery whose
   columns are all known, each later-branch column is matched to the output
   column it lands in (`select *, 'web' as channel from c` puts `channel` after
-  all of `c`'s columns). After a `*` over a table, a `ref()` or a CTE that
-  itself selects `*`, the columns are unknown: a later-branch column is matched
-  only by its position among the first branch's select items, which the `*`
-  throws off, so a computed PII read at or after that `*` is not reliably
-  detected yet. That
+  all of `c`'s columns). After a `*` over a table, a `ref()`, a CTE that
+  itself selects `*`, or a `using`/`natural` join (which outputs each merged
+  column once), the columns are unknown: a later-branch column is matched only
+  by its position among the first branch's select items, which the `*` throws
+  off. A new later-branch column past the last of those items is reported as a
+  non-blocking warning; one that lands on another item's name, and any column
+  of a later branch that itself selects `*` (`… union all select * from s`),
+  is not reliably detected yet. That
   comparison needs the base version's SQL; when it can't be compiled, a PII
   column is reported as a non-blocking warning that may predate the PR, unless
   the base file's own SQL cannot have exposed that output column name: then it
@@ -388,7 +400,10 @@ rubric:
   selected as a whole row such as `select c` or `to_json(c)`, no struct or array
   expansion such as `unnest(payload)`, no Unicode-escaped name such as
   `U&"e\006Dail"`; a final `table c` or `from c` selects
-  every column), and it holds no Jinja but `ref`, `source`, `config`, `this` and
+  every column), the review reads that base query fully (comments, string
+  literals and quoted names aside; a CTE column list such as `with x(a, b) as`,
+  a parenthesised UNION, an integer division `//` or a column named like an
+  unaliased `ref` leave it undecided), and it holds no Jinja but `ref`, `source`, `config`, `this` and
   `if`/`for`/`set` tags (a macro call, a variable or an `{% include %}` could
   emit any column). The proof is about the output name, so a renamed PII output
   (`email as contact`) is reported as new. The pattern check also blocks
