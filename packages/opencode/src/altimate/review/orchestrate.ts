@@ -22,6 +22,7 @@ import {
   type SelectItemColumn,
   finalOutputs,
   rawReach,
+  rawRelationsMatch,
   refCovered,
   ROOT_SCOPE,
   SILENT_JINJA_TAG,
@@ -1037,16 +1038,19 @@ async function piiClassifyLane(
   // intermediate model surfacing PII is a warning, not a hard block.
   const highExposureLayer = /(^|\/)(marts|reporting)\//.test(file.path)
   // Without a compiled base, every head column counts as "introduced", so a
-  // pre-existing column can't be told apart: never escalate to critical then.
+  // pre-existing column can't be told apart: never escalate to critical then,
+  // unless the raw base provably lacks the output name (it cannot have exposed it).
   const baseUnknown = hasOldSide(file) && !ctx.engineOldSql
+  const rawBase = baseUnknown ? rawBaseCode(ctx.oldSql) : undefined
   for (const p of pii) {
     const classification = String(p.classification ?? "")
     const lowRiskClass = PII_LOW_RISK_CLASS.test(classification)
     const minConfidence = lowRiskClass ? PII_LOW_RISK_MIN_CONFIDENCE : PII_DEFAULT_MIN_CONFIDENCE
     if (p.confidence < minConfidence || !p.column) continue
     const col = p.column.toLowerCase()
+    const undecided = baseUnknown && !rawBaseLacks(rawBase, [col])
     const highConfidence = p.confidence >= 0.9
-    const severity: Severity = highExposureLayer && highConfidence && !lowRiskClass && !baseUnknown ? "critical" : "warning"
+    const severity: Severity = highExposureLayer && highConfidence && !lowRiskClass && !undecided ? "critical" : "warning"
     out.push(
       makeFinding({
         severity: clampSeverity("pii_exposure", severity, highConfidence ? "high" : "medium"),
@@ -1060,7 +1064,7 @@ async function piiClassifyLane(
         model,
         // Without a base, exposure is undecided: `unknown` keeps these warnings
         // out of the warning-pattern count, so they never block.
-        confidence: baseUnknown ? "unknown" : highConfidence ? "high" : "medium",
+        confidence: undecided ? "unknown" : highConfidence ? "high" : "medium",
         evidence: { tool: "altimate_core.classify_pii", result: p },
         ruleKey: `pii_exposure:${col}`,
       }),
@@ -1069,11 +1073,26 @@ async function piiClassifyLane(
   return { findings: out, classifiedColumns, completed: true }
 }
 
-/** `baseUnknown`: the file had a previous version but its base SQL could not
- *  be compiled, so these columns may predate the PR. Reported as a warning
- *  (never blocking) instead of a critical "newly exposed" finding. */
-function piiLane(file: ChangedFile & { kind: string }, columns: string[], baseUnknown = false): Finding[] {
+/** `undecided(column)`: the file had a previous version but its base SQL could
+ *  not be compiled and its raw code does not prove the column absent, so the
+ *  column may predate the PR. Those are reported as a warning (never blocking)
+ *  instead of a critical "newly exposed" finding. */
+function piiLane(
+  file: ChangedFile & { kind: string },
+  columns: string[],
+  undecided: (column: string) => boolean = () => false,
+): Finding[] {
   if (file.status === "deleted" || !columns.length) return []
+  const proven = columns.filter((c) => !undecided(c))
+  const open = columns.filter((c) => undecided(c))
+  return [
+    ...piiLaneFinding(file, proven, false, "pii:exposure"),
+    // Its own key when beside a proven finding, so dedup keeps both.
+    ...piiLaneFinding(file, open, true, proven.length ? "pii:exposure:undecided" : "pii:exposure"),
+  ]
+}
+function piiLaneFinding(file: ChangedFile & { kind: string }, columns: string[], baseUnknown: boolean, ruleKey: string): Finding[] {
+  if (!columns.length) return []
   const model = modelNameFromPath(file.path)
   return [
     makeFinding({
@@ -1091,7 +1110,7 @@ function piiLane(file: ChangedFile & { kind: string }, columns: string[], baseUn
       // `unknown`: undecided exposure never counts toward the warning pattern.
       confidence: baseUnknown ? "unknown" : "high",
       evidence: { tool: "schema.detect_pii", result: { columns } },
-      ruleKey: "pii:exposure",
+      ruleKey,
     }),
   ]
 }
@@ -1282,8 +1301,25 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   }
   // The schema prefixes the base reads tables under: a base compiled into
   // another environment (prod `target-base`, a `+schema` change) reads the same
-  // tables under different prefixes, which `refCovered` then ignores.
-  const envOf = (file: string): RelationPrefixes => ({ base: outputs(file, "old").prefixes })
+  // tables under different prefixes, which `refCovered` then ignores, but only
+  // for tables the raw model code names the same way on both sides.
+  const envByFile = new Map<string, RelationPrefixes>()
+  const envOf = (file: string): RelationPrefixes => {
+    let env = envByFile.get(file)
+    if (!env) {
+      const ctx = ctxByPath.get(file)
+      // Parsed only when a prefix difference needs it: it re-parses both raw sides.
+      let same: Set<string> | undefined
+      env = {
+        base: outputs(file, "old").prefixes,
+        get sameRelation() {
+          return (same ??= rawRelationsMatch(ctx?.oldSql, ctx?.newSql))
+        },
+      }
+      envByFile.set(file, env)
+    }
+    return env
+  }
   // `source.column` refs the base exposed raw under a name its PII detection
   // reported: named in its final select, or passed through its plain `*`
   // (`select * from customers` exposes `customers.ssn` when `ssn` is base PII).
@@ -1340,7 +1376,12 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     const rawColumns = head.raw.get(name)
     if (rawColumns?.size) {
       const exposed = baseRawPii(file)
-      return [...rawColumns].every((ref) => refCovered(ref, exposed, envOf(file)))
+      const covered = (ref: string) => refCovered(ref, exposed, envOf(file))
+      if (![...rawColumns].every(covered)) return false
+      // A later UNION branch may compute the name from other columns (base raw
+      // `email` → head adds `lower(ssn) as email`): the raw match alone is not
+      // proof, so uncovered reads fall through to the comparison below.
+      if ([...(head.reads.get(name) ?? [])].every(covered)) return true
     }
     if (!basePii.has(name)) return false
     const base = outputs(file, "old")
@@ -1438,8 +1479,13 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
           fallbackPii = fallbackPii.filter(
             (col) => !isBaseExposedOutput(currentCtx.file.path, col.toLowerCase(), basePii),
           )
+          // Without a compiled base a column is undecided unless the raw base
+          // provably lacks that output name.
           const baseUnknown = hasOldSide(currentCtx.file) && !currentCtx.engineOldSql
-          findings.push(...piiLane(currentCtx.file, fallbackPii, baseUnknown))
+          const rawBase = baseUnknown ? rawBaseCode(currentCtx.oldSql) : undefined
+          findings.push(
+            ...piiLane(currentCtx.file, fallbackPii, (col) => baseUnknown && !rawBaseLacks(rawBase, [col.toLowerCase()])),
+          )
         }
         return findings
       })(),

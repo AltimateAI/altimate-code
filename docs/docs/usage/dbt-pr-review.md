@@ -319,6 +319,10 @@ rubric:
   highly sensitive PII column proven new when the base or the head cannot be
   compiled, so the engine has nothing to compare (see the **PII** bullet under
   "What the PR comment shows"). The advisory AI lane never blocks.
+- **Upgrading a `gate` setup.** Before this policy, any critical finding in a
+  `blockOn` category could block, including pattern rules such as the regex
+  PII check. Now pattern-rule findings comment but don't block. To keep a
+  pattern rule blocking, add its id to `rubric.blockingRules`.
 
 ### What the PR comment shows
 
@@ -337,10 +341,16 @@ rubric:
   non-blocking rerun with nothing new and the same headline as the bot's last
   review only updates the summary.
 - **PII:** flagged only for PII columns the change newly exposes, not for
-  columns the base already surfaced. That comparison needs the base version's
-  SQL; when it can't be compiled, PII columns are reported as non-blocking
-  warnings that may predate the PR. One case still blocks without a compiled
-  base: the diff adds a highly sensitive column (an SSN, a passport or card
+  columns the base already surfaced. A table read under another schema is the
+  same table only when the model's own code reads it the same way on both sides
+  (the same `ref` or `source` call, compiled into another environment); a
+  changed schema or `source` in the code is a different table. That comparison
+  needs the base version's SQL; when it can't be compiled, a PII column is
+  reported as a non-blocking warning that may predate the PR, unless the base
+  file's own SQL cannot have exposed that output column (it does not name it,
+  select `*`, or call a macro): then it is reported as new, as with a
+  compiled base, and can block. The pattern check also blocks without a compiled
+  base when the diff adds a highly sensitive column (an SSN, a passport or card
   number, a date of birth) to a `marts/` or `reporting/` model, the base file's
   own SQL cannot expose it (it does not name the column, select `*`, or call a
   macro), and the column reaches the model's output unmasked, directly or

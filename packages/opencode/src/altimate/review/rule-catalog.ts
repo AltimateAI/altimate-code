@@ -996,18 +996,64 @@ function splitTable(table: string): { prefix: string; name: string } {
  *  asks only whether the base already read tables under the head's prefix. */
 export interface RelationPrefixes {
   base: Set<string>
+  /** Table own names the RAW (uncompiled) model code reads by the same relation
+   *  text on both sides (`rawRelationsMatch`). */
+  sameRelation?: Set<string>
+}
+
+/** A Jinja relation's own name: the last positional string argument of
+ *  `{{ ref(…) }}` / `{{ source(…) }}`. */
+function jinjaRelationName(name: string): string | undefined {
+  const call = /^\{\{-?(?:ref|source)\((.*)\)-?\}\}$/.exec(name)
+  if (!call) return undefined
+  const args = [...call[1].matchAll(/(?<!=\s*)(['"])([^'"]*)\1/g)]
+  return args.length ? args[args.length - 1][2] : undefined
+}
+
+/** Per table own name, the relation texts `sql` reads it by. */
+function relationTexts(sql: string): Map<string, Set<string>> {
+  const { items, sources } = parseSelects(sql)
+  const scopes = new Set(items.map((i) => i.scope))
+  const out = new Map<string, Set<string>>()
+  for (const list of sources.values())
+    for (const src of list) {
+      if (scopes.has(src.name)) continue
+      const own = jinjaRelationName(src.name) ?? splitTable(src.name).name
+      const texts = out.get(own)
+      if (texts) texts.add(src.name)
+      else out.set(own, new Set([src.name]))
+    }
+  return out
+}
+
+/** The table own names the raw base and head code read by exactly the same
+ *  relation texts (the same `{{ ref(…) }}` / `{{ source(…) }}` call, or the
+ *  same literal name). Only these may differ by prefix in compiled SQL as an
+ *  environment change; a missing side proves nothing. */
+export function rawRelationsMatch(oldSql: string | undefined, newSql: string | undefined): Set<string> {
+  const out = new Set<string>()
+  if (!oldSql || !newSql) return out
+  const base = relationTexts(oldSql)
+  for (const [own, texts] of relationTexts(newSql)) {
+    const baseTexts = base.get(own)
+    if (baseTexts && baseTexts.size === texts.size && [...texts].every((t) => baseTexts.has(t))) out.add(own)
+  }
+  return out
 }
 
 /**
  * Head table `h` and base table `b` are the same table. Equal names are. With
- * the same own name, an unqualified side matches a qualified one, and two
- * different prefixes are different tables when the base already read tables
- * under the head's prefix (that prefix exists in the base's environment, so
- * the head chose another schema): base `restricted.customers` +
- * `public.orders` → head `public.customers` is a swap. A head prefix the base
- * never read is an environment difference: a base compiled into `dbt_prod`
- * and a head into `dbt_ci_pr_42` (or a `+schema` change) read the same tables.
- * Without `env`, names must be equal.
+ * the same own name, a prefix difference is an environment difference (a base
+ * compiled into `dbt_prod` and a head into `dbt_ci_pr_42`, or a `+schema`
+ * change) only when the raw model code reads that table by the same relation
+ * text on both sides (`env.sameRelation`): compiled SQL alone cannot tell a
+ * remap from a real swap (`masked.customers` → `raw.customers`, or
+ * `source('masked', …)` → `source('raw', …)`). Even then, an unqualified side
+ * matches a qualified one, and two different prefixes are different tables
+ * when the base already read tables under the head's prefix (that prefix
+ * exists in the base's environment, so the head chose another schema): base
+ * `restricted.customers` + `public.orders` → head `public.customers` is a
+ * swap. Without `env`, names must be equal.
  */
 function sameTable(h: string, b: string, env?: RelationPrefixes): boolean {
   if (h === b) return true
@@ -1015,6 +1061,7 @@ function sameTable(h: string, b: string, env?: RelationPrefixes): boolean {
   const x = splitTable(h)
   const y = splitTable(b)
   if (x.name !== y.name) return false
+  if (!env.sameRelation?.has(x.name)) return false
   if (!x.prefix || !y.prefix) return true
   return !env.base.has(x.prefix)
 }

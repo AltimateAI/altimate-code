@@ -238,20 +238,26 @@ describe("finalOutputs().raw", () => {
   test("`refCovered` compares database/schema only within one environment", () => {
     const prod = new Set(["analytics.dbt_prod.customers.ssn"])
     // Different environments: the head reads under `analytics.dbt_ci_pr_42`, which the base never read.
-    const envs = { base: new Set(["analytics.dbt_prod"]) }
+    // `sameRelation`: the raw model code reads `customers` by the same relation text on both sides.
+    const sameRelation = new Set(["customers"])
+    const envs = { base: new Set(["analytics.dbt_prod"]), sameRelation }
     expect(refCovered("analytics.dbt_ci_pr_42.customers.ssn", prod, envs)).toBe(true)
     expect(refCovered("analytics.dbt_ci_pr_42.spouses.ssn", prod, envs)).toBe(false)
     // An unqualified side matches a qualified one.
     expect(refCovered("customers.ssn", prod, envs)).toBe(true)
     // Both schemas read on both sides: the prefix is compared.
-    const both = { base: new Set(["restricted", "public"]) }
+    const both = { base: new Set(["restricted", "public"]), sameRelation }
     expect(refCovered("public.customers.ssn", new Set(["restricted.customers.ssn"]), both)).toBe(false)
     // The base already read `public`: moving `customers` there is a swap.
-    const swap = { base: new Set(["restricted", "public"]) }
+    const swap = { base: new Set(["restricted", "public"]), sameRelation }
     expect(refCovered("public.customers.ssn", new Set(["restricted.customers.ssn"]), swap)).toBe(false)
     // A single-table swap to a schema the base never read looks like an environment change.
-    const alone = { base: new Set(["restricted"]) }
+    const alone = { base: new Set(["restricted"]), sameRelation }
     expect(refCovered("public.customers.ssn", new Set(["restricted.customers.ssn"]), alone)).toBe(true)
+    // Unless the raw code names it differently (or cannot say): a real swap.
+    const rawDiffers = { base: new Set(["restricted"]) }
+    expect(refCovered("public.customers.ssn", new Set(["restricted.customers.ssn"]), rawDiffers)).toBe(false)
+    expect(refCovered("customers.ssn", prod, { base: new Set(["analytics.dbt_prod"]) })).toBe(false)
     // Without an environment, names must be equal.
     expect(refCovered("analytics.dbt_ci_pr_42.customers.ssn", prod)).toBe(false)
   })
