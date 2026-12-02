@@ -325,7 +325,12 @@ rubric:
   pattern rule blocking, add its id to `rubric.blockingRules`. A blocking
   review is dismissed only by a later run that completed: when an engine call
   or a file failed, a check (such as PII) could not analyse a model, or a
-  changed model had no compiled SQL, the earlier block stays.
+  changed model had no compiled head SQL, the earlier block stays. A rerun also
+  clears a block only if it could check at least what the blocking run could:
+  a manifest, compiled base SQL (`target-base/`), and a manifest no older than
+  the changed files. If the run that found a lineage break had a manifest and
+  the rerun's `dbt compile` failed, the block stays; if neither run had one
+  (or neither compiled the base, the Action's default), a clean rerun clears it.
 
 ### What the PR comment shows
 
@@ -367,19 +372,29 @@ rubric:
   `engineErrors` and `scope.unverified`); a real blocking finding still
   blocks. A project reviewed without `dbt compile` (parse-only) therefore never
   gets APPROVE for a changed Jinja model. A failure on one file marks that file
-  unverified and the rest of the PR is still reviewed. SQL the engine cannot
+  unverified and the rest of the PR is still reviewed, and so does a changed
+  model whose head or base version could not be read. SQL the engine cannot
   parse in your dialect is not an engine failure: the affected checks abstain
-  on that model (a PII abstention still marks it not fully verified).
+  on that model, and the model is listed as not fully verified (PII, structural
+  diff, dbt config diff, column lineage). A Python model is not listed for
+  these: the SQL checks cannot parse Python, so their abstention says nothing
+  about it.
 - **The gate clears itself:** when a completed rerun on the PR's current head
-  no longer blocks, the earlier blocking altimate review for the same dbt
+  no longer blocks, and could check at least what the blocking run could
+  (manifest, compiled base, fresh manifest; see above), the earlier blocking
+  altimate review for the same dbt
   project is dismissed after the new review is posted (needs
   `pull-requests: write`). "Current head" means the reviewed commit is the PR
   head, or the merge commit a `pull_request` checkout builds from it
   (`refs/pull/N/merge`). When either the reviewed commit or the PR head cannot
-  be determined, the block stays. Only reviews authored by a bot (or by the
-  token's own user) are dismissed. A blocking review posted before reviews
-  carried a project marker is cleared only by a run that covers the whole
-  repository; a project in a subdirectory dismisses such a review by hand once.
+  be determined, the block stays. The run must also cover the whole PR: its
+  base comes from the PR's target branch (the Action's default), or an explicit
+  `base` whose merge-base is the target's current tip; a narrowed `base` (a
+  later PR commit) keeps the block. A blocking verdict softened to COMMENT by
+  `mode: comment` does not clear a block. Only reviews authored by a bot (or by
+  the token's own user) are dismissed. A blocking review posted before reviews
+  carried a project marker is never dismissed automatically, whichever project
+  runs: dismiss it by hand once.
 
 ### Risk-tier path tokens
 
@@ -450,8 +465,13 @@ run against the **same** warehouse (base-compiled vs head-compiled SQL):
  "database":"ANALYTICS","schema":"DBT_CI"}
 ```
 
-When no connection resolves, the data-diff lane **skips silently** — the review
-still runs every other lane. Data-diff never blocks on its own; it surfaces a
+When no connection or driver is configured, the data-diff lane **skips
+silently** — the review still runs every other lane. When a configured
+connection fails (it cannot connect, the query fails, or it times out), that is
+an engine error: the comment shows `data.diff failed (connection error)` (or
+`query` / `timeout` / `unknown`), never the driver's message, which can quote
+row values, and the run is neither approved nor allowed to clear an earlier
+block until the diff runs. Data-diff never blocks on its own; it surfaces a
 `warning` so a human confirms the data impact is intended.
 
 > **Least privilege:** use a read-only CI role scoped to the schemas under review.

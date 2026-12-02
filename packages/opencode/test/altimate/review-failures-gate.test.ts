@@ -53,7 +53,7 @@ describe("engine failures are never clean", () => {
     expect(env.findings).toHaveLength(0)
     expect(env.idealVerdict).toBe("COMMENT")
     expect(env.engineErrors).toEqual([{ method: "check", reason: "native core not loaded", count: 2 }])
-    expect(renderSummary(env)).toContain("Some engine checks failed and did not run: check ×2 (native core not loaded)")
+    expect(renderSummary(env)).toContain("Some engine checks failed and did not run: check ×2 (`native core not loaded`)")
   })
 
   test("engine errors are signed", () => {
@@ -123,7 +123,7 @@ describe("a file whose review failed is never approved", () => {
       findings: [],
       tier: "lite",
       mode: "comment",
-      scope: { unverified: [{ path: "models/a.sql", reason: "review failed for this file: boom" }] } as any,
+      scope: { unverified: [{ path: "models/a.sql", reason: "review failed for this file: boom", kind: "failed" }] },
     })
     expect(env.idealVerdict).toBe("COMMENT")
   })
@@ -273,6 +273,10 @@ describe("posting: dedup, dismissal of a stale block, no repeat reviews", () => 
   }
   const target = { token: "t", owner: "o", repo: "r", prNumber: 7 }
   const bot = { type: "Bot" }
+  // A review this bot posts carries the project marker; one posted before the
+  // marker existed does not, and no run dismisses it.
+  const LEGACY_BLOCK = "🛑 Changes requested — 1 critical (full tier)"
+  const BLOCK_BODY = `${LEGACY_BLOCK}\n\n<!-- altimate-code-review:verdict -->`
   const engineFinding = (line?: number) =>
     makeFinding({
       severity: "warning",
@@ -287,10 +291,10 @@ describe("posting: dedup, dismissal of a stale block, no repeat reviews", () => 
     })
 
   test("a clean rerun dismisses the earlier blocking altimate review", async () => {
-    const env = buildEnvelope({ findings: [], tier: "lite", mode: "gate", scope: { headSha: "abc" } })
+    const env = buildEnvelope({ findings: [], tier: "lite", mode: "gate", scope: { headSha: "abc", baseSource: "github_event" } })
     const { client, calls } = fakeClient({
       reviews: [
-        { id: 11, body: "🛑 Changes requested — 1 critical (full tier)", state: "CHANGES_REQUESTED", user: bot },
+        { id: 11, body: BLOCK_BODY, state: "CHANGES_REQUESTED", user: bot },
         { id: 12, body: "LGTM from a human", state: "CHANGES_REQUESTED" },
       ],
     })
@@ -300,7 +304,7 @@ describe("posting: dedup, dismissal of a stale block, no repeat reviews", () => 
   })
 
   test("a human review is never dismissed, even when it copies the bot's body including the marker", async () => {
-    const env = buildEnvelope({ findings: [], tier: "lite", mode: "gate", scope: { headSha: "abc" } })
+    const env = buildEnvelope({ findings: [], tier: "lite", mode: "gate", scope: { headSha: "abc", baseSource: "github_event" } })
     const marked = "🛑 Changes requested — 1 critical (full tier)\n\n<!-- altimate-code-review:verdict -->"
     const { client, calls } = fakeClient({
       reviews: [
@@ -314,7 +318,7 @@ describe("posting: dedup, dismissal of a stale block, no repeat reviews", () => 
   })
 
   test("with a personal token, the token's own marked reviews are the bot's", async () => {
-    const env = buildEnvelope({ findings: [], tier: "lite", mode: "gate", scope: { headSha: "abc" } })
+    const env = buildEnvelope({ findings: [], tier: "lite", mode: "gate", scope: { headSha: "abc", baseSource: "github_event" } })
     const marked = "🛑 Changes requested — 1 critical (full tier)\n\n<!-- altimate-code-review:verdict -->"
     const { client, calls } = fakeClient({
       reviews: [
@@ -328,7 +332,7 @@ describe("posting: dedup, dismissal of a stale block, no repeat reviews", () => 
   })
 
   test("a rerun where the engine or a file failed does not clear the block", async () => {
-    const blocking = [{ id: 11, body: "🛑 Changes requested — 1 critical (full tier)", state: "CHANGES_REQUESTED", user: bot }]
+    const blocking = [{ id: 11, body: BLOCK_BODY, state: "CHANGES_REQUESTED", user: bot }]
     const crashed = buildEnvelope({
       findings: [],
       tier: "full",
@@ -343,7 +347,7 @@ describe("posting: dedup, dismissal of a stale block, no repeat reviews", () => 
       findings: [],
       tier: "full",
       mode: "gate",
-      scope: { unverified: [{ path: "models/m.sql", reason: "review failed for this file: boom" }] } as any,
+      scope: { headSha: "abc", baseSource: "github_event", unverified: [{ path: "models/m.sql", reason: "review failed for this file: boom", kind: "failed" }] },
     })
     const b = fakeClient({ reviews: blocking })
     await postGitHubReview(fileFailed, target, b.client)
@@ -351,7 +355,7 @@ describe("posting: dedup, dismissal of a stale block, no repeat reviews", () => 
   })
 
   test("a rerun where the PII check abstained does not clear an earlier PII block", async () => {
-    const blocking = [{ id: 11, body: "🛑 Changes requested — 1 critical (full tier)", state: "CHANGES_REQUESTED", user: bot }]
+    const blocking = [{ id: 11, body: BLOCK_BODY, state: "CHANGES_REQUESTED", user: bot }]
     const abstained = buildEnvelope({
       findings: [],
       tier: "full",
@@ -365,15 +369,15 @@ describe("posting: dedup, dismissal of a stale block, no repeat reviews", () => 
   })
 
   test("a run on an older push never clears the block", async () => {
-    const env = buildEnvelope({ findings: [], tier: "lite", mode: "gate", scope: { headSha: "old" } })
+    const env = buildEnvelope({ findings: [], tier: "lite", mode: "gate", scope: { headSha: "old", baseSource: "github_event" } })
     const { client, calls } = fakeClient({
-      reviews: [{ id: 11, body: "🛑 Changes requested — 1 critical (full tier)", state: "CHANGES_REQUESTED", user: bot }],
+      reviews: [{ id: 11, body: BLOCK_BODY, state: "CHANGES_REQUESTED", user: bot }],
     })
     await postGitHubReview(env, target, client)
     expect(calls.dismissReview).toHaveLength(0)
-    const current = buildEnvelope({ findings: [], tier: "lite", mode: "gate", scope: { headSha: "abc" } })
+    const current = buildEnvelope({ findings: [], tier: "lite", mode: "gate", scope: { headSha: "abc", baseSource: "github_event" } })
     const b = fakeClient({
-      reviews: [{ id: 11, body: "🛑 Changes requested — 1 critical (full tier)", state: "CHANGES_REQUESTED", user: bot }],
+      reviews: [{ id: 11, body: BLOCK_BODY, state: "CHANGES_REQUESTED", user: bot }],
     })
     await postGitHubReview(current, target, b.client)
     expect(b.calls.dismissReview.map((c) => c.review_id)).toEqual([11])
@@ -384,7 +388,7 @@ describe("posting: dedup, dismissal of a stale block, no repeat reviews", () => 
       findings: [engineFinding(3)],
       tier: "lite",
       mode: "gate",
-      scope: { projectRoot: "projects/a", headSha: "abc" },
+      scope: { projectRoot: "projects/a", headSha: "abc", baseSource: "github_event" },
     })
     const { client, calls } = fakeClient({
       reviews: [
@@ -408,12 +412,12 @@ describe("posting: dedup, dismissal of a stale block, no repeat reviews", () => 
   })
 
   test("a merge-commit checkout of the PR head (pull_request event) clears the block", async () => {
-    const blocking = [{ id: 11, body: "🛑 Changes requested — 1 critical (full tier)", state: "CHANGES_REQUESTED", user: bot }]
+    const blocking = [{ id: 11, body: BLOCK_BODY, state: "CHANGES_REQUESTED", user: bot }]
     const merge = buildEnvelope({
       findings: [],
       tier: "lite",
       mode: "gate",
-      scope: { headSha: "merge1", headParents: ["base1", "abc"] },
+      scope: { headSha: "merge1", headParents: ["base1", "abc"], baseSource: "github_event" },
     })
     const a = fakeClient({ reviews: blocking, mergeSha: "merge1" })
     await postGitHubReview(merge, target, a.client)
@@ -432,13 +436,13 @@ describe("posting: dedup, dismissal of a stale block, no repeat reviews", () => 
   })
 
   test("an unknown reviewed commit or PR head keeps the block (fails closed)", async () => {
-    const blocking = [{ id: 11, body: "🛑 Changes requested — 1 critical (full tier)", state: "CHANGES_REQUESTED", user: bot }]
+    const blocking = [{ id: 11, body: BLOCK_BODY, state: "CHANGES_REQUESTED", user: bot }]
     const noHead = buildEnvelope({ findings: [], tier: "lite", mode: "gate" })
     const a = fakeClient({ reviews: blocking })
     await postGitHubReview(noHead, target, a.client)
     expect(a.calls.dismissReview).toHaveLength(0)
 
-    const env = buildEnvelope({ findings: [], tier: "lite", mode: "gate", scope: { headSha: "abc" } })
+    const env = buildEnvelope({ findings: [], tier: "lite", mode: "gate", scope: { headSha: "abc", baseSource: "github_event" } })
     const b = fakeClient({ reviews: blocking })
     ;(b.client.rest.pulls as any).get = async () => {
       throw Object.assign(new Error("Not Found"), { status: 404 })
@@ -448,7 +452,7 @@ describe("posting: dedup, dismissal of a stale block, no repeat reviews", () => 
   })
 
   test("a rerun without compiled head SQL for a blocked model does not clear the block", async () => {
-    const blocking = [{ id: 11, body: "🛑 Changes requested — 1 critical (full tier)", state: "CHANGES_REQUESTED", user: bot }]
+    const blocking = [{ id: 11, body: BLOCK_BODY, state: "CHANGES_REQUESTED", user: bot }]
     const notCompiled = buildEnvelope({
       findings: [],
       tier: "full",
@@ -465,9 +469,9 @@ describe("posting: dedup, dismissal of a stale block, no repeat reviews", () => 
   })
 
   test("a pre-marker bot review is not cleared by a project below the root; a project with spaces round-trips", async () => {
-    const legacy = buildEnvelope({ findings: [], tier: "lite", mode: "gate", scope: { projectRoot: "projects/a", headSha: "abc" } })
+    const legacy = buildEnvelope({ findings: [], tier: "lite", mode: "gate", scope: { projectRoot: "projects/a", headSha: "abc", baseSource: "github_event" } })
     const a = fakeClient({
-      reviews: [{ id: 41, body: "🛑 Changes requested — 1 critical (full tier)", state: "CHANGES_REQUESTED", user: bot }],
+      reviews: [{ id: 41, body: LEGACY_BLOCK, state: "CHANGES_REQUESTED", user: bot }],
     })
     await postGitHubReview(legacy, target, a.client)
     // It may belong to any project: only a whole-repository (root) run clears it.
@@ -477,7 +481,7 @@ describe("posting: dedup, dismissal of a stale block, no repeat reviews", () => 
       findings: [engineFinding(3)],
       tier: "lite",
       mode: "gate",
-      scope: { projectRoot: "my project", headSha: "abc" },
+      scope: { projectRoot: "my project", headSha: "abc", baseSource: "github_event" },
     })
     const first = fakeClient({ reviews: [] })
     await postGitHubReview(spaced, target, first.client)
@@ -491,7 +495,7 @@ describe("posting: dedup, dismissal of a stale block, no repeat reviews", () => 
   test("the block is dismissed only after the replacement review is posted", async () => {
     const env = buildEnvelope({ findings: [engineFinding(3)], tier: "lite", mode: "gate" })
     const { client, calls } = fakeClient({
-      reviews: [{ id: 11, body: "🛑 Changes requested — 1 critical (full tier)", state: "CHANGES_REQUESTED", user: bot }],
+      reviews: [{ id: 11, body: BLOCK_BODY, state: "CHANGES_REQUESTED", user: bot }],
     })
     const order: string[] = []
     ;(client.rest.pulls as any).createReview = async () => {
@@ -519,12 +523,13 @@ describe("posting: dedup, dismissal of a stale block, no repeat reviews", () => 
     })
     const env = buildEnvelope({ findings: [blocking], tier: "full", mode: "gate" })
     const { client, calls } = fakeClient({
-      reviews: [{ id: 11, body: "🛑 Changes requested — 1 critical (full tier)", state: "CHANGES_REQUESTED", user: bot }],
+      reviews: [{ id: 11, body: BLOCK_BODY, state: "CHANGES_REQUESTED", user: bot }],
     })
     await postGitHubReview(env, target, client)
     expect(calls.dismissReview).toHaveLength(0)
     expect(calls.createReview[0].event).toBe("REQUEST_CHANGES")
-    expect(calls.createReview[0].body).toContain("<!-- altimate-code-review:verdict -->")
+    // A blocking review also records what its run could check.
+    expect(calls.createReview[0].body).toContain("<!-- altimate-code-review:verdict caps=manifest,base,fresh -->")
   })
 
   test("findings already on the PR are not re-posted, and with nothing new no review is added", async () => {

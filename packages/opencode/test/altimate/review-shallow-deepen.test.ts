@@ -13,7 +13,7 @@ describe("deepening a shallow checkout when the remote cannot serve the head", (
   test("a head commit the remote does not have still lets the target branch be deepened", async () => {
     const dirs: string[] = []
     try {
-      const origin = await fsp.realpath(await fsp.mkdtemp(pth.join(os.tmpdir(), "g4-origin-")))
+      const origin = await fsp.realpath(await fsp.mkdtemp(pth.join(os.tmpdir(), "shallow-deepen-origin-")))
       dirs.push(origin)
       await g(origin, "init", "-q", "-b", "main")
       await g(origin, "config", "user.email", "t@t")
@@ -30,7 +30,7 @@ describe("deepening a shallow checkout when the remote cannot serve the head", (
       for (let i = 0; i < 160; i++) await commit(origin, "main.sql", `main ${i}`)
       await g(origin, "checkout", "-q", "-b", "pr", branchPoint)
       for (let i = 0; i < 3; i++) await commit(origin, "pr.sql", `pr ${i}`)
-      const clone = await fsp.realpath(await fsp.mkdtemp(pth.join(os.tmpdir(), "g4-clone-")))
+      const clone = await fsp.realpath(await fsp.mkdtemp(pth.join(os.tmpdir(), "shallow-deepen-clone-")))
       dirs.push(clone)
       // Deep enough for the head's own history; the target needs more than one deepening round.
       await exec("git", ["clone", "-q", "--depth", "10", "--branch", "pr", `file://${origin}`, clone])

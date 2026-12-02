@@ -139,7 +139,8 @@ export const ReviewScope = z.object({
    *  checkout of `refs/pull/N/merge`): the PR head is one of them. */
   headParents: z.array(z.string()).optional(),
   /** Models the engine lanes could not verify, with the reason and its kind:
-   *  `failed` (the file's review threw), `abstained` (a check could not analyse
+   *  `failed` (the file's review threw, or a side the diff names could not be
+   *  read), `abstained` (a check could not analyse
    *  the SQL), `not_compiled` (no compiled SQL; engine lanes skipped). `side`
    *  says which version lacked compiled SQL. */
   unverified: z
@@ -281,12 +282,21 @@ function summarize(findings: Finding[], degraded: boolean): VerdictEnvelope["sum
   return { critical: tally.critical, warning: tally.warning, suggestion: tally.suggestion, degraded }
 }
 
+/** A credential-named key (`password`, ODBC `PWD`, `passphrase`, `private_key`, …)
+ *  and its whole value: a quoted value with spaces and escaped quotes (to the end
+ *  of the text when the quote is unterminated), an ODBC `{…}` value, or a bare
+ *  value up to a separator. `redactSecrets` (shared with the upgrade logs) stops
+ *  a value at the first space, so `password='a b'` would keep `b'`. */
+const SECRET_VALUE_RE =
+  /(["']?)\b(pwd|passw(?:or)?d|passphrase|private[-_]?key|client[-_]?secret|secret|api[-_]?key|(?:auth|access)[-_]?token|token)\1(\s*[:=]\s*)("(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.|'')*(?:'|$)|\{[^}]*(?:\}|$)|[^\s;,&"'}]+)/gi
+
 /** An error as one bounded line, for envelope reasons and the PR comment.
  *  Reasons are public (envelope, PR comment) and a driver error can quote a
  *  connection string, so credentials are masked before the cut: truncating
  *  first could split a secret past the pattern that recognises it. */
 export function errorReason(err: unknown, max = 200): string {
-  return redactSecrets(err instanceof Error ? err.message : String(err))
+  const message = (err instanceof Error ? err.message : String(err)).replace(SECRET_VALUE_RE, "$1$2$1$3[REDACTED]")
+  return redactSecrets(message)
     // userinfo in a URL of any scheme (`postgresql://user:pass@host`); redactSecrets covers only http(s)
     .replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi, "$1[REDACTED]@")
     .replace(/\s+/g, " ")
@@ -298,19 +308,15 @@ export function errorReason(err: unknown, max = 200): string {
 export const FAILED_FILE_REASON = "review failed for this file"
 
 /** True when some check did not run: an engine call failed, a file's review
- *  threw, a check abstained on a model, or a model had no compiled head SQL (its
- *  engine and PII checks were skipped). Missing findings then mean "not
- *  checked", so the run can neither APPROVE nor clear an earlier block. A base
- *  without compiled SQL only weakens the base comparison: the head was checked. */
+ *  threw or its content could not be read, a check abstained on a model, or a
+ *  model had no compiled head SQL (its engine and PII checks were skipped).
+ *  Missing findings then mean "not checked", so the run cannot APPROVE. A base
+ *  without compiled SQL only weakens the base comparison: the head was checked
+ *  (clearing an earlier block also compares it; see post-github `runCapabilities`). */
 export function reviewIncomplete(input: Pick<BuildEnvelopeInput, "engineErrors" | "scope">): boolean {
   if (input.engineErrors?.length) return true
   return (input.scope?.unverified ?? []).some(
-    (u) =>
-      u.kind === "failed" ||
-      u.kind === "abstained" ||
-      (u.kind === "not_compiled" && u.side !== "base") ||
-      // Envelopes written before `kind` existed carry only the reason.
-      (u.kind === undefined && u.reason.startsWith(FAILED_FILE_REASON)),
+    (u) => u.kind === "failed" || u.kind === "abstained" || (u.kind === "not_compiled" && u.side !== "base"),
   )
 }
 
@@ -318,8 +324,8 @@ export function reviewIncomplete(input: Pick<BuildEnvelopeInput, "engineErrors" 
 export function buildEnvelope(input: BuildEnvelopeInput): VerdictEnvelope {
   const rubric = input.rubric ?? DEFAULT_RUBRIC
   // An engine failure, a file whose review failed, a check that abstained, or
-  // a model without compiled head SQL means some checks did not run: "no findings" is then unknown, not clean,
-  // so the verdict cannot be APPROVE.
+  // a model without compiled head SQL means some checks did not run: "no
+  // findings" is then unknown, not clean, so the verdict cannot be APPROVE.
   const computed = computeIdealVerdict(input.findings, rubric)
   const ideal = computed === "APPROVE" && reviewIncomplete(input) ? "COMMENT" : computed
   const verdict = applyMode(ideal, input.mode)

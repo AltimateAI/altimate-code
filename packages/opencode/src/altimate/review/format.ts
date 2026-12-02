@@ -70,18 +70,7 @@ export function renderSummary(env: VerdictEnvelope, opts: RenderOptions = {}): s
   // the signed envelope's tierReasons[]; the summary shows the first 8.
   if (env.tierReasons && env.tierReasons.length) {
     const RENDER_CAP = 8
-    // Pick an inline-code-span fence longer than any backtick run inside `r`
-    // so a path like `packages/…/foo`bar`.sql` cannot terminate the span
-    // (cubic-review P3).
-    const spans = env.tierReasons.slice(0, RENDER_CAP).map((r) => {
-      const runs = r.match(/`+/g)
-      const maxRun = runs ? Math.max(...runs.map((run) => run.length)) : 0
-      const fence = "`".repeat(maxRun + 1)
-      // If the reason itself starts/ends with a backtick, pad with a space so
-      // the leading/trailing backtick isn't glued to the fence.
-      const pad = /^`|`$/.test(r) ? " " : ""
-      return `${fence}${pad}${r}${pad}${fence}`
-    })
+    const spans = env.tierReasons.slice(0, RENDER_CAP).map(codeSpan)
     // Whole reasons only, within the tier line's share of the budget.
     const prefix = `> 🧭 **Tier: ${env.tier}** — `
     const shown = takeWhole(spans, budget(maxChars, TIER_SHARE) - prefix.length - 60, ", ")
@@ -230,6 +219,18 @@ const BULLET_TITLE_MAX = 200
 // BULLET_BODY_MAX, so a grouped bullet is no larger than a single one.
 const BULLET_NAMES_MAX = 200
 
+/** `text` as one inline code span, so a reason quoting `@user`, backticks or
+ *  `<!--` can neither ping anyone nor break the comment. The fence is longer
+ *  than any backtick run inside `text`, so a path like `packages/…/foo`bar`.sql`
+ *  cannot terminate the span (cubic-review P3); a leading or trailing backtick
+ *  is padded with a space so it isn't glued to the fence. */
+function codeSpan(text: string): string {
+  const runs = text.match(/`+/g)
+  const fence = "`".repeat((runs ? Math.max(...runs.map((run) => run.length)) : 0) + 1)
+  const pad = /^`|`$/.test(text) ? " " : ""
+  return `${fence}${pad}${text}${pad}${fence}`
+}
+
 /** `clip`, never ending inside a code span: a span left open is cut back to
  *  its opening run. A span opens on a run of backticks and closes on the next
  *  run of the same length (a double-backtick span may hold a single backtick),
@@ -331,7 +332,9 @@ function bulletsFor(items: Finding[], group: boolean): Array<{ text: string; cou
 export function coverageNotes(env: VerdictEnvelope, maxChars = Infinity): string[] {
   const notes: string[] = []
   // Diagnostic reasons are clipped only in a budgeted comment; local output is whole.
-  const reasonOf = (text: string) => (maxChars === Infinity ? text : clip(text, 200))
+  const clipReason = (text: string) => (maxChars === Infinity ? text : clip(text, 200))
+  // Engine and unverified reasons quote engine error text: shown as code spans.
+  const reasonOf = (text: string) => codeSpan(clipReason(text))
   const undecided = env.findings.filter((f) => f.degraded).length
   if (undecided) notes.push(`${undecided} finding(s) could not be decided by the engine and are marked _unverified_.`)
   const unverified = env.scope?.unverified ?? []
@@ -374,7 +377,7 @@ export function coverageNotes(env: VerdictEnvelope, maxChars = Infinity): string
   }
   if (env.ai && env.ai.state !== "ok") {
     const what = { skipped: "skipped", timeout: "timed out", error: "failed" }[env.ai.state]
-    notes.push(`Advisory AI review ${what}${env.ai.reason ? `: ${reasonOf(env.ai.reason)}` : ""}.`)
+    notes.push(`Advisory AI review ${what}${env.ai.reason ? `: ${clipReason(env.ai.reason)}` : ""}.`)
   }
   // Whole notes within the budget; the rest are counted.
   const lines = takeWhole(

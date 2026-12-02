@@ -17,6 +17,34 @@ async function git(args: string[], cwd: string): Promise<string> {
   return stdout
 }
 
+/** Bound on one network `git fetch`: a stalled remote fails over to the
+ *  "target branch not available" error instead of hanging the review. */
+const FETCH_TIMEOUT_MS = 60_000
+
+/** A network `git fetch` that never prompts for credentials (a credential
+ *  helper on a self-hosted runner would wait forever) and gives up after
+ *  `timeoutMs`. The race also covers a remote helper that outlives the killed
+ *  git and keeps its output pipe open. */
+async function gitFetch(args: string[], cwd: string, timeoutMs: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    await Promise.race([
+      exec("git", args, {
+        cwd,
+        maxBuffer: 64 * 1024 * 1024,
+        env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+        timeout: timeoutMs,
+        killSignal: "SIGKILL",
+      }),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`git fetch timed out after ${timeoutMs} ms`)), timeoutMs + 1000)
+      }),
+    ])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 function parseStatus(code: string): ChangedFile["status"] {
   if (code.startsWith("A")) return "added"
   if (code.startsWith("D")) return "deleted"
@@ -191,6 +219,8 @@ export interface ResolveBaseOptions {
   head?: string
   /** Defaults to process.env; injected by tests. */
   env?: NodeJS.ProcessEnv
+  /** Bound on each network fetch of the target branch; injected by tests. */
+  fetchTimeoutMs?: number
 }
 
 async function mergeBase(a: string, b: string, cwd: string): Promise<string | undefined> {
@@ -213,6 +243,7 @@ async function fetchTargetHistory(
   head: string,
   cwd: string,
   found: () => Promise<unknown>,
+  timeoutMs = FETCH_TIMEOUT_MS,
 ): Promise<boolean> {
   if (branch.startsWith("-")) return false
   const shallow = async () => (await git(["rev-parse", "--is-shallow-repository"], cwd)).trim() === "true"
@@ -221,18 +252,18 @@ async function fetchTargetHistory(
   // writes apart within the file's timestamp resolution): wait and retry once.
   const deepen = async (args: string[]) => {
     try {
-      await git(args, cwd)
+      await gitFetch(args, cwd, timeoutMs)
     } catch (e) {
       if (!/shallow file has changed/.test(String((e as { stderr?: unknown })?.stderr ?? e))) throw e
       await new Promise((resolve) => setTimeout(resolve, 1100))
-      await git(args, cwd)
+      await gitFetch(args, cwd, timeoutMs)
     }
   }
   try {
     // In a shallow checkout, fetch only recent target history; the loop below
     // deepens it. A full fetch would pull the target branch's whole history.
     const depth = (await shallow()) ? ["--depth=50"] : []
-    await git(["fetch", "--no-tags", ...depth, "origin", `+refs/heads/${branch}:refs/remotes/origin/${branch}`], cwd)
+    await gitFetch(["fetch", "--no-tags", ...depth, "origin", `+refs/heads/${branch}:refs/remotes/origin/${branch}`], cwd, timeoutMs)
   } catch {
     return false
   }
@@ -308,7 +339,7 @@ export async function resolveReviewBase(opts: ResolveBaseOptions): Promise<Resol
       }
       return undefined
     }
-    const found = (await find()) ?? ((await fetchTargetHistory(target.branch, head, opts.cwd, find)) ? await find() : undefined)
+    const found = (await find()) ?? ((await fetchTargetHistory(target.branch, head, opts.cwd, find, opts.fetchTimeoutMs)) ? await find() : undefined)
     if (found) return found
     throw new Error(
       `PR target branch '${target.branch}' (${target.source}) is not available locally. ` +
