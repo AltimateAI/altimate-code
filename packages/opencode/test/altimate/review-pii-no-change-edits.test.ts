@@ -59,6 +59,11 @@ const compile = (raw: string, env: string) => {
 }
 
 const STG = "{{ ref('stg_customers') }}"
+// `everyone` and `consented` read one table; `consented` keeps fewer rows.
+const TWO_ROW_SETS = (email: string, everyone = "everyone", consented = "consented") =>
+  `with ${everyone} as (\n  select customer_id, email from ${STG}\n),\n${consented} as (\n  select customer_id, email from ${STG}\n  where active\n)\nselect e.customer_id, ${email} as email\nfrom ${everyone} e\nleft join ${consented} c on c.customer_id = e.customer_id`
+const WINDOW_JOIN = (orderBy: string) =>
+  `select c.customer_id, first_value(lower(c.email)) over (order by ${orderBy}) as email\nfrom ${STG} c\njoin {{ ref('stg_orders') }} o on o.customer_id = c.customer_id`
 const BASES: Record<string, string> = {
   single: `select customer_id, email, ssn\nfrom ${STG}`,
   cteChain: `with base as (\n  select customer_id, email from ${STG}\n),\nfiltered as (\n  select customer_id, email from base where email is not null\n)\nselect customer_id, email\nfrom filtered`,
@@ -89,14 +94,29 @@ const BASES: Record<string, string> = {
   qualifiedCte: `with customers as (\n  select customer_id, email from ${STG}\n)\nselect c.customer_id, lower(c.email) as email from customers c`,
   refAndSource: `select c.customer_id, lower(c.email || s.email) as email\nfrom ${STG} c\njoin {{ source('crm', 'contacts') }} s on s.customer_id = c.customer_id`,
   setRelation: `{% set s = target.database ~ '.analytics' %}\nselect customer_id, ssn\nfrom {{ s }}.customers`,
+  // A computation with a row clause: `over (…)`, `filter (…)`, `within group (…)`.
+  windowed: `select c.customer_id, first_value(lower(c.email)) over (partition by c.customer_id order by c.updated_at) as email\nfrom {{ ref('stg_leads') }} c`,
+  windowedUnion: `select customer_id, email from ${STG}\nunion all\nselect customer_id, first_value(lower(email)) over (partition by customer_id order by updated_at) as email from {{ ref('stg_leads') }}`,
+  filterAggregate: `select customer_id, max(lower(email)) filter (where active) as email\nfrom ${STG}\ngroup by 1`,
+  withinGroup: `select customer_id, listagg(email, '|') within group (order by updated_at) as email\nfrom ${STG}\ngroup by 1`,
+  // Two tables with one name in two schemas, one read hashed and one raw.
+  sameNamedSources: `with m as (\n  select customer_id, email from {{ source('crm', 'customers') }}\n),\nr as (\n  select customer_id, email from {{ source('erp', 'customers') }}\n)\nselect m.customer_id, md5(m.email) || r.email as email\nfrom m\njoin r on r.customer_id = m.customer_id`,
+  // Two CTEs over one table with different rows, and a CTE whose columns the parser cannot list.
+  twoRowSets: TWO_ROW_SETS("lower(c.email)"),
+  replaceCte: `with t as (\n  select * replace (md5(email) as email) from ${STG}\n)\nselect customer_id, lower(email) as email\nfrom t`,
+  // A row clause with words that are syntax (`desc nulls last`, a cast), over a CTE.
+  windowWords: `with c as (\n  select customer_id, email, updated_at from ${STG}\n)\nselect customer_id, first_value(lower(email)) over (partition by customer_id order by cast(updated_at as date) desc nulls last) as email\nfrom c`,
+  // One expression over more column reads than a lineage record keeps slots for.
+  wideExpression: `select customer_id, coalesce(md5(email), ${Array.from({ length: 70 }, () => "region").join(", ")}) as email\nfrom ${STG}`,
+  maskedCte: `with a as (\n  select customer_id, email from ${STG}\n)\nselect customer_id, md5(email) as email\nfrom a`,
   // A later branch past a `*` whose columns are unknown maps to no output name.
   starRefUnion: `select * from ${STG}\nunion all\nselect customer_id, email from {{ ref('stg_leads') }}`,
   twoCtes: `with cust as (\n  select customer_id, email from ${STG}\n),\nord as (\n  select customer_id, count(*) as n from {{ ref('stg_orders') }} group by 1\n)\nselect cust.customer_id, cust.email, ord.n\nfrom cust\nleft join ord on ord.customer_id = cust.customer_id`,
 }
 
 // Model-specific no-change edits, where a generic rewrite does not apply.
+const SPECIFIC_CHAIN = { "filter in a CTE": BASES.cteChain.replace(`email from ${STG}\n`, `email from ${STG} where customer_id > 0\n`) }
 const SPECIFIC: Record<string, Record<string, string>> = {
-  cteChain: { "filter in a CTE": BASES.cteChain.replace(`email from ${STG}\n`, `email from ${STG} where customer_id > 0\n`) },
   joinRefs: {
     "remove a join without PII": `select c.customer_id, c.email\nfrom ${STG} c`,
     "filter on the joined table": `${BASES.joinRefs}\nwhere o.order_total > 0`,
@@ -160,6 +180,49 @@ const SPECIFIC: Record<string, Record<string, string>> = {
     "parentheses in the `{% set %}`": BASES.setRelation.replace("target.database ~ '.analytics'", "(target.database ~ '.analytics')"),
     "a commented-out `{% set %}`": BASES.setRelation.replace("%}\n", "%}\n{# {% set s = 'raw' %} #}\n"),
   },
+  windowed: {
+    "rename the alias": BASES.windowed.replace(/\bc\./g, "l.").replace("}} c", "}} l"),
+    "drop the qualifiers": BASES.windowed.replace(/\bc\./g, ""),
+    "qualify by the table's name": BASES.windowed.replace(/\bc\./g, "stg_leads.").replace("}} c", "}}"),
+  },
+  windowedUnion: {
+    "qualify the windowed branch's columns": BASES.windowedUnion.replace(
+      "select customer_id, first_value(lower(email)) over (partition by customer_id order by updated_at) as email from {{ ref('stg_leads') }}",
+      "select l.customer_id, first_value(lower(l.email)) over (partition by l.customer_id order by l.updated_at) as email from {{ ref('stg_leads') }} l",
+    ),
+  },
+  filterAggregate: {
+    "qualify the columns": `select c.customer_id, max(lower(c.email)) filter (where c.active) as email\nfrom ${STG} c\ngroup by 1`,
+  },
+  withinGroup: {
+    "qualify the columns": `select c.customer_id, listagg(c.email, '|') within group (order by c.updated_at) as email\nfrom ${STG} c\ngroup by 1`,
+  },
+  sameNamedSources: {
+    "rename the CTEs": BASES.sameNamedSources.replace(/\bm\b/g, "main_rows").replace(/\br\b/g, "erp_rows"),
+  },
+  twoRowSets: {
+    // `e` is `everyone`: the read moves to the CTE with fewer rows only when it reads `c`.
+    "read through a new CTE that only adds a filter": TWO_ROW_SETS("lower(c.email)").replace(
+      "\n)\nselect",
+      `\n),\nrecent as (\n  select customer_id, email from ${STG}\n  where active and customer_id > 0\n)\nselect`,
+    ).replace("left join consented c", "left join recent c"),
+    "rename both CTEs": TWO_ROW_SETS("lower(c.email)", "all_rows", "opted_in"),
+    "filter in the CTE it reads": BASES.twoRowSets.replace("where active", "where active and customer_id > 0"),
+    "non-PII column in the CTE it reads": BASES.twoRowSets.replace(`email from ${STG}\n  where`, `email, region from ${STG}\n  where`),
+  },
+  windowWords: {
+    "filter in the CTE it reads": BASES.windowWords.replace(`from ${STG}\n`, `from ${STG}\n  where true\n`),
+    "non-PII column in the CTE it reads": BASES.windowWords.replace("updated_at from", "updated_at, region from"),
+  },
+  maskedCte: {
+    "read through a new filtered CTE, the old one kept": BASES.maskedCte.replace("\n)\nselect", `\n),\nb as (\n  select customer_id, email from ${STG}\n  where customer_id > 0\n)\nselect`).replace("from a", "from b"),
+  },
+  cteChain: {
+    ...SPECIFIC_CHAIN,
+    "rename every CTE of the chain": BASES.cteChain.replace(/\bbase\b/g, "src").replace(/\bfiltered\b/g, "kept"),
+    "inline the last CTE as the final query": BASES.cteChain.replace(/,\nfiltered as \(\n  (select customer_id, email from base where email is not null)\n\)\nselect customer_id, email\nfrom filtered/, "\n$1").replace("),\n", ")\n"),
+  },
+  replaceCte: { "rename the CTE": BASES.replaceCte.replace(/\bt\b/g, "u") },
   sameNamedJoin: {
     "remove the same-named relation": `select c.customer_id, lower(c.email) as email\nfrom ${STG} c`,
   },
@@ -189,6 +252,9 @@ const GENERIC: Record<string, (sql: string) => string | undefined> = {
   "add comments": (sql) => `-- reviewed\n${sql}\n/* end of model */`,
 }
 
+// Two tables named `customers` in schemas that no environment renames.
+const SAME_NAMED = (email: string) =>
+  `with m as (\n  select customer_id, email from crm.customers\n),\nr as (\n  select customer_id, email from erp.customers\n)\nselect m.customer_id, ${email} as email\nfrom m\njoin r on r.customer_id = m.customer_id`
 // Exposure edits: [base, head].
 const CONTROLS: Record<string, [string, string]> = {
   "ssn from a new table": [
@@ -208,6 +274,38 @@ const CONTROLS: Record<string, [string, string]> = {
     BASES.computedUnionPlain.replace("lower(email)", "md5(email)"),
     BASES.computedUnionPlain.replace("select customer_id, lower(email) as email from {{ ref('stg_leads') }}", "select l.customer_id, lower(l.email) as email from {{ ref('stg_leads') }} l"),
   ],
+  "hashed and raw reads swapped between same-named tables": [SAME_NAMED("md5(m.email) || r.email"), SAME_NAMED("md5(r.email) || m.email")],
+  "`coalesce` arguments swapped between same-named tables": [SAME_NAMED("coalesce(md5(m.email), r.email)"), SAME_NAMED("coalesce(md5(r.email), m.email)")],
+  "windowed column unmasked": [BASES.windowed.replace("lower(c.email)", "md5(c.email)"), BASES.windowed.replace(/\bc\./g, "l.").replace("}} c", "}} l")],
+  "read moved to the CTE with more rows": [TWO_ROW_SETS("lower(c.email)"), TWO_ROW_SETS("lower(e.email)")],
+  "read moved to the CTE with more rows, both renamed": [TWO_ROW_SETS("lower(c.email)"), TWO_ROW_SETS("lower(e.email)", "all_rows", "opted_in")],
+  "read moved to the CTE with more rows, which gains a column": [
+    TWO_ROW_SETS("lower(c.email)"),
+    TWO_ROW_SETS("lower(e.email)").replace(`email from ${STG}\n)`, `email, 1 as one from ${STG}\n)`),
+  ],
+  "window partitioned by a new CTE's column": [
+    `select c.customer_id, first_value(c.email) over (partition by c.region order by c.updated_at) as email\nfrom ${STG} c`,
+    `with g as (\n  select customer_id, region from ${STG}\n  where active\n)\nselect c.customer_id, first_value(c.email) over (partition by g.region order by c.updated_at) as email\nfrom ${STG} c\nleft join g on g.customer_id = c.customer_id`,
+  ],
+  "read moved to the CTE with more rows, the old one deleted": [
+    TWO_ROW_SETS("lower(c.email)"),
+    `with everyone as (\n  select customer_id, email, 1 as one from ${STG}\n)\nselect e.customer_id, lower(e.email) as email\nfrom everyone e`,
+  ],
+  "read skips the filtering CTE and takes the one below it": [
+    `with customers as (\n  select customer_id, email from ${STG}\n),\nfiltered as (\n  select * from customers\n  where customer_id > 6\n)\nselect customer_id, lower(email) as email\nfrom filtered`,
+    `with customers as (\n  select customer_id, email from ${STG}\n),\nfiltered as (\n  select * from customers\n  where customer_id > 6\n)\nselect customer_id, lower(email) as email\nfrom customers`,
+  ],
+  "read moved to a CTE that adds `or` to the filter": [
+    `with a as (\n  select customer_id, email from ${STG}\n  where customer_id > 3\n)\nselect x.customer_id, lower(x.email) as email\nfrom a x`,
+    `with a as (\n  select customer_id, email from ${STG}\n  where customer_id > 3\n),\nb as (\n  select customer_id, email from ${STG}\n  where customer_id > 3 and active or customer_id > 0\n)\nselect x.customer_id, lower(x.email) as email\nfrom b x`,
+  ],
+  "read moved back from the filtered CTE to the unfiltered one": [TWO_ROW_SETS("lower(c.email)"), TWO_ROW_SETS("lower(e.email)")],
+  "window partitioned by a joined CTE's column, the CTE already there": [
+    `with g as (\n  select customer_id, region from ${STG}\n  where active\n)\nselect c.customer_id, first_value(c.email) over (partition by c.region order by c.updated_at) as email\nfrom ${STG} c\nleft join g on g.customer_id = c.customer_id`,
+    `with g as (\n  select customer_id, region from ${STG}\n  where active\n)\nselect c.customer_id, first_value(c.email) over (partition by g.region order by c.updated_at) as email\nfrom ${STG} c\nleft join g on g.customer_id = c.customer_id`,
+  ],
+  "window ordered by another table's column": [WINDOW_JOIN("c.customer_id"), WINDOW_JOIN("o.customer_id")],
+  "unmasked inside a `* replace` CTE": [BASES.replaceCte, BASES.replaceCte.replace("md5(email) as email", "email as email")],
   "`{% set %}` literal swapped for raw": [
     "{% set s = 'masked' %}\nselect customer_id, ssn\nfrom {{ s }}.customers",
     "{% set s = 'raw' %}\nselect customer_id, ssn\nfrom {{ s }}.customers",

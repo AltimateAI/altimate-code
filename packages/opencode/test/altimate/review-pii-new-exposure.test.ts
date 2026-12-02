@@ -348,16 +348,23 @@ describe("3: without a compiled base, a column the raw base provably lacks block
     expect(r.pii.some((f) => f.evidence?.tool === "dbt-patterns" && f.severity === "critical")).toBe(true)
   })
 
-  test("a renamed output (`email as contact`) is reported: the base never named `contact`", async () => {
-    // The proof is about the output name the base would need to expose. The raw
-    // base names only `email`, so it cannot have exposed `contact`; without a
-    // compiled base nothing shows `contact` carries the same values, so the
-    // one-sided answer is to report it.
+  test("a renamed output (`email as contact`) over a base that names `email` is undecided, never a block", async () => {
+    // The base never named `contact`, but it names the column `contact` reads:
+    // it may already expose those values, so the rename proves nothing new.
     const b = `select customer_id,\n  email\nfrom ${ref}`
     const h = `select customer_id,\n  email as contact\nfrom ${ref}`
+    for (const reviewers of [["pii_exposure", "dbt_patterns"], ["pii_exposure"], []]) {
+      const r = await run({ base: b, head: h, diff: "-  email\n+  email as contact\n", reviewers, runner: piiRunner(["email"], classifyAll(/email|contact/)), compiled: compiledHead(h) })
+      expect({ reviewers, critical: r.critical, blocks: r.verdict === "REQUEST_CHANGES" }).toEqual({ reviewers, critical: false, blocks: false })
+    }
+  })
+
+  test("a new output under another name (`email as contact`) over a base that names neither blocks", async () => {
+    const b = `select customer_id,\n  region\nfrom ${ref}`
+    const h = `select customer_id,\n  region,\n  email as contact\nfrom ${ref}`
     for (const reviewers of [["pii_exposure"], []])
       expectBlocks(
-        await run({ base: b, head: h, diff: "-  email\n+  email as contact\n", reviewers, runner: piiRunner(["email"], classifyAll(/email|contact/)), compiled: compiledHead(h) }),
+        await run({ base: b, head: h, diff: "+  email as contact\n", reviewers, runner: piiRunner(["email"], classifyAll(/email|contact/)), compiled: compiledHead(h) }),
         reviewers,
       )
   })
@@ -869,9 +876,11 @@ describe("evidence the raw code cannot give is undecided, never a swap", () => {
     expect(rawRelationsMatch(model("{% set s = 'a%}b' %}"), model("{% set s = 'a%}c' %}"))("customers")).toBe("different")
     // Whitespace inside a literal counts.
     expect(rawRelationsMatch(model("{% set s = 'raw db' %}"), model("{% set s = 'rawdb' %}"))("customers")).toBe("different")
-    // An expression, or an assignment added, is undecided.
+    // An expression is undecided.
     expect(rawRelationsMatch(model(db), model("{% set s = target.schema %}"))("customers")).toBe("unknown")
-    expect(rawRelationsMatch(model("{% set s = 'masked' %}"), model("{% set s = 'masked' %}\n{% set s = 'raw' %}"))("customers")).toBe("unknown")
+    // An assignment added after it replaces the value: a swap. Under a tag that may skip it, undecided.
+    expect(rawRelationsMatch(model("{% set s = 'masked' %}"), model("{% set s = 'masked' %}\n{% set s = 'raw' %}"))("customers")).toBe("different")
+    expect(rawRelationsMatch(model("{% set s = 'masked' %}"), model("{% set s = 'masked' %}\n{% if var('x') %}{% set s = 'raw' %}{% endif %}"))("customers")).toBe("unknown")
   })
 
   test("a changed `{% set %}` makes only the relation that names it a swap", () => {
@@ -961,5 +970,140 @@ describe("a raw base read in one pass", () => {
     }
     for (const [label, b] of Object.entries(bases))
       for (const reviewers of [["pii_exposure", "dbt_patterns"], ["pii_exposure"], []]) expectUndecided(await go(b, reviewers), { label, reviewers })
+  })
+})
+
+describe("a literal the dialects end differently", () => {
+  test("a base that already selects the column, after `'C:\\'` and a literal starting with `--`, never blocks", async () => {
+    // On Postgres and DuckDB `'C:\'` is whole; read as an escape, the rest of
+    // the line up to the next quote looked like a comment and hid `email`.
+    const ref = "{{ ref('stg_customers') }}"
+    const b = `select 'C:\\' as dir, '-- b' as note, email\nfrom ${ref}`
+    const h = `select 'C:\\' as dir, '-- b' as note, email,\n  region\nfrom ${ref}`
+    for (const reviewers of [["pii_exposure", "dbt_patterns"], ["pii_exposure"], []]) {
+      const r = await run({ base: b, head: h, diff: "+  region\n", reviewers, runner: piiRunner(["email"], classifyAll(/email/)), compiled: (side) => (side === "new" ? h.replace(ref, "analytics.stg_customers") : undefined) })
+      expect({ reviewers, verdict: r.verdict, critical: r.pii.some((f) => f.severity === "critical") }).toEqual({ reviewers, verdict: "COMMENT", critical: false })
+    }
+  })
+})
+
+describe("a column the engine left undecided is not reported as new by a pattern check", () => {
+  test("a pre-existing `ssn` only re-qualified, in a model compiled under an alias, with `blockingRules` set", async () => {
+    const b = "select customer_id,\n  ssn\nfrom {{ ref('customers') }}"
+    const h = "select u.customer_id,\n  u.ssn,\n  r.region\nfrom {{ ref('customers') }} u\njoin {{ ref('regions') }} r on r.id = u.region_id"
+    const compiled = (side: "old" | "new") => {
+      const env = side === "old" ? "dbt_prod" : "dbt_ci_42"
+      return (side === "old" ? b : h).replace("{{ ref('customers') }}", `analytics.${env}.dim_customers`).replace("{{ ref('regions') }}", `analytics.${env}.regions`)
+    }
+    const diff = "-select customer_id,\n-  ssn\n-from {{ ref('customers') }}\n+select u.customer_id,\n+  u.ssn,\n+  r.region\n+from {{ ref('customers') }} u\n+join {{ ref('regions') }} r on r.id = u.region_id\n"
+    for (const reviewers of [["pii_exposure", "dbt_patterns"], ["pii_exposure"], []]) {
+      const r = await run({ base: b, head: h, diff, reviewers, runner: piiRunner(["ssn"], classifyAll(/ssn/)), compiled, rubric: { ...DEFAULT_RUBRIC, blockingRules: ["pii-into-mart"] } })
+      expect({ reviewers, verdict: r.verdict, critical: r.pii.some((f) => f.severity === "critical") }).toEqual({ reviewers, verdict: "COMMENT", critical: false })
+    }
+  })
+})
+
+describe("a pattern finding for an undecided column whose alias is on the next line", () => {
+  test("`ssn\\n  as contact` reformatted while the `ref` gains a package argument: never a block", async () => {
+    const b = "select customer_id, ssn as contact\nfrom {{ ref('stg_customers') }}"
+    const h = "select\n  customer_id,\n  ssn\n    as contact,\n  1 as one\nfrom {{ ref('my_project', 'stg_customers') }}"
+    const compiled = (side: "old" | "new") =>
+      (side === "old" ? b : h).replace(/\{\{[^}]*\}\}/, `analytics.${side === "old" ? "prod" : "ci"}.stg_customers`)
+    const diff = "-select customer_id, ssn as contact\n-from {{ ref('stg_customers') }}\n+select\n+  customer_id,\n+  ssn\n+    as contact,\n+  1 as one\n+from {{ ref('my_project', 'stg_customers') }}\n"
+    for (const rubric of [DEFAULT_RUBRIC, { ...DEFAULT_RUBRIC, blockingRules: ["pii-into-mart", "select-pii-columns"] }])
+      for (const reviewers of [["pii_exposure", "dbt_patterns"], ["pii_exposure"], []]) {
+        const r = await run({ base: b, head: h, diff, reviewers, runner: piiRunner(["ssn"], classifyAll(/ssn|contact/)), compiled, rubric })
+        expect({ reviewers, critical: r.pii.some((f) => f.severity === "critical"), blocks: r.verdict === "REQUEST_CHANGES" }).toEqual({ reviewers, critical: false, blocks: false })
+      }
+  })
+})
+
+describe("`{% set %}` tags in every form", () => {
+  const model = (set: string, relation = "{{ s }}.customers") => `${set}\nselect customer_id, ssn from ${relation}`
+  const go = (b: string, h: string, compiledBase: string, compiledHead: string, reviewers: string[]) =>
+    run({ base: b, head: h, diff: "-x\n+y\n", reviewers, runner: piiRunner(["ssn"], classifyAll(/ssn/)), compiled: (side) => `select customer_id, ssn from ${side === "old" ? compiledBase : compiledHead}` })
+  const LANES = [["pii_exposure", "dbt_patterns"], ["pii_exposure"]]
+
+  test("a literal swap behind `+` white space control blocks", async () => {
+    for (const reviewers of LANES)
+      expectBlocks(await go(model("{%+ set s = 'masked' +%}"), model("{%+ set s = 'raw' +%}"), "masked.customers", "raw.customers", reviewers), reviewers)
+  })
+
+  test("a swap in a tuple assignment is reported, undecided", async () => {
+    const set = (schema: string) => `{% set (s, unused) = ('${schema}', 1) %}`
+    for (const reviewers of LANES) expectUndecided(await go(model(set("masked")), model(set("raw")), "masked.customers", "raw.customers", reviewers), reviewers)
+  })
+
+  test("a changed variable the relation only names as an attribute (`target.schema`) is no swap", async () => {
+    const relation = "{{ target.schema }}.customers"
+    for (const reviewers of LANES) {
+      const r = await go(model("{% set schema = 'masked' %}", relation), model("{% set schema = 'raw' %}", relation), "prod.customers", "ci.customers", reviewers)
+      expect({ reviewers, critical: r.pii.some((f) => f.severity === "critical"), blocks: r.verdict === "REQUEST_CHANGES" }).toEqual({ reviewers, critical: false, blocks: false })
+    }
+  })
+
+  test("an assignment that is always overwritten changes nothing", async () => {
+    const set = (first: string) => `{% set s = '${first}' %}\n{% set s = 'analytics' %}`
+    for (const reviewers of LANES) expectQuiet(await go(model(set("masked")), model(set("raw")), "prod.analytics.customers", "ci.analytics.customers", reviewers), reviewers)
+  })
+
+  test("the same edit under an `{% if %}` may still take effect: not quiet", async () => {
+    const set = (first: string) => `{% if var('x') %}{% set s = '${first}' %}{% endif %}\n{% set s = 'analytics' %}`
+    for (const reviewers of LANES) {
+      const r = await go(model(set("masked")), model(set("raw")), "prod.analytics.customers", "ci.analytics.customers", reviewers)
+      expect({ reviewers, reported: r.pii.length > 0 }).toEqual({ reviewers, reported: true })
+    }
+  })
+})
+
+describe("a relation whose table the code does not name is undecided, never a swap", () => {
+  const model = (from: string, set = "") => `${set}select customer_id, email\nfrom ${from}`
+
+  test("a `{% set %}` variable inside `source()` renamed or inlined", () => {
+    const base = model("{{ source(sch, 'customers') }}", "{% set sch = 'masked' %}\n")
+    expect(rawRelationsMatch(base, model("{{ source(schema_name, 'customers') }}", "{% set schema_name = 'masked' %}\n"))("customers")).toBe("unknown")
+    expect(rawRelationsMatch(base, model("{{ source('masked', 'customers') }}"))("customers")).toBe("unknown")
+    // Its literal replaced is a swap.
+    expect(rawRelationsMatch(base, model("{{ source(sch, 'customers') }}", "{% set sch = 'raw' %}\n"))("customers")).toBe("different")
+  })
+
+  test("a replaced relation beside a macro that may produce the same table name", () => {
+    const join = (source: string) => model(`{{ masked('customers') }} a\njoin {{ source('${source}', 'customers') }} b on b.customer_id = a.customer_id`)
+    expect(rawRelationsMatch(join("masked"), join("erp"))("customers")).toBe("unknown")
+  })
+
+  test("an `{% if %}` that chooses the relation, rewritten", () => {
+    const pick = (test: string, first: string, second: string) =>
+      model(`{% if target.name ${test} 'prod' %}{{ source('${first}', 'customers') }}{% else %}{{ source('${second}', 'customers') }}{% endif %}`)
+    expect(rawRelationsMatch(pick("==", "raw", "masked"), pick("!=", "masked", "raw"))("customers")).toBe("unknown")
+    expect(rawRelationsMatch(pick("==", "raw", "masked"), pick("==", "raw", "raw"))("customers")).toBe("unknown")
+  })
+})
+
+describe("a head the parser cannot follow is undecided when the base was followed", () => {
+  test("DuckDB `from … select`: same computation, never a block", async () => {
+    const b = "select customer_id, lower(email) as email\nfrom {{ ref('stg_customers') }}"
+    const h = "from {{ ref('stg_customers') }}\nselect customer_id, lower(email) as email"
+    const compiled = (side: "old" | "new") => (side === "old" ? b : h).replace("{{ ref('stg_customers') }}", side === "old" ? "analytics.prod.stg_customers" : "analytics.ci.stg_customers")
+    for (const reviewers of [["pii_exposure", "dbt_patterns"], ["pii_exposure"], []]) {
+      const r = await run({ base: b, head: h, diff: "-x\n+y\n", reviewers, runner: piiRunner(["email"], classifyAll(/email/)), compiled })
+      expect({ reviewers, critical: r.critical, blocks: r.verdict === "REQUEST_CHANGES" }).toEqual({ reviewers, critical: false, blocks: false })
+    }
+  })
+})
+
+describe("a raw base that gives a column another name proves nothing absent", () => {
+  test("an alias column list or an `unpivot` over the relation: a column named in the head is undecided", async () => {
+    const ref = "{{ ref('stg_customers') }}"
+    const h = `select customer_id,\n  email\nfrom ${ref}`
+    const bases = {
+      "alias column list": `select id as customer_id,\n  e as contact\nfrom ${ref} as t(id, e)`,
+      unpivot: `select customer_id,\n  v as contact\nfrom (unpivot ${ref} on columns('^em') into name k value v) u`,
+    }
+    for (const [label, b] of Object.entries(bases))
+      for (const reviewers of [["pii_exposure", "dbt_patterns"], ["pii_exposure"], []]) {
+        const r = await run({ base: b, head: h, diff: "-x\n+  email\n", reviewers, runner: piiRunner(["email"], classifyAll(/email/)), compiled: (side) => (side === "new" ? h.replace(ref, "analytics.stg_customers") : undefined) })
+        expect({ label, reviewers, critical: r.critical, blocks: r.verdict === "REQUEST_CHANGES" }).toEqual({ label, reviewers, critical: false, blocks: false })
+      }
   })
 })

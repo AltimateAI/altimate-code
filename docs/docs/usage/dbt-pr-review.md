@@ -377,7 +377,23 @@ rubric:
   (`lower(email) as email`) is compared by how it is computed from the source
   columns, not by how they are written or what its CTEs are called. Which
   column sits in which argument does count (`coalesce(m.email, r.email)`
-  reversed, where `m` masks the column, is reported). A source whose schema changes only in YAML
+  reversed, where `m` masks the column, is reported), also between two tables
+  with one name in different schemas (`crm.customers` and `erp.customers`);
+  when those two are `source()` calls compiled into another environment than
+  the base, the review cannot tell them apart, and a model that reads both gets
+  a non-blocking warning. An alias or qualifier inside `over (…)`,
+  `filter (…)` or `within group (…)` is not a change either, while a column
+  there switched to another table is. A read moved from one CTE or subquery to
+  another is reported, and so is one that skips a CTE that filters, joins or
+  groups, unless the new one is the old one plus a filter (fewer rows at most)
+  or is only a new layer on top; editing the CTE it reads is not
+  a change by itself, so a filter removed there is not detected. When a CTE's columns
+  cannot be listed (`* replace (…)`, a struct field), any change to its body
+  counts; when only the new version is in a shape the review does not follow
+  (DuckDB `from … select`), the column is a non-blocking warning. A `ref` or
+  `source` call with a variable argument, a macro call that stands for a
+  relation, and an `{% if %}` that chooses the relation do not name their
+  table: a change around them is a non-blocking warning, never a swap. A source whose schema changes only in YAML
   is flagged the same way when the same PR edits a `schema:`, `database:` or
   `identifier:` key in a source YAML (a YAML file that declares `sources:`; a
   deleted one counts; a schema set through a YAML anchor or a folded
@@ -395,7 +411,7 @@ rubric:
   column once), the columns are unknown, so any later-branch column (raw or
   computed) at or after that `*`'s position may go unreported: it is matched
   only by its position among the first branch's select items, which the `*`
-  throws off (one past the last of them is a non-blocking warning). Any column
+  throws off (a column past the last of them is a non-blocking warning). Any column
   of a later branch that itself selects `*` (`… union all select * from s`)
   is not reliably detected yet either. That
   comparison needs the base version's SQL; when it can't be compiled, a PII
@@ -404,7 +420,7 @@ rubric:
   is reported as new, as with a compiled base, and can block. The base cannot
   have exposed the name when it does not name it anywhere outside comments
   (string literals count), its final query has its own select list naming each
-  column (no `*`, no dynamic column selector such as `COLUMNS(…)`, no source
+  column (no `*`, though `count(*)` is fine as it reads no column; no dynamic column selector such as `COLUMNS(…)`, no source
   selected as a whole row such as `select c` or `to_json(c)`, no struct or array
   expansion such as `unnest(payload)`, no Unicode-escaped name such as
   `U&"e\006Dail"`; a final `table c` or `from c` selects
@@ -414,8 +430,9 @@ rubric:
   unaliased `ref`, or a quote, block comment or dollar tag left unclosed leave
   it undecided), and it holds no Jinja but `ref`, `source`, `config`, `this` and
   `if`/`for`/`set` tags (a macro call, a variable or an `{% include %}` could
-  emit any column). The proof is about the output name, so a renamed PII output
-  (`email as contact`) is reported as new. The pattern check also blocks
+  emit any column). The proof covers the output name and the source columns it reads:
+  `email as contact` is new only when the base names neither `contact` nor
+  `email`; over a base that already names `email` it is a non-blocking warning. The pattern check also blocks
   without a compiled base when the diff adds a highly sensitive column (an SSN,
   a passport or card number, a date of birth) to a `marts/` or `reporting/`
   model, the base file's own SQL cannot expose that column (by the same test),

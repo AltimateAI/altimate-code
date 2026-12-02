@@ -1004,7 +1004,7 @@ async function piiClassifyLane(
   runner: ReviewRunner,
   dialect: string,
   /** The file's raw base as `rawBaseCode` reads it, parsed once per file. */
-  baseCode: () => string | undefined,
+  baseLacks: (column: string) => boolean,
 ): Promise<{ findings: Finding[]; classifiedColumns: Set<string>; completed: boolean }> {
   const empty = { findings: [], classifiedColumns: new Set<string>(), completed: false }
   if (!runner.classifyPii) return empty
@@ -1051,7 +1051,7 @@ async function piiClassifyLane(
   const highExposureLayer = /(^|\/)(marts|reporting)\//.test(file.path)
   // Without a compiled base, every head column counts as "introduced", so a
   // pre-existing column can't be told apart: never escalate to critical then,
-  // unless the raw base provably lacks the output name (it cannot have exposed it).
+  // unless the raw base provably lacks the output (`baseLacks`: it cannot have exposed it).
   const baseUnknown = hasOldSide(file) && !ctx.engineOldSql
   for (const p of pii) {
     const classification = String(p.classification ?? "")
@@ -1059,7 +1059,7 @@ async function piiClassifyLane(
     const minConfidence = lowRiskClass ? PII_LOW_RISK_MIN_CONFIDENCE : PII_DEFAULT_MIN_CONFIDENCE
     if (p.confidence < minConfidence || !p.column) continue
     const col = p.column.toLowerCase()
-    const undecided = baseUnknown && !rawBaseLacks(baseCode(), [col])
+    const undecided = baseUnknown && !baseLacks(col)
     const highConfidence = p.confidence >= 0.9
     const severity: Severity = highExposureLayer && highConfidence && !lowRiskClass && !undecided ? "critical" : "warning"
     out.push(
@@ -1174,6 +1174,8 @@ const RAW_BASE_STAR = /(?:^|[\s.(])\*(?=\s|$|[a-z(),])|(?<![\w$."`])columns\s*\(
  *  backtick names, and dollar-quoted strings. */
 const RAW_BASE_TOKEN =
   /\{#[\s\S]*?#\}|\{\{[\s\S]*?\}\}|\{%[\s\S]*?%\}|\/\*[\s\S]*?\*\/|--[^\n]*|^[ \t]*\/\/[^\n]*|'(?:[^'\\]|''|\\[\s\S])*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`|(?<![\w$])\$([A-Za-z_]\w*)?\$[\s\S]*?\$\1\$/gm
+/** The same pass where a backslash in a single-quoted literal is plain text. */
+const RAW_BASE_TOKEN_PLAIN_BACKSLASH = new RegExp(RAW_BASE_TOKEN.source.replace(String.raw`'(?:[^'\\]|''|\\[\s\S])*'`, "'(?:[^']|'')*'"), "gm")
 /** Text outside every `RAW_BASE_TOKEN` that opens one it never closes. */
 const RAW_BASE_UNCLOSED = /['"`]|\/\*|\{[{#%]|(?<![\w$])\$(?:[A-Za-z_]\w*)?\$/
 /** From that pass: the base's `code` (comments blanked; literals, quoted names,
@@ -1182,14 +1184,16 @@ const RAW_BASE_UNCLOSED = /['"`]|\/\*|\{[{#%]|(?<![\w$])\$(?:[A-Za-z_]\w*)?\$/
  *  contents emptied and parentheses in quoted names blanked, so `'it\'s'`,
  *  `$$x$$` and `"total (usd)"` parse). `undefined` when a construct is left
  *  unclosed: the pass cannot tell where it ends. */
-function rawBaseTexts(sql: string): { code: string; readable: string } | undefined {
+function rawBaseTexts(sql: string, grammar = RAW_BASE_TOKEN): { code: string; readable: string } | undefined {
   let code = ""
   let readable = ""
   let at = 0
-  for (const m of sql.matchAll(RAW_BASE_TOKEN)) {
+  let escapedQuote = false
+  for (const m of sql.matchAll(grammar)) {
     const gap = sql.slice(at, m.index)
     if (RAW_BASE_UNCLOSED.test(gap)) return undefined
     const token = m[0]
+    if (token.startsWith("'") && /\\'/.test(token.slice(1, -1))) escapedQuote = true
     const comment = /^(?:\{#|\/\*|--)/.test(token)
     const slashes = !comment && /^[ \t]*\/\//.test(token)
     code += gap + (comment ? " " : token)
@@ -1199,7 +1203,12 @@ function rawBaseTexts(sql: string): { code: string; readable: string } | undefin
     at = m.index + token.length
   }
   const rest = sql.slice(at)
-  return RAW_BASE_UNCLOSED.test(rest) ? undefined : { code: code + rest, readable: readable + rest }
+  if (RAW_BASE_UNCLOSED.test(rest)) return undefined
+  // `\'` escapes the quote on Snowflake and BigQuery and ends the literal on
+  // Postgres and DuckDB. When the base also reads fully the second way, the
+  // pass cannot tell which text is code.
+  if (escapedQuote && grammar === RAW_BASE_TOKEN && rawBaseTexts(sql, RAW_BASE_TOKEN_PLAIN_BACKSLASH)) return undefined
+  return { code: code + rest, readable: readable + rest }
 }
 /** What `rawBaseLacks` reads from a raw base, parsed once per file: its code
  *  without comments, or `undefined` when the base is undecided for every column. */
@@ -1253,7 +1262,15 @@ async function sourceYamlEdited(
   const declaresSources = contents.some((c) => /^["']?sources["']?\s*:/m.test(c)) || looksLikeSourceYml(file.diff)
   if (contents.length && !declaresSources) return false
   if (file.status === "deleted" || !file.diff?.trim()) return true
-  return file.diff.split("\n").some((line) => !/^(?:\+\+\+|---)(?:\s|$)/.test(line) && SOURCE_KEY_EDIT.test(line))
+  // A key whose line changed only in its trailing comment or spacing did not move.
+  const keyLines = file.diff.split("\n").filter((line) => !/^(?:\+\+\+|---)(?:\s|$)/.test(line) && SOURCE_KEY_EDIT.test(line))
+  const written = (sign: string) =>
+    keyLines
+      .filter((line) => line.startsWith(sign))
+      .map((line) => line.slice(1).replace(/\s+#.*$/, "").trim())
+      .sort()
+      .join("\n")
+  return keyLines.length > 0 && written("-") !== written("+")
 }
 
 export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelope> {
@@ -1450,9 +1467,12 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   // The output name comes from the head's final-select item that spans the line
   // and reads the column raw, so an alias on the next line counts; else the
   // twin's own alias, else the column.
-  const isBaseExposed = (file: string, column: string, alias?: string, line?: string) => {
+  const twinOutputNames = (file: string, column: string, alias?: string, line?: string) => {
     const spanning = line ? headItemsOnLine(file, line).filter((i) => i.scope === ROOT_SCOPE && i.rawColumn === column) : []
-    const names = spanning.length ? [...new Set(spanning.map((i) => i.name!))] : [alias ?? column]
+    return spanning.length ? [...new Set(spanning.map((i) => i.name!))] : [alias ?? column]
+  }
+  const isBaseExposed = (file: string, column: string, alias?: string, line?: string) => {
+    const names = twinOutputNames(file, column, alias, line)
     const head = outputs(file, "new").raw
     const exposed = baseRawPii(file)
     return names.every((name) => {
@@ -1494,7 +1514,7 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
       if (
         reads.every((ref) => covered(ref) || refCovered(ref, baseReads, env)) &&
         !!baseLineage &&
-        [...(head.lineage.get(name) ?? [])].every((sig) => lineageCovered(sig, baseLineage, env))
+        [...(head.lineage.get(name) ?? [])].every((sig) => lineageCovered(sig, baseLineage, env, { base, head }))
       )
         return true
     }
@@ -1514,7 +1534,7 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
         .filter((ref) => !ref.startsWith("?"))
         .every((ref) => refCovered(ref, baseReads, env))
       const baseLineage = base.lineage.get(name)
-      return sameReads && [...(head.lineage.get(name) ?? [])].every((record) => lineageCovered(record, baseLineage, env))
+      return sameReads && [...(head.lineage.get(name) ?? [])].every((record) => lineageCovered(record, baseLineage, env, { base, head }))
     }
     // Unresolved only through a plain `*`: a shape the parser does not model (a
     // parenthesised top-level union, `* except (…)`) is reported. A `*` the
@@ -1538,6 +1558,16 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
       const env = envOf(file)
       return [...outputs(file, "new").unmapped].every((r) => lineageCovered(r, unmapped, env)) ? "exposed" : "undecided"
     }
+    // The head reads a column no source explains while the base explained all
+    // of its reads, and the head as a whole is in a shape the parser does not
+    // follow (DuckDB `from … select`): what it computes cannot be compared.
+    const unexplained = (side: "old" | "new") => [...(outputs(file, side).reads.get(name) ?? [])].some((ref) => ref.startsWith("?"))
+    // A UNION whose `*` cannot be placed on one side only (a `*` written out
+    // as columns, or the reverse): the name's records are not comparable.
+    const [was, now] = [outputs(file, "old"), outputs(file, "new")]
+    if (was.unionBranches > 1 && now.unionBranches > 1 && was.unionStar !== now.unionStar) return "undecided"
+    const followed = (side: "old" | "new") => !outputs(file, side).unfollowed
+    if (!followed("new") && followed("old") && unexplained("new") && !unexplained("old") && outputs(file, "old").names.has(name)) return "undecided"
     if (!unknownAsked.value) return "new"
     return isBaseExposedOutput(file, name, basePii, envOf(file, { unknownAsSame: true })) ? "undecided" : "new"
   }
@@ -1547,6 +1577,16 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   const baseCode = (file: string) => {
     if (!rawBaseCodeByFile.has(file)) rawBaseCodeByFile.set(file, rawBaseCode(ctxByPath.get(file)?.oldSql))
     return rawBaseCodeByFile.get(file)
+  }
+  // The raw base cannot have exposed the head output `column`: it names neither
+  // that output nor any source column the output reads (`email as contact`
+  // over a base that selects `email` is a rename, not a new exposure).
+  const baseLacksOutput = (file: string, column: string) => {
+    const head = outputs(file, "new")
+    // An output the parser does not find in the head: what it reads is unknown.
+    if (!head.names.has(column) && !head.passthrough) return false
+    const reads = [...(head.reads.get(column) ?? [])].map((ref) => ref.slice(ref.lastIndexOf(".") + 1))
+    return rawBaseLacks(baseCode(file), [...new Set([column, ...reads])])
   }
   for (const ctx of ctxByPath.values()) {
     const tasks: Promise<Finding[]>[] = []
@@ -1584,7 +1624,7 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     const currentCtx = ctx
     tasks.push(
       (async () => {
-        const diffScopedPii = await piiClassifyLane(currentCtx, input.runner, dialect, () => baseCode(currentCtx.file.path))
+        const diffScopedPii = await piiClassifyLane(currentCtx, input.runner, dialect, (col) => baseLacksOutput(currentCtx.file.path, col))
         if (diffScopedPii.completed) {
           diffScopedPiiCompletedFiles.add(currentCtx.file.path)
           classifiedPiiColumnsByFile.set(currentCtx.file.path, diffScopedPii.classifiedColumns)
@@ -1620,7 +1660,7 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
           )
           fallbackPii = fallbackPii.filter((col) => exposure.get(col) !== "exposed")
           // Without a compiled base a column is undecided unless the raw base
-          // provably lacks that output name.
+          // provably lacks that output (its name and the columns it reads).
           const baseUnknown = hasOldSide(currentCtx.file) && !currentCtx.engineOldSql
           findings.push(
             ...piiLane(
@@ -1628,7 +1668,7 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
               fallbackPii,
               (col) =>
                 exposure.get(col) === "undecided" ||
-                (baseUnknown && !rawBaseLacks(baseCode(currentCtx.file.path), [col.toLowerCase()])),
+                (baseUnknown && !baseLacksOutput(currentCtx.file.path, col.toLowerCase())),
             ),
           )
         }
@@ -1739,13 +1779,19 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   // undecided), at the highest severity it gave each. A regex twin for such a
   // column at no higher severity only repeats that finding.
   const enginePiiByFile = new Map<string, Map<string, Severity>>()
+  // Per file, the output columns an engine PII lane reported as undecided.
+  const undecidedPiiByFile = new Map<string, Set<string>>()
   for (const f of flat) {
-    if (f.category !== "pii_exposure" || f.confidence === "unknown") continue
+    if (f.category !== "pii_exposure") continue
     const result = (f.evidence?.result ?? {}) as { column?: string; columns?: string[] }
     const tool = f.evidence?.tool
     const columns = tool === "altimate_core.classify_pii" ? [result.column] : tool === "schema.detect_pii" ? (result.columns ?? []) : []
     for (const c of columns) {
       if (!c) continue
+      if (f.confidence === "unknown") {
+        undecidedPiiByFile.set(f.file, (undecidedPiiByFile.get(f.file) ?? new Set<string>()).add(c.toLowerCase()))
+        continue
+      }
       const perFile = enginePiiByFile.get(f.file) ?? new Map<string, Severity>()
       const prev = perFile.get(c.toLowerCase())
       if (!prev || SEVERITY_ORDER[f.severity] > SEVERITY_ORDER[prev]) perFile.set(c.toLowerCase(), f.severity)
@@ -1756,6 +1802,12 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     const severity = enginePiiByFile.get(twin.file)?.get(output.toLowerCase())
     return !!severity && SEVERITY_ORDER[severity] >= SEVERITY_ORDER[twin.severity]
   }
+  // The engine already reports `output` as undecided: a regex twin for it that
+  // is not proven new would report as new what the engine could not decide.
+  // The output is named as `isBaseExposed` names it: by the select item that
+  // spans the twin's line, so an alias on the next line counts.
+  const engineUndecided = (twin: Finding, column: string, alias?: string, line?: string) =>
+    twinOutputNames(twin.file, column, alias, line).every((name) => !!undecidedPiiByFile.get(twin.file)?.has(name.toLowerCase()))
   // Per file, the concatenated rule names core's AST lint actually emitted —
   // so we suppress a regex twin only when core genuinely covered that concern.
   const coreRulesByFile = new Map<string, string>()
@@ -1924,6 +1976,7 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
         if (result.line && isReindented(f.file, result.line)) return false
         if (!result.column) return !diffScopedPiiCompletedFiles.has(f.file)
         if (engineReported(f, result.alias ?? result.column)) return false
+        if (!proven && engineUndecided(f, result.column, result.alias, result.line)) return false
         // Suppress when core's classifier actually CONSIDERED that column (flagged
         // or deliberately muted). A column core never classified falls through.
         // A proven-new twin is dropped only when core muted the column, not when
@@ -1940,6 +1993,7 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
       const items = result.items ?? []
       if (items.length && items.every((i) => isReindented(f.file, i.line) || isBaseExposed(f.file, i.column, i.alias, i.line))) return false
       if (items.length && items.every((i) => engineReported(f, i.alias ?? i.column))) return false
+      if (!proven && items.length && items.every((i) => engineUndecided(f, i.column, i.alias, i.line))) return false
       // Otherwise suppress only when a precise detector actually EMITTED a PII
       // finding for the file (so the exposure is reported by the better source,
       // not silently dropped).
