@@ -1691,6 +1691,9 @@ export namespace Telemetry {
         /** Where the review base came from (flag, github_event, default_branch, …). */
         base_source?: string
         out_of_scope_files?: number
+        /** `--all-projects` runs only: the number of dbt projects the PR touched (absent on a
+         *  single-project run). The token, cost, file and finding counts are then sums over them. */
+        projects?: number
         /** Engine calls that threw during the review (their checks did not run). */
         engine_errors?: number
         stale_manifest?: boolean

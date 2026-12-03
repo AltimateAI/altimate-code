@@ -139,8 +139,17 @@ function renderSummaryWith(env: VerdictEnvelope, opts: RenderOptions): string {
   if (opts.allowSilent !== false && isSilentClean(env)) return ""
   const lines: string[] = [REVIEW_MARKER, "", `## ${verdictHeadline(env)}`, ""]
   if (opts.priorBlockNote) lines.push(`> ℹ️ ${opts.priorBlockNote}`, "")
-
-  if (env.summary.degraded) {
+  const projects = env.scope?.projects ?? []
+  lines.push(...projectLines(projects))
+  // In a multi-project review the banner names the lint-only projects when not every project is.
+  const lintOnly = projects.filter((p) => p.lintOnly)
+  if (env.summary.degraded && lintOnly.length && lintOnly.length < projects.filter((p) => !p.status).length) {
+    lines.push(
+      `> ⚙️ **Lint-only** for ${listProjects(lintOnly)} — no changed model there resolved against a dbt manifest, so`,
+      "> lineage, equivalence and data-impact checks were skipped for it. The other projects were reviewed with their manifest.",
+      "",
+    )
+  } else if (env.summary.degraded) {
     lines.push(
       "> ⚙️ **Lint-only run** — no changed model resolved against a dbt manifest, so lineage, equivalence and",
       "> data-impact checks were skipped. Wire `manifest_path` (and optionally warehouse creds) for the full verdict.",
@@ -276,6 +285,49 @@ function renderSummaryWith(env: VerdictEnvelope, opts: RenderOptions): string {
     )
   }
   return [...lines, ...tail].join("\n")
+}
+
+/** Most project names listed on one line; the rest are counted. */
+const PROJECTS_LISTED_MAX = 20
+
+type ProjectEntry = NonNullable<NonNullable<VerdictEnvelope["scope"]>["projects"]>[number]
+
+/** Longest project root shown in the comment; longer ones are cut (the envelope keeps them whole). */
+const PROJECT_LABEL_MAX = 100
+
+/** A dbt project root for the comment: one code span (newline-safe), "." for the repository root. */
+export function projectLabel(root: string): string {
+  const name = root || "."
+  return codeSpan(name.length > PROJECT_LABEL_MAX ? `${name.slice(0, PROJECT_LABEL_MAX - 1)}…` : name)
+}
+
+/** Project roots as code spans, the rest counted. */
+function listProjects(projects: ProjectEntry[]): string {
+  const shown = projects.slice(0, PROJECTS_LISTED_MAX).map((p) => projectLabel(p.root) + (p.added ? " (new in this PR)" : ""))
+  const rest = projects.length - shown.length
+  return shown.join(", ") + (rest ? ` and ${rest} more` : "")
+}
+
+/** The `--all-projects` header: the projects reviewed, and those not reviewed or whose review failed (fixed text). */
+function projectLines(projects: ProjectEntry[]): string[] {
+  const reviewed = projects.filter((p) => !p.status)
+  const budget = projects.filter((p) => p.status === "budget")
+  const failed = projects.filter((p) => p.status === "failed")
+  if (projects.length < 2 && !budget.length && !failed.length && !projects.some((p) => p.added)) return []
+  const out: string[] = []
+  if (reviewed.length)
+    out.push(`Reviewed ${reviewed.length} dbt project${reviewed.length === 1 ? "" : "s"}: ${listProjects(reviewed)}`, "")
+  if (budget.length)
+    out.push(
+      `> ℹ️ Not reviewed: the \`--all-projects\` time budget ran out before ${listProjects(budget)} started; this verdict is not a clean approval.`,
+      "",
+    )
+  if (failed.length)
+    out.push(
+      `> ℹ️ The review of ${listProjects(failed)} hit an internal error; this verdict is not a clean approval. See the job log for details.`,
+      "",
+    )
+  return out
 }
 
 // Shares of the comment budget for the fixed metadata, so it never crowds out

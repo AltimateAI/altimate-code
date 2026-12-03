@@ -192,6 +192,29 @@ export const ReviewScope = z.object({
    *  project, moved, not a dbt file, no check at this tier, no manifest), with
    *  the reason; also repeats the `unverified` entries. */
   notReviewed: z.array(z.object({ path: z.string(), reason: z.string() })).default([]),
+  /** Multi-project review (`--all-projects`): each dbt project the PR touches
+   *  (projects are taken from the base commit), its changed-file count and its
+   *  own verdict. Empty when the PR touches no project. */
+  projects: z
+    .array(
+      z.object({
+        root: z.string(),
+        files: z.number().int().nonnegative(),
+        verdict: Verdict,
+        mode: ReviewMode.optional(),
+        /** The project's own manifest and policy (the top level keeps one only when all agree). */
+        manifestHash: z.string().optional(),
+        policyHash: z.string().optional(),
+        /** `budget`: not reviewed, the run's time budget ran out before it started;
+         *  `failed`: its review threw. Either keeps the run from approving. */
+        status: z.enum(["budget", "failed"]).optional(),
+        /** The project does not exist at the base commit (this PR adds it). */
+        added: z.literal(true).optional(),
+        /** Reviewed without a manifest (lint-only). */
+        lintOnly: z.literal(true).optional(),
+      }),
+    )
+    .optional(),
 })
 export type ReviewScope = z.infer<typeof ReviewScope>
 
@@ -292,6 +315,17 @@ export const VerdictEnvelope = z.object({
       /** Estimated USD cost from the model's price table. */
       cost: z.number().nonnegative().optional(),
       calls: z.number().int().nonnegative().optional(),
+      /** Multi-project review (`--all-projects`): each project's AI lane state. */
+      projects: z
+        .array(
+          z.object({
+            root: z.string(),
+            state: z.string(),
+            reason: z.string().optional(),
+            calls: z.number().int().nonnegative().optional(),
+          }),
+        )
+        .optional(),
       /** Generator findings replayed from an earlier envelope: tokens, cost and calls are that run's. */
       replayed: z.boolean().optional(),
       /** The replayed envelope did not list every generator finding. */

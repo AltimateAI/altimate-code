@@ -139,6 +139,8 @@ export function emitReviewRun(input: {
       ai_verify_discarded: env.ai?.verifier?.discarded,
       base_source: env.scope?.baseSource,
       out_of_scope_files: env.scope?.outOfScopeFiles ?? 0,
+      // `--all-projects` runs only: how many dbt projects the PR touched (absent on a single-project run).
+      projects: env.scope?.projects?.length,
       engine_errors: env.engineErrors?.reduce((n, e) => n + e.count, 0) ?? 0,
       stale_manifest: env.staleManifest === true,
       critical: env.summary.critical,

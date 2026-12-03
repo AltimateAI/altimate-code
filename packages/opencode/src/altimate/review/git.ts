@@ -278,22 +278,27 @@ export async function gitRepoRoot(cwd: string): Promise<string | undefined> {
   }
 }
 
-/** Every tracked file at `ref` (default HEAD), repo-root relative; undefined when git can't list it. */
-export async function listFilesAt(cwd: string, ref?: string): Promise<string[] | undefined> {
+/** Every tracked file at `ref` (default HEAD), repo-root relative; undefined when git can't list it
+ *  (`onError` receives the error). */
+export async function listFilesAt(cwd: string, ref?: string, onError?: (err: unknown) => void): Promise<string[] | undefined> {
   try {
-    const out = await git(["ls-tree", "-r", "--full-tree", "--name-only", ref || "HEAD"], cwd)
-    return out.split("\n").filter(Boolean)
-  } catch {
+    // -z: paths verbatim (no C-quoting of non-ASCII or special characters).
+    const out = await git(["ls-tree", "-r", "-z", "--full-tree", "--name-only", ref || "HEAD"], cwd)
+    return out.split("\0").filter(Boolean)
+  } catch (err) {
+    onError?.(err)
     return undefined
   }
 }
 
-/** Files in the index plus untracked, non-ignored files (the working tree), repo-root relative; undefined when git fails. */
-export async function listWorkingTreeFiles(cwd: string): Promise<string[] | undefined> {
+/** Files in the index plus untracked, non-ignored files (the working tree), repo-root relative; undefined when git fails
+ *  (`onError` receives the error). */
+export async function listWorkingTreeFiles(cwd: string, onError?: (err: unknown) => void): Promise<string[] | undefined> {
   try {
-    const out = await git(["ls-files", "--full-name", "--cached", "--others", "--exclude-standard", "--", ":(top)"], cwd)
-    return out.split("\n").filter(Boolean)
-  } catch {
+    const out = await git(["ls-files", "-z", "--full-name", "--cached", "--others", "--exclude-standard", "--", ":(top)"], cwd)
+    return out.split("\0").filter(Boolean)
+  } catch (err) {
+    onError?.(err)
     return undefined
   }
 }

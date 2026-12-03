@@ -2,7 +2,7 @@ import path from "node:path"
 import { readFile, realpath, stat, access, readdir } from "node:fs/promises"
 import YAML from "yaml"
 import { Installation } from "../../installation"
-import { loadReviewPolicy, policyHash, resolveRubric } from "./config"
+import { headPolicyChanges, loadReviewPolicy, policyHash, resolveRubric } from "./config"
 import { SEVERITY_ORDER, type Severity } from "./finding"
 import {
   collectChangedFiles,
@@ -33,6 +33,9 @@ import { aiVerifyEnabled } from "./ai-verify"
 import type { ReviewMode, VerdictEnvelope } from "./verdict"
 import type { ChangedFile } from "./diff-filter"
 
+/** How long past a shortened AI lane deadline the review waits for the lane (as orchestrate does by default). */
+const AI_LANE_GUARD_MS = 60_000
+
 /**
  * End-to-end review entry point: load `.altimate/review.yml`, collect the diff,
  * run the deterministic recipe against the Rust core, and return a signed
@@ -48,6 +51,9 @@ export interface ReviewPullRequestOptions {
   head?: string
   /** Override the manifest path from config. */
   manifestPath?: string
+  /** Directories whose `.altimate/review` policy applies, in order, when `cwd` has none
+   *  (`--all-projects`: the ancestors of `cwd` up to the repository root, nearest first). */
+  policyFallbackDirs?: string[]
   /** Override the review mode from config. */
   mode?: ReviewMode
   /** Override the minimum severity to surface. */
@@ -73,6 +79,10 @@ export interface ReviewPullRequestOptions {
   /** G2 — [EXPERIMENTAL] bypass the tier classifier with the supplied tier.
    *  Envelope carries `tierForced: true` when used. Debug / bench only. */
   forceTier?: "trivial" | "lite" | "full"
+  /** Every file the PR changes, when `changedFiles` is a subset of it (multi-project review). */
+  prFiles?: string[]
+  /** A shorter AI lane deadline than the default (multi-project review: what is left of its time budget). */
+  aiLaneTimeoutMs?: number
 }
 
 /** dbt adapter_type → core SQL dialect. Mostly identity; a few aliases. */
@@ -280,14 +290,29 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
 
   // The policy (.altimate/review.yml) comes from the BASE commit, so the PR
   // under review cannot relax its own rules; what it would change is listed.
-  const cwdRel = await repoRelative(gitRoot, opts.cwd, true)
-  const policy = await loadReviewPolicy({
-    cwd: opts.cwd,
-    readBase:
-      resolved && cwdRel !== undefined
-        ? (rel) => showAtRef(opts.cwd, resolved.sha, path.posix.join(cwdRel, rel))
-        : undefined,
-  })
+  // The first of cwd and `policyFallbackDirs` that has a policy file wins.
+  const policyAt = async (dir: string) => {
+    const dirRel = await repoRelative(gitRoot, dir, true)
+    return loadReviewPolicy({
+      cwd: dir,
+      readBase:
+        resolved && dirRel !== undefined ? (rel) => showAtRef(opts.cwd, resolved.sha, path.posix.join(dirRel, rel)) : undefined,
+    })
+  }
+  const policyHere = await policyAt(opts.cwd)
+  let policy = policyHere
+  for (const dir of opts.policyFallbackDirs ?? []) {
+    if (policy.source !== "default") break
+    policy = await policyAt(dir)
+  }
+  if (policy !== policyHere) {
+    // A policy file the PR adds in cwd replaces the inherited one once merged: list
+    // what it changes relative to the policy applied (relative to the defaults when
+    // no directory has one on the base branch).
+    const addedHere =
+      policy.source === "base" ? await headPolicyChanges(opts.cwd, policy.config) : policyHere.changedInPr
+    policy.changedInPr = [...new Set([...policy.changedInPr, ...addedHere])]
+  }
   const config = policy.config
   if (policy.changedInPr.length) {
     process.stderr.write(
@@ -529,7 +554,13 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
     // so a missing default silently regresses envelope provenance for tool-
     // path verdicts.
     cliVersion: opts.cliVersion ?? Installation.VERSION,
-    aiReview: opts.noAi || config.ai === false ? undefined : runAiReview,
+    aiReview:
+      opts.noAi || config.ai === false
+        ? undefined
+        : opts.aiLaneTimeoutMs
+          ? (input) => runAiReview(input, { laneTimeoutMs: opts.aiLaneTimeoutMs })
+          : runAiReview,
+    aiLaneTimeoutMs: opts.aiLaneTimeoutMs ? opts.aiLaneTimeoutMs + AI_LANE_GUARD_MS : undefined,
     aiDisabledReason,
     aiModel: opts.aiModel,
     aiGraphContext: process.env.ALTIMATE_REVIEW_AI_GRAPH === "1",
@@ -542,7 +573,7 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
     // A git object is never a symlink target; the working tree can hold one.
     isSymlink: opts.head ? undefined : (p) => isSymlinkInside(gitRoot, p),
     // Every changed path (filtered by the orchestrator): the AI's test-gap list and the verifier's test files.
-    prFiles: collected.map((f) => f.path),
+    prFiles: opts.prFiles ?? collected.map((f) => f.path),
     prTitle: opts.prTitle,
     prBody: opts.prBody,
     explainTier: opts.explainTier,

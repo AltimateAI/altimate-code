@@ -118,6 +118,7 @@ Options:
 | `--explain-tier` | Emit the classifier's tier-reason list on the verdict envelope so you can see why a diff was rated `trivial`, `lite`, or `full`. Reasons already surface in the PR comment for `full`-tier runs — this flag adds them to `trivial`/`lite` for debugging. |
 | `--force-tier <tier>` | **[EXPERIMENTAL / bench debug]** Bypass the classifier and force `trivial` / `lite` / `full`. The verdict envelope carries `tierForced: true` and the classifier's original decision for audit. |
 | `--json` / `--output <file>` | Emit the verdict envelope as JSON. |
+| `--all-projects` | Off by default. Review every dbt project the PR touches in a repository with several, and post one merged verdict and one comment. See [several dbt projects in one repository](#all-projects). |
 
 <a id="exit-codes"></a>Exit codes:
 
@@ -257,6 +258,57 @@ With `project_dir`, compile from that folder and write next to its own
 **Monorepos:** set `project_dir` to the folder holding `dbt_project.yml`. Only
 changes inside it are reviewed, `manifest_path` is resolved relative to it, and
 changes elsewhere are counted in the comment.
+
+<a id="all-projects"></a>**Several dbt projects in one repository (`--all-projects`).** Off by
+default: without the flag the review covers the one project at `--cwd`
+(`project_dir`), exactly as before. With it:
+
+- **Projects come from the base commit.** Every `dbt_project.yml` (or `.yaml`)
+  in the commit the PR branched from marks a project; directories named
+  `dbt_packages`, `target`, `node_modules`, `.venv`, `venv` and `site-packages`
+  are skipped. Each changed file goes to the deepest project that contains it
+  at the base, or, when no project directory contains it, to every project
+  whose base `model-paths`/`macro-paths`/... list it (a shared `../shared/macros`).
+  A PR therefore cannot move its own files out of review: a `dbt_project.yml`
+  it adds inside an existing project is listed as not fully verified and the
+  files stay with the base project; one it removes or moves away, or whose
+  resource paths it changes, is listed too and, when that project has other
+  changed files, keeps the run from approving. A project that exists only in
+  the PR and holds files no base project contains is reviewed as its own
+  project and marked "new in this PR". A file moved from one project to another
+  is reviewed on both sides: as a deletion in the old project (its downstream
+  models there) and as an addition in the new one. Files outside every project
+  are listed as not reviewed.
+- **Each project is reviewed on its own**, from its own directory: its own
+  manifest (`target/manifest.json` there), its own layout, and the nearest
+  `.altimate/review.yml` at or above it up to the repository root, read from the
+  base branch as in a single-project review (a sibling's policy never applies).
+  `--mode`/`--severity` can only tighten each project's policy. An explicit
+  `--manifest` goes only to the project that contains it, or, when it lies
+  outside every project, to the project the command runs in (`--cwd`); every
+  other project discovers its own.
+- **Verdicts combine worst-first.** The most severe project verdict wins, and
+  each project's warning threshold and mode apply to that project alone (three
+  warnings spread over three projects do not block). A project whose review did
+  not complete (an engine error, a failed file, a model without compiled head
+  SQL) or threw keeps the merged run from approving; a project that threw also
+  sets `internalFailure`, so the CLI exits `3` as on a single project. The
+  headline counts each project's own findings, and a lint-only banner names the
+  projects that ran without a manifest.
+- **One time budget.** Projects are reviewed one after another within 30
+  minutes overall (`ALTIMATE_REVIEW_ALL_PROJECTS_BUDGET_MS` changes it). Each
+  project's advisory AI lane gets at most the time left. A project not started
+  when the budget runs out is listed as not reviewed, and the run does not
+  approve.
+- **The comment** names the projects reviewed (as code spans), those not
+  reviewed and those whose review failed; the envelope lists each project with
+  its verdict, mode, manifest and policy hash in `scope.projects`, and the
+  `review_run` telemetry carries the project count.
+- **The GitHub Action builds a manifest for one `project_dir` only** and has no
+  input for this flag. To use it, run `altimate review --all-projects` in your
+  own workflow step; projects you do not compile there run lint-only (and a
+  model without compiled head SQL keeps the run from approving), so compile each
+  project you want reviewed in full (`dbt compile` in each project directory).
 
 **What the comment tells you it could not check:** findings the engine could not
 decide, models without compiled SQL, files outside the project, and whether the
