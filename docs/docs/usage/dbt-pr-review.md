@@ -302,6 +302,8 @@ riskTierPathTokens:           # OFF by default — see "Risk-tier path tokens" b
   finops: [preset:finops]     # promote any FinOps-named path to `full` tier
   pii: [ssn, email, phone]    # or supply your own case-insensitive tokens
 allowForceTier: true          # set false in gate CI: --force-tier is then rejected
+checkContractColumns: false   # opt-in: new columns missing from an enforced contract (CI that doesn't run `dbt build`)
+consumerColumnLists: []       # OFF by default — see "Consumers outside dbt" below
 rubric:
   blockOn: [lineage_breakage, contract_violation, pii_exposure, semantic_change]
   warningPatternThreshold: 3
@@ -340,6 +342,55 @@ rubric:
 - **A blocking review stays until it is dismissed.** The review re-runs on each
   push and posts its own verdict; an earlier blocking review is not dismissed
   automatically.
+
+### Consumers outside dbt
+
+A column removed or renamed can break readers the dbt DAG doesn't show. With a
+manifest, the review reports:
+
+- **Exposures and contracts.** Removing a column from a model that has
+  `exposures` (dashboards, apps, ML) or an enforced contract names those
+  consumers and suggests a deprecation period or a new model version.
+  Downstream dbt models that select the column are reported separately, with
+  the models named.
+- **Contract vs `SELECT` (opt-in).** A new column missing from an enforced
+  contract fails `dbt build`, so this is off by default. Turn it on with
+  `checkContractColumns: true` when CI runs only `dbt parse` or `dbt compile`.
+  A column the PR declares in a changed yml counts as declared even when the
+  manifest predates the PR. It comments; it never blocks.
+- **Explicit column lists (opt-in).** Some projects copy a model's columns
+  into code outside dbt: an export or reverse-ETL script, a feature list, an
+  API schema. Name those files and the list's pattern, and when a PR adds or
+  removes a model's columns, each matching list must follow.
+
+```yaml
+consumerColumnLists:
+  - files: "exports/**/*.py"                        # repo-relative glob
+    pattern: "COLUMNS\\s*=\\s*\\[([^\\]]*)\\]"        # first capture group = the list
+    model: fct_orders                               # omit: the list's own line must name the model
+```
+
+Without `model`, a list mirrors the model its own lines name: a dict key or
+call argument on the line the list opens on (`"fct_orders": [`,
+`load("fct_orders", [...])`), or its identifier when that is exactly the
+model's name, optionally with one suffix such as `_COLUMNS` or `_FIELDS`
+(`FCT_ORDERS_COLUMNS = [...]`, not `STG_FCT_ORDERS_COLUMNS`).
+A model named only on a neighbouring line or elsewhere in the file leaves the
+list not fully verified (set `model` to decide it). A list is checked only
+when both versions of the model have a complete select list: a `*` over CTEs
+whose columns are known (`select * from final`, also with `exclude` /
+`replace` / `rename`, plain joins, `where`, `group by`, `qualify`,
+`order by`, `limit` and `union [all]`) counts; a `*` over a table or `ref()`,
+an unnamed expression, or any other syntax on the way (`pivot`, `unpivot`,
+`lateral`, table functions, `(values …)`, other set operators) does not. If the files cannot be listed or a list file cannot be
+read, the comment names the lookup (`consumerColumnLists.listFiles` or
+`consumerColumnLists.read`) and the run cannot approve; the envelope's
+`engineErrors` entry has `category: file_unreadable`, and the git or file
+system message is only in the job log. A pattern that is not a valid regex, or
+has no capture group, is listed by its entry number (`entry 2: the pattern is
+not a valid regular expression`), never quoted; it and a list the base branch
+had that the PR's head no longer yields are listed without holding back
+approval.
 
 ### What the PR comment shows
 
@@ -477,7 +528,8 @@ rubric:
   printed, and the line ends "(rest withheld after a masked value)"), on a line that starts with `altimate review:`, the kind,
   and the check or file (for example `altimate review: engine_error
   check=columnLineage: …`). The envelope records the kind as `category` on
-  `engineErrors` entries (`engine_error`, `internal_error`) and on failed files
+  `engineErrors` entries (`engine_error`, `internal_error`, and
+  `file_unreadable` for a consumer column list lookup) and on failed files
   in `scope.unverified` (`internal_error`, `file_unreadable`); a failed AI lane
   sets `ai.state` to `error` with a fixed reason and logs `ai_error`. A failed
   `git fetch` stops the review with a fixed message, and its log line carries
@@ -651,6 +703,15 @@ The deterministic rules group into four families:
   cartesian (`JOIN` without a condition), `NOT IN (… NULL)`, sum-of-a-ratio,
   non-portable dialect functions, integer-multiplication overflow, PK-aware
   join fan-out, timezone-in-hash-key.
+- **Engine-dependent rules read an adapter table.** Where behavior differs by
+  engine, a rule checks the project's adapter (from the manifest or `dialect`)
+  instead of assuming one. Example: `int / int` (and `count(…) / count(…)`)
+  truncates on Postgres, Redshift, Trino/Athena and SQL Server, so it is a
+  correctness finding there. On Snowflake, BigQuery, Databricks and DuckDB it is
+  only portability advice, shown for packages (`portability: true`).
+- **dbt unit tests.** A unit test whose `given` inputs are all `rows: []` is
+  reported: it either never tests the model's logic, or expects rows the model has nothing to
+  build from.
 - **dbt config / Jinja (`DBT0xx`).** A core **minijinja** parser reads
   `{{ config(...) }}` and the model body: incremental model without an
   `is_incremental()` guard, `merge`/`delete+insert` without a `unique_key`,

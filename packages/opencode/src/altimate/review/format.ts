@@ -249,7 +249,7 @@ const BULLET_NAMES_MAX = 200
  *  than any backtick run inside `text`, so a path like `packages/…/foo`bar`.sql`
  *  cannot terminate the span; a leading or trailing backtick
  *  is padded with a space so it isn't glued to the fence. */
-function codeSpan(raw: string): string {
+export function codeSpan(raw: string): string {
   // A code span cannot hold a blank line: one would end the paragraph and let
   // the rest of a path render as markdown.
   const text = raw.replace(/\r\n?|\n/g, " ")

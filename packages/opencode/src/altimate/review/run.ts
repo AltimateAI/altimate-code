@@ -21,6 +21,7 @@ import { createDispatcherRunner } from "./runner"
 import { runReview } from "./orchestrate"
 import { runAiReview } from "./ai-review"
 import { knownReviewers, TIER_LANES } from "./risk-tier"
+import { droppedLists, loadConsumerLists } from "./consumer-lists"
 import type { ReviewMode, VerdictEnvelope } from "./verdict"
 import type { ChangedFile } from "./diff-filter"
 
@@ -82,10 +83,11 @@ const ADAPTER_DIALECT: Record<string, string> = {
   sqlserver: "tsql",
   synapse: "tsql",
   fabric: "fabric",
+  clickhouse: "clickhouse",
 }
 
 /** Read the dbt manifest's `metadata.adapter_type` and map it to a dialect. */
-async function detectDialect(manifestAbs: string): Promise<string | undefined> {
+export async function detectDialect(manifestAbs: string): Promise<string | undefined> {
   try {
     const raw = await readFile(manifestAbs, "utf8")
     const adapter = String(JSON.parse(raw)?.metadata?.adapter_type ?? "").toLowerCase()
@@ -395,6 +397,9 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
   // the dbt manifest's `adapter_type` (so a BigQuery/Redshift project isn't
   // analyzed as the snowflake default — wrong-dialect portability suppression).
   const detectedDialect = config.dialect ? undefined : await detectDialect(manifestAbs)
+  // Known = set in config or read from the manifest. An adapter without a
+  // capability entry (a community adapter) keeps the generic engine-dependent
+  // advice: the catalog's capability gate finds nothing for it.
   const dialectKnown = !!config.dialect || !!detectedDialect
   if (!config.dialect) config.dialect = detectedDialect ?? "snowflake"
 
@@ -471,6 +476,30 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
   if (opts.noAi) aiDisabledReason = "disabled by --no-ai"
   else if (config.ai === false) aiDisabledReason = "disabled by `ai: false` in .altimate/review.yml"
 
+  const consumerLists = config.consumerColumnLists.length
+    ? await loadConsumerLists({
+        configs: config.consumerColumnLists,
+        gitRoot,
+        // The resolved head SHA, as every other read in this run.
+        head,
+        read: (p) => getContent(p, "new"),
+      })
+    : undefined
+  // The lists at the base too: a PR that removes a list file, or edits it so
+  // the pattern stops matching, would otherwise switch the check off unnoticed.
+  if (consumerLists && resolved) {
+    const atBase = await loadConsumerLists({
+      configs: config.consumerColumnLists,
+      gitRoot,
+      head: resolved.sha,
+      read: (p) => showAtRef(gitRoot, resolved.sha, p),
+      side: "base",
+    })
+    consumerLists.dropped = atBase.errors.length
+      ? [{ path: ".altimate/review.yml", reason: "consumerColumnLists: the base's lists could not be read, so a list this PR removes would go unnoticed" }]
+      : droppedLists(atBase.lists, consumerLists.lists)
+  }
+
   return runReview({
     changedFiles,
     config,
@@ -500,6 +529,8 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
     staleManifest,
     layout,
     suppressPortability: shouldSuppressPortability(config.portability, dialectKnown),
+    dialectKnown,
+    consumerLists,
     policy: { source: policy.source, hash: policy.hash, changedInPr: policy.changedInPr.length ? policy.changedInPr : undefined },
     scope: {
       baseRef: resolved?.ref ?? opts.base,

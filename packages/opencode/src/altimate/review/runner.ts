@@ -1,6 +1,7 @@
 import { Dispatcher } from "../native"
 import { EngineCoerce } from "../native/engine-coerce"
 import { parseManifest } from "../native/dbt/manifest"
+import { loadRawManifest } from "../native/dbt/helpers"
 import type { CheckResult, EquivalenceResult, GradeResult, ImpactResult, ReviewRunner } from "./orchestrate"
 import { buildReviewSchemaContext, type SchemaContext } from "./schema-context"
 import { logDetail, reportFailure, type FailureFacts } from "./failure"
@@ -296,8 +297,13 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
           // Only surface validation errors when a REAL schema was supplied —
           // in lint-only mode the throwaway `_altimate_lint_` schema makes
           // every real table "unknown" and would flood the review.
+          // A manifest-derived schema lists only models documented in yml, so
+          // "table not found" there means "undocumented", not "missing": drop
+          // it unless the schema came from a complete catalog.json.
           hasTables
-            ? asArray(data.validation?.errors).map((e: any) => ({ ...e, rule: "validate", severity: "error" }))
+            ? asArray(data.validation?.errors)
+                .filter((e: any) => opts.schemaContext || e?.kind?.type !== "TableNotFound")
+                .map((e: any) => ({ ...e, rule: "validate", severity: "error" }))
             : [],
         )
         .concat(
@@ -497,6 +503,38 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
       return out
     },
 
+    async modelConsumers(model: string, file?: string) {
+      try {
+        const raw = loadRawManifest(opts.manifestPath)
+        if (!raw) return undefined
+        const nodes = Object.entries<any>(raw.nodes ?? {}).filter(([id]) => id.startsWith("model."))
+        // By file first: a versioned model (`fct_orders_v2.sql`) is named
+        // `fct_orders` with `version: 2`. Manifest paths are project-relative,
+        // the changed file repository-relative.
+        const byPath = (n: any) => {
+          const p = typeof n?.original_file_path === "string" ? n.original_file_path.replace(/\\/g, "/") : ""
+          return !!file && !!p && (file === p || file.endsWith(`/${p}`))
+        }
+        const hit =
+          nodes.find(([, n]) => byPath(n)) ??
+          nodes.find(([, n]) => n?.name === model) ??
+          nodes.find(([, n]) => n?.version != null && `${n.name}_v${n.version}` === model)
+        if (!hit) return undefined
+        const [uid, node] = hit
+        const exposures = Object.values<any>(raw.exposures ?? {})
+          .filter((e) => Array.isArray(e?.depends_on?.nodes) && e.depends_on.nodes.includes(uid))
+          .map((e) => ({ name: String(e.name ?? ""), type: e.type ? String(e.type) : undefined }))
+        const contractEnforced = node.config?.contract?.enforced === true || node.contract?.enforced === true
+        const contractColumns = contractEnforced
+          ? Object.values<any>(node.columns ?? {}).map((c) => String(c?.name ?? "").toLowerCase()).filter(Boolean)
+          : []
+        return { exposures, contractEnforced, contractColumns }
+      } catch (err) {
+        fail("modelConsumers", err)
+        return undefined
+      }
+    },
+
     async isComplex(sql: string, dialect?: string): Promise<boolean> {
       // Only a tiering hint: a failure reads as "not complex" and is recorded
       // nowhere, since no check was skipped and the run must not lose approval.
@@ -574,13 +612,8 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
     },
 
     async columnLineage(sql: string, dialect?: string): Promise<Array<{ source: string; target: string }>> {
-      try {
-        const res = await callCore("altimate_core.column_lineage", {
-          sql,
-          schema_path: "",
-          schema_context: await resolveSchema(),
-          dialect,
-        })
+      const lineage = async (schema_context: Record<string, any> | undefined) => {
+        const res = await callCore("altimate_core.column_lineage", { sql, schema_path: "", schema_context, dialect })
         const data = (res.data ?? {}) as Record<string, any>
         // Core reports a lineage parse failure in `errors` with success:true: an
         // empty lineage then means "could not parse", not "no columns".
@@ -590,6 +623,14 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
           source: String(e.source ?? ""),
           target: String(e.target ?? ""),
         }))
+      }
+      try {
+        const schema = await resolveSchema()
+        const edges = await lineage(schema)
+        // A partial schema (the manifest only types documented models) makes
+        // the engine drop columns read from tables it doesn't know, returning
+        // nothing. Output column names need only the SQL: retry without it.
+        return edges.length || !schema ? edges : await lineage(undefined)
       } catch (err) {
         // The SQL lets a lane tell its own input's parse failure from another's.
         fail("columnLineage", err, [sql])
