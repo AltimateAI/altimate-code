@@ -8,7 +8,7 @@ import { DEFAULT_RUBRIC } from "../../src/altimate/review/rubric"
 import { createDispatcherRunner, isParseFailure } from "../../src/altimate/review/runner"
 import { Dispatcher } from "../../src/altimate/native"
 import { buildEnvelope, errorReason, type VerdictEnvelope } from "../../src/altimate/review/verdict"
-import { renderSummary } from "../../src/altimate/review/format"
+import { coverageNotes, renderSummary } from "../../src/altimate/review/format"
 import {
   markerCapabilities,
   postGitHubReview,
@@ -136,7 +136,7 @@ async function withManifest<T>(fn: (manifestPath: string) => Promise<T>): Promis
       sources: {},
     }),
   )
-  return fn(manifestPath)
+  return await fn(manifestPath)
 }
 
 /** A run of the real runner over one modified model, with core answering `answer`. */
@@ -235,6 +235,92 @@ describe("a base-only parse failure outside check() is an abstention, not a clea
       getCompiled: async (f, side) => (f.endsWith("d.sql") ? "select id from m" : side === "old" ? BASE : HEAD),
     })
     expect(env.findings.filter((f) => f.category === "lineage_breakage")).toEqual([])
+    // Nor as "no column removed": the check did not run.
+    expect(env.scope?.unverified).toEqual([
+      { path: "models/m.sql", reason: "the column lineage check could not resolve the head's output columns", kind: "abstained" },
+    ])
+    expect(env.idealVerdict).not.toBe("APPROVE")
+  })
+
+  for (const [method, reviewers, label] of [
+    ["altimate_core.source_filters", ["semantic_change"], "source filter"],
+    ["altimate_core.equivalence", ["semantic_change"], "equivalence"],
+    ["altimate_core.metadata", ["sql_quality"], "complexity"],
+    ["altimate_core.dbt_config_lint", ["dbt_patterns"], "dbt config lint"],
+    ["altimate_core.check", ["sql_quality"], "SQL"],
+  ] as const) {
+    test(`a ${method} parse failure is an abstention on the model, wherever the call is made`, async () => {
+      const env = await runWithCore((m, params) => {
+        if (m !== method) return undefined
+        // check: only the base comparison fails, so the head's PII pass still runs.
+        if (m === "altimate_core.check" && !params.base_sql && params.sql === HEAD) return undefined
+        return { success: false, error: PARSE }
+      }, [...reviewers])
+      expect(env.engineErrors).toBeUndefined()
+      expect(env.scope?.unverified).toContainEqual({
+        path: "models/m.sql",
+        reason: `the ${label} check could not parse the SQL`,
+        kind: "abstained",
+      })
+      expect(env.idealVerdict).not.toBe("APPROVE")
+    })
+  }
+})
+
+describe("a schema file whose content could not be read is not reviewed clean", () => {
+  const diff = "@@ -3,4 +3,4 @@\n   - name: orders\n     columns:\n       - name: id\n-        tests: [unique]\n+        tests: []\n"
+  const doc = (tests: string) => `version: 2\nmodels:\n  - name: orders\n    columns:\n      - name: id\n        tests: ${tests}\n`
+  const run = (status: "modified" | "added", getContent: (f: string, side: "old" | "new") => Promise<string | undefined>) =>
+    runReview({
+      changedFiles: [{ path: "models/schema.yml", status, diff }],
+      config: { ...DEFAULT_REVIEW_CONFIG, reviewers: ["sql_quality"] },
+      rubric: DEFAULT_RUBRIC,
+      mode: "gate",
+      runner: fake(),
+      getContent,
+      scope: ACTION_SCOPE,
+    })
+
+  test("the base side resolves to undefined: failed, not APPROVE, nothing dismissed", async () => {
+    // The diff fallback cannot see this inline removal; with both sides it is found.
+    const read = await run("modified", async (_f, side) => doc(side === "old" ? "[unique]" : "[]"))
+    expect(read.findings.map((f) => f.title)).toEqual(["schema.yml: unique test removed from orders.id"])
+
+    const env = await run("modified", async (_f, side) => (side === "old" ? undefined : doc("[]")))
+    expect(env.scope?.unverified).toEqual([
+      { path: "models/schema.yml", reason: "review failed for this file: the base version could not be read", kind: "failed" },
+    ])
+    expect(env.idealVerdict).not.toBe("APPROVE")
+    expect(await dismissedAfter(env)).toEqual([])
+  })
+
+  test("the head side resolves to undefined: failed; an added file has no base to read", async () => {
+    const env = await run("modified", async (_f, side) => (side === "old" ? doc("[unique]") : undefined))
+    expect(env.scope?.unverified).toEqual([
+      { path: "models/schema.yml", reason: "review failed for this file: the head version could not be read", kind: "failed" },
+    ])
+    const added = await run("added", async (_f, side) => (side === "new" ? doc("[unique]") : undefined))
+    expect(added.scope?.unverified).toBeUndefined()
+  })
+})
+
+describe("the engine-failure note survives a busy comment", () => {
+  test("it is kept whole when many unverified groups fill the notes budget", () => {
+    const unverified = Array.from({ length: 8 }, (_, i) => ({
+      path: `models/m${i}.sql`,
+      reason: `the PII check could not analyse this model, variant ${i}, with a long enough reason`,
+      kind: "abstained" as const,
+    }))
+    const env = buildEnvelope({
+      findings: [],
+      tier: "lite",
+      mode: "gate",
+      scope: { unverified },
+      engineErrors: [{ method: "check", reason: "native core not loaded", count: 3 }],
+    })
+    const notes = coverageNotes(env, 1200)
+    expect(notes.some((n) => n.includes("Some engine checks failed and did not run: check ×3"))).toBe(true)
+    expect(notes.some((n) => /\+\d+ more note/.test(n))).toBe(true)
   })
 })
 
@@ -601,7 +687,8 @@ describe("network fetches of the target branch are bounded", () => {
     // A `git` whose network fetch never returns; everything else is real git.
     writeFileSync(
       path.join(bin.path, "git"),
-      `#!/bin/sh\nif [ "$1" = fetch ]; then exec sleep 20; fi\nexec "${realGit}" "$@"\n`,
+      // The fetch leaves a child of its own, as git's remote helper does.
+      `#!/bin/sh\nif [ "$1" = fetch ]; then sleep 23 & wait; fi\nexec "${realGit}" "$@"\n`,
     )
     chmodSync(path.join(bin.path, "git"), 0o755)
     execFileSync("git", ["remote", "add", "origin", "https://example.invalid/repo.git"], { cwd: tmp.path })
@@ -611,10 +698,14 @@ describe("network fetches of the target branch are bounded", () => {
     try {
       await expect(
         resolveReviewBase({ cwd: tmp.path, env: { GITHUB_BASE_REF: "release" }, fetchTimeoutMs: 300 }),
-      ).rejects.toThrow(/not available locally/)
+      ).rejects.toThrow(/not available locally \(git fetch timed out after 0\.3 s\)/)
     } finally {
       process.env.PATH = savedPath
     }
     expect(Date.now() - started).toBeLessThan(5000)
+    // The whole fetch was killed, its child included.
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    const left = execFileSync("ps", ["-axo", "command"]).toString().split("\n").filter((l) => l.trim() === "sleep 23")
+    expect(left).toEqual([])
   }, 10000)
 })

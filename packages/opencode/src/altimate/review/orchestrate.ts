@@ -158,8 +158,9 @@ export interface ReviewRunner {
   detectPii(sql: string, dialect: string): Promise<{ columns: string[]; abstained?: boolean }>
   /** Engine calls that threw during this review (method, first reason, count). */
   failures?(): Array<{ method: string; reason: string; count: number }>
-  /** Checks that could not parse their input, in call order (method per call). */
-  abstentions?(): Array<{ method: string }>
+  /** Checks that could not parse their input, in call order (method per call, and
+   *  the SQL it was asked about when the call is not made inside one file's lanes). */
+  abstentions?(): Array<{ method: string; sql?: string[] }>
   /**
    * Lexical scan (reserved-word aliases + dialect operators) — the curated lists
    * and detection live in the compiled core; this passes raw added diff lines.
@@ -553,6 +554,7 @@ async function columnBreakageLane(
   runner: ReviewRunner,
   getCompiled: ((file: string, side: "old" | "new") => Promise<string | undefined>) | undefined,
   dialect: string,
+  abstain: (reason: string) => void,
 ): Promise<Finding[]> {
   if (!runner.columnLineage || !runner.downstreamModels || !getCompiled) return []
   const { file, engineOldSql, engineNewSql } = ctx
@@ -564,8 +566,12 @@ async function columnBreakageLane(
   if (!oldCols.size) return []
   const newCols = new Set((await runner.columnLineage(engineNewSql, dialect)).map((e) => e.target.toLowerCase()).filter(Boolean))
   // An empty head lineage (failed, or a `select *` it cannot resolve) says nothing
-  // about which columns remain: abstain rather than report every base column removed.
-  if (!newCols.size) return []
+  // about which columns remain: abstain rather than report every base column
+  // removed, and say so, since "no removed column" was not established.
+  if (!newCols.size) {
+    abstain("the column lineage check could not resolve the head's output columns")
+    return []
+  }
   const removed = [...oldCols].filter((c) => !newCols.has(c))
   if (!removed.length) return []
   const removedSet = new Set(removed)
@@ -1294,13 +1300,21 @@ async function sourceYamlEdited(
   return keyLines.length > 0 && written("-") !== written("+")
 }
 
-/** Names of the per-file checks in a parse-abstention reason. */
+/** Names of the engine checks in a parse-abstention reason. */
 const ABSTAIN_CHECK_NAME: Record<string, string> = {
+  check: "SQL",
   structuralDiff: "structural diff",
   dbtConfigDiff: "dbt config diff",
+  dbtConfigLint: "dbt config lint",
   columnLineage: "column lineage",
   lexicalScan: "lexical scan",
+  grain: "grain",
+  sourceFilters: "source filter",
+  equivalence: "equivalence",
+  isComplex: "complexity",
 }
+
+const abstainReason = (method: string) => `the ${ABSTAIN_CHECK_NAME[method] ?? method} check could not parse the SQL`
 
 export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelope> {
   const reviewable = filterChangedFiles(input.changedFiles, input.rubric.exclusions.excludeGlobs, input.layout)
@@ -1657,6 +1671,8 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     const reads = [...(head.reads.get(column) ?? [])].map((ref) => ref.slice(ref.lastIndexOf(".") + 1))
     return rawBaseLacks(baseCode(file), [...new Set([column, ...reads])])
   }
+  // Indexes of the abstentions recorded while some file's lanes ran.
+  const inFileLanes = new Set<number>()
   for (const ctx of ctxByPath.values()) {
     const tasks: Promise<Finding[]>[] = []
     // Engine lanes consume COMPILED SQL (rendered by dbt) when available.
@@ -1682,7 +1698,11 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     if (lanes.has("lineage_breakage")) {
       // Synchronous detectors run as tasks so a throw is isolated to this file.
       tasks.push(Promise.resolve().then(() => lineageBreakageLane(ctx.file, ctx.impact, input.rubric)))
-      tasks.push(columnBreakageLane(ctx, input.runner, getCompiled, dialect))
+      tasks.push(
+        columnBreakageLane(ctx, input.runner, getCompiled, dialect, (reason) =>
+          unverified.push({ path: ctx.file.path, reason, kind: "abstained" }),
+        ),
+      )
     }
     if (lanes.has("test_coverage")) tasks.push(missingGrainTestLane(ctx, input.runner))
     // PII classification always runs (cheap name-pattern check, diff-scoped to
@@ -1790,14 +1810,12 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
       ),
     )
     all.push(...settled)
+    const abstainedAfter = input.runner.abstentions?.().length ?? 0
+    for (let i = abstainedBefore; i < abstainedAfter; i++) inFileLanes.add(i)
     // Python models are not SQL; the SQL checks' abstentions say nothing about them.
     if (ctx.file.kind !== "python_model") {
-      for (const method of new Set((input.runner.abstentions?.() ?? []).slice(abstainedBefore).map((a) => a.method)))
-        unverified.push({
-          path: ctx.file.path,
-          reason: `the ${ABSTAIN_CHECK_NAME[method] ?? method} check could not parse the SQL`,
-          kind: "abstained",
-        })
+      for (const method of new Set((input.runner.abstentions?.() ?? []).slice(abstainedBefore, abstainedAfter).map((a) => a.method)))
+        unverified.push({ path: ctx.file.path, reason: abstainReason(method), kind: "abstained" })
     }
   }
 
@@ -1812,6 +1830,24 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   // the new model has no 1:1 base. Advisory only (capped at warning).
   if (lanes.has("semantic_change")) {
     all.push(await prLevel("topology_equivalence", topologyEquivalenceLane(modelFiles, input.runner, getCompiled, dialect)))
+  }
+
+  // Abstentions of calls made outside one file's lanes (pre-compute, the PR-level
+  // lanes) belong to the changed model whose SQL could not be parsed.
+  const sqlKey = (sql: string | undefined) => sql?.trim().replace(/;\s*$/, "")
+  const pathBySql = new Map<string, string>()
+  for (const c of ctxByPath.values()) {
+    if (c.file.kind === "python_model") continue
+    for (const sql of [c.engineNewSql, c.engineOldSql]) if (sqlKey(sql)) pathBySql.set(sqlKey(sql)!, c.file.path)
+  }
+  const outsideLanes = new Set<string>()
+  for (const [i, a] of (input.runner.abstentions?.() ?? []).entries()) {
+    if (inFileLanes.has(i)) continue
+    for (const p of new Set((a.sql ?? []).map((sql) => pathBySql.get(sqlKey(sql) ?? "")))) {
+      if (!p || outsideLanes.has(`${p}|${a.method}`)) continue
+      outsideLanes.add(`${p}|${a.method}`)
+      unverified.push({ path: p, reason: abstainReason(a.method), kind: "abstained" })
+    }
   }
 
   // schema.yml-level detectors (test removal) — run on changed YAML files
@@ -1845,6 +1881,12 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
             file.status !== "added" ? getContent?.(oldRef, "old") : Promise.resolve(undefined),
             file.status !== "deleted" ? getContent?.(file.path, "new") : Promise.resolve(undefined),
           ])
+          // The diff fallback misses inline removals (`tests: [unique]` → `tests: []`),
+          // so a side that could not be read leaves the file not fully reviewed.
+          if (getContent) {
+            if (file.status !== "added" && oldContent === undefined) failedFile(file, "the base version could not be read")
+            if (file.status !== "deleted" && newContent === undefined) failedFile(file, "the head version could not be read")
+          }
           return detectSchemaYmlPatterns(file, input.rubric, { oldContent, newContent })
         } catch (err) {
           // One malformed schema file degrades that file only.

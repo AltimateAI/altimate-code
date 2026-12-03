@@ -284,11 +284,12 @@ function summarize(findings: Finding[], degraded: boolean): VerdictEnvelope["sum
 
 /** A credential-named key (`password`, ODBC `PWD`, `passphrase`, `private_key`, …)
  *  and its whole value: a quoted value with spaces and escaped quotes (to the end
- *  of the text when the quote is unterminated), an ODBC `{…}` value, or a bare
+ *  of the text when the quote is unterminated), an ODBC `{…}` value (a `}` in
+ *  it is written `}}`), or a bare
  *  value up to a separator. `redactSecrets` (shared with the upgrade logs) stops
  *  a value at the first space, so `password='a b'` would keep `b'`. */
 const SECRET_VALUE_RE =
-  /(["']?)\b(pwd|passw(?:or)?d|passphrase|private[-_]?key|client[-_]?secret|secret|api[-_]?key|(?:auth|access)[-_]?token|token)\1(\s*[:=]\s*)("(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.|'')*(?:'|$)|\{[^}]*(?:\}|$)|[^\s;,&"'}]+)/gi
+  /(["']?)\b(pwd|passw(?:or)?d|passphrase|private[-_]?key|client[-_]?secret|secret|api[-_]?key|(?:auth|access)[-_]?token|token)\1(\s*[:=]\s*)("(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.|'')*(?:'|$)|\{(?:[^}]|\}\})*(?:\}|$)|[^\s;,&"'}]+)/gi
 
 /** An error as one bounded line, for envelope reasons and the PR comment.
  *  Reasons are public (envelope, PR comment) and a driver error can quote a
@@ -297,8 +298,10 @@ const SECRET_VALUE_RE =
 export function errorReason(err: unknown, max = 200): string {
   const message = (err instanceof Error ? err.message : String(err)).replace(SECRET_VALUE_RE, "$1$2$1$3[REDACTED]")
   return redactSecrets(message)
-    // userinfo in a URL of any scheme (`postgresql://user:pass@host`); redactSecrets covers only http(s)
-    .replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi, "$1[REDACTED]@")
+    // userinfo in a URL of any scheme (`postgresql://user:pass@host`); redactSecrets covers only http(s).
+    // A driver prints the password as given, so it may hold `@` or `/`: everything
+    // up to the last `@` of the URL is masked (a path with `@` loses its start too).
+    .replace(/\b([a-z][a-z0-9+.-]*:\/\/)\S*@/gi, "$1[REDACTED]@")
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, max)

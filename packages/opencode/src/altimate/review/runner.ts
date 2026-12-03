@@ -110,10 +110,6 @@ export function isParseFailure(message: string): boolean {
 /** The engine could not parse the SQL: the check abstains on it. */
 class CoreParseError extends Error {}
 
-/** Checks whose parse abstention is reported per file (see `abstentions`). `check`
- *  reports its own as `ran:false` / a PII abstention. */
-const PER_FILE_ABSTAIN = new Set(["structuralDiff", "dbtConfigDiff", "columnLineage", "lexicalScan"])
-
 /** `data.diff` found no warehouse or driver to run on: the lane skips, as before. */
 const NO_WAREHOUSE_RE =
   /no default warehouse configured|connection "[^"]*" not found|unsupported database type|no static import available for driver|napi module unavailable|cannot find (module|package)/i
@@ -145,15 +141,16 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
   // failures are reported (envelope `engineErrors`, the comment, telemetry)
   // instead of reading as "no findings".
   const failures = new Map<string, { reason: string; count: number }>()
-  // Parse abstentions of the per-file checks, in call order; the orchestrator
-  // attributes the ones recorded while a file's lanes ran to that file.
-  const abstentions: Array<{ method: string }> = []
-  function fail(method: string, err: unknown) {
+  // Parse abstentions, in call order; the orchestrator attributes the ones
+  // recorded while a file's lanes ran to that file, and the others (calls made
+  // before or across the files' lanes) by the SQL they were asked about.
+  const abstentions: Array<{ method: string; sql?: string[] }> = []
+  function fail(method: string, err: unknown, sql?: string[]) {
     // The engine could not parse this SQL (dialect syntax it does not support):
     // the check abstains on that model, it did not fail. Each method still
     // returns its "unknown" result (`check` reports ran:false, so PII abstains).
     if (err instanceof CoreParseError) {
-      if (PER_FILE_ABSTAIN.has(method)) abstentions.push({ method })
+      abstentions.push({ method, sql })
       return
     }
     const reason = errorReason(err)
@@ -448,7 +445,7 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
         const d = (res.data ?? {}) as Record<string, any>
         return (d.filters ?? {}) as Record<string, string[]>
       } catch (err) {
-        fail("sourceFilters", err)
+        fail("sourceFilters", err, [sql])
         return {}
       }
     },
@@ -478,7 +475,7 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
         const d = (res.data ?? {}) as Record<string, any>
         return !!(d.has_window_functions || d.has_subqueries || (typeof d.node_count === "number" && d.node_count >= 12))
       } catch (err) {
-        fail("isComplex", err)
+        fail("isComplex", err, [sql])
         return false
       }
     },
@@ -626,7 +623,7 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
           confidence: EngineCoerce.bandConfidence(data.confidence),
         }
       } catch (err) {
-        fail("equivalence", err)
+        fail("equivalence", err, [oldSql, newSql])
         return { decided: false }
       }
     },

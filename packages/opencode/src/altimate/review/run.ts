@@ -245,15 +245,6 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
   const resolved: ResolvedBase | undefined = needGit
     ? await resolveReviewBase({ cwd: opts.cwd, base: opts.base, head })
     : undefined
-  // Without `--head` the working tree is reviewed. With uncommitted edits to
-  // tracked files that is no commit at all, so none is recorded: the poster
-  // must not clear a block on the strength of edits that were never pushed.
-  const reviewsCommit = head !== undefined || (resolved !== undefined && (await workingTreeMatchesHead(opts.cwd)))
-  const headSha = resolved && reviewsCommit ? await resolveCommit(head ?? "HEAD", opts.cwd) : undefined
-  // A `pull_request` checkout is the synthetic merge commit; record its parents
-  // so the poster can tell it reviewed the PR head (one of them).
-  const parents = headSha ? await commitParents(headSha, opts.cwd) : []
-  const headParents = parents.length > 1 ? parents : undefined
 
   // The policy (.altimate/review.yml) comes from the BASE commit, so the PR
   // under review cannot relax its own rules; what it would change is listed.
@@ -335,6 +326,18 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
   // nothing is scoped out and conventional directory names classify files.
   const projectRootRel = await repoRelative(gitRoot, dbtRoot, project !== undefined || dbtRoot !== opts.cwd)
   const layout = projectRootRel !== undefined ? await dbtProjectLayout(dbtRoot, projectRootRel) : undefined
+
+  // Without `--head` the working tree is reviewed. With uncommitted edits to
+  // tracked files that is no commit at all, so none is recorded: the poster
+  // must not clear a block on the strength of edits that were never pushed.
+  // Only the dbt project is reviewed, so only edits inside it count.
+  const reviewsCommit =
+    head !== undefined || (resolved !== undefined && (await workingTreeMatchesHead(opts.cwd, projectRootRel)))
+  const headSha = resolved && reviewsCommit ? await resolveCommit(head ?? "HEAD", opts.cwd) : undefined
+  // A `pull_request` checkout is the synthetic merge commit; record its parents
+  // so the poster can tell it reviewed the PR head (one of them).
+  const parents = headSha ? await commitParents(headSha, opts.cwd) : []
+  const headParents = parents.length > 1 ? parents : undefined
 
   if (resolved && resolved.source !== "flag") {
     process.stderr.write(`ℹ️  review base: ${resolved.ref} (${resolved.source}), merge-base ${resolved.sha.slice(0, 12)}\n`)

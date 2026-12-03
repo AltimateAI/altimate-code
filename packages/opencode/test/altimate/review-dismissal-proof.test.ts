@@ -107,6 +107,17 @@ describe("engine error reasons carry no credentials", () => {
     expect(cut).not.toContain("not-a-real")
     expect(cut).toContain("password=[REDACTED]")
   })
+
+  test("errorReason masks a URL password that holds `@` or `/`, and an ODBC value with an escaped `}`", () => {
+    // Placeholder values: a driver prints the password as given, not percent-encoded.
+    for (const password of ["fake@pass", "fake/pass", "fa@ke/pa@ss"]) {
+      const r = errorReason(new Error(`connect postgresql://fake-user:${password}@host/db failed`))
+      expect({ password, r }).toEqual({ password, r: "connect postgresql://[REDACTED]@host/db failed" })
+    }
+    // In an ODBC braced value `}}` is a literal `}`: the value ends at the single one.
+    expect(errorReason("odbc: PWD={fake}}tail};Server=db")).toBe("odbc: PWD=[REDACTED];Server=db")
+    expect(errorReason("odbc: PWD={fake};Server=db")).toBe("odbc: PWD=[REDACTED];Server=db")
+  })
 })
 
 describe("a working-tree review claims no commit", () => {
@@ -154,6 +165,31 @@ describe("a working-tree review claims no commit", () => {
     writeFileSync(path.join(r.dir, "models/m.sql"), "select 3 as id -- uncommitted\n")
     const pinned = await reviewPullRequest({ cwd: r.dir, base: r.base, head: "pr", noAi: true })
     expect(pinned.scope?.headSha).toBe(r.head)
+  }, 60000)
+
+  test("only edits inside the dbt project count: a root README edit still records the commit", async () => {
+    await using tmp = await tmpdir({ git: true })
+    const dir = tmp.path
+    const g = (...a: string[]) => execFileSync("git", a, { cwd: dir }).toString().trim()
+    const base = g("rev-parse", "--abbrev-ref", "HEAD")
+    mkdirSync(path.join(dir, "dbt/models"), { recursive: true })
+    writeFileSync(path.join(dir, "dbt/dbt_project.yml"), "name: demo\nversion: '1'\nprofile: demo\n")
+    writeFileSync(path.join(dir, "dbt/models/m.sql"), "select 1 as id\n")
+    writeFileSync(path.join(dir, "README.md"), "demo\n")
+    g("add", "-A")
+    g("commit", "-qm", "base")
+    g("checkout", "-q", "-b", "pr")
+    writeFileSync(path.join(dir, "dbt/models/m.sql"), "select 2 as id\n")
+    g("add", "-A")
+    g("commit", "-qm", "pr")
+    const head = g("rev-parse", "HEAD")
+    spy = spyOn(Dispatcher, "call").mockImplementation((async () => ({ success: true, data: {} })) as any)
+    const review = () => reviewPullRequest({ cwd: path.join(dir, "dbt"), base, noAi: true })
+
+    writeFileSync(path.join(dir, "README.md"), "demo, edited outside the project\n")
+    expect((await review()).scope?.headSha).toBe(head)
+    writeFileSync(path.join(dir, "dbt/models/m.sql"), "select 3 as id -- uncommitted\n")
+    expect((await review()).scope?.headSha).toBeUndefined()
   }, 60000)
 })
 

@@ -337,6 +337,11 @@ export function coverageNotes(env: VerdictEnvelope, maxChars = Infinity): string
   const reasonOf = (text: string) => codeSpan(clipReason(text))
   const undecided = env.findings.filter((f) => f.degraded).length
   if (undecided) notes.push(`${undecided} finding(s) could not be decided by the engine and are marked _unverified_.`)
+  // Ahead of the per-reason groups, which can be many: the budget keeps leading notes whole.
+  if (env.engineErrors?.length) {
+    const list = env.engineErrors.map((e) => `${e.method} ×${e.count} (${reasonOf(e.reason)})`).join("; ")
+    notes.push(`Some engine checks failed and did not run: ${list}. This verdict is not a clean approval.`)
+  }
   const unverified = env.scope?.unverified ?? []
   const byReason = new Map<string, string[]>()
   for (const u of unverified) {
@@ -357,10 +362,6 @@ export function coverageNotes(env: VerdictEnvelope, maxChars = Infinity): string
     )
     const more = paths.length > shown.length ? `${shown.length ? " and " : " "}${paths.length - shown.length} more` : ""
     notes.push(`${label}:${shown.length ? " " : ""}${shown.join(", ")}${more}.${hint}`)
-  }
-  if (env.engineErrors?.length) {
-    const list = env.engineErrors.map((e) => `${e.method} ×${e.count} (${reasonOf(e.reason)})`).join("; ")
-    notes.push(`Some engine checks failed and did not run: ${list}. This verdict is not a clean approval.`)
   }
   if (env.scope?.outOfScopeFiles)
     notes.push(`${env.scope.outOfScopeFiles} changed file(s) outside the dbt project were not reviewed.`)

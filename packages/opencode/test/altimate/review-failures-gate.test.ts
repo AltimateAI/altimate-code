@@ -1,4 +1,4 @@
-import { describe, test, expect } from "bun:test"
+import { describe, test, expect, spyOn } from "bun:test"
 import { runReview, type ReviewRunner } from "../../src/altimate/review/orchestrate"
 import { DEFAULT_REVIEW_CONFIG } from "../../src/altimate/review/config"
 import { DEFAULT_RUBRIC } from "../../src/altimate/review/rubric"
@@ -128,7 +128,7 @@ describe("a file whose review failed is never approved", () => {
     expect(env.idealVerdict).toBe("COMMENT")
   })
 
-  test("a synchronous detector that throws degrades only its file", async () => {
+  test("a schema file whose content read throws degrades only that file", async () => {
     const env = await runReview({
       changedFiles: [{ path: "models/schema.yml", kind: "schema_yml", status: "modified" as const, diff: "-      - unique\n" }] as any,
       config: { ...DEFAULT_REVIEW_CONFIG, reviewers: ["sql_quality"] },
@@ -565,29 +565,45 @@ describe("merge-commit checkout", () => {
     const pth = await import("node:path")
     const g = (cwd: string, ...a: string[]) => exec("git", a, { cwd }).then((r) => r.stdout.trim())
     const origin = await fsp.realpath(await fsp.mkdtemp(pth.join(os.tmpdir(), "merge-origin-")))
-    await g(origin, "init", "-q", "-b", "main")
-    await g(origin, "config", "user.email", "t@t")
-    await g(origin, "config", "user.name", "t")
-    await g(origin, "config", "commit.gpgsign", "false")
-    const commit = async (file: string, msg: string) => {
-      await fsp.writeFile(pth.join(origin, file), `${msg}\n`)
-      await g(origin, "add", "-A")
-      await g(origin, "commit", "-qm", msg)
-    }
-    await commit("seed.sql", "seed")
-    await g(origin, "checkout", "-q", "-b", "pr")
-    await commit("pr.sql", "pr")
-    const prHead = await g(origin, "rev-parse", "HEAD")
-    await g(origin, "checkout", "-q", "main")
-    await commit("main.sql", "main")
-    const baseTip = await g(origin, "rev-parse", "HEAD")
-    await g(origin, "merge", "-q", "--no-ff", "-m", "merge pr", "pr")
-    const merge = await g(origin, "rev-parse", "HEAD")
-    expect(await commitParents(merge, origin)).toEqual([baseTip, prHead])
-    expect(await commitParents(prHead, origin)).toHaveLength(1)
-
     const clone = await fsp.realpath(await fsp.mkdtemp(pth.join(os.tmpdir(), "merge-clone-")))
-    await exec("git", ["clone", "-q", "--depth", "1", "--branch", "main", `file://${origin}`, clone])
-    expect(await commitParents(merge, clone)).toEqual([baseTip, prHead])
+    try {
+      await g(origin, "init", "-q", "-b", "main")
+      await g(origin, "config", "user.email", "t@t")
+      await g(origin, "config", "user.name", "t")
+      await g(origin, "config", "commit.gpgsign", "false")
+      const commit = async (file: string, msg: string) => {
+        await fsp.writeFile(pth.join(origin, file), `${msg}\n`)
+        await g(origin, "add", "-A")
+        await g(origin, "commit", "-qm", msg)
+      }
+      await commit("seed.sql", "seed")
+      await g(origin, "checkout", "-q", "-b", "pr")
+      await commit("pr.sql", "pr")
+      const prHead = await g(origin, "rev-parse", "HEAD")
+      await g(origin, "checkout", "-q", "main")
+      await commit("main.sql", "main")
+      const baseTip = await g(origin, "rev-parse", "HEAD")
+      await g(origin, "merge", "-q", "--no-ff", "-m", "merge pr", "pr")
+      const merge = await g(origin, "rev-parse", "HEAD")
+      expect(await commitParents(merge, origin)).toEqual([baseTip, prHead])
+      expect(await commitParents(prHead, origin)).toHaveLength(1)
+
+      await exec("git", ["clone", "-q", "--depth", "1", "--branch", "main", `file://${origin}`, clone])
+      expect(await commitParents(merge, clone)).toEqual([baseTip, prHead])
+    } finally {
+      await Promise.all([origin, clone].map((d) => fsp.rm(d, { recursive: true, force: true })))
+    }
   }, 30_000)
+
+  test("a commit whose parents cannot be read reads as no parents, with a warning", async () => {
+    const os = await import("node:os")
+    const written: string[] = []
+    const stderr = spyOn(process.stderr, "write").mockImplementation(((s: string) => written.push(String(s)) > 0) as any)
+    try {
+      expect(await commitParents("0".repeat(40), os.tmpdir())).toEqual([])
+    } finally {
+      stderr.mockRestore()
+    }
+    expect(written.join("")).toContain("could not read the parents of 000000000000")
+  })
 })

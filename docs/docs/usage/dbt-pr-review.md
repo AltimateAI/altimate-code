@@ -108,7 +108,7 @@ Options:
 
 | Flag | Description |
 |------|-------------|
-| `--base <ref>` | Base git ref. Defaults to the pull request's target branch in CI (GitHub `pull_request.base.ref` or `GITHUB_BASE_REF`, GitLab `CI_MERGE_REQUEST_TARGET_BRANCH_NAME`), else the remote default branch. Always reduced to the merge-base with the head, so commits the base gained after the PR branched are never reviewed. In CI, a shallow checkout is handled: the target branch is fetched and the history deepened until the merge-base is found. If that fails (no `origin`, no access), the review stops with an error rather than diffing against another branch. |
+| `--base <ref>` | Base git ref. Defaults to the pull request's target branch in CI (GitHub `pull_request.base.ref` or `GITHUB_BASE_REF`, GitLab `CI_MERGE_REQUEST_TARGET_BRANCH_NAME`), else the remote default branch. Always reduced to the merge-base with the head, so commits the base gained after the PR branched are never reviewed. In CI, a shallow checkout is handled when the base comes from the PR's target branch: that branch is fetched and the history deepened until the merge-base is found. If that fails (no `origin`, no access, a fetch that times out), the review stops with an error rather than diffing against another branch. An explicit `--base` is never fetched: in a shallow checkout it needs full history (`fetch-depth: 0`). |
 | `--head <ref>` | Head git ref. Omit to review the working tree. |
 | `--manifest <path>` | Path to the compiled `manifest.json`. When omitted, the reviewer walks up from the current directory to find the nearest `dbt_project.yml` and uses its adjacent `target/manifest.json`; the discovered path is logged to stderr. |
 | `--mode comment\|gate` | `comment` never blocks; `gate` exits non-zero on `REQUEST_CHANGES`. |
@@ -560,8 +560,9 @@ connection fails (it cannot connect, the query fails, or it times out), that is
 an engine error: the comment shows `data.diff failed (connection error)` (or
 `query` / `timeout` / `unknown`), never the driver's message, which can quote
 row values, and the run is neither approved nor allowed to clear an earlier
-block until the diff runs. Data-diff never blocks on its own; it surfaces a
-`warning` so a human confirms the data impact is intended.
+block until a later run completes the data diff without error. Data-diff never
+blocks on its own; it surfaces a `warning` so a human confirms the data impact
+is intended.
 
 > **Least privilege:** use a read-only CI role scoped to the schemas under review.
 > The lane only issues `SELECT`s against the compiled base/head SQL.
