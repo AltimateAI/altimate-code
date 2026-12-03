@@ -22,6 +22,9 @@ import { Script } from "@opencode-ai/script"
 import pkg from "../package.json"
 import { walkInputs } from "./stamp-inputs"
 import { assertUsableCatalog, catalogDiagnosticOrigin, formatCatalogSummary } from "./models-catalog"
+// altimate_change start — resolve the AWS SDK's node entries under the browser condition (aws-node-resolve.ts)
+import { awsNodeResolvePlugin, nodeOnlyStubInputs } from "./aws-node-resolve"
+// altimate_change end
 import { FreeTierUrl } from "../src/altimate/free/url"
 
 // Python engine has been eliminated — all methods run natively in TypeScript.
@@ -621,10 +624,14 @@ for (const item of targets) {
     },
   }
 
-  await Bun.build({
+  // altimate_change — keep the result: its metafile feeds the node-only stub check below
+  const bundled = await Bun.build({
     conditions: ["browser"],
     tsconfig: "./tsconfig.json",
-    plugins: [solidPlugin, altimateCoreResolverPlugin],
+    // altimate_change start — awsNodeResolvePlugin: the AWS SDK's node entries, not its browser stubs
+    plugins: [solidPlugin, altimateCoreResolverPlugin, awsNodeResolvePlugin],
+    metafile: true,
+    // altimate_change end
     sourcemap: "external",
     // IMPORTANT: Without code splitting, Bun inlines dynamic import() targets
     // into the main chunk. Any external require() in those targets will fail
@@ -660,6 +667,18 @@ for (const item of targets) {
       OTUI_TREE_SITTER_WORKER_PATH: bunfsRoot + workerRelativePath,
     },
   })
+
+  // altimate_change start — refuse a build that bundled a node-only stub (aws-node-resolve.ts)
+  // A browser entry's stub in place of a node export fails only at run time, on the path that calls it (the
+  // Bedrock credential chain did).
+  const stubbed = nodeOnlyStubInputs(bundled.metafile)
+  if (stubbed.length > 0) {
+    throw new Error(
+      `${name}: ${stubbed.length} bundled module(s) carry a Symbol.for("node-only") stub, so a package resolved to ` +
+        `its browser entry. Add it to NODE_RESOLVED_PACKAGES in script/aws-node-resolve.ts:\n${stubbed.join("\n")}`,
+    )
+  }
+  // altimate_change end
 
   // Staging dir is no longer needed once Bun has embedded the shim + .node.
   await $`rm -rf dist/${name}/.altimate-core-staged`
