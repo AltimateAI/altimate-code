@@ -630,6 +630,14 @@ function mergeAi(runs: ProjectRun[]): VerdictEnvelope["ai"] {
   const input = ais.some((a) => a.input) ? ais.flatMap((a) => a.input ?? []) : undefined
   const unsent = ais.flatMap((a) => a.unsent ?? [])
   const unreviewed = ais.flatMap((a) => a.unreviewed ?? [])
+  // Each project loads the conventions above its own files: the union, once per record.
+  const seenConv = new Set<string>()
+  const conventions = ais
+    .flatMap((a) => a.conventions ?? [])
+    .filter((c) => {
+      const key = JSON.stringify([c.path, c.scope, c.globs ?? [], c.chars, c.skipped ?? ""])
+      return !seenConv.has(key) && !!seenConv.add(key)
+    })
   return {
     ...base,
     state,
@@ -643,6 +651,7 @@ function mergeAi(runs: ProjectRun[]): VerdictEnvelope["ai"] {
     input,
     unsent: unsent.length ? unsent : undefined,
     unreviewed: unreviewed.length ? unreviewed : undefined,
+    conventions: conventions.length ? conventions : undefined,
     verifier: mergeVerifier(lanes.map((r) => ({ root: r.root, v: r.env.ai!.verifier }))),
     projects: lanes.map((r) => ({ root: r.root, state: r.env.ai!.state, reason: r.env.ai!.reason, calls: r.env.ai!.calls })),
   }

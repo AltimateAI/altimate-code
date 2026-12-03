@@ -75,6 +75,10 @@ export interface AiVerifyEvidence {
    *  `integration_tests/` models or Python tests: readable on the head side when under the
    *  dbt project and named like a test (`isTestPath`), so a test-coverage claim can be checked. */
   prTestFiles?: string[]
+  /** Base-commit text of the team convention files the finder was given, by repo-relative
+   *  path: a separate, read-only source for `read_file` (masked like every tool result). It
+   *  does not widen `verifierPaths`; a PR's edit to such a file is never served. */
+  conventions?: ReadonlyMap<string, string>
 }
 
 export type Decision = "keep" | "discard" | "summary"
@@ -916,7 +920,9 @@ export function readableTestFiles(ev: Pick<AiVerifyEvidence, "prTestFiles" | "pr
  * - project search: tracked `.sql`/`.yml`/`.yaml`/`.md` files under the dbt
  *   model, macro, snapshot, test and seed directories (not analyses; `.py`
  *   under model directories), enumerated and matched here, never by a git pathspec.
- * Tool results are masked (`maskForAi`) before they reach the model.
+ * Tool results are masked (`maskForAi`) before they reach the model. The team
+ * convention files (`ev.conventions`) are not part of this allowlist: `read_file`
+ * serves their base-commit text, by exact path, from that separate read-only map.
  */
 export function verifierPaths(ev: AiVerifyEvidence, graph: Graph = { parents: [], downstream: [] }) {
   const root = ev.projectRoot ? ev.projectRoot.replace(/^\.?\/+/, "").replace(/\/+$/, "") + "/" : ""
@@ -989,13 +995,18 @@ export function verifierTools(
       graph.downstream.find((d) => d.name === name)?.path
     return p ? paths.resolve(p) : undefined
   }
+  /** Base text of a convention file the finder was given, by its exact repo-relative path. */
+  const conventionText = (p: unknown): string | undefined => {
+    const want = cleanPath(p)
+    return want ? ev.conventions?.get(want) : undefined
+  }
   const side = z.enum(["old", "new"]).optional().describe("old=base, new=head (default)")
   const scope = NA("outside review scope (the dbt files under review, their dbt parents and direct downstream models only)")
   const noKey = (text: string | undefined) => (holdsCredentials(text) ? undefined : text)
 
   return {
     read_file: {
-      description: "Up to 200 numbered lines of a dbt file under review, its dbt parents or direct children, or a PR test (head).",
+      description: "Up to 200 numbered lines of a reviewed dbt file, its parents or children, a PR test (head) or a convention (base).",
       input: z.object({
         path: z.string(),
         side,
@@ -1004,6 +1015,11 @@ export function verifierTools(
       }),
       async run({ path, side, start, end }) {
         const s = sideOf(side)
+        const convention = conventionText(path)
+        if (convention !== undefined) {
+          if (holdsCredentials(convention)) return NA("that convention file holds a key and is not readable")
+          return `(team convention, base-branch text)\n${numberedSlice(convention, start as number, end as number) ?? ""}`
+        }
         const a = await allowed(path, s)
         if ("refusal" in a) return a.refusal
         const text = await ev.readFile(a.path, s)

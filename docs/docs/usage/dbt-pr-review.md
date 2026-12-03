@@ -363,6 +363,7 @@ changes the verdict: the lane is advisory either way.
 | dbt-grounded verifier | `verify` / `ALTIMATE_REVIEW_AI_VERIFY` | off | **on** |
 | Other project files (analyses, other `.sql`/`.yml`/`.yaml` in the project) | `otherFiles` / `ALTIMATE_REVIEW_AI_OTHER_FILES` | off | off (opt-in) |
 | Changed `.py` files, inside or outside the project | `pythonFiles` / `ALTIMATE_REVIEW_AI_PYTHON_FILES` | off | off (opt-in) |
+| Team conventions from the repository's review-instruction files ([below](#team-conventions)) | `conventions` / `ALTIMATE_REVIEW_AI_CONVENTIONS` | off | **on** |
 
 Turn a part off (or an opt-in on) in the base branch's `.altimate/review.yml`, for
 example `ai: { verify: false, pythonFiles: true }`, or with its env variable in
@@ -455,6 +456,8 @@ What its tools can read:
 - never an opt-in Python or other file, and never any other changed file such as
   a CI workflow, a shell script, a notebook or a CSV outside `seeds/`, also when
   the dbt project sits in a subdirectory;
+- the base-commit text of the team convention files the finder was given, by
+  exact path (see [Team conventions](#team-conventions)), never the PR's version;
 - never a credential-named file (`profiles.yml`, `.env*`, `*.pem`, `*.key`,
   `id_rsa*`, `credentials*`, `secrets*`, `.netrc`, `.pgpass`, in any directory),
   never a file holding a private key, and never a symlink in a working-tree review.
@@ -578,6 +581,7 @@ characters removed.
 | CI, compose and env files, shell scripts, notebooks, CSV outside `seeds/` | never | never | — |
 | Unchanged parent files (`ALTIMATE_REVIEW_AI_GRAPH=1`) | up to 8,000 chars each | same | yes, except model SQL |
 | Paths of other changed files (focused, test gap) | up to 40 per call | same | names only |
+| Team conventions (base-commit text of the review-instruction files) | up to 3,000 chars per call | same | yes |
 
 Masking replaces URL userinfo and credential-shaped values (`password: …`,
 `token=…`, provider-prefixed tokens). It cannot recognise an arbitrary string
@@ -588,6 +592,78 @@ literal as a secret.
 rows of a changed seed, git metadata (commit messages, authors), environment
 variable values, and error text. An unchanged seed that a changed model reads is
 sent as file content when `ALTIMATE_REVIEW_AI_GRAPH=1` is set.
+
+### Team conventions
+
+The finder is given the repository's own review instructions as *team
+conventions*. They are read from the files other coding assistants and review
+tools use, by those tools' file names, which is why those names appear here. The
+switch is `conventions` under `ai:` in `.altimate/review.yml` or
+`ALTIMATE_REVIEW_AI_CONVENTIONS`, on by default; it follows the same parsing rule
+as every `ALTIMATE_REVIEW_AI_*` switch (`0`/`false`/`off`/`no` turns it off, and
+an unrecognised value means off). The lane is advisory either way: conventions
+never change the verdict, and no deterministic rule reads them.
+
+**Which files, and from where.** Every file is read from the merge-base commit
+(the base of the review), never from the PR: a PR that adds or edits one of these
+files is reviewed under the base version, and a file the PR adds is not read.
+Only these paths are probed, by exact name; nothing else in the repository is
+listed or read:
+
+- at the repository root and in every directory above a file the review covers:
+  `.altimate/review.md` (else `.altimate/REVIEW.md`), `REVIEW.md`, `AGENTS.md`,
+  `CLAUDE.md`, `.claude/CLAUDE.md`, and the `.cursor/rules/` folder (its `.mdc`
+  files, also in subfolders; a rule applies when it has `globs` or
+  `alwaysApply: true`, and its globs are relative to the folder holding
+  `.cursor/`). So a dbt project in a subdirectory can keep its own
+  `.altimate/review.md` next to its `.altimate/review.yml`, and a nested
+  `CLAUDE.md` applies to the files under it only;
+- at the root only: `.coderabbit.yaml` (else `.coderabbit.yml`;
+  `reviews.path_instructions`, one convention per entry scoped by its glob, and
+  `tone_instructions`), `.cursorrules`, `.github/copilot-instructions.md`, and
+  the first of `CONTRIBUTING.md`, `.github/CONTRIBUTING.md` and
+  `docs/CONTRIBUTING.md`, cut to its sections whose heading names dbt, models,
+  SQL, tests, yml, naming, macros or incremental models.
+
+A file that is a symlink at the base commit is skipped, and so is a file that
+holds a private key or a service-account key: it is never sent. `--all-projects`
+resolves the conventions for each project from that project's own files.
+
+**What is sent.** The conventions that apply to a call's files go with that
+call, most specific first (a nested file or a narrow glob before a root file):
+up to 3,000 characters per call. Each file is cut to 4,000 characters (each
+`path_instructions` entry too), the `CONTRIBUTING.md` sections to 1,500, and all
+conventions together to 40,000. A glob that expands past 64 brace alternatives,
+or conventions past 1,024 globs in all, are not used, and choosing the conventions
+for one call stops after one second. The text is masked before
+it is sent, like every other supporting file (credentials in URLs and
+credential-shaped values such as `password:` or `token:`). The masking is
+best-effort: a token shape it does not know is sent as written, so keep
+credentials out of these files. The verifier can read a convention file's
+base-commit text (masked), by its exact path; this does not widen what else it
+may read.
+
+**What is recorded.** The envelope lists each convention file under
+`ai.conventions` (path, source, scope, globs, characters, whether it was cut),
+never its text. A file that was dropped is listed with `skipped` and a reason:
+`symlink`, `key_material`, `invalid_yaml` (a `.coderabbit.yaml` that does not
+parse), `unreadable`, `over_total_cap` or `glob_too_complex`; the job log has
+one line for each dropped or cut file, naming the file and the reason.
+
+**A failure never fails the review.** When the conventions cannot be loaded (a
+git error, or more than 20 seconds), the job log says *the team conventions
+could not be loaded; the AI review runs without them*, with the detail, and the
+review runs without conventions: the verdict, the findings of the deterministic
+checks and the exit code are those of a run with the switch off.
+
+**Grouping.** When AI findings cite the same convention for the same issue, with
+the same text once names in backticks are set aside, on two or more files, they
+are posted as one comment on the most severe of them, which ends with *The same
+applies to:* and each other finding's `file:line`. A folded finding whose own
+text differs (another column name, for example) is also listed in full in the
+summary, and a finding with a suggestion is never folded. Folded findings stay in
+the envelope with `groupedInto` set to the comment's finding id; grouping never
+changes the verdict or the counts behind it.
 
 ## Configuration — `.altimate/review.yml`
 
@@ -620,6 +696,7 @@ ai: true                      # the advisory AI lane; false turns it off. Or an 
 #   verify: true              # the dbt-grounded verifier over the AI comments
 #   otherFiles: false         # opt-in: other/analysis files inside the project (.sql/.yml/.yaml)
 #   pythonFiles: false        # opt-in: changed Python files, inside or outside the project
+#   conventions: true         # the repository's review-instruction files, from the base branch
 dataDiff:                     # OFF by default — see "Data-diff in CI" below
   enabled: false
   warehouse: ""               # connection name; empty = default connection
@@ -1320,7 +1397,9 @@ across 12 dialects all plan; anything still unrecognized stays *undecidable*, ne
    and never block; within a severity, the engine's findings are posted inline
    before AI ones, and AI comments take at most half the inline budget. An AI
    finding on a line outside the file's diff goes to the summary. Skipped (clean
-   degrade) if no model is available.
+   degrade) if no model is available. The repository's own review instructions
+   (`CLAUDE.md`, `AGENTS.md`, `REVIEW.md` and similar files, read from the base
+   commit) go with each call; see [Team conventions](#team-conventions).
 4. **Rubric → verdict.** Findings map to a verdict by a versioned rubric (data,
    not prompt): any blocking-category `critical` → `REQUEST_CHANGES`; ≥3 warnings
    → risk pattern → `REQUEST_CHANGES`; only suggestions → `COMMENT`; nothing →

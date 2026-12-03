@@ -117,6 +117,7 @@ import { type MacroCard, type ModelCard, attachContextCards } from "./ai-context
 import { type AiSwitches, switchOn } from "./ai-switches"
 import { isAiOtherFile, isCiOrEnvFile } from "./ai-other-files"
 import { AI_PYTHON_KIND, isAiPythonFile } from "./ai-python-files"
+import { type Convention, type ConventionRecord, conventionTexts } from "./conventions"
 import type { ColumnReach } from "../native/dbt/column-reach"
 
 const AI_SUPPORTING_KINDS = new Set(["macro", "test", "snapshot", "schema_yml", "source_yml", "seed", "project_config"])
@@ -373,6 +374,10 @@ export interface OrchestrateInput {
   aiOutsideFiles?: ChangedFile[]
   /** The review's repository root (`--cwd`'s git root); env-named files must be outside it. */
   reviewDir?: string
+  /** Team conventions from the base commit (`conventions` switch), for the AI finder. */
+  conventions?: Convention[]
+  /** The envelope record of the convention files: those loaded and those skipped (no text). */
+  conventionRecords?: ConventionRecord[]
   /** Every file the PR changes (repo-relative), including files outside the dbt project: paths
    *  for the AI's test-gap list and the verifier's test files; filtered by exclude globs and credential names. */
   prFiles?: string[]
@@ -4025,6 +4030,7 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
           isSymlink: input.isSymlink,
           prTestFiles: prFiles,
           readFile: async (p, side) => getContent?.(p, side),
+          ...(input.conventions?.length ? { conventions: conventionTexts(input.conventions) } : {}),
           compiledSql: async (p, side) => {
             const ctx = ctxByPath.get(p)
             const engine = side === "new" ? ctx?.engineNewSql : ctx?.engineOldSql
@@ -4057,6 +4063,7 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
             ...(input.aiSwitches ? { switches: input.aiSwitches } : {}),
             ...(otherChecked.size ? { checkedPaths: [...otherChecked] } : {}),
             ...(input.reviewDir ? { reviewDir: input.reviewDir } : {}),
+            ...(input.conventions?.length ? { conventions: input.conventions } : {}),
           }),
         laneGuard.signal,
       )
@@ -4084,6 +4091,8 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     } finally {
       clearTimeout(laneTimer)
     }
+    // Every convention file found at the base commit, loaded or skipped, whatever the lane did.
+    if (input.conventionRecords?.length && aiStatus) aiStatus = { ...aiStatus, conventions: input.conventionRecords }
     aiEngineFailures = engineFailureDelta(failuresBefore, engineFailureCounts(input.runner))
     const lost = [...aiEngineFailures.values()].reduce((n, c) => n + c, 0)
     if (lost && aiStatus?.verifier) aiStatus = { ...aiStatus, verifier: { ...aiStatus.verifier, toolErrors: (aiStatus.verifier.toolErrors ?? 0) + lost } }

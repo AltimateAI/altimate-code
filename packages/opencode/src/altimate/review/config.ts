@@ -57,6 +57,8 @@ export const ReviewConfig = z.object({
         pythonFiles: AiSwitchSetting,
         /** The dbt-grounded verifier over the AI findings. */
         verify: AiSwitchSetting,
+        /** Repository review-instruction files (see conventions.ts), read from the base branch. */
+        conventions: AiSwitchSetting,
       }),
     ])
     .default(true),

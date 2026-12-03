@@ -11,6 +11,7 @@ import {
   type ResolvedBase,
   gitRepoRoot,
   listFilesAt,
+  lsTreePaths,
   listWorkingTreeFiles,
   grepMatchesAt,
   grepFixedInFiles,
@@ -31,6 +32,8 @@ import { knownReviewers, TIER_LANES } from "./risk-tier"
 import { droppedLists, loadConsumerLists } from "./consumer-lists"
 import { resolveAiSwitches } from "./ai-switches"
 import { isAiPythonFile } from "./ai-python-files"
+import { type LoadConventionsInput, type LoadedConventions, conventionLogLines, loadConventions } from "./conventions"
+import { reportFailure } from "./failure"
 import type { ReviewMode, VerdictEnvelope } from "./verdict"
 import type { ChangedFile } from "./diff-filter"
 
@@ -535,6 +538,16 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
     !newerThanManifest.has(file) &&
     disabled.has(modelPrefix && file.startsWith(modelPrefix) ? file.slice(modelPrefix.length) : file)
 
+  // Repo review instructions come from the base commit, like the policy, so a PR cannot
+  // change the conventions it is reviewed under; only when the AI lane runs. Scoped files are
+  // searched above the files this review covers (its project's files and the outside Python
+  // files its AI lane may take). Advisory: a failure to load them is logged and the review
+  // runs without them.
+  const conventions: LoadedConventions =
+    aiOn && aiSwitches.conventions && resolved
+      ? await loadTeamConventions(gitRoot, resolved.sha, [...changedFiles, ...aiOutsideFiles].map((f) => f.path))
+      : { conventions: [], records: [] }
+
   const consumerLists = config.consumerColumnLists.length
     ? await loadConsumerLists({
         configs: config.consumerColumnLists,
@@ -596,6 +609,8 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
     aiSwitches,
     ...(aiOutsideFiles.length ? { aiOutsideFiles } : {}),
     reviewDir: gitRoot,
+    ...(conventions.conventions.length ? { conventions: conventions.conventions } : {}),
+    ...(conventions.records.length ? { conventionRecords: conventions.records } : {}),
     // The verifier's project search: the files are listed here and filtered by
     // its allowlist (`verifierPaths`), then searched by literal path.
     projectFiles: () => (opts.head ? listFilesAt(gitRoot, opts.head) : listWorkingTreeFiles(gitRoot)),
@@ -847,4 +862,45 @@ async function addPackageResources(pkgDir: string, names: Set<string>): Promise<
     return true
   }
   return walk(pkgDir, 0)
+}
+
+/** Time the team-conventions loader may take; past it the review runs without conventions. */
+export const CONVENTIONS_LOAD_MS = 20_000
+
+/** The git reads behind the team conventions (replaceable in tests). */
+export const conventionsGit = {
+  probe: (gitRoot: string, sha: string, paths: string[]) => lsTreePaths(gitRoot, sha, paths),
+  read: (gitRoot: string, sha: string, rel: string) => showAtRef(gitRoot, sha, rel),
+  load: (input: LoadConventionsInput) => loadConventions(input),
+}
+
+/**
+ * The team conventions at the base commit `sha`, probing only the candidate paths. Never
+ * throws: a failure (git, a timeout, anything else) writes a fixed-text note and the masked
+ * detail to the job log (`reportFailure`) and returns no conventions, so the review, its
+ * verdict and its exit code are those of a run without them. Skipped and cut files get a
+ * fixed-text job-log line each; their records go on the envelope.
+ */
+export async function loadTeamConventions(gitRoot: string, sha: string, changedPaths: string[]): Promise<LoadedConventions> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    const loaded = await Promise.race([
+      conventionsGit.load({
+        readBase: (rel) => conventionsGit.read(gitRoot, sha, rel),
+        probeBase: (files, dirs) => conventionsGit.probe(gitRoot, sha, [...files, ...dirs]),
+        changedPaths,
+        onError: (rel, err) => reportFailure("ai_error", { check: "conventions", path: rel, side: "base" }, err),
+      }),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("the team conventions did not load in time")), CONVENTIONS_LOAD_MS)
+      }),
+    ])
+    for (const line of conventionLogLines(loaded.records)) process.stderr.write(line + "\n")
+    return loaded
+  } catch (err) {
+    process.stderr.write(`⚠️  ${reportFailure("ai_error", { check: "conventions" }, err).message}\n`)
+    return { conventions: [], records: [] }
+  } finally {
+    clearTimeout(timer)
+  }
 }

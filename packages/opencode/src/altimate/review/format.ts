@@ -216,12 +216,15 @@ function renderSummaryWith(env: VerdictEnvelope, opts: RenderOptions): string {
   // diff carries the detail. Findings over the inline budget, below the floor
   // or outside the diff render in full. Pre-existing findings sit in a
   // collapsed list.
+  // A finding folded into a lead comment (`groupedInto`) that this run posts is listed with
+  // the lead's pointers; one whose text differs from its lead's renders in full below.
   const inline =
     opts.inline === false
       ? []
-      : opts.onPr
-        ? eligibleInOrder(env, opts.commentable).filter((f) => opts.onPr!.has(f.id))
-        : inlinePointers(env, opts.alreadyPosted ?? new Set(), opts.commentable)
+      : (opts.onPr
+          ? eligibleInOrder(env, opts.commentable).filter((f) => opts.onPr!.has(f.id))
+          : inlinePointers(env, opts.alreadyPosted ?? new Set(), opts.commentable)
+        ).filter((f) => !foldedWithOwnText(f, env.findings))
   const inlineIds = new Set(inline.map((f) => f.id))
   const preExisting = env.findings.filter((f) => f.preExisting && !inlineIds.has(f.id))
   const rest = env.findings.filter((f) => !f.preExisting && !inlineIds.has(f.id))
@@ -950,13 +953,15 @@ export function findingMarker(id: string): string {
 }
 
 /** Finding ids already posted, read from existing inline comment bodies. Only
- *  the marker `inlineComments` appends at the very end counts: one inside the
- *  body can be echoed PR text (SQL or an AI finding quoting it). */
+ *  the markers `inlineComments` appends at the very end count (the lead's, then
+ *  its folded findings'): one inside the body can be echoed PR text (SQL or an
+ *  AI finding quoting it). */
 export function postedFindingIds(bodies: Array<string | null | undefined>): Set<string> {
   const out = new Set<string>()
   for (const b of bodies) {
-    const m = /<!-- altimate-finding:([\w-]+) -->\s*$/.exec(b ?? "")
-    if (m) out.add(m[1])
+    // The trailing run of markers: a lead comment ends with its own and its folded findings'.
+    const run = /(?:<!-- altimate-finding:[\w-]+ -->\s*)+$/.exec(b ?? "")
+    for (const m of run?.[0].matchAll(/<!-- altimate-finding:([\w-]+) -->/g) ?? []) out.add(m[1])
   }
   return out
 }
@@ -1045,19 +1050,42 @@ function inlinePointers(
   alreadyPosted: Set<string>,
   commentable?: Map<string, Set<number> | undefined>,
 ): Finding[] {
-  const fresh = new Set(inlineComments(env, alreadyPosted, commentable).posted.map((f) => f.id))
-  return eligibleInOrder(env, commentable).filter((f) => alreadyPosted.has(f.id) || fresh.has(f.id))
+  const plan = inlineComments(env, alreadyPosted, commentable)
+  const fresh = new Set(plan.posted.map((f) => f.id))
+  const folded = new Set(plan.folded.map((f) => f.id))
+  const posting = postingPolicy(env)
+  // Folded findings are shown through their lead's comment, whatever their own line.
+  return eligibleInOrder(env).filter(
+    (f) => folded.has(f.id) || (inlineEligible(f, posting, commentable) && (alreadyPosted.has(f.id) || fresh.has(f.id))),
+  )
+}
+
+/** A finding folded into a lead (`groupedInto`) whose own body differs from the lead's (other
+ *  names, a merged repeat): the lead lists only its location, so the summary shows it in full. */
+function foldedWithOwnText(f: Finding, findings: Finding[]): boolean {
+  if (!f.groupedInto) return false
+  const lead = findings.find((x) => x.id === f.groupedInto)
+  return !!lead && lead.body !== f.body
+}
+
+/** The line a lead comment gains for the findings folded into it: each one's `file:line`. */
+function sameAppliesLine(folded: Finding[]): string {
+  const locs = folded.map((f) => codeSpan(f.file + (typeof f.startLine === "number" ? `:${f.startLine}` : "")))
+  return `The same applies to: ${locs.join(", ")}.`
 }
 
 /** One inline comment body. Titles and bodies go through `safeText`, so PR
  *  text or model output can neither ping, inject HTML, nor forge the marker
  *  appended last. */
-function inlineBody(f: Finding): string {
+function inlineBody(f: Finding, folded: Finding[] = []): string {
   const parts = [`${SEVERITY_EMOJI[f.severity]} **${safeText(oneLine(f.title))}**`]
   if (f.evidenceLine) parts.push(evidenceText(f))
   parts.push(safeText(clampBody(f.body)))
+  // The folded findings' locations are their own part, after the clamp, so a long body cannot cut them.
+  if (folded.length) parts.push(sameAppliesLine(folded))
   if (f.suggestion) parts.push(suggestionBlock(f.suggestion.replacement))
-  parts.push(findingMarker(f.id))
+  // The lead's marker, then one per folded finding: the trailing run counts them as posted.
+  parts.push([f, ...folded].map((x) => findingMarker(x.id)).join("\n"))
   return parts.join("\n\n")
 }
 
@@ -1072,10 +1100,21 @@ export function inlineComments(
   env: VerdictEnvelope,
   alreadyPosted: Set<string> = new Set(),
   commentable?: Map<string, Set<number> | undefined>,
-): { comments: InlineComment[]; posted: Finding[]; deferred: Finding[] } {
-  const eligible = eligibleInOrder(env, commentable)
-  const budget = postingPolicy(env).inlineBudget
-  const onPr = eligible.filter((f) => alreadyPosted.has(f.id))
+): { comments: InlineComment[]; posted: Finding[]; deferred: Finding[]; folded: Finding[] } {
+  const posting = postingPolicy(env)
+  const byId = new Map(env.findings.map((f) => [f.id, f]))
+  // Findings that may be folded into a lead comment (`groupedInto`): not on the PR, their lead
+  // not on the PR either, and each eligible inline itself. Settled once the leads are chosen.
+  const foldable = new Set(
+    env.findings.filter((f) => {
+      const lead = f.groupedInto ? byId.get(f.groupedInto) : undefined
+      return !!lead && lead !== f && !alreadyPosted.has(f.id) && !alreadyPosted.has(lead.id) && inlineEligible(f, posting)
+    }),
+  )
+  const eligible = eligibleInOrder(env, commentable).filter((f) => !foldable.has(f))
+  const budget = posting.inlineBudget
+  // A folded finding listed in a lead comment already on the PR is covered by that comment.
+  const onPr = eligible.filter((f) => alreadyPosted.has(f.id) && !(f.groupedInto && alreadyPosted.has(f.groupedInto)))
   let room = Math.max(0, budget - onPr.length)
   // Advisory AI comments take at most half the budget, counting those already on the PR.
   let aiRoom = Math.max(0, Math.floor(budget / 2) - onPr.filter(isAi).length)
@@ -1091,8 +1130,14 @@ export function inlineComments(
     room--
   }
   const chosen = new Set(posted)
+  const foldedInto = new Map<string, Finding[]>()
+  for (const f of foldable)
+    if (chosen.has(byId.get(f.groupedInto!)!)) foldedInto.set(f.groupedInto!, [...(foldedInto.get(f.groupedInto!) ?? []), f])
+  const folded = [...foldedInto.values()].flat()
+  // A foldable finding whose lead is not posted this run stands on its own: the budget is spent, so it is deferred.
+  const released = eligibleInOrder(env, commentable).filter((f) => foldable.has(f) && !folded.includes(f))
   const comments = posted.map((f): InlineComment => {
-    const body = inlineBody(f)
+    const body = inlineBody(f, foldedInto.get(f.id))
     const s = f.suggestion
     // GitHub applies a suggestion to the comment's line range, so the
     // comment spans exactly the replaced lines.
@@ -1105,7 +1150,7 @@ export function inlineComments(
       body,
     }
   })
-  return { comments, posted, deferred: fresh.filter((f) => !chosen.has(f)) }
+  return { comments, posted, deferred: [...fresh.filter((f) => !chosen.has(f)), ...released], folded }
 }
 
 /** A finding from the advisory AI lane. */

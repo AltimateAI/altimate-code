@@ -50,6 +50,7 @@ describe("product defaults", () => {
       verify: true,
       otherFiles: false,
       pythonFiles: false,
+      conventions: true,
     })
     expect(resolveAiSwitches({ ai: { otherFiles: true, pythonFiles: true } }, {})).toMatchObject({ otherFiles: true, pythonFiles: true })
     expect(resolveAiSwitches({ ai: { ...ALL_OFF } }, {})).toEqual(ALL_OFF)

@@ -3,6 +3,35 @@ import { createHmac, createHash } from "node:crypto"
 import { Finding, ReviewCategory, Severity, catalogRuleId, findingOrigin, normalizeRuleId } from "./finding"
 import { Rubric, DEFAULT_RUBRIC, blockingCategories } from "./rubric"
 
+/** Where a convention came from (the file format); the envelope schema accepts only these. */
+export const CONVENTION_SOURCES = [
+  "altimate",
+  "review_md",
+  "agents_md",
+  "claude_md",
+  "coderabbit",
+  "cursor",
+  "cursorrules",
+  "copilot",
+  "contributing",
+] as const
+
+/** Why a convention file (or one entry of it) was not given to the finder. */
+export const CONVENTION_SKIP_REASONS = [
+  /** A symlink at the base commit. */
+  "symlink",
+  /** The file holds key material (a private or service-account key). */
+  "key_material",
+  /** The YAML file does not parse. */
+  "invalid_yaml",
+  /** Past the total character cap over all conventions. */
+  "over_total_cap",
+  /** git could not read the file at the base commit. */
+  "unreadable",
+  /** A glob with too many brace alternatives, or past the total glob cap. */
+  "glob_too_complex",
+] as const
+
 /**
  * The verdict contract — the signed, replayable artifact that is altimate's
  * stated moat. Every verdict is mechanically derived from the findings + the
@@ -352,6 +381,8 @@ export const VerdictEnvelope = z.object({
             batch: z.number().int().nonnegative().optional(),
             /** The call that carried the file failed: the AI did not review it. */
             failed: z.boolean().optional(),
+            /** Convention paths the call carried (first file of each call that carried any). */
+            conventions: z.array(z.string()).optional(),
           }),
         )
         .optional(),
@@ -361,6 +392,20 @@ export const VerdictEnvelope = z.object({
       failedCalls: z.number().int().nonnegative().optional(),
       /** Files in the failed calls of a partial failure: not reviewed by the AI. */
       unreviewed: z.array(z.string()).optional(),
+      /** Team convention files from the base commit (no text): those given to the finder, and
+       *  those dropped with the reason (`skipped`). */
+      conventions: z
+        .array(
+          z.object({
+            path: z.string(),
+            source: z.enum(CONVENTION_SOURCES),
+            scope: z.string(),
+            globs: z.array(z.string()).optional(),
+            chars: z.number().int().nonnegative(),
+            skipped: z.enum(CONVENTION_SKIP_REASONS).optional(),
+          }),
+        )
+        .optional(),
       /** The dbt-grounded verifier (the `verify` switch, on by default): what it kept and dropped. */
       verifier: z
         .object({

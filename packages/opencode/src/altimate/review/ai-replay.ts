@@ -164,7 +164,8 @@ export function replayFindings(raw: unknown): ReplayedLane {
 /** A kept finding close to how the generator returned it: no verification record, body suffix,
  *  tier, origin, or the orchestrator's `preExisting` / `evidenceLine` (re-derived on the next run). */
 function unverify(f: Finding): Finding {
-  const { tier: _tier, origin: _origin, preExisting: _pre, evidenceLine: _line, ...rest } = f
+  const { tier: _tier, origin: _origin, preExisting: _pre, evidenceLine: _line, groupedInto: _grouped, ...rest } = f
+  // Convention grouping (`groupedInto`) runs again on replay, after the verifier.
   const prior = f.evidence?.result
   if (!prior || typeof prior !== "object") return rest
   const { verification, ...result } = prior as Record<string, unknown> & {

@@ -291,6 +291,26 @@ export async function listFilesAt(cwd: string, ref?: string, onError?: (err: unk
   }
 }
 
+/** The entries at `ref` among `paths` (exact repo-relative files, or directories listed
+ *  recursively), with whether each is a symlink (mode 120000). `git ls-tree` matches paths
+ *  literally (no globs), after `--`; asked `chunk` paths at a time, so it never lists the
+ *  whole tree. Throws when git fails. */
+export async function lsTreePaths(
+  cwd: string,
+  ref: string,
+  paths: string[],
+  chunk = 500,
+): Promise<Array<{ path: string; symlink: boolean }>> {
+  const out: Array<{ path: string; symlink: boolean }> = []
+  for (let i = 0; i < paths.length; i += chunk) {
+    const entries = (await git(["ls-tree", "-r", "-z", "--full-tree", ref, "--", ...paths.slice(i, i + chunk)], cwd))
+      .split("\0")
+      .filter(Boolean)
+    for (const e of entries) out.push({ path: e.slice(e.indexOf("\t") + 1), symlink: e.startsWith("120000 ") })
+  }
+  return out
+}
+
 /** Files in the index plus untracked, non-ignored files (the working tree), repo-root relative; undefined when git fails
  *  (`onError` receives the error). */
 export async function listWorkingTreeFiles(cwd: string, onError?: (err: unknown) => void): Promise<string[] | undefined> {
