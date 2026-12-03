@@ -141,6 +141,7 @@ export function emitReviewRun(input: {
       out_of_scope_files: env.scope?.outOfScopeFiles ?? 0,
       // `--all-projects` runs only: how many dbt projects the PR touched (absent on a single-project run).
       projects: env.scope?.projects?.length,
+      ai_reviewed_outside_files: env.scope?.aiReviewedOutside?.length ?? 0,
       engine_errors: env.engineErrors?.reduce((n, e) => n + e.count, 0) ?? 0,
       stale_manifest: env.staleManifest === true,
       critical: env.summary.critical,

@@ -18,6 +18,7 @@ import {
   type DiffRow,
   type NotReviewed,
   classifyDbtFile,
+  relativeToRoot,
   hasOldSide,
   isExcludedPath,
   looksLikeSourceYml,
@@ -72,6 +73,10 @@ import {
   type AiReviewResult,
   aiInputBudget,
   aiLaneTimeoutMs,
+  AI_ONLY_KINDS,
+  holdsCredentials,
+  maskOptInFile,
+  newSideDiff,
   LANE_DEADLINE_REASON,
   maskForAi,
   mayHoldCredentials,
@@ -109,6 +114,9 @@ import { capabilityFor } from "./adapter-capabilities"
 const REVIEW_POLICY_PATH = ".altimate/review.yml"
 import type { AiVerifyEvidence } from "./ai-verify"
 import { type MacroCard, type ModelCard, attachContextCards } from "./ai-context-card"
+import { type AiSwitches, switchOn } from "./ai-switches"
+import { isAiOtherFile, isCiOrEnvFile } from "./ai-other-files"
+import { AI_PYTHON_KIND, isAiPythonFile } from "./ai-python-files"
 import type { ColumnReach } from "../native/dbt/column-reach"
 
 const AI_SUPPORTING_KINDS = new Set(["macro", "test", "snapshot", "schema_yml", "source_yml", "seed", "project_config"])
@@ -347,9 +355,9 @@ export interface OrchestrateInput {
   aiModel?: string
   /** Send the changed files' unchanged dbt parents to the AI lane as context. */
   aiGraphContext?: boolean
-  /** Attach a dbt manifest context card to each AI file (`ALTIMATE_REVIEW_AI_CONTEXT_CARD=1`; needs a manifest). */
+  /** Attach a dbt manifest context card to each AI file (the `contextCard` switch; needs a manifest). */
   aiContextCard?: boolean
-  /** Give the AI lane what the dbt-grounded verifier reads (`ALTIMATE_REVIEW_AI_VERIFY=1`). */
+  /** Give the AI lane what the dbt-grounded verifier reads (the `verify` switch). */
   aiVerify?: boolean
   /** Tracked files at head (repo-relative), for the verifier's project search. */
   projectFiles?: AiVerifyEvidence["projectFiles"]
@@ -359,6 +367,12 @@ export interface OrchestrateInput {
   isSymlink?: AiVerifyEvidence["isSymlink"]
   /** Upper bound for the AI lane; past it the review continues without it. Defaults to the lane deadline plus a minute. */
   aiLaneTimeoutMs?: number
+  /** The review's resolved AI switches (ai-switches.ts); without them each switch reads its env variable. */
+  aiSwitches?: Partial<AiSwitches>
+  /** Changed files outside the dbt project, for the AI lane only (`pythonFiles` switch, off by default). */
+  aiOutsideFiles?: ChangedFile[]
+  /** The review's repository root (`--cwd`'s git root); env-named files must be outside it. */
+  reviewDir?: string
   /** Every file the PR changes (repo-relative), including files outside the dbt project: paths
    *  for the AI's test-gap list and the verifier's test files; filtered by exclude globs and credential names. */
   prFiles?: string[]
@@ -1747,9 +1761,11 @@ function changesMergeGrain(message: string, newSql: string, oldSql: string | und
 type RunnerFailure = ReturnType<NonNullable<ReviewRunner["failures"]>>[number]
 
 /** The files the AI lane sends: its file cap, or the per-kind quotas in coverage mode. */
-function aiLaneFiles(files: AiReviewFile[]): AiReviewFile[] {
-  const budget = aiInputBudget()
-  return budget.coverage ? selectAiFilesByQuota(files, budget.coverage.quotas).sent : selectAiFiles(files, budget.maxFiles)
+function aiLaneFiles(files: AiReviewFile[], switches?: Partial<AiSwitches>): AiReviewFile[] {
+  const budget = aiInputBudget(process.env, switches)
+  return budget.coverage
+    ? selectAiFilesByQuota(files, budget.coverage.quotas, budget.coverage).sent
+    : selectAiFiles(files, budget.maxFiles)
 }
 
 /** Engine failures recorded so far, by method. */
@@ -3851,6 +3867,7 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   // exclusions and off-engine portability advice dropped, repeats merged, most
   // severe first. The AI lane is grounded in this list (its prompt keeps the
   // top 40), so dropped or repeated findings don't crowd out real ones.
+  const scopedFiles = [...input.changedFiles, ...(input.aiOutsideFiles ?? [])]
   const cleanFindings = (list: Finding[], merge = true, keepOff = false): Finding[] => {
     let out = dedupe(list)
       .filter((f) => !exclusionReason(f, input.rubric))
@@ -3877,7 +3894,8 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     // project that runs on one known engine. Core's dialect-aware check (a
     // function missing on THIS engine) is a real error and is kept.
     if (input.suppressPortability) out = out.filter((f) => !isSuppressiblePortability(f, dialect, input.portabilityTargets))
-    out = markPreExisting(anchorByEvidence(out, input.changedFiles), input.changedFiles)
+    // Outside-project files the AI lane reads are classified like in-project ones.
+    out = markPreExisting(anchorByEvidence(out, scopedFiles), scopedFiles)
     if (merge) out = mergeRepeats(out)
     return out.sort((a, b) => SEVERITY_ORDER[b.severity] - SEVERITY_ORDER[a.severity] || a.file.localeCompare(b.file))
   }
@@ -3889,6 +3907,9 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   // headless-without-model) — the review degrades to deterministic-only.
   let aiStatus: AiLaneStatus | undefined
   let aiEngineFailures = new Map<string, number>()
+  // Files the AI lane reviewed (sent in a call that answered); outside-project ones apart.
+  const aiReviewed = new Set<string>()
+  let aiReviewedOutside: string[] = []
   if (!lanes.has("ai_review")) {
     aiStatus = { state: "skipped", reason: `not part of the ${tier} tier` }
   } else if (!input.aiReview) {
@@ -3915,6 +3936,59 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     supporting.forEach((f, i) =>
       aiFiles.push({ path: f.path, status: f.status, model: modelNameFromPath(f.path), kind: f.kind, diff: maskForAi(f.diff), sql: maskForAi(contents[i]) }),
     )
+    // Opt-in kinds no rule lane reads (`otherFiles`, `pythonFiles`; both off by default): masked
+    // (`maskOptInFile`, stricter than for dbt files) and new side only, the diff's added and
+    // context lines and the head content, so a PR that removes a secret from such a file does
+    // not send it. Never credential-named files, CI workflows, compose files or env files
+    // (`isCiOrEnvFile`), nor the user's exclusions.
+    const optIn: Array<{ f: ChangedFile; kind: string }> = []
+    if (switchOn("otherFiles", input.aiSwitches)) {
+      const root = input.layout?.root
+      for (const f of reviewable)
+        if (
+          isAiOtherFile(f) &&
+          !mayHoldCredentials(f.path) &&
+          !isCiOrEnvFile(f.path) &&
+          (root === undefined || relativeToRoot(f.path, root) !== undefined)
+        )
+          optIn.push({ f, kind: f.kind })
+    }
+    if (switchOn("pythonFiles", input.aiSwitches)) {
+      const queued = new Set([...aiFiles.map((f) => f.path), ...optIn.map((o) => o.f.path)])
+      for (const f of [...reviewable, ...(input.aiOutsideFiles ?? [])])
+        if (
+          isAiPythonFile(f) &&
+          !mayHoldCredentials(f.path) &&
+          !isCiOrEnvFile(f.path) &&
+          !isExcludedPath(f.path, input.rubric.exclusions.excludeGlobs) &&
+          !queued.has(f.path)
+        ) {
+          queued.add(f.path)
+          optIn.push({ f, kind: AI_PYTHON_KIND })
+        }
+    }
+    const optInContents = await Promise.all(
+      optIn.map(({ f }) =>
+        getContent?.(f.path, "new")?.catch((err) => {
+          // The file is still sent with its diff; the error goes to the job log only.
+          reportFailure("ai_error", { check: "input", path: f.path, side: "head" }, err)
+          return undefined
+        }),
+      ),
+    )
+    optIn.forEach(({ f, kind }, i) => {
+      const sql = optInContents[i]
+      // A file whose content holds a private or service-account key is never sent.
+      if (holdsCredentials(sql) || holdsCredentials(f.diff)) return
+      aiFiles.push({
+        path: f.path,
+        status: f.status,
+        model: modelNameFromPath(f.path),
+        kind,
+        diff: maskOptInFile(newSideDiff(f.diff)),
+        sql: maskOptInFile(sql),
+      })
+    })
     // Engine calls the AI lane makes (context cards, verifier tools) are
     // advisory: a failure there is the lane's, never an engine error of the
     // review, so it cannot make the run unapprovable. Counted here and taken
@@ -3922,7 +3996,8 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     const failuresBefore = engineFailureCounts(input.runner)
     // Cards only for the files the lane will send (its file cap, or the
     // per-kind quotas in coverage mode); coverage is marked after it answers.
-    if (input.aiContextCard && anyManifest) await attachContextCards(aiLaneFiles(aiFiles), input.runner)
+    const laneFiles = aiLaneFiles(aiFiles, input.aiSwitches)
+    if (input.aiContextCard && anyManifest) await attachContextCards(laneFiles, input.runner)
     const context = input.aiGraphContext ? await aiGraphContext(aiFiles.map((f) => f.path), input.runner, getContent) : undefined
     // Paths of the files the PR changes, for the test-gap list and the verifier's test files:
     // never the user's exclusions or a credential-named file.
@@ -3933,11 +4008,16 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     const evidence: AiVerifyEvidence | undefined = input.aiVerify
       ? {
           dialect,
-          files: aiFiles,
+          // The tools read dbt files only: an opt-in file (`otherFiles`, `pythonFiles`) gives
+          // its finding a hunk (already masked, new side) but is never readable by a tool.
+          files: aiFiles.filter((f) => !AI_ONLY_KINDS.has(f.kind ?? "")),
+          hunkFiles: aiFiles.filter((f) => AI_ONLY_KINDS.has(f.kind ?? "")),
           projectRoot: input.layout?.root,
           dirs: input.layout?.dirs,
           runner: input.runner,
-          addedLines: addedLinesByFile(input.changedFiles),
+          addedLines: addedLinesByFile(
+            [...input.changedFiles, ...(input.aiOutsideFiles ?? [])].filter((f) => !mayHoldCredentials(f.path)),
+          ),
           prTitle: input.prTitle,
           prBody: input.prBody,
           projectFiles: input.projectFiles,
@@ -3974,15 +4054,26 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
             model: input.aiModel,
             prFiles,
             ...(evidence ? { evidence, shownGrounding } : {}),
+            ...(input.aiSwitches ? { switches: input.aiSwitches } : {}),
+            ...(otherChecked.size ? { checkedPaths: [...otherChecked] } : {}),
+            ...(input.reviewDir ? { reviewDir: input.reviewDir } : {}),
           }),
         laneGuard.signal,
       )
       const aiFindings = Array.isArray(res) ? res : res.findings
       aiStatus = Array.isArray(res) ? { state: "ok" } : res.status
       // Coverage only for files the AI actually reviewed: within the lane's file
-      // cap, in calls that answered. A failed or skipped lane covers nothing.
-      if (aiStatus.state === "ok")
-        touch(Array.isArray(res) || !res.reviewedPaths ? aiLaneFiles(aiFiles) : res.reviewedPaths.map((p) => ({ path: p })))
+      // cap, in calls that answered. A failed or skipped lane covers nothing; a
+      // replay (no `reviewedPaths`) covers the lane's files minus its failed calls'.
+      if (aiStatus.state === "ok") {
+        const lost = new Set(aiStatus.unreviewed ?? [])
+        const reviewed =
+          Array.isArray(res) || !res.reviewedPaths ? laneFiles.map((f) => f.path).filter((p) => !lost.has(p)) : res.reviewedPaths
+        for (const p of reviewed) aiReviewed.add(p)
+        touch(reviewed.map((p) => ({ path: p })))
+      }
+      const outsidePaths = new Set((input.aiOutsideFiles ?? []).map((f) => f.path))
+      aiReviewedOutside = [...aiReviewed].filter((p) => outsidePaths.has(p))
       // Defense in depth: the AI never blocks, regardless of what it returns.
       for (const f of aiFindings) merged.push(f.severity === "critical" ? { ...f, severity: "warning" } : f)
     } catch (err) {
@@ -3999,9 +4090,22 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   }
 
   // Flatten, drop excluded, dedupe, threshold-filter.
-  const validated = await validateSuggestions(merged, getContent, addedLinesByFile(input.changedFiles))
+  const validated = await validateSuggestions(
+    merged,
+    getContent,
+    addedLinesByFile([...input.changedFiles, ...(input.aiOutsideFiles ?? [])]),
+  )
   const minSev = SEVERITY_ORDER[input.config.severityThreshold]
-  const findings = cleanFindings(validated).filter((f) => SEVERITY_ORDER[f.severity] >= minSev)
+  // A line the model names is checked against the file's diff before it may be posted inline: a
+  // line outside every hunk (or past the end of the file) keeps its place in the summary only.
+  const hunkLines = new Map(scopedFiles.map((f) => [f.path, scanDiffLines(f.diff).commentable]))
+  const findings = cleanFindings(validated)
+    .filter((f) => SEVERITY_ORDER[f.severity] >= minSev)
+    .map((f) =>
+      findingOrigin(f) === "ai" && f.tier === "inline" && typeof f.startLine === "number" && !hunkLines.get(f.file)?.has(f.startLine)
+        ? { ...f, tier: "summary" as const }
+        : f,
+    )
   // The verdict counts every instance; merging repeats is presentation only.
   // An `off` tier hides a finding, it never removes it from the verdict: every
   // verdict-eligible instance counts, and the withheld ones are counted per
@@ -4044,11 +4148,16 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   // Coverage ledger: every changed file the review did not look at, and why.
   // First reason per path wins; `unverified` entries are always kept.
   const sortedUnverified = unverified.sort((a, b) => a.path.localeCompare(b.path))
+  // An outside-project file the AI lane reviewed is not "outside the dbt project, not reviewed".
+  const aiReviewedSet = new Set(aiReviewedOutside)
+  const inputNotReviewed = (input.scope?.notReviewed ?? []).filter((n) => !aiReviewedSet.has(n.path))
   const ledger: NotReviewed[] = [
-    ...(input.scope?.notReviewed ?? []),
+    ...inputNotReviewed,
     ...dropped,
     ...reviewable
-      .filter((f) => (f.kind === "other" && !otherChecked.has(f.path)) || f.kind === "analysis")
+      // Other/analysis files the AI lane reviewed (`otherFiles`, `pythonFiles`) are covered; a
+      // file in a call that failed, or a lane that errored or timed out, is not.
+      .filter((f) => ((f.kind === "other" && !otherChecked.has(f.path)) || f.kind === "analysis") && !aiReviewed.has(f.path))
       .map((f) => ({ path: f.path, reason: "not a dbt model/macro/test/yml/seed file" })),
     ...reviewable
       .filter((f) => !touched.has(f.path))
@@ -4081,6 +4190,7 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
         ? {
             ...input.scope,
             disabledModels: disabledModels.length ? disabledModels.sort() : undefined,
+            ...(aiReviewedOutside.length ? { aiReviewedOutside } : {}),
             unverified: sortedUnverified.length ? sortedUnverified : undefined,
             notReviewed,
           }

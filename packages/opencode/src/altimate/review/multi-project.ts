@@ -14,6 +14,7 @@ import { reviewPullRequest, type ReviewPullRequestOptions } from "./run"
 import {
   applyMode,
   buildEnvelope,
+  isOutsideProjectReason,
   reviewIncomplete,
   signEnvelope,
   VerdictEnvelope,
@@ -61,7 +62,6 @@ const VERIFIER_STATE_RANK: Record<VerifierStatus["state"], number> = { skipped: 
 const VERIFIER_DROPPED_MAX = 20
 /** Most `at` locations kept per withheld rule (as on one project's). */
 const WITHHELD_AT_MAX = 5
-const OUTSIDE_PROJECT_RE = /^outside the dbt project/
 /** Reason for a file outside every reviewed project (the projects are listed in `scope.projects`). */
 const OUTSIDE_ALL = "outside the dbt projects reviewed"
 
@@ -362,6 +362,9 @@ export async function reviewAllProjects(
   const prFiles = collected.map((f) => f.path)
   const runs: ProjectRun[] = []
   const startedAt = Date.now()
+  // Python files outside every project go to one project's AI lane only (`pythonFiles`, off by
+  // default): each is offered to project after project until a lane reviews it.
+  const pendingOutside = new Set(unassigned.map((f) => f.path))
   for (const root of touched) {
     const own = byProject.get(root)!
     const received = [...own, ...unassigned]
@@ -385,8 +388,10 @@ export async function reviewAllProjects(
         ...optsFor(root),
         changedFiles: received,
         prFiles,
+        aiOutsidePaths: [...pendingOutside],
         ...(remaining < aiLaneTimeoutMs() ? { aiLaneTimeoutMs: remaining } : {}),
       })
+      for (const p of outsideTaken(env)) pendingOutside.delete(p)
       runs.push({ ...run, env })
     } catch (err) {
       reportFailure("internal_error", { check: "project review", path: root || "." }, err)
@@ -423,6 +428,16 @@ function placeholder(
     }),
   )
   return { env, status }
+}
+
+/**
+ * The outside-project files a project's AI lane took: only those it reviewed
+ * (`scope.aiReviewedOutside`: sent in a call that answered). A file in a failed call, over
+ * the quota, in a dry run, or in a lane that errored, timed out or had no model stays
+ * pending for the next project.
+ */
+export function outsideTaken(env: Pick<VerdictEnvelope, "scope">): string[] {
+  return env.scope?.aiReviewedOutside ?? []
 }
 
 /** One project's review: its repo-relative root, the changed files assigned to it, and its envelope. */
@@ -476,22 +491,30 @@ export function mergeProjectEnvelopes(runs: ProjectRun[]): VerdictEnvelope {
   // A path is "outside" only when every project review given it found it outside.
   const inScopeSomewhere = new Set<string>()
   for (const r of runs) {
-    const outside = new Set((r.env.scope?.notReviewed ?? []).filter((n) => OUTSIDE_PROJECT_RE.test(n.reason)).map((n) => n.path))
+    // A file the project's AI lane reviewed outside the project (`pythonFiles`) is outside it too.
+    const outside = new Set([
+      ...(r.env.scope?.notReviewed ?? []).filter((n) => isOutsideProjectReason(n.reason)).map((n) => n.path),
+      ...(r.env.scope?.aiReviewedOutside ?? []),
+    ])
     for (const p of r.received ?? r.paths) if (!outside.has(p)) inScopeSomewhere.add(p)
   }
+  // Outside-project files one project's AI lane reviewed: not listed as not reviewed, but
+  // still counted in `outOfScopeFiles` (no deterministic check covered them).
+  const aiOnlyOutside = [...new Set(envs.flatMap((e) => e.scope?.aiReviewedOutside ?? []))].filter((p) => !inScopeSomewhere.has(p))
+  const aiOnly = new Set(aiOnlyOutside)
   const notReviewed: Array<{ path: string; reason: string }> = []
   const seenEntry = new Set<string>()
   for (const e of envs) {
     for (const n of e.scope?.notReviewed ?? []) {
-      const outside = OUTSIDE_PROJECT_RE.test(n.reason)
-      if (outside && inScopeSomewhere.has(n.path)) continue
+      const outside = isOutsideProjectReason(n.reason)
+      if (outside && (inScopeSomewhere.has(n.path) || aiOnly.has(n.path))) continue
       const key = outside ? `outside\0${n.path}` : `${n.path}\0${n.reason}`
       if (seenEntry.has(key)) continue
       seenEntry.add(key)
       notReviewed.push(outside ? { path: n.path, reason: OUTSIDE_ALL } : n)
     }
   }
-  const outsideCount = notReviewed.filter((n) => OUTSIDE_PROJECT_RE.test(n.reason)).length
+  const outsideCount = notReviewed.filter((n) => isOutsideProjectReason(n.reason)).length + aiOnlyOutside.length
   const movedCount = envs.reduce((s, e) => s + (e.scope?.movedUnchangedFiles ?? 0), 0)
   const unverified = envs.flatMap((e) => e.scope?.unverified ?? [])
   const disabledModels = [...new Set(envs.flatMap((e) => e.scope?.disabledModels ?? []))]
@@ -553,6 +576,7 @@ export function mergeProjectEnvelopes(runs: ProjectRun[]): VerdictEnvelope {
       baseSha: lead.scope?.baseSha,
       baseSource: lead.scope?.baseSource,
       outOfScopeFiles: outsideCount || undefined,
+      aiReviewedOutside: aiOnlyOutside.length ? aiOnlyOutside : undefined,
       movedUnchangedFiles: movedCount || undefined,
       disabledModels: disabledModels.length ? disabledModels : undefined,
       unverified: unverified.length ? unverified : undefined,

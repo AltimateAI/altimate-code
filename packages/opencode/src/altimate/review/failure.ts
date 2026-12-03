@@ -72,6 +72,7 @@ const AI_STAGE: Record<string, string> = {
   replay: "the stored AI review could not be replayed",
   input: "the AI review's input could not be built",
   context_card: "a context card for the AI review could not be built",
+  system_prompt: "the system-prompt file named by ALTIMATE_REVIEW_AI_SYSTEM_PROMPT_FILE could not be used",
 }
 
 /** A Node-style error code, when the error carries a known constant. */

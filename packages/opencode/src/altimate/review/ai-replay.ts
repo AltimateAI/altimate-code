@@ -14,7 +14,8 @@ import { Provider } from "@/provider/provider"
 import { Log } from "@/altimate/util/log"
 import { Finding, ReviewCategory, makeFinding, ruleId } from "./finding"
 import { type AiLaneStatus, type AiReviewInput, type AiReviewResult, maskForAi } from "./ai-review"
-import { aiVerifyEnabled, runAiVerify, type VerifierStatus, type VerifyDeps } from "./ai-verify"
+import { runAiVerify, type VerifierStatus, type VerifyDeps } from "./ai-verify"
+import { switchOn } from "./ai-switches"
 import { modelNameFromPath } from "./orchestrate"
 import { reportFailure } from "./failure"
 
@@ -44,6 +45,8 @@ const ReplayEnvelope = z.object({
       tokens: Tokens.optional(),
       cost: z.number().optional(),
       calls: z.number().optional(),
+      failedCalls: z.number().int().nonnegative().optional(),
+      unreviewed: z.array(z.string()).optional(),
       verifier: z
         .object({
           discarded: z.number().optional(),
@@ -75,7 +78,7 @@ export const REPLAYED_PARTIAL = "some calls of the replayed run's AI review fail
 
 export interface ReplayedLane {
   findings: Finding[]
-  /** The stored generator status: state, reason, model, tokens, cost, calls. */
+  /** The stored generator status: state, reason, model, tokens, cost, calls, failed calls and their files. */
   status: Omit<AiLaneStatus, "durationMs" | "verifier">
   /** Problems found while rebuilding (findings that could not be recovered). */
   warnings: string[]
@@ -101,6 +104,8 @@ export function replayFindings(raw: unknown): ReplayedLane {
     ...(ai.tokens ? { tokens: ai.tokens } : {}),
     ...(ai.cost !== undefined ? { cost: ai.cost } : {}),
     ...(ai.calls !== undefined ? { calls: ai.calls } : {}),
+    ...(ai.failedCalls ? { failedCalls: ai.failedCalls } : {}),
+    ...(ai.unreviewed?.length ? { unreviewed: ai.unreviewed } : {}),
     replayed: true,
   }
   const warnings: string[] = []
@@ -196,7 +201,7 @@ export async function runAiReplay(input: AiReviewInput, path: string, verifyDeps
 
   let findings = lane.findings
   let verifier: VerifierStatus | undefined
-  if (input.evidence && aiVerifyEnabled()) {
+  if (input.evidence && switchOn("verify", input.switches)) {
     let model: Awaited<ReturnType<typeof Provider.getModel>>
     try {
       const chosen = input.model ? Provider.parseModel(input.model) : await Provider.defaultModel()

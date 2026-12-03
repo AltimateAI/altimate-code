@@ -17,7 +17,7 @@ import {
   reviewAllProjects,
   type ProjectRun,
 } from "../../src/altimate/review/multi-project"
-import { buildEnvelope, reviewIncomplete, signEnvelope, verifyEnvelope, type VerdictEnvelope } from "../../src/altimate/review/verdict"
+import { buildEnvelope, isOutsideProjectReason, reviewIncomplete, signEnvelope, verifyEnvelope, type VerdictEnvelope } from "../../src/altimate/review/verdict"
 import { makeFinding } from "../../src/altimate/review/finding"
 import { renderSummary, verdictHeadline } from "../../src/altimate/review/format"
 import { postGitHubReview } from "../../src/altimate/review/post-github"
@@ -946,5 +946,26 @@ describe("mergeProjectEnvelopes: combining rules", () => {
     expect(byProject.get("pkg2")?.map((f) => f.path)).toEqual(["pkg2/models/a.sql"])
     expect(byProject.get("fresh")?.map((f) => f.path)).toEqual(["fresh/models/n.sql"])
     expect(unassigned.map((f) => f.path)).toEqual(["other/x.yml"])
+  })
+})
+
+describe("isOutsideProjectReason", () => {
+  test("accepts exactly what the `/^outside the dbt project/` matches it replaced accepted", () => {
+    // The regex each call site (orchestrate.ts, format.ts, multi-project.ts) used before the predicate.
+    const before = (reason: string) => /^outside the dbt project/.test(reason)
+    const reasons = [
+      "outside the dbt project (.)", // run.ts, project at the repository root
+      "outside the dbt project (projects/a)", // run.ts, nested project
+      "outside the dbt projects reviewed", // the merge's OUTSIDE_ALL
+      "outside the dbt project",
+      "Outside the dbt project (.)",
+      " outside the dbt project (.)",
+      "not a dbt model/macro/test/yml/seed file",
+      "no dbt manifest: lineage, config and graph checks skipped",
+      "no checks run for other files at the lite tier",
+      "",
+    ]
+    expect(reasons.map(isOutsideProjectReason)).toEqual(reasons.map(before))
+    expect(reasons.filter(isOutsideProjectReason)).toEqual(reasons.slice(0, 4))
   })
 })

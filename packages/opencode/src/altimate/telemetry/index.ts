@@ -1690,10 +1690,14 @@ export namespace Telemetry {
         ai_verify_discarded?: number
         /** Where the review base came from (flag, github_event, default_branch, …). */
         base_source?: string
+        /** Changed files outside the dbt project that no deterministic check covered. Its meaning is unchanged:
+         *  outside files the AI lane reviewed are still counted here (see `ai_reviewed_outside_files`). */
         out_of_scope_files?: number
         /** `--all-projects` runs only: the number of dbt projects the PR touched (absent on a
          *  single-project run). The token, cost, file and finding counts are then sums over them. */
         projects?: number
+        /** Of `out_of_scope_files`, those the AI lane reviewed (`pythonFiles`, opt-in; 0 by default). */
+        ai_reviewed_outside_files?: number
         /** Engine calls that threw during the review (their checks did not run). */
         engine_errors?: number
         stale_manifest?: boolean

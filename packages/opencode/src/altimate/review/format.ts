@@ -1,4 +1,4 @@
-import { type Confidence, type Finding, type Severity, CODE_SPAN, SEVERITY_ORDER, blankNames, verifierDemoted } from "./finding"
+import { type Confidence, type Finding, type Severity, CODE_SPAN, SEVERITY_ORDER, blankNames, findingOrigin, verifierDemoted } from "./finding"
 import {
   type PostingPolicy,
   type VerdictEnvelope,
@@ -614,8 +614,14 @@ export function coverageNotes(env: VerdictEnvelope, maxChars = Infinity): string
   const listed = new Set(ledger.map((e) => e.path))
   const scopePaths = env.scope?.notReviewed ?? []
   const inLedger = (reason: RegExp) => scopePaths.some((e) => reason.test(e.reason) && listed.has(e.path))
-  if (env.scope?.outOfScopeFiles && !inLedger(/^outside the dbt project/))
-    notes.push(`${env.scope.outOfScopeFiles} changed file(s) outside the dbt project were not reviewed.`)
+  // `outOfScopeFiles` counts files outside the project no deterministic check covered; those the
+  // AI lane reviewed (`pythonFiles`) are said so, not called "not reviewed".
+  const aiOutside = env.scope?.aiReviewedOutside?.length ?? 0
+  const outsideNotReviewed = Math.max(0, (env.scope?.outOfScopeFiles ?? 0) - aiOutside)
+  if (outsideNotReviewed && !inLedger(/^outside the dbt project/))
+    notes.push(`${outsideNotReviewed} changed file(s) outside the dbt project were not reviewed.`)
+  if (aiOutside)
+    notes.push(`${aiOutside} changed file(s) outside the dbt project were reviewed by the advisory AI only (no deterministic check covers them).`)
   if (env.scope?.movedUnchangedFiles && !inLedger(/^moved without edits/))
     notes.push(`${env.scope.movedUnchangedFiles} file(s) moved without edits (no content changes to review). ${MOVED_HINT}`)
   if (env.policy?.changedInPr?.length) {
@@ -744,7 +750,7 @@ export interface InlineComment {
 }
 
 /**
- * What the opt-in AI verifier did, from `ai.verifier`: its state and counts,
+ * What the AI verifier did, from `ai.verifier`: its state and counts,
  * fixed wording only. Silent when it had nothing to verify. A fail-closed
  * timeout that discards findings is visible here.
  */
@@ -1015,14 +1021,17 @@ export function inlineEligible(
   return SEVERITY_ORDER[f.severity] >= SEVERITY_ORDER[posting.inlineSeverityFloor]
 }
 
-/** Eligible findings in posting order: most severe and most confident first. */
+/** Eligible findings in posting order: most severe first; within a severity, deterministic
+ *  (engine and catalog) findings before advisory AI ones, then most confident first. */
 function eligibleInOrder(env: VerdictEnvelope, commentable?: Map<string, Set<number> | undefined>): Finding[] {
   const posting = postingPolicy(env)
+  const ai = (f: Finding) => (isAi(f) ? 1 : 0)
   return env.findings
     .filter((f) => inlineEligible(f, posting, commentable))
     .sort(
       (a, b) =>
         SEVERITY_ORDER[b.severity] - SEVERITY_ORDER[a.severity] ||
+        ai(a) - ai(b) ||
         CONFIDENCE_ORDER[b.confidence] - CONFIDENCE_ORDER[a.confidence] ||
         a.file.localeCompare(b.file) ||
         a.startLine! - b.startLine!,
@@ -1065,10 +1074,23 @@ export function inlineComments(
   commentable?: Map<string, Set<number> | undefined>,
 ): { comments: InlineComment[]; posted: Finding[]; deferred: Finding[] } {
   const eligible = eligibleInOrder(env, commentable)
-  const onPr = eligible.filter((f) => alreadyPosted.has(f.id)).length
-  const room = Math.max(0, postingPolicy(env).inlineBudget - onPr)
+  const budget = postingPolicy(env).inlineBudget
+  const onPr = eligible.filter((f) => alreadyPosted.has(f.id))
+  let room = Math.max(0, budget - onPr.length)
+  // Advisory AI comments take at most half the budget, counting those already on the PR.
+  let aiRoom = Math.max(0, Math.floor(budget / 2) - onPr.filter(isAi).length)
   const fresh = eligible.filter((f) => !alreadyPosted.has(f.id))
-  const posted = fresh.slice(0, room)
+  const posted: Finding[] = []
+  for (const f of fresh) {
+    if (!room) break
+    if (isAi(f)) {
+      if (!aiRoom) continue
+      aiRoom--
+    }
+    posted.push(f)
+    room--
+  }
+  const chosen = new Set(posted)
   const comments = posted.map((f): InlineComment => {
     const body = inlineBody(f)
     const s = f.suggestion
@@ -1083,7 +1105,12 @@ export function inlineComments(
       body,
     }
   })
-  return { comments, posted, deferred: fresh.slice(room) }
+  return { comments, posted, deferred: fresh.filter((f) => !chosen.has(f)) }
+}
+
+/** A finding from the advisory AI lane. */
+function isAi(f: Finding): boolean {
+  return findingOrigin(f) === "ai"
 }
 
 function groupBySeverity(findings: Finding[]): Record<Severity, Finding[]> {

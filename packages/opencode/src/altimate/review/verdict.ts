@@ -164,8 +164,11 @@ export const ReviewScope = z.object({
     .optional(),
   /** dbt project directory relative to the repository root ("" = root). */
   projectRoot: z.string().optional(),
-  /** Changed files outside the dbt project: counted, not reviewed. */
+  /** Changed files outside the dbt project: counted; no deterministic check covers them. */
   outOfScopeFiles: z.number().int().nonnegative().optional(),
+  /** Of those, the files the advisory AI lane reviewed (opt-in `pythonFiles`): not listed in
+   *  `notReviewed`, still counted in `outOfScopeFiles`. */
+  aiReviewedOutside: z.array(z.string()).optional(),
   /** Non-model renames with unchanged content, name, role and layer (pure moves): not re-reviewed. */
   movedUnchangedFiles: z.number().int().nonnegative().optional(),
   /** Changed models the manifest marks disabled: dbt does not build them, so
@@ -330,7 +333,7 @@ export const VerdictEnvelope = z.object({
       replayed: z.boolean().optional(),
       /** The replayed envelope did not list every generator finding. */
       replayIncomplete: z.boolean().optional(),
-      /** What each file sent to the model carried (opt-in coverage, context cards or dry run). */
+      /** What each file sent to the model carried (coverage, focused batching, context cards or dry run). */
       input: z
         .array(
           z.object({
@@ -352,13 +355,13 @@ export const VerdictEnvelope = z.object({
           }),
         )
         .optional(),
-      /** Sendable files the opt-in coverage quotas kept from the model (the deterministic lanes are unaffected). */
+      /** Sendable files the coverage quotas kept from the model (the deterministic lanes are unaffected). */
       unsent: z.array(z.string()).optional(),
       /** Calls that failed (threw, timed out, or answered without a findings list). */
       failedCalls: z.number().int().nonnegative().optional(),
       /** Files in the failed calls of a partial failure: not reviewed by the AI. */
       unreviewed: z.array(z.string()).optional(),
-      /** The opt-in dbt-grounded verifier (`ALTIMATE_REVIEW_AI_VERIFY=1`): what it kept and dropped. */
+      /** The dbt-grounded verifier (the `verify` switch, on by default): what it kept and dropped. */
       verifier: z
         .object({
           state: z.enum(["ok", "skipped", "timeout", "error", "budget"]),
@@ -727,6 +730,12 @@ export function errorReason(err: unknown, max = 200): string {
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, max)
+}
+
+/** Whether a `scope.notReviewed` reason marks a file outside the dbt project: one project's
+ *  `outside the dbt project (<root>)` (run.ts) or the merge's `outside the dbt projects reviewed`. */
+export function isOutsideProjectReason(reason: string): boolean {
+  return /^outside the dbt project/.test(reason)
 }
 
 /** True when the run itself broke: an engine call failed, a file's review

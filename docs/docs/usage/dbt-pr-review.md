@@ -350,14 +350,93 @@ posted earlier and adds a new one on every run, and if the PR already has a
 inline comments, so they are posted again. Set `ALTIMATE_REVIEW_BOT_LOGIN` whenever
 the review posts with an App token.
 
-### AI verifier (opt-in)
+### AI lane defaults, cost and opt-ins
+
+With a model configured, the advisory lane runs with these parts. None of them
+changes the verdict: the lane is advisory either way.
+
+| Part | Switch (`ai:` key / env variable) | Before this release | Now |
+|------|-----------------------------------|---------------------|-----|
+| Coverage: per-kind quotas, hunk excerpts | `coverage` / `ALTIMATE_REVIEW_AI_COVERAGE` | off (20-file cap) | **on** |
+| Focused batches of related files | `focused` / `ALTIMATE_REVIEW_AI_FOCUSED` | off (one call) | **on** |
+| Manifest context cards | `contextCard` / `ALTIMATE_REVIEW_AI_CONTEXT_CARD` | off | **on** (needs a manifest) |
+| dbt-grounded verifier | `verify` / `ALTIMATE_REVIEW_AI_VERIFY` | off | **on** |
+| Other project files (analyses, other `.sql`/`.yml`/`.yaml` in the project) | `otherFiles` / `ALTIMATE_REVIEW_AI_OTHER_FILES` | off | off (opt-in) |
+| Changed `.py` files, inside or outside the project | `pythonFiles` / `ALTIMATE_REVIEW_AI_PYTHON_FILES` | off | off (opt-in) |
+
+Turn a part off (or an opt-in on) in the base branch's `.altimate/review.yml`, for
+example `ai: { verify: false, pythonFiles: true }`, or with its env variable in
+the CI workflow, which wins over the config. A value is on for `1`, `true`, `on`
+or `yes` and off for `0`, `false`, `off` or `no` (any case); an empty env value
+counts as unset. **Any other value means off**, with one warning line in the job
+log that names the variable or key but not its value, for example
+`ALTIMATE_REVIEW_AI_VERIFY has an unrecognised value, so it is off`. A value of
+another type under `ai:` (a number) fails the config load. `ai: false` (or
+`ai: { enabled: false }`, or `--no-ai`) turns the whole lane off.
+
+**Cost per PR** with the defaults, measured with a stub model that returns one
+finding per file (the core keeps at most 8 per call; models-only PRs):
+
+| Changed files sent | Finder calls | AI findings | Verifier batches | Verifier calls (answer at once / most) | Characters sent to the finder |
+|--------------------|--------------|-------------|------------------|----------------------------------------|-------------------------------|
+| 1 | 1 | 1 | 1 | 1 / 4 | 1.6k |
+| 7 | 2 | 7 | 1 | 1 / 4 | 11k |
+| 20 | 4 | 20 | 3 | 3 / 12 | 32k |
+| 50 | 4 (30 files sent, quotas) | 26 | 4 | 4 / 16 | 47k |
+
+Before this release the same PRs made one finder call and no verifier call. A
+verifier batch holds up to 8 findings and makes at most 4 model calls (3 tool
+rounds and a forced answer) within a 12,000-token budget. **Worst-case wall
+clock:** each finder call waits up to 60 s plus 1 s per 2,000 characters (at most
+5 minutes), two calls at a time; the verifier has one timer of the same shape;
+and the whole lane, finder and verifier, stops at
+`ALTIMATE_REVIEW_AI_LANE_TIMEOUT_MS` (default 15 minutes), also when a provider
+ignores the abort. Past it the remaining files are listed as not reviewed and the
+review continues; the gate result is the same as without the AI lane.
+`--all-projects` runs each project's lane in turn within one overall budget.
+
+**Opt-in Python and other files.** With `pythonFiles` or `otherFiles` on, those
+files are sent masked more strictly than dbt files (every value after a key
+named like `key`, `secret`, `token`, `password`, `pwd` or `credential`, and every
+credential-shaped word of 20 or more characters, are replaced), and new side
+only: the added and context lines of the diff and the head content, never the
+removed lines, so a PR that removes a leaked secret does not send it. CI and
+deployment files (`.github/`, `.gitlab/`, `.circleci/`, `.buildkite/`,
+`.gitlab-ci.yml`, `bitbucket-pipelines.yml`, `azure-pipelines.yml`,
+`docker-compose*`, `compose.yml`), env files (`.env*`) and credential-named files
+are never sent, and nor is a file holding a private key. The verifier's tools
+never read these files; their findings carry only the masked hunk the finder saw.
+Only `.py` files go under `pythonFiles`, and only `.sql`, `.yml` and `.yaml` files
+inside the dbt project under `otherFiles`; shell scripts, notebooks and CSV files
+outside `seeds/` are never sent. Outside-project `.py` files the lane reviewed
+are not listed as "not reviewed", but still count in `scope.outOfScopeFiles`
+(files outside the project no deterministic check covers) and are listed in
+`scope.aiReviewedOutside`; telemetry reports them as `ai_reviewed_outside_files`
+next to an unchanged `out_of_scope_files`. A file in a call that failed, or a
+refusal, prose or cut-off answer, stays in "Not reviewed".
+
+`ALTIMATE_REVIEW_AI_SYSTEM_PROMPT_FILE=<file>` (operators only) replaces the
+finder's system prompt. The path must be absolute and outside the repository
+checkout (for example under `$RUNNER_TEMP`); a file inside the reviewed
+repository or the current directory's git work tree (or any work tree around
+them), a symlink to one, or a path whose resolution passes through a symlink
+inside one (also from an outside alias) is refused, since a PR could change it,
+and so is any file when neither resolves to a work tree. A refused, missing or
+empty file fails the lane: the comment and the envelope say *the system-prompt
+file named by ALTIMATE_REVIEW_AI_SYSTEM_PROMPT_FILE could not be used*, and the
+reason (with the work tree found) goes to the job log only. Note that a home
+directory that is itself a git repository (dotfiles kept in git) is such a work
+tree, so files anywhere under it are refused.
+
+### AI verifier (on by default)
 
 The AI verifier is a second model pass over the advisory lane's own findings. It
 tries to refute each one with dbt evidence: compiled SQL, the manifest DAG,
 column lineage and a project search. A fixed triage table then keeps a finding,
 moves it to the summary, or discards it. It never adds findings, never raises a
 severity and never sees or changes the engine's findings, so **it never changes
-the verdict**. It is off unless `ALTIMATE_REVIEW_AI_VERIFY=1`.
+the verdict**. It is on by default; `ai: { verify: false }` or
+`ALTIMATE_REVIEW_AI_VERIFY=0` turns it off.
 
 What its tools can read:
 
@@ -370,8 +449,12 @@ What its tools can read:
   a batch with such a finding lists their paths;
 - the old side only of dbt models, macros, tests, snapshots and yml files;
 - for project search, tracked `.sql`, `.yml`, `.yaml` and `.md` files under the
-  dbt directories (`.py` only under model directories). A glob is matched by the
-  tool and never reaches another directory;
+  dbt model, macro, snapshot, test and seed directories (not analyses; `.py` only
+  under model directories). A glob is matched by the tool and never reaches
+  another directory;
+- never an opt-in Python or other file, and never any other changed file such as
+  a CI workflow, a shell script, a notebook or a CSV outside `seeds/`, also when
+  the dbt project sits in a subdirectory;
 - never a credential-named file (`profiles.yml`, `.env*`, `*.pem`, `*.key`,
   `id_rsa*`, `credentials*`, `secrets*`, `.netrc`, `.pgpass`, in any directory),
   never a file holding a private key, and never a symlink in a working-tree review.
@@ -383,8 +466,8 @@ model SQL is sent as the finder sends it. The evidence text the model writes is
 masked, cut to one line of at most 240 characters and escaped before it reaches
 a finding body, the comment or the envelope.
 
-If the verifier fails, times out or runs out of budget, the findings it did not
-review stay as they were (fail-open). With `ALTIMATE_REVIEW_AI_VERIFY_FAIL=closed`
+If the verifier fails, the findings it did not review stay as they were
+(fail-open); if it times out or runs out of budget, they move to the summary. With `ALTIMATE_REVIEW_AI_VERIFY_FAIL=closed`
 they are discarded instead. An answer with no parseable verdicts is an error,
 never a clean result. The whole AI lane (finder and verifier) has one deadline,
 `ALTIMATE_REVIEW_AI_LANE_TIMEOUT_MS` (default 15 minutes). Past it the remaining
@@ -393,20 +476,23 @@ one line on what the verifier did, for example *Advisory AI verifier timed out: 
 AI finding(s) discarded, 0 moved to the summary, 2 not reviewed.* Error details
 go to the job log only.
 
-### AI input coverage, context cards and dry run (opt-in)
+### AI input coverage, context cards and dry run
 
-Three environment switches change what the advisory lane sends. All are off by
-default, and none of them changes the verdict: the lane is advisory either way.
+These switches change what the advisory lane sends; coverage and context cards
+are on by default (see [AI lane defaults](#ai-lane-defaults-cost-and-opt-ins)).
+None of them changes the verdict: the lane is advisory either way.
 
 | Variable | Default | Effect |
 |----------|---------|--------|
-| `ALTIMATE_REVIEW_AI_COVERAGE=1` | off | Per-kind file quotas instead of the 20-file cap; long diffs sent as whole hunks and long files as windows around the changed lines, instead of a cut head |
+| `ALTIMATE_REVIEW_AI_COVERAGE` | on | Per-kind file quotas instead of the 20-file cap; long diffs sent as whole hunks and long files as windows around the changed lines, instead of a cut head |
 | `ALTIMATE_REVIEW_AI_QUOTA_MODEL` | `12` | Coverage: models, Python models and snapshots sent |
 | `ALTIMATE_REVIEW_AI_QUOTA_MACRO` | `8` | Coverage: macros sent |
 | `ALTIMATE_REVIEW_AI_QUOTA_TEST` | `4` | Coverage: singular data tests sent |
 | `ALTIMATE_REVIEW_AI_QUOTA_YML` | `6` | Coverage: schema/source yml, project config and seeds sent |
 | `ALTIMATE_REVIEW_AI_COVERAGE_DIFF_CHARS` | `16000` | Coverage: characters of one file's diff section |
-| `ALTIMATE_REVIEW_AI_CONTEXT_CARD=1` | off | Adds a short block of dbt manifest facts to each file sent (needs a manifest) |
+| `ALTIMATE_REVIEW_AI_QUOTA_OTHER` | `8` | Coverage with `otherFiles` on: other and analysis files sent |
+| `ALTIMATE_REVIEW_AI_QUOTA_PYTHON` | `6` | Coverage with `pythonFiles` on: Python files sent |
+| `ALTIMATE_REVIEW_AI_CONTEXT_CARD` | on | Adds a short block of dbt manifest facts to each file sent (needs a manifest) |
 | `ALTIMATE_REVIEW_AI_DRYRUN=1` | off | Plans the input and records it in the envelope (`ai.input`) without calling a model |
 
 Under coverage, quota a kind leaves unused goes to the other kinds, up to the sum
@@ -427,17 +513,19 @@ or singular test it lists the cards of the models it declares or tests. A call
 carries at most 6,000 characters of cards, or 400 per file in the call if that
 is more. A card left out for that budget is marked `cardOmitted` in `ai.input`,
 and the comment counts such cards. A card that cannot be built is left out; the
-error goes to the job log, and it is never an engine error of the review.
+error goes to the job log, and it is never an engine error of the review. Without
+a model nothing is sent and the envelope carries no input record, so a run with no
+model configured is the same with cards on or off.
 
 With coverage, cards or dry run on, the envelope records one entry per file sent
 (`ai.input`): its kind, characters, hunks sent and total, whether anything was
 cut, whether it had a card, and how many seed rows were left out.
 
-### Focused AI batches and the test-gap instruction (opt-in)
+### Focused AI batches and the test-gap instruction
 
 | Variable | Default | Effect |
 |----------|---------|--------|
-| `ALTIMATE_REVIEW_AI_FOCUSED=1` | off | Reviews related files together in several smaller calls instead of one call |
+| `ALTIMATE_REVIEW_AI_FOCUSED` | on | Reviews related files together in several smaller calls instead of one call |
 | `ALTIMATE_REVIEW_AI_FOCUS_MIN_FILES` | `7` | Focused: split only when at least this many files are sent |
 | `ALTIMATE_REVIEW_AI_FOCUS_BATCH_FILES` | `5` | Focused: files per call |
 | `ALTIMATE_REVIEW_AI_FOCUS_MAX_BATCHES` | `4` | Focused: most calls |
@@ -476,14 +564,18 @@ characters removed.
 
 **What is sent to the AI provider:**
 
-| Content | Default | Coverage | Masked |
-|---------|---------|----------|--------|
+| Content | Defaults (coverage, focused, cards, verifier on) | Coverage off | Masked |
+|---------|---------------------------------------------------|--------------|--------|
 | PR title (200 chars) and description (1,500 chars) | yes | yes | no |
 | The engine's findings (grounding) | yes | yes | no |
-| Model SQL (diff and compiled or raw SQL) | 20 files, 6,000 chars per section | quota, hunks and windows | no |
-| Macros, tests, snapshots, yml, `packages.yml`, `dbt_project.yml` | within the 20-file cap | quota | yes |
-| Seeds | CSV header, at most three changed rows, row counts | same | yes |
-| Manifest metadata (with cards) | names, types, test names, config fields | same | yes |
+| Model SQL (diff and compiled or raw SQL) | quota, hunks and windows | 20 files, 6,000 chars per section | no |
+| Macros, tests, snapshots, yml, `packages.yml`, `dbt_project.yml` | quota | within the 20-file cap | yes |
+| Seeds | CSV header, at most three changed rows, row counts; other rows never | same | yes |
+| Manifest metadata (cards) | names, types, test names, config fields | same | yes |
+| The verifier's prompt and tool results | the AI findings, their diff hunks, and what its tools read (dbt files only, see above) | same | yes, except model SQL |
+| Analyses and other project `.sql`/`.yml`/`.yaml` | **no** (opt-in `otherFiles`: new side only) | no | yes, stricter |
+| `.py` files, in or outside the project | **no** (opt-in `pythonFiles`: new side only) | no | yes, stricter |
+| CI, compose and env files, shell scripts, notebooks, CSV outside `seeds/` | never | never | — |
 | Unchanged parent files (`ALTIMATE_REVIEW_AI_GRAPH=1`) | up to 8,000 chars each | same | yes, except model SQL |
 | Paths of other changed files (focused, test gap) | up to 40 per call | same | names only |
 
@@ -517,6 +609,17 @@ reviewers: []                 # empty = risk-tier defaults; or pin lanes (sql_qu
                               # warehouse_cost, test_coverage, dbt_patterns, ai_review); any other
                               # name selects no lane and is ignored with a warning (idempotency
                               # checks run in dbt_patterns)
+ai: true                      # the advisory AI lane; false turns it off. Or an object, all keys
+                              # optional; an unknown key fails the load
+                              # (see "AI reviewer lane" below):
+# ai:
+#   enabled: true
+#   coverage: true            # per-kind file quotas and hunk excerpts instead of a 20-file cap
+#   contextCard: true         # dbt manifest context with each changed model
+#   focused: true             # related files reviewed together in a few calls on larger PRs
+#   verify: true              # the dbt-grounded verifier over the AI comments
+#   otherFiles: false         # opt-in: other/analysis files inside the project (.sql/.yml/.yaml)
+#   pythonFiles: false        # opt-in: changed Python files, inside or outside the project
 dataDiff:                     # OFF by default — see "Data-diff in CI" below
   enabled: false
   warehouse: ""               # connection name; empty = default connection
@@ -1198,18 +1301,26 @@ across 12 dialects all plan; anything still unrecognized stays *undecidable*, ne
    It sees every changed dbt file, not only models: macros, singular data tests,
    snapshots, schema/source yml, seeds (the CSV header and at most three changed
    rows) and project config such as `packages.yml` and `dbt_project.yml`, each
-   labeled with its role. By default it sends 20 files, models first; the opt-in
-   coverage mode replaces that cap with per-kind quotas (see
-   [AI input coverage](#ai-input-coverage-context-cards-and-dry-run-opt-in)).
-   The text of these supporting files is masked
-   before it is sent (credentials in URLs and credential-shaped values such as
-   `password:` or `token:`). Connection profiles (`profiles.yml`) are never sent.
-   The masking is best-effort: provider-prefixed tokens in a seed row, a test
-   comment or a macro default are not all recognised, and an ordinary word after
-   `Basic` or `Authorization:` can be masked. A package `git:` URL is printed as
-   host and path only; a token written into the URL path itself is printed.
-   Findings are clamped to ≤ warning and never block. Skipped (clean degrade) if
-   no model is available.
+   labeled with its role, under per-kind quotas (models 12, macros 8, tests 4,
+   yml 6; with `coverage` off, one 20-file cap applies instead). Related files are
+   reviewed together, with manifest context where a manifest has facts for the
+   file, and a dbt-grounded verifier then checks every AI comment against the
+   code: refuted ones are dropped; unverifiable cross-file and speculative ones go
+   to the summary, as do ones the verifier did not reach before its budget or
+   timeout. Analyses, other project files and `.py` files are sent only when
+   their opt-in switch is on (see
+   [AI lane defaults](#ai-lane-defaults-cost-and-opt-ins)). The text of supporting
+   files is masked before it is sent (credentials in URLs and credential-shaped
+   values such as `password:` or `token:`); model SQL is sent as is. Connection
+   profiles (`profiles.yml`) are never sent. The masking is best-effort:
+   provider-prefixed tokens in a seed row, a test comment or a macro default are
+   not all recognised, and an ordinary word after `Basic` or `Authorization:` can
+   be masked. A package `git:` URL is printed as host and path only; a token
+   written into the URL path itself is printed. Findings are clamped to ≤ warning
+   and never block; within a severity, the engine's findings are posted inline
+   before AI ones, and AI comments take at most half the inline budget. An AI
+   finding on a line outside the file's diff goes to the summary. Skipped (clean
+   degrade) if no model is available.
 4. **Rubric → verdict.** Findings map to a verdict by a versioned rubric (data,
    not prompt): any blocking-category `critical` → `REQUEST_CHANGES`; ≥3 warnings
    → risk pattern → `REQUEST_CHANGES`; only suggestions → `COMMENT`; nothing →

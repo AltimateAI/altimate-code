@@ -6,12 +6,16 @@ import { createHash } from "node:crypto"
 import { Rubric, DEFAULT_RUBRIC } from "./rubric"
 import { ReviewMode, DEFAULT_POSTING_POLICY } from "./verdict"
 import { Severity } from "./finding"
+import { switchValue, warnUnrecognisedSwitch } from "./ai-switches"
 
 /**
  * Per-repo review configuration, read from `.altimate/review.yml` (the
  * analogue of Cloudflare's AGENTS.md). Lets each team tune the rubric, choose
  * reviewer lanes, and pick comment-vs-gate without forking the product.
  */
+
+/** One `ai:` switch: a boolean or text (see `switchValue` in ai-switches.ts). */
+const AiSwitchSetting = z.union([z.boolean(), z.string()]).optional()
 
 export const ReviewConfig = z.object({
   /** comment (default, never blocks) | gate (blocks on REQUEST_CHANGES). */
@@ -25,8 +29,37 @@ export const ReviewConfig = z.object({
   /** SQL dialect for static analysis. Empty = auto-detect from the dbt
    *  manifest's `adapter_type` (set explicitly here to override). */
   dialect: z.string().default(""),
-  /** Enable the advisory LLM reviewer lane (needs a configured model). */
-  ai: z.boolean().default(true),
+  /**
+   * The advisory LLM reviewer lane (needs a configured model): `true`/`false`,
+   * or an object with `enabled` and per-switch settings for what the lane does
+   * (see ai-switches.ts). Read from the base branch, so a PR cannot change them
+   * for itself through this file. An env variable overrides a switch: that is
+   * the operator's setting in the CI workflow, not repository policy. Each key
+   * takes a boolean or the env spellings (`on`/`off`, `yes`/`no`, `1`/`0`,
+   * `true`/`false`; YAML reads `off` and `no` as text); any other text means
+   * off, with a warning. Every key is optional so the default policy hash does
+   * not change; an unknown key fails the load, so a typo cannot leave a switch on.
+   */
+  ai: z
+    .union([
+      z.boolean(),
+      z.strictObject({
+        enabled: AiSwitchSetting,
+        /** Per-kind file quotas and hunk-centred excerpts instead of a 20-file cap. */
+        coverage: AiSwitchSetting,
+        /** dbt manifest context card with each changed model. */
+        contextCard: AiSwitchSetting,
+        /** Related changed files reviewed together in a few calls on larger PRs. */
+        focused: AiSwitchSetting,
+        /** Opt-in: changed `other`/`analysis` files inside the project (.sql/.yml/.yaml; Python files go through `pythonFiles`). */
+        otherFiles: AiSwitchSetting,
+        /** Opt-in: changed Python files, inside or outside the dbt project. */
+        pythonFiles: AiSwitchSetting,
+        /** The dbt-grounded verifier over the AI findings. */
+        verify: AiSwitchSetting,
+      }),
+    ])
+    .default(true),
   /**
    * Report cross-engine portability advice ("isn't portable across
    * warehouses"). Off by default once the engine is known (from the manifest's
@@ -132,6 +165,14 @@ export const ReviewConfig = z.object({
 export type ReviewConfig = z.infer<typeof ReviewConfig>
 
 export const DEFAULT_REVIEW_CONFIG: ReviewConfig = ReviewConfig.parse({})
+
+/** Whether the AI lane is enabled (`ai: false` or `ai: { enabled: false }` turns it off). */
+export function aiLaneEnabled(cfg: Pick<ReviewConfig, "ai">): boolean {
+  if (typeof cfg.ai === "boolean") return cfg.ai
+  const enabled = switchValue(cfg.ai.enabled)
+  if (enabled.unrecognised) warnUnrecognisedSwitch("ai.enabled in .altimate/review.yml", cfg.ai.enabled)
+  return enabled.value !== false
+}
 
 /** Deep-merge a partial rubric override onto the default rubric. */
 export function resolveRubric(cfg: ReviewConfig): Rubric {

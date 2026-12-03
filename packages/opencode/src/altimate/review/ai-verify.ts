@@ -4,9 +4,10 @@
 // with dbt evidence (compiled SQL, the manifest DAG, column lineage, project
 // grep). The verifier sees only the candidate comments and their diff hunks,
 // never the reviewer's prompt or context, and a deterministic triage table —
-// not the model — decides what is kept. Opt-in (`ALTIMATE_REVIEW_AI_VERIFY=1`)
-// and fail-open: any error, timeout or exhausted budget leaves the findings it
-// did not review unchanged.
+// not the model — decides what is kept. On by default in `reviewPullRequest` (the `verify`
+// switch; opt out with `ai: { verify: false }` or `ALTIMATE_REVIEW_AI_VERIFY=0`)
+// and fail-open: an error leaves the findings it did not review unchanged; a
+// timeout or exhausted budget moves them to the summary.
 import { asSchema, tool, type ModelMessage, type Tool } from "ai"
 import z from "zod"
 import type { Provider } from "@/provider/provider"
@@ -32,7 +33,7 @@ import {
 } from "./ai-review"
 import { type ReviewRunner, scanDiffLines, walkDiffLines } from "./orchestrate"
 import { readStreamStep, type StepToolCall } from "../llm/stream-text"
-import { reportFailure } from "./failure"
+import { logDetail, reportFailure } from "./failure"
 import { DEFAULT_DBT_DIRS, type DbtProjectLayout } from "./diff-filter"
 
 const log = Log.create({ service: "ai-verify" })
@@ -44,8 +45,11 @@ const log = Log.create({ service: "ai-verify" })
  */
 export interface AiVerifyEvidence {
   dialect?: string
-  /** The files the AI lane reviewed (their diffs give each finding its hunk). */
+  /** The dbt files the AI lane reviewed (their diffs give each finding its hunk; tools may read them). */
   files: AiReviewFile[]
+  /** Opt-in files the lane also reviewed (`otherFiles`, `pythonFiles`): their masked, new-side
+   *  diff gives a finding its hunk, but no tool may read them (`verifierPaths` never lists them). */
+  hunkFiles?: AiReviewFile[]
   /** The dbt project directory relative to the repository root ("" = repo root); manifest paths are relative to it. */
   projectRoot?: string
   /** Where the project keeps each kind of dbt file (project-relative); dbt defaults when omitted. */
@@ -116,11 +120,6 @@ export interface VerifierStatus {
   dropped?: DroppedFinding[]
   /** Every finding's triage inputs and outcome (uncapped), for offline re-triage with `retriage`. */
   decisions?: VerifierDecision[]
-}
-
-/** Whether the verifier runs (opt-in). */
-export function aiVerifyEnabled(env: Record<string, string | undefined> = process.env): boolean {
-  return env.ALTIMATE_REVIEW_AI_VERIFY === "1"
 }
 
 export interface RunAiVerifyInput {
@@ -491,15 +490,17 @@ const LOCAL_CLAIMS = new Set<ModelFeatures["claimType"]>(["code_fact", "conventi
 /**
  * Decide one finding (pure; first matching row wins). Without a model verdict
  * (id omitted, unparsable answer, timeout, budget, error) the fail mode alone
- * decides: open keeps the finding unchanged, closed discards it.
+ * decides: open keeps the finding unchanged, or moves it to the summary when
+ * the verifier stopped (timeout or budget); closed discards it.
  */
 export function triage(
   f: Pick<Finding, "category">,
   ts: TsFeatures,
   m: ModelFeatures | undefined,
   knobs: TriageKnobs,
+  stopped = false,
 ): { decision: Decision; rule: string } {
-  const out = triageRow(f, ts, m, knobs)
+  const out = triageRow(f, ts, m, knobs, stopped)
   // A possible repeat of a shown engine finding is kept for the reader, in the summary.
   if (m && out.decision === "keep" && ts.possibleDuplicate) return { decision: "summary", rule: "possible_duplicate" }
   return out
@@ -510,11 +511,16 @@ function triageRow(
   ts: TsFeatures,
   m: ModelFeatures | undefined,
   knobs: TriageKnobs,
+  stopped: boolean,
 ): { decision: Decision; rule: string } {
-  if (!m)
-    return knobs.failMode === "open"
-      ? { decision: "keep", rule: "unreviewed" }
-      : { decision: "discard", rule: "unreviewed" }
+  // A finding left without a verdict because the verifier stopped (timeout, or the token or
+  // tool-output budget) was never checked: under the open fail mode it goes to the summary.
+  // The rule records the stop under either fail mode, so `retriage` can switch modes.
+  if (!m) {
+    const rule = stopped ? "unreviewed_stopped" : "unreviewed"
+    if (knobs.failMode === "closed") return { decision: "discard", rule }
+    return stopped ? { decision: "summary", rule } : { decision: "keep", rule }
+  }
   if (ts.restatesGrounding) return { decision: "discard", rule: "duplicate_of_engine" }
   if (m.verdict === "refuted") {
     if (m.evidence.trim()) return { decision: "discard", rule: "refuted" }
@@ -609,7 +615,7 @@ export function retriage(
       m = { ...rest, evidence: hasEvidence ? "(recorded)" : "" }
       if (knobs.claimsOtherFileAsCrossFile && d.ts.claimsOtherFile) m.claimType = "cross_file"
     } else counts.unreviewed++
-    const { decision, rule } = triage(d, d.ts, m, knobs)
+    const { decision, rule } = triage(d, d.ts, m, knobs, d.rule === "unreviewed_stopped")
     if (decision === "discard") counts.discarded++
     else if (decision === "summary") counts.summary++
     else counts.kept++
@@ -634,18 +640,31 @@ export interface Verification {
   features: TsFeatures
 }
 
+/** An unreviewed finding demoted to the summary; it carries only the decision and its rule. */
+function toSummary(f: Finding, rule: string): Finding {
+  const prior =
+    f.evidence?.result && typeof f.evidence.result === "object" ? (f.evidence.result as Record<string, unknown>) : {}
+  return {
+    ...f,
+    evidence: { tool: f.evidence?.tool ?? "ai-review", result: { ...prior, verification: { decision: "summary", rule } } },
+    tier: "summary" as const,
+  }
+}
+
 /**
  * Apply triage to every finding. Kept and summary findings that the model
  * reviewed carry `evidence.result.verification` (the evidence tool stays
  * `ai-review`); verified ones get the evidence appended to the body. Severity
  * is never raised. Unreviewed findings kept by the open fail mode are
- * returned unchanged.
+ * returned unchanged, or demoted to the summary when the verifier stopped.
  */
 export function applyTriage(
   findings: Finding[],
   ts: TsFeatures[],
   model: Array<ModelFeatures | undefined>,
   knobs: TriageKnobs,
+  /** Per finding: its batch stopped before a verdict (`timeout` or `budget` state). */
+  stopped: boolean[] = [],
 ): {
   findings: Finding[]
   dropped: DroppedFinding[]
@@ -661,7 +680,7 @@ export function applyTriage(
     const m = model[i] && { ...model[i]!, evidence: inertEvidence(model[i]!.evidence) }
     if (m) counts.reviewed++
     else counts.unreviewed++
-    const { decision, rule } = triage(f, ts[i], m, knobs)
+    const { decision, rule } = triage(f, ts[i], m, knobs, stopped[i] === true)
     decisions.push(compactDecision(f, ts[i], m, decision, rule))
     if (decision === "discard") {
       counts.discarded++
@@ -683,7 +702,7 @@ export function applyTriage(
     if (decision === "summary") counts.summary++
     else counts.kept++
     if (!m) {
-      out.push(f)
+      out.push(decision === "summary" ? toSummary(f, rule) : f)
       return
     }
     const verification: Verification = {
@@ -895,8 +914,8 @@ export function readableTestFiles(ev: Pick<AiVerifyEvidence, "prTestFiles" | "pr
  * - the old side only for a dbt model, macro, test, snapshot or yml file, so a
  *   PR that removes a secret from another file cannot hand it to the provider;
  * - project search: tracked `.sql`/`.yml`/`.yaml`/`.md` files under the dbt
- *   directories (`.py` under model directories), enumerated and matched here,
- *   never by a git pathspec.
+ *   model, macro, snapshot, test and seed directories (not analyses; `.py`
+ *   under model directories), enumerated and matched here, never by a git pathspec.
  * Tool results are masked (`maskForAi`) before they reach the model.
  */
 export function verifierPaths(ev: AiVerifyEvidence, graph: Graph = { parents: [], downstream: [] }) {
@@ -930,8 +949,10 @@ export function verifierPaths(ev: AiVerifyEvidence, graph: Graph = { parents: []
   }
   const oldSideOk = (p: string) =>
     !headOnly.has(p) && (kindOf.has(p) ? OLD_SIDE_KINDS.has(kindOf.get(p)) : /\.(sql|py|ya?ml)$/i.test(p))
+  // Analyses are not built and often hold ad-hoc literals: the project search skips them.
+  const grepDirs = [...dirs.model, ...dirs.macro, ...dirs.snapshot, ...dirs.test, ...dirs.seed]
   const grepOk = (p: string) =>
-    !mayHoldCredentials(p) && (GREP_EXT.test(p) ? under(p, dbtDirs) : /\.py$/i.test(p) && under(p, dirs.model))
+    !mayHoldCredentials(p) && (GREP_EXT.test(p) ? under(p, grepDirs) : /\.py$/i.test(p) && under(p, dirs.model))
   return {
     resolve,
     oldSideOk,
@@ -1381,11 +1402,13 @@ export async function runAiVerify(
   deps.abort?.addEventListener("abort", onLaneAbort, { once: true })
   if (deps.abort?.aborted) controller.abort()
   let toolErrors = 0
+  const ev = input.evidence
+  const fileByPath = new Map([...(ev.hunkFiles ?? []), ...ev.files].map((f) => [f.path, f]))
+  // Deterministic features, once computed; the failure path records decisions with them.
+  let ts: TsFeatures[] | undefined
   try {
     const env = deps.env ?? process.env
-    const ev = input.evidence
     const llm = deps.llm ?? harnessVerifierLlm(input.model)
-    const fileByPath = new Map(ev.files.map((f) => [f.path, f]))
     const batches = batchFindings(input.findings).map((idx) => {
       const ids = idx.map((_, j) => `c${j + 1}`)
       const message = buildVerifyMessage(
@@ -1405,7 +1428,7 @@ export async function runAiVerify(
     timer = setTimeout(() => controller.abort(), deps.timeoutMs ?? aiTimeoutMs(promptChars))
     const graph = await untilAborted(gatherGraph(ev), controller.signal)
     const names = { parents: graph.parents.map((p) => p.name), downstream: graph.downstream.map((d) => d.name) }
-    const ts = input.findings.map((f) =>
+    ts = input.findings.map((f) =>
       extractFeatures(f, fileByPath.get(f.file), input.grounding, names, ev.addedLines.get(f.file) ?? new Set()),
     )
     const defs = verifierTools(ev, graph)
@@ -1441,7 +1464,11 @@ export async function runAiVerify(
 
     const model: Array<ModelFeatures | undefined> = input.findings.map(() => undefined)
     batches.forEach((b, k) => b.idx.forEach((i, j) => (model[i] = outcomes[k].verdicts.get(b.ids[j]))))
-    const triaged = applyTriage(input.findings, ts, model, triageKnobs(env))
+    const stopped: boolean[] = input.findings.map(() => false)
+    batches.forEach((b, k) => {
+      if (outcomes[k].state === "budget" || outcomes[k].state === "timeout") for (const i of b.idx) stopped[i] = true
+    })
+    const triaged = applyTriage(input.findings, ts, model, triageKnobs(env), stopped)
     for (const d of triaged.dropped)
       log.info("ai verify dropped", { id: d.id, file: d.file, rule: d.rule, verdict: d.verdict })
 
@@ -1476,18 +1503,39 @@ export async function runAiVerify(
       }),
     }
   } catch (err) {
-    // No finding got a verdict: the fail mode decides, as for an unreviewed finding.
+    // No finding got a verdict: the fail mode decides, as for an unreviewed finding; on a
+    // timeout the open fail mode moves them to the summary.
     const closed = triageKnobs(deps.env ?? process.env).failMode === "closed"
+    const timedOut = controller.signal.aborted
     const n = input.findings.length
+    // Recorded like any unreviewed finding, so the outcome can be re-triaged offline. Features
+    // not computed before the failure are computed now, without the dbt graph's model names.
+    // runAiVerify never throws, so a failure here only leaves the decisions out.
+    let decisions: VerifierDecision[] | undefined
+    try {
+      const features =
+        ts ??
+        input.findings.map((f) =>
+          extractFeatures(f, fileByPath.get(f.file), input.grounding, { parents: [], downstream: [] }, ev.addedLines.get(f.file) ?? new Set()),
+        )
+      const knobs = triageKnobs(deps.env ?? process.env)
+      decisions = input.findings.map((f, i) => {
+        const { decision, rule } = triage(f, features[i], undefined, knobs, timedOut)
+        return compactDecision(f, features[i], undefined, decision, rule)
+      })
+    } catch (e) {
+      log.error("ai verify decisions failed", { error: logDetail(e) })
+    }
     return {
-      findings: closed ? [] : input.findings,
+      findings: closed ? [] : timedOut ? input.findings.map((f) => toSummary(f, "unreviewed_stopped")) : input.findings,
       status: status({
-        ...(controller.signal.aborted
+        ...(timedOut
           ? { state: "timeout" as const, reason: VERIFIER_TIMEOUT }
           : // The error text goes to the job log only.
             { state: "error" as const, reason: reportFailure("ai_error", { check: "verifier" }, err).message }),
-        ...(closed ? { kept: 0, discarded: n } : {}),
+        ...(closed ? { kept: 0, discarded: n } : timedOut ? { kept: 0, summary: n } : {}),
         ...(toolErrors ? { toolErrors } : {}),
+        ...(decisions ? { decisions } : {}),
       }),
     }
   } finally {
