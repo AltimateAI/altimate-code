@@ -533,6 +533,7 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
     aiDisabledReason,
     aiModel: opts.aiModel,
     aiGraphContext: process.env.ALTIMATE_REVIEW_AI_GRAPH === "1",
+    aiContextCard: process.env.ALTIMATE_REVIEW_AI_CONTEXT_CARD === "1",
     aiVerify: aiVerifyEnabled(),
     // The verifier's project search: the files are listed here and filtered by
     // its allowlist (`verifierPaths`), then searched by literal path.

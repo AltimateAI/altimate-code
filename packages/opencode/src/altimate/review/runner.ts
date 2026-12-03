@@ -7,6 +7,8 @@ import { isExistenceError } from "../native/existence-error"
 import type { CheckResult, EquivalenceResult, GradeResult, ImpactResult, ReviewRunner } from "./orchestrate"
 import { buildReviewSchemaContext, type SchemaContext } from "./schema-context"
 import { logDetail, reportFailure, type FailureFacts } from "./failure"
+import type { MacroCard, ModelCard } from "./ai-context-card"
+import { maskForAi } from "./ai-review"
 import { Log } from "@/altimate/util/log"
 
 const log = Log.create({ service: "review", tag: "runner" })
@@ -40,6 +42,147 @@ const NOT_FOUND_MESSAGE = /^(table|column) .+ not found/i
 
 function asArray<T = any>(v: unknown): T[] {
   return Array.isArray(v) ? (v as T[]) : []
+}
+
+/** A repo-relative changed path names the manifest's project-relative `file` (same path, or under a project subdirectory). */
+function pathMatches(path: string, file: unknown): boolean {
+  return typeof file === "string" && !!file && (path === file || path.endsWith("/" + file))
+}
+
+type IndexedNode = [string, any]
+
+/** Manifest lookups for the AI lane's context cards, built once per loaded manifest. */
+interface CardIndex {
+  raw: any
+  project?: string
+  /** Models, snapshots and seeds by `original_file_path`, and by name. */
+  byFile: Map<string, IndexedNode[]>
+  byName: Map<string, IndexedNode[]>
+  /** This project's models, snapshots and seeds by the yml file that patches them. */
+  patched: Map<string, IndexedNode[]>
+  /** Models by directory (with trailing slash). */
+  modelsByDir: Map<string, IndexedNode[]>
+  /** Node id → names of the models that depend on it. */
+  children: Map<string, string[]>
+  /** Node id → exposure names. */
+  exposures: Map<string, string[]>
+  /** Node id → lowercased column → attached test names. */
+  tests: Map<string, Map<string, string[]>>
+  macrosByFile: Map<string, IndexedNode[]>
+  macrosByName: Map<string, IndexedNode[]>
+  /** `package\0base` → the base macro and its `<adapter>__<base>` variants. */
+  macrosByBase: Map<string, IndexedNode[]>
+  /** Macro id → names of the models whose `depends_on.macros` include it. */
+  macroCallers: Map<string, string[]>
+}
+
+const cardIndexes = new WeakMap<object, CardIndex>()
+
+function push<K, V>(map: Map<K, V[]>, key: K, value: V) {
+  const list = map.get(key)
+  if (list) list.push(value)
+  else map.set(key, [value])
+}
+
+function dirOf(p: unknown): string | undefined {
+  return typeof p === "string" ? p.slice(0, p.lastIndexOf("/") + 1) : undefined
+}
+
+function macroBase(name: string): string {
+  const sep = name.indexOf("__")
+  return sep > 0 ? name.slice(sep + 2) : name
+}
+
+/** Entries whose project-relative file the repo-relative `path` names, in manifest order. */
+function byPath(map: Map<string, IndexedNode[]>, path: string): IndexedNode[] {
+  const keys = [path]
+  for (let i = path.indexOf("/"); i >= 0; i = path.indexOf("/", i + 1)) keys.push(path.slice(i + 1))
+  return keys.flatMap((k) => (k && pathMatches(path, k) ? (map.get(k) ?? []) : []))
+}
+
+function cardIndex(raw: any): CardIndex | undefined {
+  if (!raw || typeof raw !== "object") return undefined
+  const cached = cardIndexes.get(raw)
+  if (cached) return cached
+  const project = raw.metadata?.project_name
+  const idx: CardIndex = {
+    raw,
+    project,
+    byFile: new Map(),
+    byName: new Map(),
+    patched: new Map(),
+    modelsByDir: new Map(),
+    children: new Map(),
+    exposures: new Map(),
+    tests: new Map(),
+    macrosByFile: new Map(),
+    macrosByName: new Map(),
+    macrosByBase: new Map(),
+    macroCallers: new Map(),
+  }
+  for (const entry of Object.entries<any>(raw.nodes ?? {})) {
+    const [id, n] = entry
+    if (/^(model|snapshot|seed)\./.test(id)) {
+      if (typeof n?.original_file_path === "string" && n.original_file_path) push(idx.byFile, n.original_file_path, entry)
+      if (n?.name !== undefined) push(idx.byName, String(n.name), entry)
+      if (typeof n?.patch_path === "string" && (!project || n.package_name === project))
+        push(idx.patched, n.patch_path.replace(/^[^:/]+:\/\//, ""), entry)
+    }
+    if (id.startsWith("model.")) {
+      const dir = dirOf(n?.original_file_path)
+      if (dir !== undefined) push(idx.modelsByDir, dir, entry)
+      for (const p of new Set(asArray<string>(n?.depends_on?.nodes))) push(idx.children, p, String(n.name))
+      for (const m of new Set(asArray<string>(n?.depends_on?.macros))) push(idx.macroCallers, m, String(n.name))
+    }
+    if (n?.resource_type === "test" && n.attached_node && n.column_name) {
+      const testName = String(n.test_metadata?.name ?? n.name ?? "")
+      if (!testName) continue
+      const cols = idx.tests.get(n.attached_node) ?? new Map<string, string[]>()
+      push(cols, String(n.column_name).toLowerCase(), testName)
+      idx.tests.set(n.attached_node, cols)
+    }
+  }
+  for (const e of Object.values<any>(raw.exposures ?? {})) {
+    const name = String(e?.name ?? "")
+    if (!name) continue
+    for (const id of new Set(asArray<string>(e?.depends_on?.nodes))) push(idx.exposures, id, name)
+  }
+  for (const entry of Object.entries<any>(raw.macros ?? {})) {
+    const [, m] = entry
+    if (typeof m?.original_file_path === "string" && m.original_file_path) push(idx.macrosByFile, m.original_file_path, entry)
+    if (m?.name !== undefined) {
+      push(idx.macrosByName, String(m.name), entry)
+      push(idx.macrosByBase, `${m.package_name}\0${macroBase(String(m.name))}`, entry)
+    }
+  }
+  cardIndexes.set(raw, idx)
+  return idx
+}
+
+/**
+ * A model config value as card text. Scalars as they are; a config object
+ * (`partition_by`, `cluster_by`, `unique_key`) by its known fields only
+ * (`field`, `data_type`, `granularity`, numeric `range` bounds), never the
+ * object itself. Strings are masked: the card goes to the AI provider.
+ */
+function cardConfigText(v: unknown): string | undefined {
+  const scalar = (x: unknown): string | undefined =>
+    typeof x === "string" ? (x ? maskForAi(x) : undefined) : typeof x === "number" || typeof x === "boolean" ? String(x) : undefined
+  if (v === undefined || v === null) return undefined
+  if (Array.isArray(v)) {
+    const items = v.map(scalar).filter((x): x is string => !!x)
+    return items.length ? items.join(", ") : undefined
+  }
+  if (typeof v !== "object") return scalar(v)
+  const o = v as Record<string, unknown>
+  const field = scalar(o.field)
+  const extras = [scalar(o.data_type), scalar(o.granularity)].filter((x): x is string => !!x)
+  const r = o.range as Record<string, unknown> | undefined
+  const num = (x: unknown) => (typeof x === "number" && Number.isFinite(x) ? x : undefined)
+  const [start, end, step] = r && typeof r === "object" ? [num(r.start), num(r.end), num(r.interval)] : []
+  if (start !== undefined && end !== undefined) extras.push(`range ${start}–${end}${step !== undefined ? ` step ${step}` : ""}`)
+  if (!field && !extras.length) return undefined
+  return `${field ?? "(no field)"}${extras.length ? ` (${extras.join(", ")})` : ""}`
 }
 
 /**
@@ -644,6 +787,106 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
         return hit?.[1]?.config as Record<string, unknown> | undefined
       } catch (err) {
         fail("modelConfig", err)
+        return undefined
+      }
+    },
+
+    async patchedModels(path: string): Promise<string[]> {
+      try {
+        const idx = cardIndex(loadRawManifest(opts.manifestPath))
+        if (!idx) return []
+        return byPath(idx.patched, path).map(([, n]) => String(n.name))
+      } catch (err) {
+        fail("patchedModels", err)
+        return []
+      }
+    },
+
+    async modelCard(name: string, cardOpts?: { path?: string }): Promise<ModelCard | undefined> {
+      try {
+        const idx = cardIndex(loadRawManifest(opts.manifestPath))
+        if (!idx) return undefined
+        const own = (e: IndexedNode) => !idx.project || e[1]?.package_name === idx.project
+        const named = idx.byName.get(name) ?? []
+        const isModel = (e: IndexedNode) => e[0].startsWith("model.")
+        const path = cardOpts?.path
+        // The changed file itself, then same-named nodes in this project, then any package.
+        const hit =
+          (path ? byPath(idx.byFile, path).find(own) : undefined) ??
+          named.find((e) => isModel(e) && own(e)) ??
+          named.find((e) => !isModel(e) && own(e)) ??
+          named.find(isModel) ??
+          named[0]
+        if (!hit) return undefined
+        const [uid, node] = hit
+        const config = node.config ?? {}
+        const nameOf = (id: string): string | undefined => {
+          const n = idx.raw.nodes?.[id]
+          if (n?.name) return String(n.name)
+          const src = idx.raw.sources?.[id]
+          return src ? `${src.source_name}.${src.name}` : undefined
+        }
+        const parentIds = asArray<string>(node.depends_on?.nodes)
+        const testsByColumn = idx.tests.get(uid) ?? new Map<string, string[]>()
+        const columns = Object.values<any>(node.columns ?? {})
+          .filter((c) => c?.name)
+          .slice(0, 25)
+          .map((c) => ({
+            name: String(c.name),
+            ...(c.data_type ? { dataType: String(c.data_type) } : {}),
+            tests: testsByColumn.get(String(c.name).toLowerCase()) ?? [],
+          }))
+        const ownDir = dirOf(node.original_file_path)
+        const parentSet = new Set(parentIds)
+        const siblings = (ownDir === undefined ? [] : (idx.modelsByDir.get(ownDir) ?? []))
+          .filter(([id, n]) => id !== uid && asArray<string>(n?.depends_on?.nodes).some((p) => parentSet.has(p)))
+          .slice(0, 8)
+          .map(([, n]) => String(n.name))
+        return {
+          name: String(node.name ?? name),
+          resourceType: String(node.resource_type ?? uid.split(".")[0]),
+          materialized: cardConfigText(config.materialized),
+          uniqueKey: cardConfigText(config.unique_key),
+          incrementalStrategy: cardConfigText(config.incremental_strategy),
+          partitionBy: cardConfigText(config.partition_by),
+          clusterBy: cardConfigText(config.cluster_by),
+          contractEnforced: config.contract?.enforced === true || node.contract?.enforced === true,
+          parents: parentIds.map(nameOf).filter((n): n is string => !!n),
+          children: idx.children.get(uid) ?? [],
+          exposures: idx.exposures.get(uid) ?? [],
+          columns,
+          siblings,
+        }
+      } catch (err) {
+        fail("modelCard", err)
+        return undefined
+      }
+    },
+
+    async macroCard(name: string, cardOpts?: { path?: string; changedModels?: string[] }): Promise<MacroCard | undefined> {
+      try {
+        const idx = cardIndex(loadRawManifest(opts.manifestPath))
+        if (!idx) return undefined
+        const own = (e: IndexedNode) => !idx.project || e[1]?.package_name === idx.project
+        const path = cardOpts?.path
+        // Macros defined in the changed file within this project (the one named
+        // like the file first), then by name in this project, then any package.
+        const inFile = path ? byPath(idx.macrosByFile, path).filter(own) : []
+        const byName = idx.macrosByName.get(name) ?? []
+        const hit = inFile.find(([, m]) => m.name === name) ?? inFile[0] ?? byName.find(own) ?? byName[0]
+        if (!hit) return undefined
+        const [uid, macro] = hit
+        const changed = new Set(cardOpts?.changedModels ?? [])
+        const callers = [...(idx.macroCallers.get(uid) ?? [])]
+          .sort((a, b) => Number(changed.has(b)) - Number(changed.has(a)))
+          .slice(0, 10)
+        const macroName = String(macro.name)
+        const variants = (idx.macrosByBase.get(`${macro.package_name}\0${macroBase(macroName)}`) ?? [])
+          .filter(([id]) => id !== uid)
+          .map(([, m]) => `${m.name}${m.original_file_path ? ` (${m.original_file_path})` : ""}`)
+        return { name: macroName, callers, variants }
+      } catch (err) {
+        fail("macroCard", err)
         return undefined
       }
     },

@@ -296,6 +296,26 @@ export const VerdictEnvelope = z.object({
       replayed: z.boolean().optional(),
       /** The replayed envelope did not list every generator finding. */
       replayIncomplete: z.boolean().optional(),
+      /** What each file sent to the model carried (opt-in coverage, context cards or dry run). */
+      input: z
+        .array(
+          z.object({
+            path: z.string(),
+            kind: z.string(),
+            chars: z.number().int().nonnegative(),
+            truncated: z.boolean(),
+            hunksSent: z.number().int().nonnegative(),
+            hunksTotal: z.number().int().nonnegative(),
+            card: z.boolean(),
+            /** The file had a card, left out for the per-call card budget. */
+            cardOmitted: z.boolean().optional(),
+            /** Seed data rows not sent. */
+            rowsOmitted: z.number().int().nonnegative().optional(),
+          }),
+        )
+        .optional(),
+      /** Sendable files the opt-in coverage quotas kept from the model (the deterministic lanes are unaffected). */
+      unsent: z.array(z.string()).optional(),
       /** The opt-in dbt-grounded verifier (`ALTIMATE_REVIEW_AI_VERIFY=1`): what it kept and dropped. */
       verifier: z
         .object({

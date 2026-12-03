@@ -337,6 +337,68 @@ one line on what the verifier did, for example *Advisory AI verifier timed out: 
 AI finding(s) discarded, 0 moved to the summary, 2 not reviewed.* Error details
 go to the job log only.
 
+### AI input coverage, context cards and dry run (opt-in)
+
+Three environment switches change what the advisory lane sends. All are off by
+default, and none of them changes the verdict: the lane is advisory either way.
+
+| Variable | Default | Effect |
+|----------|---------|--------|
+| `ALTIMATE_REVIEW_AI_COVERAGE=1` | off | Per-kind file quotas instead of the 20-file cap; long diffs sent as whole hunks and long files as windows around the changed lines, instead of a cut head |
+| `ALTIMATE_REVIEW_AI_QUOTA_MODEL` | `12` | Coverage: models, Python models and snapshots sent |
+| `ALTIMATE_REVIEW_AI_QUOTA_MACRO` | `8` | Coverage: macros sent |
+| `ALTIMATE_REVIEW_AI_QUOTA_TEST` | `4` | Coverage: singular data tests sent |
+| `ALTIMATE_REVIEW_AI_QUOTA_YML` | `6` | Coverage: schema/source yml, project config and seeds sent |
+| `ALTIMATE_REVIEW_AI_COVERAGE_DIFF_CHARS` | `16000` | Coverage: characters of one file's diff section |
+| `ALTIMATE_REVIEW_AI_CONTEXT_CARD=1` | off | Adds a short block of dbt manifest facts to each file sent (needs a manifest) |
+| `ALTIMATE_REVIEW_AI_DRYRUN=1` | off | Plans the input and records it in the envelope (`ai.input`) without calling a model |
+
+Under coverage, quota a kind leaves unused goes to the other kinds, up to the sum
+of the quotas (30 files by default), and a quota of `0` turns that kind off. Within a kind, the files
+with the most changed lines go first; lines that change only whitespace do not
+count. Calls hold up to 120,000 characters each (`ALTIMATE_REVIEW_AI_BATCH_CHARS`
+overrides it). Files left out are listed in `ai.unsent` and in one line of the
+comment. A file the deterministic checks also skip (a seed, for example) stays in
+"Not reviewed".
+
+A context card is built only for the files that are sent. For a model, snapshot
+or seed it lists the materialization, `unique_key`, incremental strategy,
+`partition_by` and `cluster_by` (only `field`, `data_type`, `granularity` and
+numeric range bounds), contract enforcement, parents, children, exposures, up to
+25 declared columns with their types and test names, and sibling models. For a
+macro it lists callers and adapter variants (name and file path). For a yml file
+or singular test it lists the cards of the models it declares or tests. A call
+carries at most 6,000 characters of cards, or 400 per file in the call if that
+is more. A card left out for that budget is marked `cardOmitted` in `ai.input`,
+and the comment counts such cards. A card that cannot be built is left out; the
+error goes to the job log, and it is never an engine error of the review.
+
+With coverage, cards or dry run on, the envelope records one entry per file sent
+(`ai.input`): its kind, characters, hunks sent and total, whether anything was
+cut, whether it had a card, and how many seed rows were left out.
+
+**What is sent to the AI provider:**
+
+| Content | Default | Coverage | Masked |
+|---------|---------|----------|--------|
+| PR title (200 chars) and description (1,500 chars) | yes | yes | no |
+| The engine's findings (grounding) | yes | yes | no |
+| Model SQL (diff and compiled or raw SQL) | 20 files, 6,000 chars per section | quota, hunks and windows | no |
+| Macros, tests, snapshots, yml, `packages.yml`, `dbt_project.yml` | within the 20-file cap | quota | yes |
+| Seeds | CSV header, at most three changed rows, row counts | same | yes |
+| Manifest metadata (with cards) | names, types, test names, config fields | same | yes |
+| Unchanged parent files (`ALTIMATE_REVIEW_AI_GRAPH=1`) | up to 8,000 chars each | same | yes, except model SQL |
+
+Masking replaces URL userinfo and credential-shaped values (`password: …`,
+`token=…`, provider-prefixed tokens). It cannot recognise an arbitrary string
+literal as a secret.
+
+**Never sent:** credential-named files (`profiles.yml`, `.env*`, `*.pem`,
+`*.key`, `id_rsa*`, `credentials*`, `secrets*`, `.netrc`, `.pgpass`), the other
+rows of a changed seed, git metadata (commit messages, authors), environment
+variable values, and error text. An unchanged seed that a changed model reads is
+sent as file content when `ALTIMATE_REVIEW_AI_GRAPH=1` is set.
+
 ## Configuration — `.altimate/review.yml`
 
 Per-repo configuration, the analogue of an `AGENTS.md`. Tune the rubric, choose
@@ -1036,9 +1098,12 @@ across 12 dialects all plan; anything still unrecognized stays *undecidable*, ne
    runs **after** the deterministic lanes, grounded in their findings, and adds
    advisory contextual comments (intent, naming, business logic, test coverage).
    It sees every changed dbt file, not only models: macros, singular data tests,
-   snapshots, schema/source yml, seeds (diff only) and project config such as
-   `packages.yml` and `dbt_project.yml`, each labeled with its role, with models
-   first under the 20-file cap. The text of these supporting files is masked
+   snapshots, schema/source yml, seeds (the CSV header and at most three changed
+   rows) and project config such as `packages.yml` and `dbt_project.yml`, each
+   labeled with its role. By default it sends 20 files, models first; the opt-in
+   coverage mode replaces that cap with per-kind quotas (see
+   [AI input coverage](#ai-input-coverage-context-cards-and-dry-run-opt-in)).
+   The text of these supporting files is masked
    before it is sent (credentials in URLs and credential-shaped values such as
    `password:` or `token:`). Connection profiles (`profiles.yml`) are never sent.
    The masking is best-effort: provider-prefixed tokens in a seed row, a test

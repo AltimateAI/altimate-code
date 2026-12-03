@@ -75,6 +75,7 @@ import {
   maskForAi,
   mayHoldCredentials,
   selectAiFiles,
+  selectAiFilesByQuota,
   untilAborted,
 } from "./ai-review"
 import { ruleTier } from "./rule-tiers"
@@ -106,6 +107,7 @@ import { capabilityFor } from "./adapter-capabilities"
 /** Where an unusable `consumerColumnLists` entry is reported. */
 const REVIEW_POLICY_PATH = ".altimate/review.yml"
 import type { AiVerifyEvidence } from "./ai-verify"
+import { type MacroCard, type ModelCard, attachContextCards } from "./ai-context-card"
 import type { ColumnReach } from "../native/dbt/column-reach"
 
 const AI_SUPPORTING_KINDS = new Set(["macro", "test", "snapshot", "schema_yml", "source_yml", "seed", "project_config"])
@@ -262,6 +264,14 @@ export interface ReviewRunner {
   >
   /** A model's or snapshot's merged dbt `config` from the manifest (project + yml + inline). */
   modelConfig?(name: string): Promise<Record<string, unknown> | undefined>
+  /** Manifest facts about a model, snapshot or seed for the AI lane's context card: the
+   *  node defined in `path` in this project, else by name (this project first). Never throws. */
+  modelCard?(name: string, opts?: { path?: string }): Promise<ModelCard | undefined>
+  /** Models, snapshots and seeds of this project whose yml (`patch_path`) is `path`. Never throws. */
+  patchedModels?(path: string): Promise<string[]>
+  /** A macro's callers and adapter variants: a macro defined in `path` in this project
+   *  (the one named `name` first), else by name (this project first). Never throws. */
+  macroCard?(name: string, opts?: { path?: string; changedModels?: string[] }): Promise<MacroCard | undefined>
   /** Column sets the model's `unique` / `unique_combination_of_columns` tests declare unique. */
   declaredUniqueKeys?(model: string): Promise<string[][]>
   /** Column-lineage edges for a query: source `"table"."col"` → target output column. */
@@ -336,6 +346,8 @@ export interface OrchestrateInput {
   aiModel?: string
   /** Send the changed files' unchanged dbt parents to the AI lane as context. */
   aiGraphContext?: boolean
+  /** Attach a dbt manifest context card to each AI file (`ALTIMATE_REVIEW_AI_CONTEXT_CARD=1`; needs a manifest). */
+  aiContextCard?: boolean
   /** Give the AI lane what the dbt-grounded verifier reads (`ALTIMATE_REVIEW_AI_VERIFY=1`). */
   aiVerify?: boolean
   /** Tracked files at head (repo-relative), for the verifier's project search. */
@@ -1729,6 +1741,12 @@ function changesMergeGrain(message: string, newSql: string, oldSql: string | und
  * prefix (review run from the repo root), which is reapplied to the parents.
  */
 type RunnerFailure = ReturnType<NonNullable<ReviewRunner["failures"]>>[number]
+
+/** The files the AI lane sends: its file cap, or the per-kind quotas in coverage mode. */
+function aiLaneFiles(files: AiReviewFile[]): AiReviewFile[] {
+  const budget = aiInputBudget()
+  return budget.coverage ? selectAiFilesByQuota(files, budget.coverage.quotas).sent : selectAiFiles(files, budget.maxFiles)
+}
 
 /** Engine failures recorded so far, by method. */
 function engineFailureCounts(runner: ReviewRunner): Map<string, number> {
@@ -3891,6 +3909,9 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     // review, so it cannot make the run unapprovable. Counted here and taken
     // out of `engineErrors` below.
     const failuresBefore = engineFailureCounts(input.runner)
+    // Cards only for the files the lane will send (its file cap, or the
+    // per-kind quotas in coverage mode); coverage is marked after it answers.
+    if (input.aiContextCard && anyManifest) await attachContextCards(aiLaneFiles(aiFiles), input.runner)
     const context = input.aiGraphContext ? await aiGraphContext(aiFiles.map((f) => f.path), input.runner, getContent) : undefined
     // The verifier reads engine SQL first (the same SQL the engine lanes saw), then compiled output.
     const evidence: AiVerifyEvidence | undefined = input.aiVerify
@@ -3943,7 +3964,7 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
       // Coverage only for files the AI actually reviewed: within the lane's file
       // cap, in calls that answered. A failed or skipped lane covers nothing.
       if (aiStatus.state === "ok")
-        touch(Array.isArray(res) || !res.reviewedPaths ? selectAiFiles(aiFiles, aiInputBudget().maxFiles) : res.reviewedPaths.map((p) => ({ path: p })))
+        touch(Array.isArray(res) || !res.reviewedPaths ? aiLaneFiles(aiFiles) : res.reviewedPaths.map((p) => ({ path: p })))
       // Defense in depth: the AI never blocks, regardless of what it returns.
       for (const f of aiFindings) merged.push(f.severity === "critical" ? { ...f, severity: "warning" } : f)
     } catch (err) {

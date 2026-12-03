@@ -70,6 +70,8 @@ const AI_STAGE: Record<string, string> = {
   verifier_answer: "the AI verifier's answer could not be parsed",
   verifier_tool: "an AI verifier tool failed",
   replay: "the stored AI review could not be replayed",
+  input: "the AI review's input could not be built",
+  context_card: "a context card for the AI review could not be built",
 }
 
 /** A Node-style error code, when the error carries a known constant. */

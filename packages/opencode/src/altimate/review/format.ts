@@ -580,6 +580,26 @@ export function coverageNotes(env: VerdictEnvelope, maxChars = Infinity): string
     // Some calls answered and some failed: the files in the failed calls were not reviewed by the AI.
     notes.push(`Advisory AI review partly failed: ${clipReason(env.ai.reason).replace(/\.$/, "")}.`)
   }
+  // Files over the AI coverage quotas: a note on the AI lane. Only files the
+  // deterministic checks reached are said to be checked; the others are in
+  // the "Not reviewed" ledger with their own reason.
+  const aiUnsent = env.ai?.unsent ?? []
+  if (aiUnsent.length) {
+    const unchecked = new Set(scopePaths.map((e) => e.path))
+    const checked = aiUnsent.filter((p) => !unchecked.has(p))
+    const list = (paths: string[]) =>
+      `${paths.slice(0, 5).map(codeSpan).join(", ")}${paths.length > 5 ? ` and ${paths.length - 5} more` : ""}`
+    const tail =
+      checked.length === aiUnsent.length
+        ? `; the deterministic checks still ran on them: ${list(aiUnsent)}`
+        : checked.length
+          ? `: ${list(aiUnsent)}; the deterministic checks ran on ${checked.length} of them: ${list(checked)}`
+          : `: ${list(aiUnsent)}`
+    notes.push(`${aiUnsent.length} file(s) were not sent to the advisory AI review (file quota)${tail}.`)
+  }
+  const cardsOmitted = (env.ai?.input ?? []).filter((r) => r.cardOmitted).length
+  if (cardsOmitted)
+    notes.push(`${cardsOmitted} dbt context card(s) were left out of the advisory AI review for the per-call card budget.`)
   const verifierNote = aiVerifierNote(env)
   if (verifierNote) notes.push(verifierNote)
   // Findings `rules:` turned off: counted per rule. Those that count toward
