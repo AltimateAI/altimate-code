@@ -202,7 +202,7 @@ function renderSummaryWith(env: VerdictEnvelope, opts: RenderOptions): string {
     lines.push(
       reviewIncomplete(env)
         ? "No issues were reported, but the review did not complete (see above)."
-        : (env.withheld ?? []).some((w) => w.verdict > 0)
+        : (env.withheld ?? []).some((w) => w.verdict > 0 || (w.reason !== undefined && w.reason !== "rule_off"))
           ? "No findings are listed: the findings behind this verdict are hidden by the review policy (see above)."
           : unverified
           ? `No issues found; ${unverified} file(s) not fully verified (see above).`
@@ -667,27 +667,19 @@ export function coverageNotes(env: VerdictEnvelope, maxChars = Infinity): string
     notes.push(`${cardsOmitted} dbt context card(s) were left out of the advisory AI review for the per-call card budget.`)
   const verifierNote = aiVerifierNote(env)
   if (verifierNote) notes.push(verifierNote)
-  // Findings `rules:` turned off: counted per rule. Those that count toward
-  // the verdict lead in a banner outside the budget, so a reader always sees
-  // what decided a verdict the comment does not list.
+  const ruleNote = ruleVerifierNote(env)
+  if (ruleNote) notes.push(ruleNote)
+  if (env.ai?.notPosted?.error) notes.push(sentenceCase(env.ai.notPosted.error))
+  // Hidden findings (`withheld`), per rule and reason. Every one that counts
+  // toward the verdict is named (rule, `file:line`) in a banner outside the
+  // budget, also next to a posted critical: after the author fixes that, the
+  // next run must not be the first time they see the rest. The others are
+  // counted per rule in a note; the envelope lists every one.
   const withheld = env.withheld ?? []
-  const withheldTotal = withheld.reduce((n, w) => n + w.count, 0)
-  const decisive = withheld.filter((w) => w.verdict > 0)
-  const withheldList = (entries: typeof withheld) => entries.map((w) => `${codeSpan(w.rule)} ×${w.count}`).join(", ")
-  // Rule, file and line, so the author can act on a verdict the comment does not list.
   const policyFrom = env.policy?.source === "base" ? "the base branch's review policy" : "the review policy"
-  const decisiveList = decisive
-    .map((w) => `${codeSpan(w.rule)} ×${w.verdict}${w.at?.length ? ` at ${w.at.map(codeSpan).join(", ")}${w.verdict > w.at.length ? " and more" : ""}` : ""}`)
-    .join("; ")
-  const withheldBanner = decisive.length
-    ? `> ℹ️ This verdict counts ${decisive.reduce((n, w) => n + w.verdict, 0)} finding(s) that ${policyFrom} hides (\`rules:\` sets the rule to \`off\`): ${decisiveList}. ` +
-      "The findings are in the verdict envelope (`altimate review --json`); set the rule to `summary` to list them here."
-    : undefined
-  const quietWithheld = withheld.filter((w) => w.verdict === 0)
-  if (quietWithheld.length)
-    notes.push(
-      `${quietWithheld.reduce((n, w) => n + w.count, 0)} of ${withheldTotal} finding(s) not posted under the \`rules:\` policy (\`off\`): ${withheldList(quietWithheld)}.`,
-    )
+  const decisive = withheld.filter((w) => w.verdict > 0)
+  const withheldBanner = decisive.length ? decisiveBanner(decisive, policyFrom) : undefined
+  notes.push(...quietWithheldNotes(withheld))
   // Whole notes within the budget; one that does not fit is skipped, not the
   // end of the list, so a long note cannot push out every later one. The
   // skipped ones are counted.
@@ -772,6 +764,85 @@ export function aiVerifierNote(env: Pick<VerdictEnvelope, "ai">): string | undef
     `Advisory AI verifier ${what}: ${n(v.discarded)} AI finding(s) discarded, ` +
     `${n(v.summary)} moved to the summary, ${n(v.unreviewed)} not reviewed.`
   )
+}
+
+type WithheldEntry = NonNullable<VerdictEnvelope["withheld"]>[number]
+const WITHHELD_REASONS = ["rule_off", "not_posted", "refuted"] as const
+type Reason = (typeof WITHHELD_REASONS)[number]
+/** Hidden findings that count toward the verdict, by reason (fixed text). */
+const DECISIVE_WHY: Record<Reason, (n: number, policyFrom: string) => string> = {
+  rule_off: (n, policyFrom) => `This verdict counts ${n} finding(s) that ${policyFrom} hides (\`rules:\` sets the rule to \`off\`)`,
+  not_posted: (n) => `This verdict counts ${n} finding(s) on the not-posted rule list, not posted on files the advisory AI review covered`,
+  refuted: (n) => `This verdict counts ${n} finding(s) the rule verifier refuted with a tool result, not posted`,
+}
+/** Hidden findings that do not count toward the verdict, by reason (fixed text). */
+const QUIET_WHY: Record<Reason, string> = {
+  rule_off: "not posted under the `rules:` policy (`off`)",
+  not_posted: "not posted: on the not-posted rule list, on files the advisory AI review covered",
+  refuted: "not posted: refuted by the rule verifier with a tool result",
+}
+/** What a reader can do to see them in the comment (fixed text). */
+const WITHHELD_HOW: Record<Reason, string> = {
+  rule_off: "set the rule to `summary` to list them here",
+  not_posted: "add the rule to `ai.rulesOn` to post it",
+  refuted: "set `ai.verifyRules: false` to post them unverified",
+}
+/** Locations named in the withheld banner at most; the rest are counted (all are in the envelope). */
+export const WITHHELD_LIST_MAX = 50
+
+const reasonOf = (w: WithheldEntry): Reason => w.reason ?? "rule_off"
+
+/** The banner for hidden findings that count toward the verdict: each one by rule and `file:line`. */
+function decisiveBanner(decisive: WithheldEntry[], policyFrom: string): string {
+  let named = 0
+  const parts: string[] = []
+  const how: string[] = []
+  for (const reason of WITHHELD_REASONS) {
+    const entries = decisive.filter((w) => reasonOf(w) === reason)
+    if (!entries.length) continue
+    const items = entries.map((w) => {
+      // Envelopes from older releases carry up to five `at` locations instead of the full list.
+      const locs = w.findings
+        ? w.findings.filter((f) => f.verdict).map((f) => f.file + (f.line ? `:${f.line}` : ""))
+        : (w.at ?? [])
+      const shown = locs.slice(0, Math.max(0, WITHHELD_LIST_MAX - named))
+      named += shown.length
+      const more = w.verdict - shown.length
+      return `${codeSpan(w.rule)} ×${w.verdict}${shown.length ? ` at ${shown.map(codeSpan).join(", ")}` : ""}${more > 0 ? ` and ${more} more` : ""}`
+    })
+    parts.push(`${DECISIVE_WHY[reason](entries.reduce((n, w) => n + w.verdict, 0), policyFrom)}: ${items.join("; ")}.`)
+    how.push(WITHHELD_HOW[reason])
+  }
+  return `> ℹ️ ${parts.join(" ")} The findings are in the verdict envelope (\`altimate review --json\`); ${how.join("; ")}.`
+}
+
+/** Per reason, one note counting the hidden findings that do not count toward the verdict. */
+function quietWithheldNotes(withheld: WithheldEntry[]): string[] {
+  const total = withheld.reduce((n, w) => n + w.count, 0)
+  return WITHHELD_REASONS.flatMap((reason) => {
+    const quiet = withheld.filter((w) => reasonOf(w) === reason && w.count > w.verdict)
+    if (!quiet.length) return []
+    const n = quiet.reduce((k, w) => k + w.count - w.verdict, 0)
+    return [`${n} of ${total} finding(s) ${QUIET_WHY[reason]}: ${quiet.map((w) => `${codeSpan(w.rule)} ×${w.count - w.verdict}`).join(", ")}.`]
+  })
+}
+
+/** The rule verifier's note (fixed wording): what it did, or that it did not run. */
+export function ruleVerifierNote(env: Pick<VerdictEnvelope, "ai">): string | undefined {
+  const rv = env.ai?.ruleVerifier
+  if (!rv || !rv.candidates) return undefined
+  const ran = rv.state === "ok" || rv.state === "budget" || rv.withheld > 0
+  if (!ran) return "The rule verifier did not run; rule findings are shown unverified."
+  const posted = rv.candidates - rv.withheld
+  const unverified = Math.max(0, rv.candidates - rv.reviewed)
+  return (
+    `The rule verifier was given ${rv.candidates} rule finding(s) (${rv.sent} sent to the model): ${rv.withheld} not posted (refuted with a tool result), ` +
+    `${posted} posted, ${unverified} of them without a verdict. Hidden findings still count toward the verdict.`
+  )
+}
+
+function sentenceCase(text: string): string {
+  return text.charAt(0).toUpperCase() + text.slice(1)
 }
 
 /** Rendered length cap for a finding body; the envelope keeps the full text. */

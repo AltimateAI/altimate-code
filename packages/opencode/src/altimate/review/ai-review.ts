@@ -16,6 +16,7 @@ import { redactSecrets } from "@/installation"
 import { type AiVerifyEvidence, type VerifierStatus, type VerifyDeps, runAiVerify } from "./ai-verify"
 import { aiReplayPath, runAiReplay } from "./ai-replay"
 import { walkDiffLines } from "./diff-filter"
+import type { RuleVerifierStatus } from "./ai-verify-rules"
 import { CARD_BATCH_CHARS_PER_FILE, CARD_BATCH_MAX_CHARS } from "./ai-context-card"
 import { type AiSwitches, switchOn } from "./ai-switches"
 import { AI_OTHER_FILES_QUOTA, AI_OTHER_KINDS } from "./ai-other-files"
@@ -895,6 +896,10 @@ export interface AiLaneStatus {
   unreviewed?: string[]
   /** The team convention files from the base commit (no text): loaded and skipped. */
   conventions?: ConventionRecord[]
+  /** The not-posted rule list applied on files the lane reviewed (rules-off.ts). */
+  notPosted?: { source: "default" | "file"; rules: string[]; error?: string }
+  /** The rule verifier's outcome (ai-verify-rules.ts), set by the orchestrator. */
+  ruleVerifier?: RuleVerifierStatus
 }
 /** One file as sent to the model. */
 export interface AiInputRecord {

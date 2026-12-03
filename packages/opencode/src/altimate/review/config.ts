@@ -59,6 +59,12 @@ export const ReviewConfig = z.object({
         verify: AiSwitchSetting,
         /** Repository review-instruction files (see conventions.ts), read from the base branch. */
         conventions: AiSwitchSetting,
+        /** Hide the rule types in `NOISY_RULES_OFF` (rules-off.ts) on files the AI lane reviewed. */
+        rulesOff: AiSwitchSetting,
+        /** Rule ids taken back out of that list (posted as before). */
+        rulesOn: z.array(z.string()).optional(),
+        /** Send rule findings to the verifier; only a refutation backed by a tool result hides one (needs `verify`). */
+        verifyRules: AiSwitchSetting,
       }),
     ])
     .default(true),

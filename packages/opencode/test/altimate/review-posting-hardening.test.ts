@@ -118,7 +118,14 @@ describe("a rules tier never removes a finding from the verdict", () => {
     expect(env.verdict).toBe("REQUEST_CHANGES")
     expect(env.findings.some((x) => x.rule === "altimate-core.structural-diff:join-key-regression")).toBe(false)
     expect(env.withheld).toEqual([
-      { rule: "altimate-core.structural-diff:join-key-regression", count: 1, verdict: 1, at: ["models/m.sql"] },
+      {
+        rule: "altimate-core.structural-diff:join-key-regression",
+        reason: "rule_off",
+        count: 1,
+        verdict: 1,
+        at: ["models/m.sql"],
+        findings: [{ id: expect.any(String), file: "models/m.sql", severity: "critical", verdict: true }],
+      },
     ])
     const md = renderSummary(env)
     // Rule, where, and that the review policy hides it; never "No issues found".

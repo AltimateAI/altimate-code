@@ -31,6 +31,8 @@ import { runAiReview } from "./ai-review"
 import { knownReviewers, TIER_LANES } from "./risk-tier"
 import { droppedLists, loadConsumerLists } from "./consumer-lists"
 import { resolveAiSwitches } from "./ai-switches"
+import { resolveRulesOff } from "./rules-off"
+import { runRuleVerify } from "./ai-verify-rules"
 import { isAiPythonFile } from "./ai-python-files"
 import { type LoadConventionsInput, type LoadedConventions, conventionLogLines, loadConventions } from "./conventions"
 import { reportFailure } from "./failure"
@@ -414,6 +416,8 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
       config.ai === false ? "disabled by `ai: false` in .altimate/review.yml" : "disabled by `ai.enabled` in .altimate/review.yml"
   const aiOn = !aiDisabledReason
   const aiSwitches = resolveAiSwitches(config, process.env, { warn: aiOn })
+  // Rule types not posted on files the AI lane reviews; a list file that cannot be used hides none.
+  const rulesOff = aiOn ? resolveRulesOff(config, aiSwitches, process.env, gitRoot) : undefined
   // `pythonFiles`: .py files outside the dbt project skip every lane but the AI lane. A file
   // renamed out of this project belongs to it (`--all-projects` assigns it here), so it is offered
   // at its new path whatever other projects took.
@@ -601,6 +605,8 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
         ? (input) => runAiReview(input, { laneTimeoutMs: opts.aiLaneTimeoutMs })
         : runAiReview,
     aiLaneTimeoutMs: opts.aiLaneTimeoutMs ? opts.aiLaneTimeoutMs + AI_LANE_GUARD_MS : undefined,
+    ...(rulesOff ? { rulesOff } : {}),
+    ...(aiOn && aiSwitches.verifyRules ? { aiRuleVerify: (input, deps) => runRuleVerify(input, deps) } : {}),
     aiDisabledReason,
     aiModel: opts.aiModel,
     aiGraphContext: process.env.ALTIMATE_REVIEW_AI_GRAPH === "1",

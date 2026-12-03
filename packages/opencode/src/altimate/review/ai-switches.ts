@@ -11,7 +11,16 @@
 // unset variable means off there.
 import type { ReviewConfig } from "./config"
 
-export type AiSwitchName = "coverage" | "contextCard" | "focused" | "otherFiles" | "pythonFiles" | "verify" | "conventions"
+export type AiSwitchName =
+  | "coverage"
+  | "contextCard"
+  | "focused"
+  | "otherFiles"
+  | "pythonFiles"
+  | "verify"
+  | "conventions"
+  | "rulesOff"
+  | "verifyRules"
 
 export type AiSwitches = Record<AiSwitchName, boolean>
 
@@ -24,6 +33,8 @@ export const AI_SWITCH_ENV: Record<AiSwitchName, string> = {
   pythonFiles: "ALTIMATE_REVIEW_AI_PYTHON_FILES",
   verify: "ALTIMATE_REVIEW_AI_VERIFY",
   conventions: "ALTIMATE_REVIEW_AI_CONVENTIONS",
+  rulesOff: "ALTIMATE_REVIEW_RULES_OFF",
+  verifyRules: "ALTIMATE_REVIEW_AI_VERIFY_RULES",
 }
 
 /**
@@ -31,7 +42,8 @@ export const AI_SWITCH_ENV: Record<AiSwitchName, string> = {
  * together (wider input, related files batched, context cards, the verifier, the team
  * conventions) is on, each opt-out with `ai: { <switch>: false }` or its env variable set to
  * `0`. Files no rule lane reads (`otherFiles`, `pythonFiles`) are opt-in: they can hold CI or
- * script secrets.
+ * script secrets. `rulesOff` hides the rule types in rules-off.ts on files the AI lane reviewed;
+ * `verifyRules` sends rule findings to the verifier (ai-verify-rules.ts) and needs `verify`.
  */
 export const AI_SWITCH_DEFAULTS: AiSwitches = {
   coverage: true,
@@ -41,6 +53,8 @@ export const AI_SWITCH_DEFAULTS: AiSwitches = {
   pythonFiles: false,
   verify: true,
   conventions: true,
+  rulesOff: true,
+  verifyRules: true,
 }
 
 type Env = Record<string, string | undefined>
@@ -101,6 +115,8 @@ export function resolveAiSwitches(
     }
     out[name] = fromEnv.value ?? fromConfig.value ?? AI_SWITCH_DEFAULTS[name]
   }
+  // The rule findings go to the same verifier: `verify` off turns `verifyRules` off too.
+  out.verifyRules &&= out.verify
   return out
 }
 

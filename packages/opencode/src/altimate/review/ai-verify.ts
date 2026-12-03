@@ -135,6 +135,41 @@ export interface RunAiVerifyInput {
   model: Provider.Model
   /** Overrides the verifier system prompt (tests). */
   system?: string
+  /** The findings are deterministic rule findings (ai-verify-rules.ts): record a verdict for each,
+   *  triage nothing, and send no batch the budget leaves without a tool round. */
+  rulesOnly?: boolean
+}
+
+/** What the verifier said about one deterministic rule finding (`rulesOnly`). */
+export interface RuleVerdict {
+  /** The finding's id. */
+  id: string
+  /** Null when the finding got no verdict (omitted, unparsable, timeout, error, not sent). */
+  verdict: ModelFeatures["verdict"] | null
+  /** Model text, already `inertEvidence`. */
+  evidence: string
+  /** Tools the answer named that returned a result in the finding's batch. */
+  toolsUsed: string[]
+  /** Index into the batch records. */
+  batch: number
+  /** A refutation with evidence, citing a tool that returned a result in its batch: the only
+   *  verdict that may hide a rule finding. */
+  grounded: boolean
+}
+
+/** One rule-verifier batch's outcome (`rulesOnly`). */
+export interface RuleBatchRecord {
+  findings: number
+  /** `not_sent`: the budget left no tool round, so no model call was made. */
+  state: "ok" | "timeout" | "error" | "budget" | "not_sent"
+  turns: number
+  toolCalls: number
+}
+
+/** What a `rulesOnly` run adds to its status. */
+export interface RuleVerifyRecords {
+  verdicts: RuleVerdict[]
+  batches: RuleBatchRecord[]
 }
 
 /** Most lines one `read_file` call returns. */
@@ -1167,6 +1202,7 @@ async function runToolCall(
   defs: Record<string, VerifyTool>,
   call: StepToolCall,
   onError: () => void = () => {},
+  stage: VerifierStage = "verifier",
 ): Promise<string> {
   const def = Object.hasOwn(defs, call.toolName) ? defs[call.toolName] : undefined
   if (!def || call.invalid) return NA("unknown tool or malformed call")
@@ -1176,7 +1212,7 @@ async function runToolCall(
     return clampOutput(maskForAi(await def.run(args.data))!)
   } catch (err) {
     onError()
-    reportFailure("ai_error", { check: "verifier_tool" }, err)
+    reportFailure("ai_error", { check: `${stage}_tool` }, err)
     return TOOL_FAILED
   }
 }
@@ -1205,13 +1241,18 @@ function requestChars(fixedChars: number, messages: ModelMessage[]): number {
   return fixedChars + JSON.stringify(messages).length
 }
 
+/** Which verifier a failure is reported for (failure.ts `AI_STAGE`). */
+type VerifierStage = "verifier" | "rule_verifier"
+
 interface BatchOutcome {
   verdicts: Map<string, ModelFeatures>
-  state: "ok" | "timeout" | "error" | "budget"
+  state: "ok" | "timeout" | "error" | "budget" | "not_sent"
   reason?: string
   usage?: BatchUsage
   turns: number
   toolCalls: number
+  /** Tools whose call returned a result (not "not available") in this batch. */
+  evidenceTools?: Set<string>
 }
 
 /**
@@ -1237,10 +1278,14 @@ async function verifyBatch(
     /** Known tool names: anything else in `tools_used` is dropped. */
     toolNames: Set<string>
     onToolError: () => void
+    stage?: VerifierStage
+    /** Make no model call when the first call would have no tool round (`rulesOnly`). */
+    requireTools?: boolean
   },
 ): Promise<BatchOutcome> {
+  const stage = ctx.stage ?? "verifier"
   const messages: ModelMessage[] = [{ role: "user", content: message }]
-  const out: BatchOutcome = { verdicts: new Map(), state: "ok", turns: 0, toolCalls: 0 }
+  const out: BatchOutcome = { verdicts: new Map(), state: "ok", turns: 0, toolCalls: 0, evidenceTools: new Set() }
   let tokens = 0
   let toolChars = 0
   let rounds = 0
@@ -1261,6 +1306,8 @@ async function verifyBatch(
       const overBudget = !roomForRound || toolChars > ctx.maxToolChars
       const force = rounds >= ctx.maxRounds || overBudget
       if (overBudget && rounds < ctx.maxRounds) out.state = "budget"
+      // An answer without a tool result can never hide a rule finding: no call is made for it.
+      if (force && rounds === 0 && ctx.requireTools) return { ...out, state: "not_sent" }
       if (force && rounds > 0) messages.push({ role: "user", content: ANSWER_NOW })
       // Forced on the first call: without this the model announces the tool
       // calls it would make and returns no verdicts.
@@ -1286,7 +1333,7 @@ async function verifyBatch(
         out.verdicts = parseVerifierOutput(step.text, ids, ctx.toolNames)
         if (!out.verdicts.size) {
           out.state = "error"
-          out.reason = reportFailure("ai_error", { check: "verifier_answer" }).message
+          out.reason = reportFailure("ai_error", { check: `${stage}_answer` }).message
         }
         return out
       }
@@ -1297,9 +1344,11 @@ async function verifyBatch(
       for (const [i, call] of pending.entries()) {
         const result =
           i < VERIFY_MAX_CALLS_PER_ROUND
-            ? await untilAborted(runToolCall(ctx.defs, call, ctx.onToolError), ctx.abort)
+            ? await untilAborted(runToolCall(ctx.defs, call, ctx.onToolError, stage), ctx.abort)
             : NA(`at most ${VERIFY_MAX_CALLS_PER_ROUND} tool calls per round`)
         if (i < VERIFY_MAX_CALLS_PER_ROUND) out.toolCalls++
+        // The PR description is the author's text, not evidence about the code.
+        if (!result.startsWith(NA("")) && call.toolName !== "pr_description") out.evidenceTools!.add(call.toolName)
         toolChars += result.length
         results.push(result)
       }
@@ -1317,8 +1366,36 @@ async function verifyBatch(
     }
   } catch (err) {
     if (ctx.abort.aborted) return { ...out, state: "timeout", reason: VERIFIER_TIMEOUT }
-    return { ...out, state: "error", reason: reportFailure("ai_error", { check: "verifier" }, err).message }
+    return { ...out, state: "error", reason: reportFailure("ai_error", { check: stage }, err).message }
   }
+}
+
+/** Per rule finding, its verdict and whether it may hide the finding (`grounded`); per batch, its outcome. */
+function ruleRecords(
+  findings: Finding[],
+  batches: Array<{ idx: number[]; ids: string[] }>,
+  outcomes: BatchOutcome[],
+): RuleVerifyRecords {
+  const verdicts: RuleVerdict[] = findings.map((f) => ({ id: f.id, verdict: null, evidence: "", toolsUsed: [], batch: -1, grounded: false }))
+  batches.forEach((b, k) => {
+    const o = outcomes[k]
+    // A timed-out or failed batch's partial answer counts as no verdict.
+    const answered = o.state === "ok" || o.state === "budget"
+    b.idx.forEach((i, j) => {
+      const m = answered ? o.verdicts.get(b.ids[j]) : undefined
+      const tools = (m?.toolsUsed ?? []).filter((t) => o.evidenceTools?.has(t))
+      verdicts[i] = {
+        id: findings[i].id,
+        verdict: m?.verdict ?? null,
+        evidence: m?.evidence ?? "",
+        toolsUsed: tools,
+        batch: k,
+        grounded: m?.verdict === "refuted" && !!m.evidence.trim() && o.toolCalls > 0 && tools.length > 0,
+      }
+    })
+  })
+  const records = outcomes.map((o, k) => ({ findings: batches[k].idx.length, state: o.state, turns: o.turns, toolCalls: o.toolCalls }))
+  return { verdicts, batches: records }
 }
 
 /** Why a verifier batch got no verdicts in time (fixed text). */
@@ -1396,7 +1473,7 @@ export interface VerifyDeps {
 export async function runAiVerify(
   input: RunAiVerifyInput,
   deps: VerifyDeps = {},
-): Promise<{ findings: Finding[]; status: VerifierStatus }> {
+): Promise<{ findings: Finding[]; status: VerifierStatus; rules?: RuleVerifyRecords }> {
   const startedAt = Date.now()
   // Defaults describe "nothing reviewed, everything kept unchanged".
   const status = (s: Pick<VerifierStatus, "state"> & Partial<VerifierStatus>): VerifierStatus => ({
@@ -1466,6 +1543,8 @@ export async function runAiVerify(
       maxRounds: budget.maxRounds,
       toolNames: new Set(Object.keys(defs)),
       onToolError: () => toolErrors++,
+      stage: (input.rulesOnly ? "rule_verifier" : "verifier") as VerifierStage,
+      requireTools: !!input.rulesOnly,
     }
     const outcomes: BatchOutcome[] = []
     for (let i = 0; i < batches.length; i += BATCH_CONCURRENCY) {
@@ -1478,6 +1557,7 @@ export async function runAiVerify(
       outcomes.push(...(await Promise.all(slice.map((b) => verifyBatch(b.message, new Set(b.ids), ctx)))))
     }
 
+    if (input.rulesOnly) return ruleRun(input.findings, batches, outcomes, toolErrors, status)
     const model: Array<ModelFeatures | undefined> = input.findings.map(() => undefined)
     batches.forEach((b, k) => b.idx.forEach((i, j) => (model[i] = outcomes[k].verdicts.get(b.ids[j]))))
     const stopped: boolean[] = input.findings.map(() => false)
@@ -1519,6 +1599,18 @@ export async function runAiVerify(
       }),
     }
   } catch (err) {
+    // A rule run that failed before any batch answered: no verdicts, every finding posted.
+    if (input.rulesOnly)
+      return {
+        findings: input.findings,
+        status: status({
+          ...(controller.signal.aborted
+            ? { state: "timeout" as const, reason: VERIFIER_TIMEOUT }
+            : { state: "error" as const, reason: reportFailure("ai_error", { check: "rule_verifier" }, err).message }),
+          ...(toolErrors ? { toolErrors } : {}),
+        }),
+        rules: ruleRecords(input.findings, [], []),
+      }
     // No finding got a verdict: the fail mode decides, as for an unreviewed finding; on a
     // timeout the open fail mode moves them to the summary.
     const closed = triageKnobs(deps.env ?? process.env).failMode === "closed"
@@ -1557,5 +1649,52 @@ export async function runAiVerify(
   } finally {
     clearTimeout(timer)
     deps.abort?.removeEventListener("abort", onLaneAbort)
+  }
+}
+
+/** A `rulesOnly` run's result: findings unchanged, the verdict records, and the run's state over its
+ *  batches (a timeout wins; every sent batch failing is an error; a batch not sent is budget). */
+function ruleRun(
+  findings: Finding[],
+  batches: Array<{ idx: number[]; ids: string[] }>,
+  outcomes: BatchOutcome[],
+  toolErrors: number,
+  status: (s: Pick<VerifierStatus, "state"> & Partial<VerifierStatus>) => VerifierStatus,
+): { findings: Finding[]; status: VerifierStatus; rules: RuleVerifyRecords } {
+  const rules = ruleRecords(findings, batches, outcomes)
+  const usage = outcomes.flatMap((o) => (o.usage ? [o.usage] : []))
+  const spent = usage.length ? usage.reduce(addUsage) : undefined
+  const sent = outcomes.filter((o) => o.state !== "not_sent")
+  const timeout = outcomes.find((o) => o.state === "timeout")
+  const errors = sent.filter((o) => o.state === "error")
+  const state: VerifierStatus["state"] = timeout
+    ? "timeout"
+    : sent.length && errors.length === sent.length
+      ? "error"
+      : outcomes.some((o) => o.state === "budget" || o.state === "not_sent")
+        ? "budget"
+        : "ok"
+  // Fixed text only: a batch's own reason is in the job log.
+  const reason = {
+    ok: undefined,
+    timeout: VERIFIER_TIMEOUT,
+    error: "every rule-verifier call failed; see the job log",
+    budget: "the budget left some batches no tool round; their findings are posted unverified",
+    skipped: undefined,
+  }[state]
+  const reviewed = rules.verdicts.filter((v) => v.verdict !== null).length
+  return {
+    findings,
+    status: status({
+      state,
+      ...(reason ? { reason } : {}),
+      ...(spent ? { tokens: spent.tokens, cost: spent.cost } : {}),
+      turns: outcomes.reduce((n, o) => n + o.turns, 0),
+      toolCalls: outcomes.reduce((n, o) => n + o.toolCalls, 0),
+      reviewed,
+      unreviewed: findings.length - reviewed,
+      ...(toolErrors ? { toolErrors } : {}),
+    }),
+    rules,
   }
 }

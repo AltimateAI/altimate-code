@@ -9,6 +9,7 @@ import {
   dedupe,
   mergeRepeats,
   findingOrigin,
+  repeatGroupId,
   SEVERITY_ORDER,
 } from "./finding"
 import {
@@ -85,6 +86,8 @@ import {
   untilAborted,
 } from "./ai-review"
 import { ruleTier } from "./rule-tiers"
+import { type RulesOff, hiddenByRulesOff } from "./rules-off"
+import { type RuleVerifierStatus, type RuleVerifyInput, skippedRuleVerifier } from "./ai-verify-rules"
 import { hasInternalFailure, reportFailure } from "./failure"
 import {
   dbtProjectFindings,
@@ -112,7 +115,7 @@ import { capabilityFor } from "./adapter-capabilities"
 
 /** Where an unusable `consumerColumnLists` entry is reported. */
 const REVIEW_POLICY_PATH = ".altimate/review.yml"
-import type { AiVerifyEvidence } from "./ai-verify"
+import { type AiVerifyEvidence, inertEvidence } from "./ai-verify"
 import { type MacroCard, type ModelCard, attachContextCards } from "./ai-context-card"
 import { type AiSwitches, switchOn } from "./ai-switches"
 import { isAiOtherFile, isCiOrEnvFile } from "./ai-other-files"
@@ -378,6 +381,11 @@ export interface OrchestrateInput {
   conventions?: Convention[]
   /** The envelope record of the convention files: those loaded and those skipped (no text). */
   conventionRecords?: ConventionRecord[]
+  /** Rule ids not posted on files the AI lane reviewed (rules-off.ts); undefined hides none. */
+  rulesOff?: RulesOff
+  /** The rule verifier (`verifyRules` switch; ai-verify-rules.ts). Injected like `aiReview`; it
+   *  runs after the AI lane answered, within the lane's deadline, and never throws past it. */
+  aiRuleVerify?: (input: RuleVerifyInput, deps: { abort: AbortSignal }) => Promise<RuleVerifierStatus>
   /** Every file the PR changes (repo-relative), including files outside the dbt project: paths
    *  for the AI's test-gap list and the verifier's test files; filtered by exclude globs and credential names. */
   prFiles?: string[]
@@ -2464,6 +2472,55 @@ const ABSTAIN_CHECK_NAME: Record<string, string> = {
 
 const abstainReason = (method: string) => `the ${ABSTAIN_CHECK_NAME[method] ?? method} check could not parse the SQL`
 
+/** The rule verifier's record as the envelope keeps it: a fixed reason per state, model text
+ *  through `inertEvidence`, known fields only. */
+function publicRuleVerifier(rv: RuleVerifierStatus, candidates: number, engineFailures: number): RuleVerifierStatus {
+  const count = (n: unknown) => (typeof n === "number" && Number.isInteger(n) && n >= 0 ? n : 0)
+  const state = (["ok", "skipped", "timeout", "error", "budget"] as const).find((s) => s === rv?.state) ?? "error"
+  const reason = {
+    ok: undefined,
+    budget: "the budget left some batches no tool round; their findings are posted unverified",
+    timeout: rv?.reason === RULE_VERIFIER_DEADLINE ? RULE_VERIFIER_DEADLINE : "the rule verifier timed out; rule findings are shown unverified",
+    error: "the rule verifier failed; rule findings are shown unverified. See the job log.",
+    skipped: "the rule verifier did not run; rule findings are shown unverified",
+  }[state]
+  const verdicts = Array.isArray(rv?.verdicts)
+    ? rv.verdicts.map((v) => ({
+        id: String(v.id),
+        file: String(v.file ?? ""),
+        ...(typeof v.rule === "string" ? { rule: v.rule } : {}),
+        verdict: (["confirmed", "refuted", "unverifiable"] as const).find((x) => x === v.verdict) ?? null,
+        evidence: inertEvidence(String(v.evidence ?? "")),
+        toolsUsed: (Array.isArray(v.toolsUsed) ? v.toolsUsed : []).filter((t): t is string => typeof t === "string" && /^[a-z_]{2,40}$/.test(t)),
+        ...(typeof v.batch === "number" && v.batch >= 0 ? { batch: Math.floor(v.batch) } : {}),
+        grounded: v.grounded === true,
+      }))
+    : undefined
+  const toolErrors = count(rv?.toolErrors) + engineFailures
+  return {
+    state,
+    ...(reason ? { reason } : {}),
+    ...(typeof rv?.model === "string" ? { model: rv.model } : {}),
+    durationMs: count(rv?.durationMs),
+    ...(rv?.tokens ? { tokens: rv.tokens } : {}),
+    ...(typeof rv?.cost === "number" && rv.cost >= 0 ? { cost: rv.cost } : {}),
+    turns: count(rv?.turns),
+    toolCalls: count(rv?.toolCalls),
+    ...(toolErrors ? { toolErrors } : {}),
+    candidates,
+    sent: Math.min(count(rv?.sent), candidates),
+    reviewed: Math.min(count(rv?.reviewed), candidates),
+    withheld: 0,
+    ...(verdicts ? { verdicts } : {}),
+    ...(Array.isArray(rv?.batches) ? { batches: rv.batches } : {}),
+  }
+}
+
+/** Why the rule verifier did not run when the AI lane did not answer (fixed text). */
+export const RULE_VERIFIER_NOT_RUN = "the AI review did not answer, so the rule verifier did not run"
+/** Why the rule verifier stopped at the lane deadline (fixed text). */
+export const RULE_VERIFIER_DEADLINE = "the rule verifier ran out of time at the AI review's deadline"
+
 export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelope> {
   const { reviewable, dropped } = partitionChangedFiles(
     input.changedFiles,
@@ -3873,6 +3930,18 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   // severe first. The AI lane is grounded in this list (its prompt keeps the
   // top 40), so dropped or repeated findings don't crowd out real ones.
   const scopedFiles = [...input.changedFiles, ...(input.aiOutsideFiles ?? [])]
+  // Why a finding is hidden from what is posted: its rule is `off` in the
+  // posting policy, or it is on the not-posted list (rules-off.ts) on a file
+  // the AI lane reviewed. Either way it is listed in the envelope's `withheld`
+  // and counts toward the verdict as described where `verdictFindings` is
+  // built. `notPostedOn` stays empty until the AI lane has answered.
+  let notPostedOn = new Set<string>()
+  const hiddenReason = (f: Finding): "rule_off" | "not_posted" | undefined =>
+    ruleTier(f.rule, input.config.rules) === "off"
+      ? "rule_off"
+      : notPostedOn.has(f.file) && hiddenByRulesOff(f, input.rulesOff?.ids)
+        ? "not_posted"
+        : undefined
   const cleanFindings = (list: Finding[], merge = true, keepOff = false): Finding[] => {
     let out = dedupe(list)
       .filter((f) => !exclusionReason(f, input.rubric))
@@ -3892,9 +3961,8 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     // so never ground the AI lane), unless `keepOff` asks for them (the verdict
     // and the withheld counts); the rest are marked for inline or summary-only posting.
     out = out
-      .map((f) => ({ f, tier: ruleTier(f.rule, input.config.rules) }))
-      .filter(({ tier }) => keepOff || tier !== "off")
-      .map(({ f, tier }) => ({ ...f, tier: tier === "inline" ? ("inline" as const) : ("summary" as const) }))
+      .filter((f) => keepOff || !hiddenReason(f))
+      .map((f) => ({ ...f, tier: ruleTier(f.rule, input.config.rules) === "inline" ? ("inline" as const) : ("summary" as const) }))
     // Cross-engine portability advice from the regex catalog is noise for a
     // project that runs on one known engine. Core's dialect-aware check (a
     // function missing on THIS engine) is a real error and is kept.
@@ -3915,6 +3983,11 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   // Files the AI lane reviewed (sent in a call that answered); outside-project ones apart.
   const aiReviewed = new Set<string>()
   let aiReviewedOutside: string[] = []
+  // For the rule verifier after the lane: the verifier's evidence, the lane's deadline, and the
+  // text of the files the lane was given (screened for key material like the lane's opt-in files).
+  let ruleEvidence: AiVerifyEvidence | undefined
+  let laneDeadlineAt = 0
+  const laneText = new Map<string, Array<string | undefined>>()
   if (!lanes.has("ai_review")) {
     aiStatus = { state: "skipped", reason: `not part of the ${tier} tier` }
   } else if (!input.aiReview) {
@@ -4039,15 +4112,24 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
         }
       : undefined
     // What the reader will see of the engine's findings: the verifier treats
-    // only these as already reported.
+    // only these as already reported. Rule types on the not-posted list are
+    // left out: on a file the lane reviews they will not be shown.
     const grounding = cleanFindings(merged)
     const shownGrounding = grounding.filter(
-      (f) => SEVERITY_ORDER[f.severity] >= SEVERITY_ORDER[input.config.severityThreshold] && !f.preExisting,
+      (f) =>
+        SEVERITY_ORDER[f.severity] >= SEVERITY_ORDER[input.config.severityThreshold] &&
+        !f.preExisting &&
+        !hiddenByRulesOff(f, input.rulesOff?.ids),
     )
+    ruleEvidence = evidence
+    for (const f of aiFiles) laneText.set(f.path, [f.diff, f.sql])
     // A lane that never returns (a provider that ignores its abort signal)
     // cannot hold the review: past the deadline the run continues without it.
+    // The rule verifier after it runs within the same deadline.
     const laneGuard = new AbortController()
-    const laneTimer = setTimeout(() => laneGuard.abort(), input.aiLaneTimeoutMs ?? aiLaneTimeoutMs() + 60_000)
+    const laneMs = input.aiLaneTimeoutMs ?? aiLaneTimeoutMs() + 60_000
+    laneDeadlineAt = Date.now() + laneMs
+    const laneTimer = setTimeout(() => laneGuard.abort(), laneMs)
     try {
       const res = await untilAborted(
         () =>
@@ -4105,10 +4187,12 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     addedLinesByFile([...input.changedFiles, ...(input.aiOutsideFiles ?? [])]),
   )
   const minSev = SEVERITY_ORDER[input.config.severityThreshold]
+  // The not-posted list applies only where the AI lane reviewed the file (a call that answered).
+  if (aiStatus?.state === "ok" && input.rulesOff?.ids.size) notPostedOn = new Set(aiReviewed)
   // A line the model names is checked against the file's diff before it may be posted inline: a
   // line outside every hunk (or past the end of the file) keeps its place in the summary only.
   const hunkLines = new Map(scopedFiles.map((f) => [f.path, scanDiffLines(f.diff).commentable]))
-  const findings = cleanFindings(validated)
+  let findings = cleanFindings(validated)
     .filter((f) => SEVERITY_ORDER[f.severity] >= minSev)
     .map((f) =>
       findingOrigin(f) === "ai" && f.tier === "inline" && typeof f.startLine === "number" && !hunkLines.get(f.file)?.has(f.startLine)
@@ -4116,26 +4200,104 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
         : f,
     )
   // The verdict counts every instance; merging repeats is presentation only.
-  // An `off` tier hides a finding, it never removes it from the verdict: every
-  // verdict-eligible instance counts, and the withheld ones are counted per
-  // rule in the envelope and the summary.
+  // A hidden finding (`off` tier, not-posted list, refuted by the rule
+  // verifier) is never removed from the verdict: every verdict-eligible
+  // instance counts, and each hidden one is listed in the envelope.
   const allInstances = cleanFindings(validated, false, true).filter((f) => SEVERITY_ORDER[f.severity] >= minSev)
-  const isOff = (f: Finding) => ruleTier(f.rule, input.config.rules) === "off"
-  const verdictFindings = allInstances.filter((f) => !isOff(f) || verdictEligible(f, input.rubric))
-  const withheldByRule = new Map<string, { count: number; verdict: number; at: string[] }>()
-  for (const f of allInstances.filter(isOff)) {
-    const w = withheldByRule.get(f.rule ?? "unknown") ?? { count: 0, verdict: 0, at: [] }
+
+  // The rule verifier: catalog findings the review would post, after the AI
+  // lane answered. Only a refutation grounded in a tool result of its batch
+  // hides one (ai-verify-rules.ts); engine, critical and AI findings are never
+  // sent, nor a merged comment with an AI member, nor a file whose name or
+  // text can hold credentials (the AI lane's screen).
+  const mixedGroups = new Set(allInstances.filter((f) => findingOrigin(f) === "ai").map(repeatGroupId))
+  const inMixed = (f: Finding) => mixedGroups.has(f.id) || mixedGroups.has(repeatGroupId(f))
+  const screenedOut = (p: string) => mayHoldCredentials(p) || (laneText.get(p) ?? []).some((t) => holdsCredentials(t))
+  const ruleCandidates = findings.filter(
+    (f) => findingOrigin(f) === "catalog" && f.severity !== "critical" && !inMixed(f) && !screenedOut(f.file),
+  )
+  let ruleVerifier: RuleVerifierStatus | undefined
+  const refuted = new Set<string>()
+  if (switchOn("verifyRules", input.aiSwitches) && input.aiRuleVerify && ruleEvidence && ruleCandidates.length) {
+    if (aiStatus?.state !== "ok") {
+      ruleVerifier = skippedRuleVerifier(RULE_VERIFIER_NOT_RUN, ruleCandidates.length)
+    } else {
+      // Advisory like the lane: its engine calls (verifier tools) are the lane's failures, never
+      // engine errors of the review.
+      const before = engineFailureCounts(input.runner)
+      const guard = new AbortController()
+      const timer = setTimeout(() => guard.abort(), Math.max(0, laneDeadlineAt - Date.now()))
+      try {
+        ruleVerifier = await untilAborted(
+          () => input.aiRuleVerify!({ findings: ruleCandidates, grounding: [], evidence: ruleEvidence!, model: input.aiModel }, { abort: guard.signal }),
+          guard.signal,
+        )
+      } catch (err) {
+        ruleVerifier = {
+          ...skippedRuleVerifier("", ruleCandidates.length),
+          ...(guard.signal.aborted
+            ? { state: "timeout" as const, reason: RULE_VERIFIER_DEADLINE }
+            : { state: "error" as const, reason: reportFailure("ai_error", { check: "rule_verifier" }, err).message }),
+        }
+      } finally {
+        clearTimeout(timer)
+      }
+      let lost = 0
+      for (const [method, n] of engineFailureDelta(before, engineFailureCounts(input.runner))) {
+        aiEngineFailures.set(method, (aiEngineFailures.get(method) ?? 0) + n)
+        lost += n
+      }
+      ruleVerifier = publicRuleVerifier(ruleVerifier, ruleCandidates.length, lost)
+      // Only ids that were sent, and only a grounded refutation.
+      const sentIds = new Set(ruleCandidates.map((f) => f.id))
+      for (const v of ruleVerifier.verdicts ?? []) if (v.grounded && sentIds.has(v.id)) refuted.add(v.id)
+      findings = findings.filter((f) => !refuted.has(f.id))
+      ruleVerifier = { ...ruleVerifier, withheld: refuted.size }
+    }
+  }
+  const refutedInstance = (f: Finding) => refuted.has(f.id) || refuted.has(repeatGroupId(f))
+
+  const withheldReason = (f: Finding) => hiddenReason(f) ?? (refutedInstance(f) ? ("refuted" as const) : undefined)
+  // A rule set to `off` that cannot count toward the verdict is not reported at
+  // all (the posting policy). The not-posted list and the rule verifier never
+  // change the verdict or the tally: every instance they hide still counts.
+  const verdictFindings = allInstances.filter((f) => hiddenReason(f) !== "rule_off" || verdictEligible(f, input.rubric))
+  type Withheld = NonNullable<VerdictEnvelope["withheld"]>[number]
+  const withheldBy = new Map<string, Withheld & { findings: NonNullable<Withheld["findings"]>; at: string[] }>()
+  for (const f of allInstances) {
+    const reason = withheldReason(f)
+    if (!reason) continue
+    const rule = f.rule ?? "unknown"
+    const key = `${rule}\0${reason}`
+    const w = withheldBy.get(key) ?? { rule, reason, count: 0, verdict: 0, at: [], findings: [] }
+    const counts = verdictEligible(f, input.rubric)
     w.count++
-    if (verdictEligible(f, input.rubric)) {
+    if (counts) {
       w.verdict++
       const loc = f.file + (f.startLine ? `:${f.startLine}` : "")
       if (w.at.length < 5 && !w.at.includes(loc)) w.at.push(loc)
     }
-    withheldByRule.set(f.rule ?? "unknown", w)
+    w.findings.push({ id: f.id, file: f.file, ...(f.startLine ? { line: f.startLine } : {}), severity: f.severity, verdict: counts })
+    withheldBy.set(key, w)
   }
-  const withheld = [...withheldByRule]
-    .map(([rule, { at, ...w }]) => ({ rule, ...w, ...(at.length ? { at } : {}) }))
-    .sort((a, b) => a.rule.localeCompare(b.rule))
+  const withheld: Withheld[] = [...withheldBy.values()]
+    .map(({ at, ...w }) => ({ ...w, ...(at.length ? { at } : {}) }))
+    .sort((a, b) => a.rule.localeCompare(b.rule) || (a.reason ?? "").localeCompare(b.reason ?? ""))
+  if (aiStatus && (input.rulesOff || ruleVerifier)) {
+    aiStatus = {
+      ...aiStatus,
+      ...(input.rulesOff && aiStatus.state !== "skipped"
+        ? {
+            notPosted: {
+              source: input.rulesOff.source,
+              rules: [...input.rulesOff.ids].sort(),
+              ...(input.rulesOff.error ? { error: input.rulesOff.error } : {}),
+            },
+          }
+        : {}),
+      ...(ruleVerifier ? { ruleVerifier } : {}),
+    }
+  }
 
   // Lint-only means no changed model resolved against a manifest. A single
   // undecidable finding does not make the whole run lint-only; those findings

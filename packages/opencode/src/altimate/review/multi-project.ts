@@ -525,15 +525,25 @@ export function mergeProjectEnvelopes(runs: ProjectRun[]): VerdictEnvelope {
     const prev = engineErrors.get(key)
     engineErrors.set(key, prev ? { ...prev, count: prev.count + err.count } : { ...err })
   }
+  // Per rule and reason, as on one project's; every project's full list is kept.
   const withheld = new Map<string, NonNullable<VerdictEnvelope["withheld"]>[number]>()
   for (const w of envs.flatMap((e) => e.withheld ?? [])) {
-    const prev = withheld.get(w.rule)
+    const key = `${w.rule}\0${w.reason ?? ""}`
+    const prev = withheld.get(key)
     if (!prev) {
-      withheld.set(w.rule, { ...w })
+      withheld.set(key, { ...w })
       continue
     }
     const at = [...(prev.at ?? []), ...(w.at ?? [])].slice(0, WITHHELD_AT_MAX)
-    withheld.set(w.rule, { rule: w.rule, count: prev.count + w.count, verdict: prev.verdict + w.verdict, at: at.length ? at : undefined })
+    const list = prev.findings || w.findings ? [...(prev.findings ?? []), ...(w.findings ?? [])] : undefined
+    withheld.set(key, {
+      rule: w.rule,
+      ...(w.reason ? { reason: w.reason } : {}),
+      count: prev.count + w.count,
+      verdict: prev.verdict + w.verdict,
+      at: at.length ? at : undefined,
+      ...(list ? { findings: list } : {}),
+    })
   }
 
   // The headline counts every project's own tally (each repeat of a rule included), less the
@@ -653,6 +663,8 @@ function mergeAi(runs: ProjectRun[]): VerdictEnvelope["ai"] {
     unreviewed: unreviewed.length ? unreviewed : undefined,
     conventions: conventions.length ? conventions : undefined,
     verifier: mergeVerifier(lanes.map((r) => ({ root: r.root, v: r.env.ai!.verifier }))),
+    notPosted: mergeNotPosted(ais.map((a) => a.notPosted)),
+    ruleVerifier: mergeRuleVerifier(ais.map((a) => a.ruleVerifier)),
     projects: lanes.map((r) => ({ root: r.root, state: r.env.ai!.state, reason: r.env.ai!.reason, calls: r.env.ai!.calls })),
   }
 }
@@ -700,5 +712,55 @@ function mergeVerifier(runs: Array<{ root: string; v: AiStatus["verifier"] }>): 
     unreviewed: sumOf(vs.map((v) => v.unreviewed)),
     dropped: dropped.length ? dropped.slice(0, VERIFIER_DROPPED_MAX) : undefined,
     decisions: decisions.length ? decisions : undefined,
+  }
+}
+
+/** Every project's not-posted list: one source and list when all agree, else the union; any error kept. */
+function mergeNotPosted(lists: Array<AiStatus["notPosted"]>): AiStatus["notPosted"] {
+  const present = lists.filter((l): l is NonNullable<AiStatus["notPosted"]> => l !== undefined)
+  if (!present.length) return undefined
+  const error = present.find((l) => l.error)?.error
+  return {
+    source: present.some((l) => l.source === "file") ? "file" : "default",
+    rules: [...new Set(present.flatMap((l) => l.rules))].sort(),
+    ...(error ? { error } : {}),
+  }
+}
+
+type RuleVerifier = NonNullable<AiStatus["ruleVerifier"]>
+const RULE_VERIFIER_STATE_RANK: Record<RuleVerifier["state"], number> = { skipped: 0, ok: 1, budget: 2, timeout: 3, error: 4 }
+
+/** Every project's rule verifier: the worst state (its fixed reason), summed counts and usage, every
+ *  verdict with its batch index offset by the batches of earlier projects. */
+function mergeRuleVerifier(runs: Array<AiStatus["ruleVerifier"]>): AiStatus["ruleVerifier"] {
+  const rs = runs.filter((r): r is RuleVerifier => r !== undefined)
+  if (rs.length <= 1) return rs[0]
+  const worstRun = rs.reduce((a, b) => (RULE_VERIFIER_STATE_RANK[b.state] > RULE_VERIFIER_STATE_RANK[a.state] ? b : a))
+  let offset = 0
+  const verdicts: NonNullable<RuleVerifier["verdicts"]> = []
+  const batches: NonNullable<RuleVerifier["batches"]> = []
+  for (const r of rs) {
+    for (const v of r.verdicts ?? []) verdicts.push(v.batch === undefined ? v : { ...v, batch: v.batch + offset })
+    batches.push(...(r.batches ?? []))
+    offset += r.batches?.length ?? 0
+  }
+  const sum = (k: "turns" | "toolCalls" | "candidates" | "sent" | "reviewed" | "withheld") => rs.reduce((n, r) => n + r[k], 0)
+  const toolErrors = sumOf(rs.map((r) => r.toolErrors))
+  return {
+    state: worstRun.state,
+    ...(worstRun.reason ? { reason: worstRun.reason } : {}),
+    ...(rs.find((r) => r.model)?.model ? { model: rs.find((r) => r.model)!.model } : {}),
+    durationMs: sumOf(rs.map((r) => r.durationMs)),
+    tokens: sumTokens(rs.map((r) => r.tokens)),
+    cost: sumOf(rs.map((r) => r.cost)),
+    turns: sum("turns"),
+    toolCalls: sum("toolCalls"),
+    ...(toolErrors ? { toolErrors } : {}),
+    candidates: sum("candidates"),
+    sent: sum("sent"),
+    reviewed: sum("reviewed"),
+    withheld: sum("withheld"),
+    ...(verdicts.length ? { verdicts } : {}),
+    ...(batches.length ? { batches } : {}),
   }
 }

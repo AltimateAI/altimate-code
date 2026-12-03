@@ -137,6 +137,14 @@ export function emitReviewRun(input: {
       ai_verify_tool_calls: env.ai?.verifier?.toolCalls,
       ai_verify_kept: env.ai?.verifier?.kept,
       ai_verify_discarded: env.ai?.verifier?.discarded,
+      ai_rule_verify_state: env.ai?.ruleVerifier?.state,
+      ai_rule_verify_tokens_total: env.ai?.ruleVerifier?.tokens
+        ? env.ai.ruleVerifier.tokens.inputTotal + env.ai.ruleVerifier.tokens.output
+        : undefined,
+      ai_rule_verify_cost: env.ai?.ruleVerifier?.cost,
+      ai_rule_verify_sent: env.ai?.ruleVerifier?.sent,
+      rules_not_posted: withheldCount(env, "not_posted"),
+      rules_refuted: withheldCount(env, "refuted"),
       base_source: env.scope?.baseSource,
       out_of_scope_files: env.scope?.outOfScopeFiles ?? 0,
       // `--all-projects` runs only: how many dbt projects the PR touched (absent on a single-project run).
@@ -180,3 +188,9 @@ export function emitReviewPostOutcome(input: {
   }
 }
 // altimate_change end
+
+/** Hidden instances for one reason, or undefined when there are none. */
+function withheldCount(env: VerdictEnvelope, reason: "not_posted" | "refuted"): number | undefined {
+  const n = (env.withheld ?? []).filter((w) => w.reason === reason).reduce((k, w) => k + w.count, 0)
+  return n || undefined
+}

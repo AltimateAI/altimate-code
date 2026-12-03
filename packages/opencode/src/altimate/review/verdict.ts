@@ -251,6 +251,10 @@ export const ReviewScope = z.object({
 export type ReviewScope = z.infer<typeof ReviewScope>
 
 /** Tokens spent by model calls (`input` excludes cached tokens). */
+/** Why a finding was not posted (see `withheld`). */
+export const WithheldReason = z.enum(["rule_off", "not_posted", "refuted"])
+export type WithheldReason = z.infer<typeof WithheldReason>
+
 const AiTokensSchema = z.object({
   input: z.number().nonnegative(),
   inputTotal: z.number().nonnegative(),
@@ -308,18 +312,35 @@ export const VerdictEnvelope = z.object({
    *  review failed, a lane that threw). The CLI then exits non-zero in every
    *  mode, as an uncaught exception did before these were caught and reported. */
   internalFailure: z.literal(true).optional(),
-  /** Findings not posted because `rules:` (or the default tier table) turns
-   *  their rule `off`, counted per rule; `verdict` is how many of them still
-   *  count toward the verdict (an `off` tier hides a finding, it never removes
-   *  it from the verdict). */
+  /** Findings not posted, per rule and reason: `rule_off` (`rules:` or the
+   *  default tier table sets the rule `off`), `not_posted` (the rule is on the
+   *  not-posted list and the AI lane reviewed the file, rules-off.ts) or
+   *  `refuted` (the rule verifier refuted it with a tool result). `verdict` is
+   *  how many of them still count toward the verdict: hiding a finding never
+   *  removes it from the verdict. `findings` lists every one. */
   withheld: z
     .array(
       z.object({
         rule: z.string(),
+        /** Absent on envelopes from older releases: `rule_off`. */
+        reason: WithheldReason.optional(),
         count: z.number().int().positive(),
         verdict: z.number().int().nonnegative(),
         /** Where the verdict-counting ones are (`file` or `file:line`), at most five. */
         at: z.array(z.string()).optional(),
+        /** Every withheld finding of this rule and reason. */
+        findings: z
+          .array(
+            z.object({
+              id: z.string(),
+              file: z.string(),
+              line: z.number().int().positive().optional(),
+              severity: Severity,
+              /** Counts toward the verdict (verdict-eligible). */
+              verdict: z.boolean(),
+            }),
+          )
+          .optional(),
       }),
     )
     .optional(),
@@ -405,6 +426,58 @@ export const VerdictEnvelope = z.object({
             skipped: z.enum(CONVENTION_SKIP_REASONS).optional(),
           }),
         )
+        .optional(),
+      /** The not-posted rule list applied on files the AI lane reviewed (rules-off.ts): its rule
+       *  ids, where it came from, and a fixed-text error when its file could not be used. */
+      notPosted: z
+        .object({
+          source: z.enum(["default", "file"]),
+          rules: z.array(z.string()),
+          error: z.string().optional(),
+        })
+        .optional(),
+      /** The rule verifier (the `verifyRules` switch): what it was given, sent, and hid. Reasons are
+       *  fixed text; `evidence` is masked, capped model text. */
+      ruleVerifier: z
+        .object({
+          state: z.enum(["ok", "skipped", "timeout", "error", "budget"]),
+          reason: z.string().optional(),
+          model: z.string().optional(),
+          durationMs: z.number().int().nonnegative().optional(),
+          tokens: AiTokensSchema.optional(),
+          cost: z.number().nonnegative().optional(),
+          turns: z.number().int().nonnegative(),
+          toolCalls: z.number().int().nonnegative(),
+          toolErrors: z.number().int().nonnegative().optional(),
+          candidates: z.number().int().nonnegative(),
+          sent: z.number().int().nonnegative(),
+          reviewed: z.number().int().nonnegative(),
+          withheld: z.number().int().nonnegative(),
+          verdicts: z
+            .array(
+              z.object({
+                id: z.string(),
+                file: z.string(),
+                rule: z.string().optional(),
+                verdict: z.enum(["confirmed", "refuted", "unverifiable"]).nullable(),
+                evidence: z.string(),
+                toolsUsed: z.array(z.string()),
+                batch: z.number().int().nonnegative().optional(),
+                grounded: z.boolean(),
+              }),
+            )
+            .optional(),
+          batches: z
+            .array(
+              z.object({
+                findings: z.number().int().nonnegative(),
+                state: z.enum(["ok", "timeout", "error", "budget", "not_sent"]),
+                turns: z.number().int().nonnegative(),
+                toolCalls: z.number().int().nonnegative(),
+              }),
+            )
+            .optional(),
+        })
         .optional(),
       /** The dbt-grounded verifier (the `verify` switch, on by default): what it kept and dropped. */
       verifier: z

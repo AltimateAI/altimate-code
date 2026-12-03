@@ -364,6 +364,8 @@ changes the verdict: the lane is advisory either way.
 | Other project files (analyses, other `.sql`/`.yml`/`.yaml` in the project) | `otherFiles` / `ALTIMATE_REVIEW_AI_OTHER_FILES` | off | off (opt-in) |
 | Changed `.py` files, inside or outside the project | `pythonFiles` / `ALTIMATE_REVIEW_AI_PYTHON_FILES` | off | off (opt-in) |
 | Team conventions from the repository's review-instruction files ([below](#team-conventions)) | `conventions` / `ALTIMATE_REVIEW_AI_CONVENTIONS` | off | **on** |
+| Not-posted rule list on files the AI lane reviewed ([below](#fewer-low-value-rule-comments)) | `rulesOff` / `ALTIMATE_REVIEW_RULES_OFF` | off | **on** |
+| Rule verifier over the rule findings ([below](#fewer-low-value-rule-comments)); needs `verify` | `verifyRules` / `ALTIMATE_REVIEW_AI_VERIFY_RULES` | off | **on** |
 
 Turn a part off (or an opt-in on) in the base branch's `.altimate/review.yml`, for
 example `ai: { verify: false, pythonFiles: true }`, or with its env variable in
@@ -479,6 +481,85 @@ one line on what the verifier did, for example *Advisory AI verifier timed out: 
 AI finding(s) discarded, 0 moved to the summary, 2 not reviewed.* Error details
 go to the job log only.
 
+### Fewer low-value rule comments
+
+Two parts of the AI lane cut rule comments that were rarely worth reading. **Neither
+changes the verdict, the summary's severity counts or the exit code:** a hidden
+finding still counts exactly as it would if it were posted.
+
+**The not-posted list.** 18 rule types whose findings were almost never real
+defects when judged on replayed public dbt PRs, with the AI lane reviewing the
+same PRs, are not posted on a file the AI lane reviewed (sent in a call that
+answered). On any other file, or when the lane is off, skipped or failed, they are
+posted as before. The list holds no engine rule, no PII rule and no rule the
+`summary` tier keeps because it produced a real catch; **PII findings are always
+shown**. A listed finding is hidden like a rule set to `off` (see
+[Posting policy](#posting-policy-rules-and-posting)) and listed in the signed
+envelope; unlike `off`, every hidden finding, a suggestion too, still counts in
+the verdict and the severity counts. The list applied to a run
+is in the envelope under `ai.notPosted.rules` (`altimate review --json`); the
+shipped list is `NOISY_RULES_OFF` in `src/altimate/review/rules-off.ts`.
+
+- `ai: { rulesOff: false }` in the base branch's `.altimate/review.yml`, or
+  `ALTIMATE_REVIEW_RULES_OFF=0`, turns the list off; the switch takes the same
+  values as the other switches (any other value means off).
+- `ai: { rulesOn: [rule-catalog:full-outer-join] }` posts single rule types again.
+  Both settings are read from the base branch, so a PR cannot change them for
+  itself.
+- `ALTIMATE_REVIEW_RULES_OFF_FILE=<absolute path>` (operators only) replaces the
+  list with a JSON list of rule ids. The file must be outside every repository
+  checkout, like `ALTIMATE_REVIEW_AI_SYSTEM_PROMPT_FILE`. A file that cannot be
+  used (inside a checkout, missing, not a JSON list of strings) hides nothing:
+  every rule finding is posted, the comment says *the not-posted rule list file
+  could not be used; every rule finding is posted*, and the reason goes to the job
+  log only.
+
+**The rule verifier.** After the AI lane answered, the pattern-rule (`catalog`)
+findings the review would post go to the AI verifier, which tries to refute each
+one. A finding is hidden **only** when the verifier refutes it with evidence that
+cites a tool result from the same batch (the PR description does not count).
+Confirmed, unverifiable, no verdict, a refutation without evidence, a batch that
+made no tool call, a failed, garbage or timed-out answer: the finding is posted as
+before. Engine findings, critical findings, AI findings and a merged comment with
+an AI member are never sent and never hidden. `ai: { verifyRules: false }` (or
+`ALTIMATE_REVIEW_AI_VERIFY_RULES=0`, or `verify: false`) turns it off.
+
+- **What it sends** to the AI provider: the PR title, each finding's title and
+  body (masked like supporting files; a body can quote a source line), file,
+  line, category and severity, and the diff hunk around it (model SQL as the
+  finder sends it). Findings on a file whose name can hold credentials, or whose
+  diff or content holds a private key, are never sent. It has the same file
+  tools and allowlist as the AI verifier (see above), and its tool results are
+  masked the same way.
+- **Ceiling and budget:** at most 40 rule findings per review
+  (`ALTIMATE_REVIEW_AI_VERIFY_RULES_MAX_FINDINGS`), warnings first, in batches of
+  8 within the verifier's 12,000-token budget split over the batches. A batch the
+  budget leaves without a tool round is not sent at all (its answer could not
+  hide anything), so with the default budget the verifier acts on PRs with at
+  most 8 rule findings, and on a small last batch. Findings not sent are posted
+  unverified.
+- **Cost**, measured with a stub model: 1 rule finding: 1 call (at most 4: three
+  tool rounds and an answer); 10: 1 call (the batch of 2; the batch of 8 is not
+  sent; at most 4); 50: no call (40 sent to the ceiling, five batches, none with
+  a tool round).
+- **Deadline:** it is a second provider call after the finder and runs within
+  the AI lane's deadline (`ALTIMATE_REVIEW_AI_LANE_TIMEOUT_MS`), also when a
+  provider ignores the abort; past it the findings are posted as if it were off.
+- **Fail-open:** if it fails or times out, every rule finding is posted and the
+  comment says *The rule verifier did not run; rule findings are shown
+  unverified.* When it ran, one line says how many findings it was given and
+  sent, and how many it hid, posted and left without a verdict. Error details go
+  to the job log only. Its record is in the envelope under `ai.ruleVerifier`; the
+  evidence text it wrote is masked, cut to 240 characters and inert.
+
+**What the comment shows.** Every hidden finding (rule, file, line, reason:
+`rule_off`, `not_posted` or `refuted`) is listed in the signed envelope's
+`withheld` field. In the comment, hidden findings that count toward the verdict
+are named by rule and `file:line` in a banner (up to 50 locations, the rest
+counted), also when a critical finding is shown next to them, so fixing that one
+is not the first time the author hears of the rest. The others are counted per
+rule in one line per reason.
+
 ### AI input coverage, context cards and dry run
 
 These switches change what the advisory lane sends; coverage and context cards
@@ -576,6 +657,7 @@ characters removed.
 | Seeds | CSV header, at most three changed rows, row counts; other rows never | same | yes |
 | Manifest metadata (cards) | names, types, test names, config fields | same | yes |
 | The verifier's prompt and tool results | the AI findings, their diff hunks, and what its tools read (dbt files only, see above) | same | yes, except model SQL |
+| The rule verifier's prompt and tool results | pattern-rule finding titles and bodies, their diff hunks, the PR title, and what its tools read (same allowlist) | same | yes, except model SQL hunks |
 | Analyses and other project `.sql`/`.yml`/`.yaml` | **no** (opt-in `otherFiles`: new side only) | no | yes, stricter |
 | `.py` files, in or outside the project | **no** (opt-in `pythonFiles`: new side only) | no | yes, stricter |
 | CI, compose and env files, shell scripts, notebooks, CSV outside `seeds/` | never | never | — |
@@ -697,6 +779,9 @@ ai: true                      # the advisory AI lane; false turns it off. Or an 
 #   otherFiles: false         # opt-in: other/analysis files inside the project (.sql/.yml/.yaml)
 #   pythonFiles: false        # opt-in: changed Python files, inside or outside the project
 #   conventions: true         # the repository's review-instruction files, from the base branch
+#   rulesOff: true            # 18 low-value rule types not posted on files the AI lane reviewed
+#   rulesOn: []               # rule ids taken back out of that list
+#   verifyRules: true         # hide a pattern-rule finding only when the verifier refutes it with a tool result
 dataDiff:                     # OFF by default — see "Data-diff in CI" below
   enabled: false
   warehouse: ""               # connection name; empty = default connection
@@ -782,7 +867,7 @@ Both are read from the base branch, like the rest of the policy.
   toward the verdict still does when its rule is `off`, and the summary says how
   many such findings there are and which rules. Other `off` findings are
   counted per rule in one summary line. The envelope's `withheld` field (signed)
-  has the per-rule counts.
+  has the per-rule counts and lists every hidden finding (file, line, reason).
 - **Join-key regression** (a changed join key, from the structural diff) is the
   one structural check that can block. It is on the `summary` tier by default:
   one line in the summary, no inline comment, and it blocks in `gate` mode.
@@ -881,7 +966,8 @@ verified on every run until the entry is fixed or removed.
   non-blocking rerun with nothing new and the same headline as the bot's last
   review only updates the summary.
 - **PII:** flagged only for PII columns the change newly exposes, not for
-  columns the base already surfaced. A table read under another schema is the
+  columns the base already surfaced. PII findings are always shown: no PII rule
+  is on the not-posted list. A table read under another schema is the
   same table only when the model's own code reads it the same way on both sides,
   compiled into another environment: the same `ref` or `source` call or table
   name (the quote style and spacing inside a `ref` or `source` call aside; a

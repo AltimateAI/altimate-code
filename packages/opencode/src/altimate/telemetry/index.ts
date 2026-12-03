@@ -1688,6 +1688,14 @@ export namespace Telemetry {
         /** AI findings the verifier kept and discarded; `kept` includes those moved to the summary (summary and unreviewed counts are not emitted). */
         ai_verify_kept?: number
         ai_verify_discarded?: number
+        /** The rule verifier's run (`verifyRules`): state, tokens (input incl. cached plus output), cost, findings sent. */
+        ai_rule_verify_state?: string
+        ai_rule_verify_tokens_total?: number
+        ai_rule_verify_cost?: number
+        ai_rule_verify_sent?: number
+        /** Rule findings not posted: on the not-posted list (AI-reviewed files), refuted by the rule verifier. */
+        rules_not_posted?: number
+        rules_refuted?: number
         /** Where the review base came from (flag, github_event, default_branch, …). */
         base_source?: string
         /** Changed files outside the dbt project that no deterministic check covered. Its meaning is unchanged:
