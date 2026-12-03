@@ -9,7 +9,6 @@ import { isCatalogPortability, runReview, ymlModelColumns, type ReviewRunner } f
 import { DEFAULT_REVIEW_CONFIG } from "../../src/altimate/review/config"
 import { DEFAULT_RUBRIC } from "../../src/altimate/review/rubric"
 import {
-  extractColumnList,
   extractColumnLists,
   listMirrorsModel,
   loadConsumerLists,
@@ -27,6 +26,7 @@ import { capabilityFor } from "../../src/altimate/review/adapter-capabilities"
 import { createDispatcherRunner } from "../../src/altimate/review/runner"
 import { detectDialect, reviewPullRequest } from "../../src/altimate/review/run"
 import { Dispatcher } from "../../src/altimate/native"
+import * as git from "../../src/altimate/review/git"
 import * as manifestHelpers from "../../src/altimate/native/dbt/helpers"
 import { buildEnvelope } from "../../src/altimate/review/verdict"
 import { emitReviewRun } from "../../src/altimate/review/telemetry"
@@ -66,6 +66,17 @@ describe("integer division follows the adapter", () => {
   test("unknown engine keeps the generic finding", () => {
     expect(run("select 7 / 2 as r", { dialect: "snowflake", dialectKnown: false })[0].body).toContain("returns 3")
     expect(run("select 7 / 2 as r")[0].body).toContain("returns 3")
+  })
+
+  test("an integer cast on either side of a count ratio still truncates; a numeric cast does not", () => {
+    for (const line of [
+      "select count(*) / count(x)::bigint as r",
+      "select count(*) / count(x) :: integer as r",
+      "select count(*)::int / count(x) as r",
+    ])
+      expect({ line, n: run(line).length }).toEqual({ line, n: 1 })
+    for (const line of ["select count(*) / count(x)::numeric as r", "select count(*) / count(x)::decimal(10, 2) as r"])
+      expect({ line, n: run(line).length }).toEqual({ line, n: 0 })
   })
 
   test("shapes: count ratio and underscore literals match; casts and decimals don't", () => {
@@ -206,6 +217,37 @@ describe("consumers outside the DAG", () => {
         f.endsWith(".yml") ? "models:\n  - name: dim_region\n    columns:\n      - name: region\n" : side === "old" ? OLD : NEW,
     })
     expect(other.findings.find((x) => x.title.includes("missing from the enforced contract"))?.body).toContain("`region`")
+  })
+
+  test("a version's include/exclude applies to the model's columns, and `defined_in` names the version's file", () => {
+    const yml =
+      "models:\n  - name: fct\n    columns:\n      - name: id\n      - name: region\n    versions:\n" +
+      "      - v: 2\n        columns:\n          - include: all\n            exclude: [region]\n          - name: tier\n" +
+      "      - v: 3\n        defined_in: fct_current\n"
+    expect([...ymlModelColumns([yml], "fct_v2")].sort()).toEqual(["id", "tier"])
+    expect([...ymlModelColumns([yml], "fct_current")].sort()).toEqual(["id", "region"])
+    const only = "models:\n  - name: fct\n    columns:\n      - name: id\n      - name: region\n    versions:\n      - v: 2\n        columns:\n          - include: [id]\n"
+    expect([...ymlModelColumns([only], "fct_v2")]).toEqual(["id"])
+  })
+
+  test("the contract check matches a changed yml by the manifest node's name and version, not the file name", async () => {
+    const consumers = { exposures: [], contractEnforced: true, contractColumns: ["id", "email", "amount"], name: "fct", version: "3" }
+    const added = "select id, email, amount, region from src"
+    const env = await review(consumers, {
+      config: { ...DEFAULT_REVIEW_CONFIG, reviewers: ["lineage_breakage", "contract_violation"], checkContractColumns: true },
+      changedFiles: [
+        { path: "models/marts/fct_current.sql", status: "modified", diff: "-x\n+y\n" },
+        { path: "models/marts/_fct.yml", status: "modified", diff: "+          - name: region\n" },
+      ],
+      getContent: async (f, side) =>
+        f.endsWith(".yml")
+          ? "models:\n  - name: fct\n    versions:\n      - v: 3\n        defined_in: fct_current\n        columns:\n          - include: all\n          - name: region\n"
+          : side === "old"
+            ? OLD
+            : added,
+      getCompiled: async (_f, side) => (side === "old" ? OLD : added),
+    })
+    expect(env.findings.some((x) => x.title.includes("missing from the enforced contract"))).toBe(false)
   })
 
   test("ymlModelColumns reads the model's own entry, including versions", () => {
@@ -436,6 +478,79 @@ select * from final`
     expect(env.findings.find((x) => x.title.includes("declared consumers"))?.body).toContain("removes `amount`")
   })
 
+  test("a dependency package's model with the same file path is not picked; two equal candidates abstain", async () => {
+    await using tmp = await tmpdir()
+    const manifestPath = path.join(tmp.path, "manifest.json")
+    const node = (pkg: string) => ({
+      resource_type: "model", name: "fct", package_name: pkg, original_file_path: "models/fct.sql", depends_on: { nodes: [] }, config: {}, columns: {},
+    })
+    const write = (metadata: Record<string, string>) =>
+      fs.writeFile(
+        manifestPath,
+        JSON.stringify({
+          metadata,
+          nodes: { "model.vendor_pkg.fct": node("vendor_pkg"), "model.shop.fct": node("shop") },
+          sources: {},
+          exposures: { "exposure.shop.rev": { name: "revenue_dashboard", type: "dashboard", depends_on: { nodes: ["model.shop.fct"] } } },
+        }),
+      )
+    await write({ adapter_type: "duckdb", project_name: "shop" })
+    const consumers = await createDispatcherRunner({ manifestPath }).modelConsumers!("fct", "dbt/models/fct.sql")
+    expect(consumers?.exposures.map((e) => e.name)).toEqual(["revenue_dashboard"])
+    expect(consumers?.ambiguous).toBeUndefined()
+    // Without the project's name both nodes fit: none is picked.
+    await write({ adapter_type: "duckdb" })
+    const real = createDispatcherRunner({ manifestPath })
+    expect((await real.modelConsumers!("fct", "dbt/models/fct.sql"))?.ambiguous).toBe(true)
+    const env = await review(undefined, { runner: { ...fakeRunner(), modelConsumers: real.modelConsumers } })
+    expect(env.findings.some((x) => x.title.includes("declared consumers"))).toBe(false)
+    expect(env.scope?.unverified).toContainEqual({
+      path: "models/marts/fct.sql",
+      reason: "several models in the manifest match this file, so its declared consumers were not checked",
+      kind: "abstained",
+    })
+  })
+
+  test("a base without engine SQL is not blamed on the parser: no extra abstention", async () => {
+    const env = await review(exposed, { getCompiled: async (_f, side) => (side === "old" ? undefined : NEW), getContent: async (_f, side) => (side === "old" ? "select {{ x }} from src" : NEW) })
+    expect(env.scope?.unverified?.filter((u) => u.reason.includes("could not be listed")) ?? []).toEqual([])
+    expect(env.scope?.unverified).toContainEqual(expect.objectContaining({ kind: "not_compiled", side: "base" }))
+  })
+
+  test("a qualified `*` over one side of a `using` join is that side's columns", () => {
+    expect(finalOutputs("with a as (select id, amount from t), b as (select id, name from u) select a.* from a join b using (id)").columns).toEqual(["id", "amount"])
+    expect(finalOutputs("with a as (select id, amount from t), b as (select id, name from u) select * from a join b using (id)").columns).toBeUndefined()
+  })
+
+  test("a file is matched by path across packages first: a local package's file is its model; an exact path beats a suffix", async () => {
+    await using tmp = await tmpdir()
+    const manifestPath = path.join(tmp.path, "manifest.json")
+    const node = (pkg: string, name: string, p: string) => ({ resource_type: "model", name, package_name: pkg, original_file_path: p, depends_on: { nodes: [] }, config: {}, columns: {} })
+    const exposure = (uid: string) => ({ "exposure.root.d": { name: "dash", type: "dashboard", depends_on: { nodes: [uid] } } })
+    await fs.writeFile(
+      manifestPath,
+      JSON.stringify({
+        metadata: { project_name: "root" },
+        nodes: { "model.root.stg_x": node("root", "stg_x", "models/stg_x.sql"), "model.local.stg_x": node("local", "stg_x", "models/staging/stg_x.sql") },
+        exposures: exposure("model.local.stg_x"),
+      }),
+    )
+    const local = await createDispatcherRunner({ manifestPath }).modelConsumers!("stg_x", "packages/local/models/staging/stg_x.sql")
+    expect(local?.exposures.map((e) => e.name)).toEqual(["dash"])
+    await fs.writeFile(
+      manifestPath,
+      JSON.stringify({
+        metadata: { project_name: "root" },
+        nodes: { "model.root.a": node("root", "orders", "models/orders.sql"), "model.root.b": node("root", "orders_x", "x/models/orders.sql") },
+        exposures: exposure("model.root.b"),
+      }),
+    )
+    const exact = await createDispatcherRunner({ manifestPath }).modelConsumers!("orders", "x/models/orders.sql")
+    expect(exact?.ambiguous).toBeUndefined()
+    expect(exact?.name).toBe("orders_x")
+    expect(exact?.exposures.map((e) => e.name)).toEqual(["dash"])
+  })
+
   test("a star select is never guessed at", async () => {
     const env = await review(
       { exposures: [{ name: "d" }], contractEnforced: false, contractColumns: [] },
@@ -448,7 +563,7 @@ select * from final`
 describe("opt-in consumer column lists", () => {
   test("lists are extracted from the capture group; models matched by name", () => {
     const py = 'MART_COLUMNS = [\n  "id",\n  "amount",\n  \'email\',\n]\nTABLE = "fct"\n'
-    expect(extractColumnList(py, /MART_COLUMNS\s*=\s*\[([^\]]*)\]/)).toEqual(["id", "amount", "email"])
+    expect(extractColumnLists(py, /MART_COLUMNS\s*=\s*\[([^\]]*)\]/)).toEqual([["id", "amount", "email"]])
     const [found] = findColumnLists(py, /MART_COLUMNS\s*=\s*\[([^\]]*)\]/)
     const list = { path: "loaders/fct.py", content: py, ...found }
     // `TABLE = "fct"` is a neighbouring line, not the match's own: undecided.
@@ -457,6 +572,79 @@ describe("opt-in consumer column lists", () => {
     expect(listMirrorsModel({ ...list, model: "other" }, "fct")).toBe(false)
     // Where the match is is not known: the file naming the model is not enough.
     expect(listMirrorsModel({ path: "loaders/fct.py", columns: ["id"], content: py }, "fct")).toBeUndefined()
+  })
+
+  test("a named capture group is a capture; an empty list is kept, a capture that is not a list is not", async () => {
+    expect(findColumnLists('COLUMNS = ["id", "amount"]', /COLUMNS = \[(?<columns>[^\]]*)\]/).map((l) => l.columns)).toEqual([["id", "amount"]])
+    await using noRepo = await tmpdir()
+    const load = await loadConsumerLists({
+      configs: [
+        { files: "x/**", pattern: "COLUMNS = \\[(?<columns>[^\\]]*)\\]" },
+        { files: "x/**", pattern: "(?<=COLUMNS = )\\[.*\\]" },
+      ],
+      gitRoot: noRepo.path,
+      read: async () => "",
+    })
+    expect(load.invalid).toEqual(["entry 2: the pattern has no capture group, so it selects no list"])
+    expect(findColumnLists("COLUMNS = []\n", /COLUMNS = \[([^\]]*)\]/).map((l) => l.columns)).toEqual([[]])
+    expect(findColumnLists("COLUMNS = [1, 2]\n", /COLUMNS = \[([^\]]*)\]/)).toEqual([])
+    const env = await review(undefined, { consumerLists: loaded([{ path: "loaders/fct.py", model: "fct", columns: [], content: "COLUMNS = []" }]) })
+    expect(env.findings.find((x) => x.title.includes("loaders/fct.py"))?.body).toContain("lacks the new column(s) `region`")
+  })
+
+  test("a broad pattern keeps an empty list only when its identifier or the entry says it is a column list", async () => {
+    const content = 'orders = []\nfor row in fetch("orders", []):\n    orders.append(row)\nORDERS_COLUMNS = ["order_id", "amount"]\nOTHER_COLUMNS = []\n'
+    const found = findColumnLists(content, /\[([^\]]*)\]/)
+    expect(found.map((l) => l.name)).toEqual(["ORDERS_COLUMNS", "OTHER_COLUMNS"])
+    expect(findColumnLists("orders = []\n", /\[([^\]]*)\]/, { model: "orders" }).map((l) => l.columns)).toEqual([[]])
+    const o = "select id as order_id, amount from src"
+    const n = "select id as order_id, amount, status from src"
+    const env = await review(undefined, {
+      changedFiles: [{ path: "models/orders.sql", status: "modified", diff: `-${o}\n+${n}\n` }],
+      getContent: async (_f, side) => (side === "old" ? o : n),
+      getCompiled: async (_f, side) => (side === "old" ? o : n),
+      consumerLists: loaded(findColumnLists(content, /\[([^\]]*)\]/).map((l) => ({ path: "loaders/orders.py", content, ...l }))),
+    })
+    expect(env.findings.filter((x) => x.title.includes("column list")).map((x) => x.title)).toEqual([
+      "orders: column list `ORDERS_COLUMNS` in `loaders/orders.py` is out of step",
+    ])
+  })
+
+  test("globs as git read them: `./dir/*.py` and a bare directory match; a pattern matching nothing is listed", async () => {
+    await using tmp = await tmpdir()
+    const root = tmp.path
+    await exec("git", ["init", "-q", "-b", "main"], { cwd: root })
+    await fs.mkdir(path.join(root, "loaders"), { recursive: true })
+    await fs.writeFile(path.join(root, "loaders", "fct.py"), "COLS = [id]\n")
+    await fs.writeFile(path.join(root, "loaders", "gone.py"), "COLS = [x]\n")
+    await exec("git", ["add", "-A"], { cwd: root })
+    // Tracked but deleted on disk: not at the head, not a read failure.
+    await fs.rm(path.join(root, "loaders", "gone.py"))
+    const read = async (p: string) => fs.readFile(path.join(root, p), "utf8").catch(() => undefined)
+    const pattern = "COLS = \\[([^\\]]*)\\]"
+    for (const files of ["./loaders/*.py", "loaders", "loaders/", "loaders/fct.py"]) {
+      const load = await loadConsumerLists({ configs: [{ files, pattern, model: "fct" }], gitRoot: root, read })
+      expect({ files, paths: load.lists.map((l) => l.path), errors: load.errors }).toEqual({ files, paths: ["loaders/fct.py"], errors: [] })
+    }
+    const none = await loadConsumerLists({ configs: [{ files: "exports/*.py", pattern }], gitRoot: root, read })
+    expect(none.invalid).toEqual(["entry 1: the files pattern matches no file"])
+  })
+
+  test("a match that ends with a line break does not take the next line as its own", () => {
+    const content = "exports:\n  - columns:\n      - id\n      - amount\n  - model: dim\n    columns:\n      - customer_id\n"
+    const [first] = findColumnLists(content, /columns:\s*\n((?:\s*-\s*\w+\n)+)/)
+    expect(first.own).not.toContain("dim")
+    expect(listMirrorsModel({ path: "e.yml", content, ...first }, "dim")).toBeUndefined()
+  })
+
+  test("the finding id of a list does not change when a line is added above it", async () => {
+    const at = (content: string) => findColumnLists(content, /\[([^\]]*)\]/).map((l) => ({ path: "loaders/x.py", model: "fct", content, ...l }))
+    const ids = async (content: string) =>
+      (await review(undefined, { consumerLists: loaded(at(content)) })).findings.filter((x) => x.title.includes("loaders/x.py")).map((x) => x.id)
+    const body = 'load(["id", "email", "amount"])\nload(["id", "email", "amount"])\n'
+    const before = await ids(body)
+    expect(before).toHaveLength(2)
+    expect(await ids("# a comment\n" + body)).toEqual(before)
   })
 
   test("two lists in one file are kept apart, so a stale one is not masked", () => {
@@ -737,6 +925,12 @@ describe("opt-in consumer column lists", () => {
     expect(droppedLists([...mk("exports/orders.py", 'ORDERS = ["order_id", "amount"]\n', B), ...fixture], fixture)).toEqual([
       { path: "exports/orders.py", reason: "consumerColumnLists: column list ORDERS is no longer found at the head, so it is not checked" },
     ])
+    // Unnamed lists are told apart by their own lines, not by their file.
+    const calls = (orders: string, customers: string) =>
+      mk("l.py", `load("orders", [${orders}])\nload("customers", [${customers}])\n`, B)
+    expect(droppedLists(calls('"id", "amount"', '"customer_id", "name"'), mk("l.py", 'load("customers", ["customer_id", "email"])\n', B))).toEqual([
+      { path: "l.py", reason: "consumerColumnLists: column list line 1 is no longer found at the head, so it is not checked" },
+    ])
     // An edited list under the same identifier is kept (the lanes check its columns).
     expect(droppedLists(mk("l.py", py, B), mk("l.py", 'ORDER_COLUMNS = ["order_id"]\n', B))).toEqual([])
   })
@@ -817,6 +1011,54 @@ describe("a PR that switches a consumer list off", () => {
       if (saved.event !== undefined) process.env.GITHUB_EVENT_PATH = saved.event
     }
   }, 60000)
+
+  test("a base list that cannot be read holds back approval like a head one, without an internal failure", async () => {
+    await using tmp = await tmpdir({ git: true })
+    const dir = tmp.path
+    const g = (...a: string[]) => execFileSync("git", a, { cwd: dir }).toString().trim()
+    const base = g("rev-parse", "--abbrev-ref", "HEAD")
+    await fs.writeFile(path.join(dir, "dbt_project.yml"), "name: demo\nversion: '1'\nprofile: demo\n")
+    await fs.mkdir(path.join(dir, "models"))
+    await fs.mkdir(path.join(dir, "exports"))
+    await fs.mkdir(path.join(dir, ".altimate"))
+    await fs.writeFile(
+      path.join(dir, ".altimate/review.yml"),
+      'reviewers: [lineage_breakage]\nconsumerColumnLists:\n  - files: "exports/*.py"\n    pattern: "COLUMNS = \\\\[([^\\\\]]*)\\\\]"\n    model: m\n',
+    )
+    await fs.writeFile(path.join(dir, "models/m.sql"), "select 1 as id\n")
+    await fs.writeFile(path.join(dir, "exports/m.py"), 'COLUMNS = ["id"]\n')
+    g("add", "-A")
+    g("commit", "-qm", "base")
+    g("checkout", "-q", "-b", "pr")
+    await fs.writeFile(path.join(dir, "models/m.sql"), "select 2 as id\n")
+    g("add", "-A")
+    g("commit", "-qm", "pr")
+    spy = spyOn(Dispatcher, "call").mockImplementation((async () => ({ success: true, data: {} })) as any)
+    // Reading the list file at the base fails; everything else reads as usual.
+    const real = git.showAtRef
+    const show = spyOn(git, "showAtRef").mockImplementation((async (cwd: string, ref: string, rel: string) => {
+      if (rel === "exports/m.py") throw new Error("object file is empty")
+      return real(cwd, ref, rel)
+    }) as any)
+    const saved = { ref: process.env.GITHUB_BASE_REF, event: process.env.GITHUB_EVENT_PATH }
+    process.env.GITHUB_BASE_REF = base
+    delete process.env.GITHUB_EVENT_PATH
+    try {
+      const env = await reviewPullRequest({ cwd: dir, head: "pr", noAi: true })
+      expect(env.engineErrors).toEqual([
+        expect.objectContaining({ method: "consumerColumnLists.base.read", category: "file_unreadable", count: 1 }),
+      ])
+      expect(JSON.stringify(env)).not.toContain("object file is empty")
+      expect(env.verdict).not.toBe("APPROVE")
+      expect(env.internalFailure).toBeUndefined()
+      expect(env.scope?.unverified).toContainEqual(expect.objectContaining({ path: ".altimate/review.yml", kind: "abstained" }))
+    } finally {
+      show.mockRestore()
+      if (saved.ref === undefined) delete process.env.GITHUB_BASE_REF
+      else process.env.GITHUB_BASE_REF = saved.ref
+      if (saved.event !== undefined) process.env.GITHUB_EVENT_PATH = saved.event
+    }
+  }, 60000)
 })
 
 function loaded(lists: ConsumerColumnList[]): ConsumerListLoad {
@@ -874,6 +1116,47 @@ describe("unit tests that cannot exercise the model", () => {
 `
     expect(detectUnitTestFixtures(file, undefined, ok)).toHaveLength(0)
     expect(detectUnitTestFixtures(file, yml("[]"), yml("[]"))).toHaveLength(0)
+  })
+
+  test("unit tests are keyed by model and name: the same name on two models is two tests", () => {
+    const doc = (rowsB: string) => `unit_tests:
+  - name: t1
+    model: a
+    given:
+      - input: ref('x')
+        rows: []
+    expect:
+      rows: []
+  - name: t1
+    model: b
+    given:
+      - input: ref('x')
+        rows: ${rowsB}
+    expect:
+      rows: []
+`
+    const fs1 = detectUnitTestFixtures(file, undefined, doc("[{id: 1}]"))
+    expect(fs1.map((f) => f.model)).toEqual(["a"])
+    // Only b's test changed: a's is unchanged and not reported again.
+    expect(detectUnitTestFixtures(file, doc("[{id: 1}]"), doc("[]")).map((f) => f.model)).toEqual(["b"])
+  })
+
+  test("a number or boolean `model` is read as text, not a crash", () => {
+    const doc = "unit_tests:\n  - name: t1\n    model: 42\n    given:\n      - input: ref('a')\n        rows: []\n    expect:\n      rows: []\n"
+    expect(detectUnitTestFixtures(file, undefined, doc).map((f) => f.title)).toEqual(["`42`: unit test `t1` doesn't exercise the model"])
+  })
+
+  test("a modified schema file whose base cannot be read gets no unit-test finding; it is reported as unreadable", async () => {
+    const env = await runReview({
+      changedFiles: [{ path: "models/marts/_fct.yml", status: "modified", diff: "+  - name: t1\n" }],
+      config: { ...DEFAULT_REVIEW_CONFIG },
+      rubric: DEFAULT_RUBRIC,
+      mode: "comment",
+      runner: fakeRunner(),
+      getContent: async (_f, side) => (side === "old" ? undefined : yml("[]")),
+    })
+    expect(env.findings.some((f) => f.title.includes("unit test"))).toBe(false)
+    expect(env.scope?.unverified).toContainEqual(expect.objectContaining({ path: "models/marts/_fct.yml", kind: "failed" }))
   })
 
   test("a test or model name with a backtick, a line break or @ stays inside one code span", () => {

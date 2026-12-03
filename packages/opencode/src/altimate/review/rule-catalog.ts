@@ -2040,8 +2040,11 @@ export function finalOutputs(sql: string): FinalOutputs {
         continue
       }
       const star = starItem(item.text)
-      if (!star || star.opaque || merged.has(key)) return undefined
+      if (!star || star.opaque) return undefined
       const q = star.qualifier
+      // A `using`/natural join outputs each merged column once for an
+      // unqualified `*` only; `o.*` is exactly `o`'s columns.
+      if (!q && merged.has(key)) return undefined
       // An unqualified `*` spans every source, so one the parser cannot name
       // (`(values …) m(id, label)`) makes its columns unknown.
       if (!q && unknownSources.has(key)) return undefined
@@ -4724,9 +4727,10 @@ const MISC: Rule[] = [
       "integer division drops the fraction. Cast one side to numeric for a real ratio.",
     {
       // A count ratio already made numeric (`100.0 * count(…) / …`, a trailing
-      // `::float` cast on the divisor) does not truncate.
+      // `::float` cast on the divisor) does not truncate; an integer cast
+      // (`::int`, `::bigint`) on either side still does.
       added:
-        /(?<![\w.])\d[\d_]*\s*\/\s*\d[\d_]*(?![\d.])|(?<!\d*\.\d*\s*\*\s*)\bcount\s*\([^()]*\)\s*\/\s*(?:nullif\s*\(\s*count\s*\([^()]*\)\s*,[^()]*\)|count\s*\([^()]*\))(?!\s*::)/i,
+        /(?<![\w.])\d[\d_]*\s*\/\s*\d[\d_]*(?![\d.])|(?<!\d*\.\d*\s*\*\s*)\bcount\s*\([^()]*\)(?:\s*::\s*(?:big|small|tiny)?int(?:eger|\d)?\b)?\s*\/\s*(?:nullif\s*\(\s*count\s*\([^()]*\)\s*,[^()]*\)|count\s*\([^()]*\))(?!\s*::(?!\s*(?:big|small|tiny)?int(?:eger|\d)?\b))/i,
       dialectGate: "integerDivisionTruncates",
       ignoreStrings: true,
       portabilityBody:

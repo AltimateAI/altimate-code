@@ -1,4 +1,6 @@
 import { execFile } from "node:child_process"
+import { existsSync } from "node:fs"
+import path from "node:path"
 import { promisify } from "node:util"
 import { reportFailure } from "./failure"
 import type { FailureCategory } from "./verdict"
@@ -49,8 +51,11 @@ const ASSIGNED = /([A-Za-z_][A-Za-z0-9_.$-]*)["']?\s*(?::=|=|:)\s*$/
 export function findColumnLists(
   content: string,
   pattern: RegExp,
+  /** The config entry names the model: an empty list there is a list. */
+  opts: { model?: string } = {},
 ): Array<{ columns: string[]; line: number; name?: string; context: string; own: string }> {
-  const flags = pattern.flags.includes("g") ? pattern.flags : pattern.flags + "g"
+  // `d` gives the capture's own offsets: an empty capture cannot be found by text.
+  const flags = [...new Set(pattern.flags + "gd")].join("")
   const re = new RegExp(pattern.source, flags)
   const lines = content.split("\n")
   const out: Array<{ columns: string[]; line: number; name?: string; context: string; own: string }> = []
@@ -60,19 +65,27 @@ export function findColumnLists(
       const name = token.replace(/^["'`]+|["'`]+$/g, "")
       if (IDENT.test(name)) cols.add(name.toLowerCase())
     }
-    if (!cols.size) continue
+    // A capture that holds something other than column names is skipped.
+    if (!cols.size && (m[1] === undefined || m[1].replace(/[\s,]/g, "") !== "")) continue
     const start = m.index ?? 0
+    // A match that ends with a line break (a YAML list form) ends on the line
+    // before it: the next line is not the list's own.
+    const matched = m[0].replace(/\r?\n+$/, "")
     const first = content.slice(0, start).split("\n").length
-    const last = first + m[0].split("\n").length - 1
+    const last = first + matched.split("\n").length - 1
     // The text before the capture group: `NAME = [` (the pattern's own prefix, or the line's).
-    const lead = content.slice(content.lastIndexOf("\n", start - 1) + 1, start) + m[0].slice(0, m[0].indexOf(m[1] ?? ""))
+    const group = m.indices?.[1]?.[0] ?? start + m[0].indexOf(m[1] ?? "")
+    const lead = content.slice(content.lastIndexOf("\n", start - 1) + 1, group)
     const name = ASSIGNED.exec(lead.replace(/[\s\[({]+$/, ""))?.[1]
+    // An empty list (`[]`) is a column list only when the entry names its model
+    // or its identifier says so (`ORDERS_COLUMNS = []`); a broad pattern also
+    // matches empty arrays that hold no columns (`orders = []`).
+    if (!cols.size && !opts.model && !(name && LIST_SUFFIXES.has(words(name).at(-1) ?? ""))) continue
     const context = lines.slice(Math.max(0, first - 2), last + 1).join("\n")
-    const group = start + m[0].indexOf(m[1] ?? "")
     const lineStart = content.lastIndexOf("\n", start - 1) + 1
-    const lineEndAt = content.indexOf("\n", start + m[0].length)
+    const lineEndAt = content.indexOf("\n", start + matched.length)
     const lineEnd = lineEndAt < 0 ? content.length : lineEndAt
-    const own = content.slice(lineStart, group) + content.slice(group + (m[1] ?? "").length, lineEnd)
+    const own = content.slice(lineStart, group) + content.slice(Math.min(group + (m[1] ?? "").length, lineEnd), lineEnd)
     out.push({ columns: [...cols], line: first, name, context, own })
   }
   return out
@@ -81,11 +94,6 @@ export function findColumnLists(
 /** The column lists `pattern` matches in `content`. */
 export function extractColumnLists(content: string, pattern: RegExp): string[][] {
   return findColumnLists(content, pattern).map((l) => l.columns)
-}
-
-/** Column names from every match of `pattern` in `content` (lowercased, de-duplicated). */
-export function extractColumnList(content: string, pattern: RegExp): string[] {
-  return [...new Set(extractColumnLists(content, pattern).flat())]
 }
 
 /** Lowercased words of an identifier, split at `_` and at case changes
@@ -144,6 +152,16 @@ export function listLabel(list: ConsumerColumnList, sameFile: ConsumerColumnList
   return repeated && list.line ? `${list.name} (line ${list.line})` : list.name
 }
 
+/** A stable id for a list within its file, for a finding's fingerprint: its
+ *  identifier, with its position among same-named lists in the file when the
+ *  identifier repeats or is missing. No line number, so an edit above it does
+ *  not change the id. */
+export function listKey(list: ConsumerColumnList, sameFile: ConsumerColumnList[] = []): string {
+  const peers = sameFile.filter((l) => l.path === list.path && l.name === list.name)
+  const at = peers.indexOf(list)
+  return peers.length > 1 || !list.name ? `${list.name ?? ""}#${at < 0 ? 0 : at}` : list.name
+}
+
 /**
  * Lists the base had that the head no longer yields (the file removed, or
  * edited so the pattern stops matching): a PR could otherwise switch a list
@@ -162,9 +180,13 @@ export function droppedLists(base: ConsumerColumnList[], head: ConsumerColumnLis
     left.splice(i, 1)
     return true
   }
+  // An unnamed list (`load("orders", [...])`) is known by the text of its own
+  // lines around the list, never by its file alone.
+  const same = (l: ConsumerColumnList, h: ConsumerColumnList) =>
+    h.path === l.path && (l.name ? h.name === l.name : !h.name && h.own !== undefined && h.own === l.own)
   const passes: Array<(l: ConsumerColumnList) => (h: ConsumerColumnList) => boolean> = [
-    (l) => (h) => h.path === l.path && h.name === l.name && key(h) === key(l),
-    (l) => (h) => h.path === l.path && h.name === l.name,
+    (l) => (h) => same(l, h) && key(h) === key(l),
+    (l) => (h) => same(l, h),
     (l) => (h) => h.path === l.path && key(h) === key(l),
     (l) => (h) => key(h) === key(l),
   ]
@@ -191,6 +213,15 @@ export interface ConsumerListLoad {
   /** Lists the base had that the head no longer yields, or why that could not
    *  be checked: listed, never blocking. */
   dropped?: Array<{ path: string; reason: string }>
+}
+
+/** A configured glob as git's pathspec read it: a leading `./` is dropped, and
+ *  a value with no glob characters names a file or a directory. */
+function globMatcher(files: string): (path: string) => boolean {
+  const spec = files.replace(/^(?:\.\/)+/, "").replace(/\/+$/, "")
+  if (!/[*?[\]{}]/.test(spec)) return (p) => p === spec || p.startsWith(`${spec}/`)
+  const glob = new Bun.Glob(spec)
+  return (p) => glob.match(p)
 }
 
 /** Regular files at `head` (or in the index): a submodule (gitlink, mode
@@ -230,8 +261,10 @@ export async function loadConsumerLists(opts: {
   /** Log the error with its facts; keep a fixed reason (the first per method). */
   const fail = (method: string, reason: string, err: unknown, path?: string) => {
     reportFailure("file_unreadable", { check: method, side, ...(path ? { path } : {}) }, err)
-    const prev = failures.get(method)
-    failures.set(method, { reason: prev?.reason ?? reason, count: (prev?.count ?? 0) + 1 })
+    // The base's failures are their own entries: both sides hold back approval.
+    const key = side === "base" ? method.replace("consumerColumnLists.", "consumerColumnLists.base.") : method
+    const prev = failures.get(key)
+    failures.set(key, { reason: prev?.reason ?? (side === "base" ? `${reason} (base)` : reason), count: (prev?.count ?? 0) + 1 })
   }
   // Every entry lists the same files: run git once. `git ls-tree` rejects
   // `:(glob)` pathspec magic, so the glob is matched here, the same way for the
@@ -248,18 +281,20 @@ export async function loadConsumerLists(opts: {
       invalid.push(`${entry}: the pattern is not a valid regular expression`)
       continue
     }
-    if (!/\((?!\?)/.test(cfg.pattern.replace(/\\./g, ""))) {
+    // A plain or named group captures; `(?:`, `(?=`, `(?!`, `(?<=`, `(?<!` do not.
+    if (!/\((?!\?)|\(\?<(?![=!])/.test(cfg.pattern.replace(/\\./g, ""))) {
       invalid.push(`${entry}: the pattern has no capture group, so it selects no list`)
       continue
     }
-    const glob = new Bun.Glob(cfg.files)
+    const matches = globMatcher(cfg.files)
     let files: string[]
     try {
-      files = (await listFiles()).filter((f) => glob.match(f))
+      files = (await listFiles()).filter(matches)
     } catch (e) {
       fail("consumerColumnLists.listFiles", "the repository's files could not be listed, so no list was checked; see the job log", e)
       continue
     }
+    if (!files.length) invalid.push(`${entry}: the files pattern matches no file`)
     for (const file of files) {
       let content: string | undefined
       let readError: unknown
@@ -268,11 +303,14 @@ export async function loadConsumerLists(opts: {
       } catch (e) {
         readError = e
       }
+      // The working tree is listed from the index: a tracked file deleted on
+      // disk is not at the head, not unreadable.
+      if (content === undefined && !opts.head && readError === undefined && !existsSync(path.join(opts.gitRoot, file))) continue
       if (content === undefined) {
         fail("consumerColumnLists.read", `could not read ${file}`, readError, file)
         continue
       }
-      for (const l of findColumnLists(content, re)) lists.push({ path: file, model: cfg.model, content, ...l })
+      for (const l of findColumnLists(content, re, { model: cfg.model })) lists.push({ path: file, model: cfg.model, content, ...l })
     }
   }
   const errors = [...failures].map(([method, f]) => ({ method, ...f, category: "file_unreadable" as const }))

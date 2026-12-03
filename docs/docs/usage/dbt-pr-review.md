@@ -365,8 +365,8 @@ manifest, the review reports:
 
 ```yaml
 consumerColumnLists:
-  - files: "exports/**/*.py"                        # repo-relative glob
-    pattern: "COLUMNS\\s*=\\s*\\[([^\\]]*)\\]"        # first capture group = the list
+  - files: "exports/**/*.py"                        # repo-relative glob, a file or a directory
+    pattern: "COLUMNS\\s*=\\s*\\[([^\\]]*)\\]"        # first capture group (plain or named) = the list
     model: fct_orders                               # omit: the list's own line must name the model
 ```
 
@@ -390,7 +390,8 @@ system message is only in the job log. A pattern that is not a valid regex, or
 has no capture group, is listed by its entry number (`entry 2: the pattern is
 not a valid regular expression`), never quoted; it and a list the base branch
 had that the PR's head no longer yields are listed without holding back
-approval.
+approval. An entry whose `files` glob matches no file is listed as not fully
+verified on every run until the entry is fixed or removed.
 
 ### What the PR comment shows
 
