@@ -39,10 +39,15 @@ export function verdictHeadline(env: VerdictEnvelope): string {
   return `${VERDICT_LABEL[env.verdict]} — ${counts}${partial} (${tierLabel})`
 }
 
-/** Distinct files listed as not fully verified. */
+/** Distinct files listed as not fully verified. A base without compiled SQL
+ *  is not counted: it is the default CI setup and only weakens the base
+ *  comparison (it stays in the coverage notes). */
 function unverifiedFiles(env: VerdictEnvelope): number {
-  return new Set((env.scope?.unverified ?? []).map((u) => u.path)).size
+  const counted = (env.scope?.unverified ?? []).filter((u) => !isBaseCompileGap(u))
+  return new Set(counted.map((u) => u.path)).size
 }
+
+const isBaseCompileGap = (u: { kind?: string; side?: string }) => u.kind === "not_compiled" && u.side === "base"
 
 /** Default size budget for the posted PR comment (characters). */
 export const SUMMARY_BUDGET_CHARS = 5_000
@@ -242,7 +247,10 @@ const BULLET_NAMES_MAX = 200
  *  than any backtick run inside `text`, so a path like `packages/…/foo`bar`.sql`
  *  cannot terminate the span; a leading or trailing backtick
  *  is padded with a space so it isn't glued to the fence. */
-function codeSpan(text: string): string {
+function codeSpan(raw: string): string {
+  // A code span cannot hold a blank line: one would end the paragraph and let
+  // the rest of a path render as markdown.
+  const text = raw.replace(/\r\n?|\n/g, " ")
   const runs = text.match(/`+/g)
   const fence = "`".repeat((runs ? Math.max(...runs.map((run) => run.length)) : 0) + 1)
   const pad = /^`|`$/.test(text) ? " " : ""
@@ -366,22 +374,26 @@ export function coverageNotes(env: VerdictEnvelope, maxChars = Infinity): string
   }
   // One line per set of reasons: a file appears once whatever number of checks
   // gave up on it, and files with the same reasons share the line.
-  const reasonsByPath = new Map<string, { reasons: string[]; notCompiled: boolean }>()
+  // A file whose only gap is its compiled base is not called "not fully
+  // verified", matching the headline count (`unverifiedFiles`).
+  const reasonsByPath = new Map<string, { reasons: string[]; notCompiled: boolean; baseOnly: boolean }>()
   for (const u of env.scope?.unverified ?? []) {
-    const entry = reasonsByPath.get(u.path) ?? { reasons: [], notCompiled: false }
+    const entry = reasonsByPath.get(u.path) ?? { reasons: [], notCompiled: false, baseOnly: true }
     if (!entry.reasons.includes(u.reason)) entry.reasons.push(u.reason)
     entry.notCompiled ||= u.kind === "not_compiled"
+    entry.baseOnly &&= isBaseCompileGap(u)
     reasonsByPath.set(u.path, entry)
   }
-  const byReason = new Map<string, { reasons: string[]; paths: string[]; notCompiled: boolean }>()
-  for (const [path, { reasons, notCompiled }] of reasonsByPath) {
-    const key = reasons.join("\n")
-    const group = byReason.get(key) ?? { reasons, paths: [], notCompiled }
+  const byReason = new Map<string, { reasons: string[]; paths: string[]; notCompiled: boolean; baseOnly: boolean }>()
+  for (const [path, { reasons, notCompiled, baseOnly }] of reasonsByPath) {
+    const key = `${baseOnly}\n${reasons.join("\n")}`
+    const group = byReason.get(key) ?? { reasons, paths: [], notCompiled, baseOnly }
     group.paths.push(path)
     byReason.set(key, group)
   }
-  for (const { reasons, paths } of byReason.values()) {
-    const label = `${paths.length} file(s) not fully verified — ${reasons.map(reasonOf).join("; ")}`
+  for (const { reasons, paths, baseOnly } of byReason.values()) {
+    const what = baseOnly ? "compared without compiled base SQL" : "not fully verified"
+    const label = `${paths.length} file(s) ${what} — ${reasons.map(reasonOf).join("; ")}`
     // Whole paths only: at most 5, within an even share of the notes budget,
     // and always the first, so a line never names no file at all.
     const listed = paths.slice(0, 5).map(codeSpan)

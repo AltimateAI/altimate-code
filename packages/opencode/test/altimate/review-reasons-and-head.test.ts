@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test"
-import { existsSync, writeFileSync, mkdirSync, utimesSync } from "node:fs"
+import { existsSync, writeFileSync, mkdirSync, utimesSync, symlinkSync, unlinkSync } from "node:fs"
 import { execFileSync } from "node:child_process"
 import path from "node:path"
 import { createDispatcherRunner } from "../../src/altimate/review/runner"
@@ -253,6 +253,8 @@ describe("the head's compiled SQL is read where dbt wrote it", () => {
     base?: string
     /** The PR moves the model to this path (with `git mv`) instead of editing it. */
     renameTo?: string
+    /** Where the model lives (default `models/m.sql`). */
+    file?: string
   }) {
     await using tmp = await tmpdir({ git: true })
     const dir = tmp.path
@@ -264,15 +266,16 @@ describe("the head's compiled SQL is read where dbt wrote it", () => {
     }
     put("dbt_project.yml", opts.project ?? PROJECT)
     put(".gitignore", "target/\ntarget-base/\nci_target/\n")
-    put("models/m.sql", opts.base ?? "select id from {{ ref('a') }}\n")
+    const file = opts.file ?? "models/m.sql"
+    put(file, opts.base ?? "select id from {{ ref('a') }}\n")
     g("add", "-A")
     g("commit", "-qm", "base")
     g("checkout", "-q", "-b", "pr")
-    const modelPath = opts.renameTo ?? "models/m.sql"
+    const modelPath = opts.renameTo ?? file
     if (opts.renameTo) {
       mkdirSync(path.dirname(path.join(dir, opts.renameTo)), { recursive: true })
-      g("mv", "models/m.sql", opts.renameTo)
-    } else put("models/m.sql", opts.head ?? "select id\nfrom {{ ref('a') }}\n")
+      g("mv", file, opts.renameTo)
+    } else put(file, opts.head ?? "select id\nfrom {{ ref('a') }}\n")
     g("add", "-A")
     g("commit", "-qm", "pr")
     for (const [rel, body] of Object.entries(opts.build)) put(rel, body)
@@ -330,6 +333,21 @@ describe("the head's compiled SQL is read where dbt wrote it", () => {
     expect(
       await review({ base: disabledBase, renameTo: moved, editedAfterBuild: true, build: { "target/manifest.json": movedManifest } }),
     ).toHaveLength(1)
+    // Custom `model-paths`: the PR enables a model that an older manifest
+    // still lists disabled, and nothing compiled it, so the gap is kept.
+    const transforms = "transforms/m.sql"
+    const transformsManifest = manifest({}, { "model.demo.m": [{ ...model("m"), original_file_path: transforms }] })
+    const custom = { project: PROJECT + "model-paths: [transforms]\n", file: transforms, base: disabledBase }
+    expect(
+      await review({
+        ...custom,
+        head: "select id from {{ ref('a') }}\n",
+        editedAfterBuild: true,
+        build: { "target/manifest.json": transformsManifest },
+      }),
+    ).toHaveLength(1)
+    // With a manifest written after the change, it is exempt.
+    expect(await review({ ...custom, head: disabledBase + "-- note\n", build: { "target/manifest.json": transformsManifest } })).toEqual([])
     // An enabled model without compiled SQL is still reported.
     expect(await review({ build: { "target/manifest.json": manifest({ "model.demo.m": model("m") }) } })).toHaveLength(1)
   }, 60000)
@@ -381,6 +399,20 @@ describe("the head's compiled SQL is read where dbt wrote it", () => {
       await elsewhere("models/m.sql", "new")
       const own = makeCompiledResolver({ cwd: tmp.path, projectName: "demo", headDirs: ["built/compiled"], projectDir: "built/compiled" })
       await own("models/m.sql", "new")
+      // The same folder reached through a symlinked checkout is not announced.
+      const link = path.join(tmp.path, "..", `${path.basename(tmp.path)}-link`)
+      symlinkSync(tmp.path, link)
+      try {
+        const viaLink = makeCompiledResolver({
+          cwd: link,
+          projectName: "demo",
+          headDirs: [path.join(link, "built/compiled")],
+          projectDir: path.join(tmp.path, "built/compiled"),
+        })
+        expect(await viaLink("models/m.sql", "new")).toBe("built")
+      } finally {
+        unlinkSync(link)
+      }
     } finally {
       stderr.mockRestore()
     }

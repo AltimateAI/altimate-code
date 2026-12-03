@@ -525,8 +525,13 @@ describe("a run that did not complete is never summarised as clean", () => {
       expect(md).toContain("the review did not complete")
     }
     expect(renderSummary(env([]))).toContain("No issues found in the changed dbt models. 🎉")
-    for (const partial of [env([entry({ kind: "abstained" })]), env([entry({ kind: "not_compiled", side: "base" })])])
-      expect(renderSummary(partial)).toContain("No issues found; 1 file(s) not fully verified (see above).")
+    expect(renderSummary(env([entry({ kind: "abstained" })]))).toContain(
+      "No issues found; 1 file(s) not fully verified (see above).",
+    )
+    // A base without compiled SQL only weakens the base comparison: not counted.
+    expect(renderSummary(env([entry({ kind: "not_compiled", side: "base" })]))).toContain(
+      "No issues found in the changed dbt models. 🎉",
+    )
   })
 })
 
@@ -541,15 +546,42 @@ describe("a clean run with files not fully verified says so", () => {
 
   test("the summary counts the files and drops the 🎉", () => {
     const md = renderSummary(partial)
-    expect(md).toContain("No issues found; 2 file(s) not fully verified (see above).")
+    // Only models/a.sql counts: models/b.sql lacks only its compiled base.
+    expect(md).toContain("No issues found; 1 file(s) not fully verified (see above).")
     expect(md).not.toContain("🎉")
     expect(renderSummary(env([]))).toContain("No issues found in the changed dbt models. 🎉")
   })
 
   test("the approval headline carries the count; a clean one does not", () => {
     expect(partial.verdict).toBe("APPROVE")
-    expect(verdictHeadline(partial)).toBe("✅ Approved — no findings (2 not fully verified) (lite tier)")
+    expect(verdictHeadline(partial)).toBe("✅ Approved — no findings (1 not fully verified) (lite tier)")
     expect(verdictHeadline(env([]))).toBe("✅ Approved — no findings (lite tier)")
+  })
+
+  test("a base-only compile gap gives the plain approval headline, and its note does not say not fully verified", () => {
+    const baseOnly = env([entry("models/b.sql", "not_compiled", "base")])
+    expect(verdictHeadline(baseOnly)).toBe("✅ Approved — no findings (lite tier)")
+    const md = renderSummary(baseOnly)
+    expect(md).toContain("No issues found in the changed dbt models. 🎉")
+    expect(md).toContain("1 file(s) compared without compiled base SQL — `r`: `models/b.sql`.")
+    expect(md).not.toContain("not fully verified")
+  })
+
+  test("the headline count equals the files the notes call not fully verified", () => {
+    const mixed = env([entry("models/a.sql", "abstained"), entry("models/b.sql", "not_compiled", "base")])
+    expect(verdictHeadline(mixed)).toBe("✅ Approved — no findings (1 not fully verified) (lite tier)")
+    const lines = renderSummary(mixed).split("\n")
+    // The headline, the one note, and the summary line.
+    expect(lines.filter((l) => l.includes("not fully verified")).length).toBe(3)
+    expect(lines.filter((l) => l.startsWith("> ") && l.includes("not fully verified"))).toEqual([
+      "> ℹ️ 1 file(s) not fully verified — `r`: `models/a.sql`.",
+    ])
+  })
+
+  test("a path with line breaks stays inside its code span", () => {
+    const md = renderSummary(env([entry("models/a\n\n# heading\r\nx.sql", "abstained")]))
+    expect(md).toContain("`models/a  # heading x.sql`")
+    expect(md).not.toMatch(/^# heading/m)
   })
 })
 
@@ -754,28 +786,45 @@ describe("engine error reasons never carry secret text", () => {
     expect(performance.now() - started).toBeLessThan(200)
   })
 
-  test("`Basic`/`Bearer` mask a credential-shaped value, not an ordinary word", () => {
+  test("`Basic`/`Bearer` mask any value that is not a diagnostic word", () => {
     const tok = ["PLACE", "HOLDER", "zz9"].join("")
     const P = ["PLACE", "HOLDER"].join("")
     for (const c of [
       "basic authentication is not enabled",
-      "Bearer authentication failed",
       "BASIC CREDENTIALS rejected",
+      "Basic Authentication",
+      "Bearer authentication failed",
       "bearer token missing",
+      "Bearer TOKEN expired",
       'WWW-Authenticate: Bearer realm="api"',
-      // Under 8 characters: kept (see credentialShaped).
-      "Bearer ab12cd rejected",
+      "invalid Bearer token.",
+      "expected Bearer but got Basic",
+      "request rejected: no Bearer present in request",
+      "Missing Bearer prefix on header",
+      "Bearer is not supported by this endpoint",
+      "sql parser error: Expected: ), found: Basic",
     ])
       expect(errorReason(c)).toBe(c)
-    // The whole value goes, whatever characters it holds.
-    for (const value of [`ab%2Bcd${P}xyz`, `ab:cd${P}xyz`, `ab!cd${P}xyz`, "q".repeat(21), "Q".repeat(21)])
+    // Basic: masked whatever the value decodes to, or whether it decodes at all.
+    for (const value of [
+      btoa(["user", "pass"].join(":")),
+      btoa("user:p\xe4ss9"), // a Latin-1 password
+      tok, // a raw token
+      btoa(tok), // base64 without a `:`
+      btoa("u:" + P + "z").replace(/=/g, "%3D"), // URL-encoded padding
+      btoa("u:" + tok + "a").slice(0, 17), // truncated
+      btoa("u:" + tok + "??>").replace(/\+/g, "-").replace(/\//g, "_"),
+    ])
+      expect(errorReason(`Basic ${value} rejected`)).toBe("Basic [REDACTED] rejected")
+    // Bearer: a short or all-letter token is still a token, in any case.
+    for (const value of [["abcd", "efgh", "ijkl", "mnop"].join(""), `ab%2Bcd${P}xyz`, `ab:cd${P}xyz`, "ab12cd", `token=${tok}`])
       expect(errorReason(`Bearer ${value} rejected`)).toBe("Bearer [REDACTED] rejected")
+    expect(errorReason(`bEaReR ${tok} x`)).toBe("bEaReR [REDACTED] x")
+    expect(errorReason(`bearer '${tok}' sent`)).toBe("bearer '[REDACTED]' sent")
     expect(errorReason(`Bearer: ${tok}`)).toBe("Bearer: [REDACTED]")
-    expect(errorReason(`Bearer ${tok} rejected`)).toBe("Bearer [REDACTED] rejected")
-    expect(errorReason(`basic ${btoa("u:" + tok)}`)).toBe("basic [REDACTED]")
+    expect(errorReason(`Bearer ${tok}, Basic ${btoa("u:" + P)}`)).toBe("Bearer [REDACTED], Basic [REDACTED]")
     expect(errorReason(`Authorization: Basic ${btoa("u:" + tok)}`)).toBe("Authorization: [REDACTED]")
     expect(errorReason(`Authorization: Bearer ${tok}`)).toBe("Authorization: [REDACTED]")
-    expect(errorReason(`header bearer "${tok}" sent`)).toBe('header bearer "[REDACTED]" sent')
   })
 
   test("a failed data.diff records a fixed reason, never the driver's message", async () => {

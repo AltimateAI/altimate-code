@@ -308,14 +308,54 @@ function notASecret(key: string, value: string, before: string): boolean {
   return /\b(?:un)?expected\s+$/i.test(before) || /^(?:(?:un)?expected|found|got)$/i.test(value)
 }
 
-/** A value after `Bearer`/`Basic` that looks like a credential: 8+ characters
- *  with a digit or a non-letter, or 20+ characters of any kind (an opaque
- *  all-letter token). A plain word (`basic authentication is not enabled`,
- *  `Bearer token missing`) is kept. A value under 8 characters
- *  (`Bearer ab12cd`) is kept too: too short to tell from a word, and too
- *  short to be a usable credential. */
-function credentialShaped(value: string): boolean {
-  return value.length >= 20 || (value.length >= 8 && /[^A-Za-z]/.test(value))
+/** Words a diagnostic puts after `Basic` or `Bearer` (`Bearer token missing`,
+ *  `expected Bearer but got Basic`, `basic authentication is not enabled`, a
+ *  `WWW-Authenticate: Bearer realm="api"` challenge). Any other value is
+ *  masked, whatever its shape: no decoding or length rule can tell every
+ *  credential (Latin-1 or truncated base64, a raw token) from a word, so an
+ *  unlisted word is masked too, which is the safe direction. */
+const AUTH_SCHEME_WORDS = new Set([
+  "token",
+  "tokens",
+  "missing",
+  "required",
+  "realm",
+  "authentication",
+  "auth",
+  "credentials",
+  "invalid",
+  "expired",
+  "error",
+  "failed",
+  "header",
+  "scheme",
+  "type",
+  "value",
+  "basic",
+  "bearer",
+  "present",
+  "prefix",
+  "supported",
+  "is",
+  "but",
+  "not",
+  "in",
+  "on",
+  "got",
+  "expected",
+  "allowed",
+  "accepted",
+  "rejected",
+  "only",
+  "or",
+  "and",
+])
+
+/** True when the value after `Basic`/`Bearer` is a diagnostic word. Trailing
+ *  punctuation and quotes are ignored for the lookup (`Bearer token.`), and so
+ *  is an auth-param's `=` (`realm=`). */
+function authSchemeWord(value: string): boolean {
+  return AUTH_SCHEME_WORDS.has(value.replace(/[.,;:!?)\]}"'=]+$/, "").toLowerCase())
 }
 
 /** Where a bare value ends: at the next `;` in an ODBC/JDBC `k=v;k=v` string,
@@ -349,7 +389,7 @@ export function errorReason(err: unknown, max = 200): string {
     // The whole value up to a delimiter, so a `%`, `:` or `!` inside it does
     // not leave its tail behind.
     .replace(/\b((?:bearer|basic)(?:\s{0,16}:\s{0,16}|\s{1,16}))(["']?)([^\s"',;]+)/gi, (whole, kw, q, value) =>
-      credentialShaped(value) ? `${kw}${q}[REDACTED]` : whole,
+      authSchemeWord(value) ? whole : `${kw}${q}[REDACTED]`,
     )
     // userinfo in a URL of any scheme (`postgresql://user:pass@host`). A driver
     // prints the password as given, so it may hold `@` or `/`: everything up to

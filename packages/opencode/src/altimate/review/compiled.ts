@@ -133,15 +133,23 @@ export function makeCompiledResolver(opts: CompiledResolverOptions) {
       // leave one call site behind.
       const sql = await safeReadInside(compiledRoot, rel)
       if (sql === undefined) continue
-      const dir = path.resolve(opts.cwd, root)
-      if (side === "new" && projectDir && dir !== projectDir && !announced) {
-        announced = true
-        process.stderr.write(`ℹ️  reading compiled head SQL from ${dir} (project target: ${projectDir}).\n`)
+      if (side === "new" && projectDir && !announced) {
+        // Real paths: a checkout reached through a symlink (`/var` →
+        // `/private/var`) names the same folder two ways.
+        const dir = path.resolve(opts.cwd, root)
+        if ((await realOrSelf(dir)) !== (await realOrSelf(projectDir)) && !announced) {
+          announced = true
+          process.stderr.write(`ℹ️  reading compiled head SQL from ${dir} (project target: ${projectDir}).\n`)
+        }
       }
       return sql
     }
     return undefined
   }
+}
+
+async function realOrSelf(p: string): Promise<string> {
+  return fs.realpath(p).catch(() => p)
 }
 
 /**

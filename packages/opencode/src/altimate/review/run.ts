@@ -192,15 +192,8 @@ async function detectStaleManifest(manifestAbs: string, changed: ChangedFile[], 
   return false
 }
 
-/** Why the manifest predates changed file `f`, or undefined when it does not.
- *  `renameIsStale: false` judges a renamed file by its mtime like any other:
- *  a manifest compiled after the move knows the new path. */
-async function staleFor(
-  manifestMtime: number,
-  f: ChangedFile,
-  fsRoot: string,
-  renameIsStale = true,
-): Promise<string | undefined> {
+/** Why the manifest predates changed file `f`, or undefined when it does not. */
+async function staleFor(manifestMtime: number, f: ChangedFile, fsRoot: string): Promise<string | undefined> {
   // For renamed files, the OLD path is what the manifest still knows about;
   // check both sides so both a rename-away and a rename-to a
   // manifest-affecting shape trigger the signal.
@@ -211,8 +204,7 @@ async function staleFor(
   // Deleted / renamed files no longer exist at their old path on disk, so
   // stat would fail. The manifest still references them though, so the
   // metadata is stale by definition — fire immediately.
-  if (f.status === "deleted" || (renameIsStale && f.status === "renamed"))
-    return `${f.status} \`${f.path}\` is a manifest-affecting path`
+  if (f.status === "deleted" || f.status === "renamed") return `${f.status} \`${f.path}\` is a manifest-affecting path`
 
   // `changed` paths are repo-root relative (from `git diff --name-status`),
   // so root at the git top-level rather than the caller's cwd. When the
@@ -227,14 +219,26 @@ async function staleFor(
   return undefined
 }
 
-/** Changed files the manifest predates: what it says about them may be out of date. */
+/** Changed files the manifest may not describe: written after it, or not
+ *  readable on disk. Judged by mtime alone, whatever the directory (a project's
+ *  `model-paths` can be anything) and whether renamed or added (a manifest
+ *  compiled after a move knows the new path). */
 async function filesNewerThanManifest(manifestAbs: string, changed: ChangedFile[], fsRoot: string): Promise<Set<string>> {
   const out = new Set<string>()
+  let manifestMtime: number
   try {
-    const manifestMtime = (await stat(manifestAbs)).mtimeMs
-    for (const f of changed) if (await staleFor(manifestMtime, f, fsRoot, false)) out.add(f.path)
+    manifestMtime = (await stat(manifestAbs)).mtimeMs
   } catch {
-    /* no manifest: nothing is exempted from it either */
+    return out // no manifest: it lists no model as disabled, so nothing is exempted
+  }
+  for (const f of changed) {
+    if (f.status === "deleted") continue
+    const abs = path.isAbsolute(f.path) ? f.path : path.join(fsRoot, f.path)
+    try {
+      if ((await stat(abs)).mtimeMs > manifestMtime) out.add(f.path)
+    } catch {
+      out.add(f.path)
+    }
   }
   return out
 }
