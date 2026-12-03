@@ -9,10 +9,15 @@
 // exports that variable is attributed automatically; one that does not reports `cli`.
 import { Telemetry } from "../telemetry"
 import { ReviewCategory, type Finding } from "./finding"
-import type { VerdictEnvelope } from "./verdict"
+import { reviewIncomplete, type VerdictEnvelope } from "./verdict"
 import type { PostResult } from "./post-github"
 
 export type ReviewInvocation = "cli" | "tool"
+
+/** Distinct files with an unverified entry of `kind` (a file can have several). */
+function distinctPaths(env: VerdictEnvelope, kind: "not_compiled" | "failed" | "abstained"): number {
+  return new Set((env.scope?.unverified ?? []).filter((u) => u.kind === kind).map((u) => u.path)).size
+}
 
 /**
  * Count surfaced findings by category, zero-filled across the whole enum.
@@ -71,7 +76,8 @@ export function classifyReviewFailure(err: unknown): "config_error" | "git_error
  * caller reports `summary_failed` for that.
  */
 export function classifyPostOutcome(result: PostResult): "full" | "partial" {
-  if (result.inlineFellBack || result.postError || result.reviewId === undefined) return "partial"
+  if (result.inlineFellBack || result.inlineDropped || result.postError) return "partial"
+  if (result.reviewId === undefined && !result.reviewSkipped) return "partial"
   return "full"
 }
 
@@ -110,6 +116,16 @@ export function emitReviewRun(input: {
       // Optional in the schema and explicitly invalid as `false`, so normalise rather than copy.
       tier_forced: env.tierForced === true,
       degraded: env.summary.degraded,
+      undecided: env.findings.filter((f) => f.degraded).length,
+      unverified_models: distinctPaths(env, "not_compiled"),
+      failed_files: distinctPaths(env, "failed"),
+      abstained_models: distinctPaths(env, "abstained"),
+      incomplete: reviewIncomplete(env),
+      ai_state: env.ai?.state,
+      ai_duration_ms: env.ai?.durationMs,
+      base_source: env.scope?.baseSource,
+      out_of_scope_files: env.scope?.outOfScopeFiles ?? 0,
+      engine_errors: env.engineErrors?.reduce((n, e) => n + e.count, 0) ?? 0,
       stale_manifest: env.staleManifest === true,
       critical: env.summary.critical,
       warning: env.summary.warning,

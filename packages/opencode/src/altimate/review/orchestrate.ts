@@ -8,13 +8,47 @@ import {
   dedupe,
   SEVERITY_ORDER,
 } from "./finding"
-import { type ChangedFile, filterChangedFiles } from "./diff-filter"
-import { classifyPR, compilePathTokenResolver, TIER_LANES } from "./risk-tier"
+import {
+  type ChangedFile,
+  type DbtProjectLayout,
+  classifyDbtFile,
+  filterChangedFiles,
+  hasOldSide,
+  looksLikeSourceYml,
+} from "./diff-filter"
+import { classifyPR, compilePathTokenResolver, knownReviewers, TIER_LANES } from "./risk-tier"
 import { type Rubric, exclusionReason, clampSeverity } from "./rubric"
 import { type ReviewConfig } from "./config"
-import { type ReviewMode, type VerdictEnvelope, buildEnvelope, signEnvelope } from "./verdict"
+import {
+  type ReviewMode,
+  type ReviewScope,
+  type VerdictEnvelope,
+  type FailureCategory,
+  buildEnvelope,
+  signEnvelope,
+} from "./verdict"
 import { detectModelPatterns, detectSchemaYmlPatterns, splitDiff } from "./dbt-patterns"
-import { type AiReviewInput } from "./ai-review"
+import {
+  type FinalOutputs,
+  type RawReach,
+  type RelationPrefixes,
+  type SelectItem,
+  type SelectItemColumn,
+  finalOutputs,
+  rawReach,
+  explicitProjection,
+  rawRelationsMatch,
+  type RelationMatch,
+  lineageCovered,
+  refCovered,
+  ROOT_SCOPE,
+  SILENT_JINJA_TAG,
+  normalizeSelectLine,
+  selectItems,
+  selectSources,
+} from "./rule-catalog"
+import { type AiLaneStatus, type AiReviewInput, type AiReviewResult } from "./ai-review"
+import { reportFailure } from "./failure"
 
 /**
  * The deterministic review recipe.
@@ -101,6 +135,8 @@ export interface GradeResult {
 export interface CheckResult {
   issues?: Array<{ rule: string; message: string; line?: number; severity?: string; category?: string }>
   piiColumns?: string[]
+  /** Core's PII pass could not parse the SQL: `piiColumns` is unknown, not empty. */
+  piiAbstained?: boolean
   /**
    * True when the native core lint actually ran (parsed the SQL via the AST),
    * even if it found zero issues. Distinguishes "clean SQL" from "core
@@ -118,7 +154,13 @@ export interface ReviewRunner {
   grade(sql: string, dialect: string): Promise<GradeResult>
   check(sql: string, dialect: string, baseSql?: string): Promise<CheckResult>
   equivalence(oldSql: string, newSql: string, dialect?: string): Promise<EquivalenceResult>
-  detectPii(sql: string, dialect: string): Promise<{ columns: string[] }>
+  /** `abstained`: the PII pass could not analyse the SQL, so `columns` is unknown. */
+  detectPii(sql: string, dialect: string): Promise<{ columns: string[]; abstained?: boolean }>
+  /** Engine calls that threw during this review (method, first reason, count). */
+  failures?(): Array<{ method: string; reason: string; count: number; category?: FailureCategory }>
+  /** Checks that could not parse their input, in call order (method per call, and
+   *  the SQL it was asked about when the call is not made inside one file's lanes). */
+  abstentions?(): Array<{ method: string; sql?: string[] }>
   /**
    * Lexical scan (reserved-word aliases + dialect operators) — the curated lists
    * and detection live in the compiled core; this passes raw added diff lines.
@@ -134,7 +176,7 @@ export interface ReviewRunner {
     columns: string[],
   ): Promise<Array<{ column: string; classification: string; confidence: number; masking?: string }>>
   /** Structural complexity (window/subquery/large plan) from core `metadata` — a tiering signal. */
-  isComplex?(sql: string): Promise<boolean>
+  isComplex?(sql: string, dialect?: string): Promise<boolean>
   /** Extract a model's grain key (final GROUP BY + dedup PARTITION BY) from its SQL. */
   grain?(sql: string): Promise<{ group_by: string[]; dedup_partition: string[] }>
   /** Declared primary/unique key of a model, from contract or unique test (manifest). */
@@ -153,8 +195,9 @@ export interface ReviewRunner {
   ): Promise<Array<{ code: string; rule: string; severity?: string; message: string; suggestion?: string }>>
   /**
    * Run a base-vs-head DATA diff (core DataParity over a warehouse connection):
-   * actual row/value deltas. Returns null when no warehouse/driver is available
-   * (the lane then skips — data-diff is a CI capability, not always present).
+   * actual row/value deltas. Returns null when no warehouse/driver is configured
+   * (the lane then skips — data-diff is a CI capability, not always present) or
+   * when the diff failed (also reported through `failures`).
    */
   dataDiff?(
     baseSql: string,
@@ -176,6 +219,9 @@ export interface OrchestrateInput {
   /** Resolve dbt-COMPILED SQL (rendered) for the engine lanes; undefined when
    *  no compiled artifact exists. The dbt-patterns lane always uses raw. */
   getCompiled?: (file: string, side: "old" | "new") => Promise<string | undefined>
+  /** True for a model the manifest marks disabled: dbt does not compile it, so
+   *  its missing head SQL does not make the run incomplete. */
+  isDisabledModel?: (file: string) => boolean
   generatedAt?: string
   manifestHash?: string
   coreVersion?: string
@@ -188,7 +234,11 @@ export interface OrchestrateInput {
    * tests pass a fake or omit it (the lane is then skipped). Receives the
    * deterministic findings as grounding and returns ADVISORY findings only.
    */
-  aiReview?: (input: AiReviewInput) => Promise<Finding[]>
+  aiReview?: (input: AiReviewInput) => Promise<AiReviewResult | Finding[]>
+  /** Why the AI lane is off when `aiReview` is not injected (shown in the comment). */
+  aiDisabledReason?: string
+  /** Explicit `provider/model` for the AI lane. */
+  aiModel?: string
   /** PR metadata passed to the AI reviewer for intent checking. */
   prTitle?: string
   prBody?: string
@@ -198,6 +248,36 @@ export interface OrchestrateInput {
   forceTier?: "trivial" | "lite" | "full"
   /** Manifest was stale relative to change-affecting files (see run.ts::detectStaleManifest). */
   staleManifest?: boolean
+  /** The dbt project's directories from dbt_project.yml (custom model-paths). */
+  layout?: DbtProjectLayout
+  /** What the review covered: base resolution and files left out of scope. */
+  scope?: Omit<ReviewScope, "unverified" | "disabledModels">
+  /** Drop the regex catalog's cross-engine portability findings (single known engine). */
+  suppressPortability?: boolean
+  /** Which review policy was applied (see config.ts loadReviewPolicy). */
+  policy?: VerdictEnvelope["policy"]
+}
+
+/** A catalog finding tagged as cross-engine portability advice. */
+export function isCatalogPortability(f: Finding): boolean {
+  return f.evidence?.tool === "rule-catalog" && (f.evidence.result as { portability?: boolean })?.portability === true
+}
+
+/**
+ * Portability advice that is noise for a project on `dialect`: dropped only
+ * when the rule names `dialect` among the engines that support the construct.
+ * Otherwise (engine not listed, or support never established) it may be an
+ * error on this project's own engine and is kept.
+ */
+export function isSuppressiblePortability(f: Finding, dialect: string): boolean {
+  if (!isCatalogPortability(f)) return false
+  const worksOn = (f.evidence?.result as { worksOn?: string[] })?.worksOn
+  return !!worksOn && worksOn.includes(dialect.toLowerCase())
+}
+
+/** True when SQL text contains Jinja (`{{ }}`, `{% %}` or `{# #}`). */
+export function hasJinja(sql: string | undefined): boolean {
+  return !!sql && /\{\{|\{%|\{#/.test(sql)
 }
 
 /** Derive the dbt model name from a model file path. */
@@ -317,7 +397,7 @@ async function semanticChangeLane(
   impact: ImpactResult,
   rubric: Rubric,
 ): Promise<Finding[]> {
-  if (file.status !== "modified") return []
+  if (!hasOldSide(file)) return []
   if (!oldSql || !newSql || oldSql.trim() === newSql.trim()) return []
   const model = modelNameFromPath(file.path)
   const eq = await runner.equivalence(oldSql, newSql, dialect)
@@ -382,6 +462,8 @@ async function qualityLane(
   sql: string | undefined,
   dialect: string,
   oldSql?: string,
+  /** True when `sql` is the raw file; compiled-SQL line numbers do not exist in the PR's file. */
+  linesMatchFile = false,
 ): Promise<Finding[]> {
   if (!sql || file.status === "deleted") return []
   const model = modelNameFromPath(file.path)
@@ -419,8 +501,8 @@ async function qualityLane(
         body: issue.message,
         file: file.path,
         model,
-        startLine: issue.line,
-        endLine: issue.line,
+        startLine: linesMatchFile ? issue.line : undefined,
+        endLine: linesMatchFile ? issue.line : undefined,
         evidence: { tool: "altimate_core.check", result: issue },
         // Include the message so distinct instances of the same rule (e.g. two
         // different non-portable functions) don't collapse under one fingerprint.
@@ -475,16 +557,59 @@ async function columnBreakageLane(
   runner: ReviewRunner,
   getCompiled: ((file: string, side: "old" | "new") => Promise<string | undefined>) | undefined,
   dialect: string,
+  abstain: (reason: string) => void,
 ): Promise<Finding[]> {
   if (!runner.columnLineage || !runner.downstreamModels || !getCompiled) return []
   const { file, engineOldSql, engineNewSql } = ctx
-  if (!engineOldSql || !engineNewSql || file.status !== "modified") return []
+  if (!engineOldSql || !engineNewSql || !hasOldSide(file)) return []
   const model = modelNameFromPath(file.path)
 
   // 1. Output columns removed by this change (column-lineage targets, old − new).
   const oldCols = new Set((await runner.columnLineage(engineOldSql, dialect)).map((e) => e.target.toLowerCase()).filter(Boolean))
+  // No base column resolved: nothing can be reported removed. The lane records
+  // no abstention of its own: an unexpandable `select *` base is ordinary, and
+  // listing every such model would be noise. A base the engine could not parse
+  // at all is still listed, by the runner's parse abstention.
   if (!oldCols.size) return []
   const newCols = new Set((await runner.columnLineage(engineNewSql, dialect)).map((e) => e.target.toLowerCase()).filter(Boolean))
+  // Base columns are known but the head's are not (a failed lineage, or a
+  // `select *` it cannot resolve): their fate is undecided. Abstain rather than
+  // report every base column removed, and say so, since "no removed column" was
+  // not established.
+  if (!newCols.size) {
+    // A head the engine could not parse is already listed by the runner's
+    // abstention ("could not parse the SQL"); listing it again here would
+    // show one failure twice.
+    const headUnparsed = (runner.abstentions?.() ?? []).some(
+      (a) => a.method === "columnLineage" && a.sql?.includes(engineNewSql),
+    )
+    // A head the parser could not read is an abstention like any other parse
+    // gap, which does not hold back approval.
+    if (headUnparsed) return []
+    abstain("the column lineage check could not resolve the head's output columns")
+    // The head parsed, but its columns cannot be listed (a `select *` over a
+    // table): with models reading this one, a removed column would break them,
+    // so say so as an undecided warning (never blocking), not only a listing.
+    const consumers = await runner.downstreamModels(model)
+    if (!consumers.length) return []
+    return [
+      makeFinding({
+        severity: "warning",
+        category: "lineage_breakage",
+        title: `${model}: could not check its downstream models for removed columns`,
+        body:
+          `The head's output columns could not be resolved, so whether this change removes a column that ` +
+          `${consumers.map((c) => `\`${c.name}\``).join(", ")} still read${consumers.length === 1 ? "s" : ""} could not be decided. ` +
+          `Confirm the model still outputs: ${[...oldCols].map((c) => `\`${c}\``).join(", ")}.`,
+        file: file.path,
+        model,
+        // `unknown`: an undecided result never counts toward the warning pattern.
+        confidence: "unknown",
+        evidence: { tool: "altimate_core.column_lineage", result: { baseColumns: [...oldCols], downstream: consumers.map((c) => c.name) } },
+        ruleKey: `lineage_breakage:column-undecided`,
+      }),
+    ]
+  }
   const removed = [...oldCols].filter((c) => !newCols.has(c))
   if (!removed.length) return []
   const removedSet = new Set(removed)
@@ -542,13 +667,15 @@ async function dataDiffLane(
   if (!cfg.enabled) return []
   if (!runner.dataDiff || !runner.columnLineage) return []
   const { file, engineOldSql, engineNewSql } = ctx
-  if (!engineOldSql || !engineNewSql || file.status !== "modified") return []
+  if (!engineOldSql || !engineNewSql || !hasOldSide(file)) return []
   const model = modelNameFromPath(file.path)
   const cols = (await runner.columnLineage(engineNewSql, dialect)).map((e) => e.target.toLowerCase())
   const keys = [...new Set(cols.filter((c) => c === "id" || /_id$/.test(c)))].slice(0, 1)
   if (!keys.length) return [] // no inferable key → can't data-diff
   const diff = await runner.dataDiff(engineOldSql, engineNewSql, keys, cfg.warehouse || undefined)
-  if (!diff) return [] // no warehouse/driver → skip
+  // null: no warehouse/driver configured (a skip), or a failed diff, which the
+  // runner records as an engine error so the run is not complete.
+  if (!diff) return []
   const base = diff.rowsOnlyInBase ?? 0
   const head = diff.rowsOnlyInHead ?? 0
   const changed = diff.rowsChanged ?? 0
@@ -774,7 +901,7 @@ async function dbtConfigLane(ctx: ModelContext, runner: ReviewRunner): Promise<F
   const { file, newSql, oldSql } = ctx
   if (!newSql || file.status === "deleted") return []
   const model = modelNameFromPath(file.path)
-  const raw = await runner.dbtConfigLint(newSql, file.status === "modified" ? oldSql : undefined)
+  const raw = await runner.dbtConfigLint(newSql, hasOldSide(file) ? oldSql : undefined)
   const out: Finding[] = []
   for (const f of raw) {
     const cat: ReviewCategory = /var_no_default|microbatch|incremental|materialization/.test(f.rule)
@@ -832,19 +959,14 @@ const STRUCTURAL_CATEGORY: Record<string, ReviewCategory> = {
 const PII_LOW_RISK_CLASS = /^(name|address)$/i
 const PII_LOW_RISK_MIN_CONFIDENCE = 0.9
 const PII_DEFAULT_MIN_CONFIDENCE = 0.7
-// Column-name tokens the regex PII twins (`pii_into_mart`) key off — used to
-// recover which column a coarse regex finding flagged so suppression can be
-// column-aware (suppress only when core actually classified THAT column).
-const PII_TOKEN_RE =
-  /\b(email|ssn|social_security|phone_number|first_name|last_name|full_name|street_address|date_of_birth|dob|passport|credit_card)\b/i
 
 async function structuralChangeLane(ctx: ModelContext, runner: ReviewRunner): Promise<Finding[]> {
   if (!runner.structuralDiff) return []
   // Use the ENGINE (compiled) SQL — structural_diff parses with a real SQL parser,
   // so raw Jinja (`{{ ref() }}`) would fail to parse and the lane would silently
-  // return nothing. engineOldSql/engineNewSql fall back to raw when no compiled SQL.
+  // return nothing. engineOldSql/engineNewSql fall back to raw only when it holds no Jinja.
   const { file, engineNewSql, engineOldSql } = ctx
-  if (file.status !== "modified" || !engineNewSql || !engineOldSql || engineNewSql.trim() === engineOldSql.trim())
+  if (!hasOldSide(file) || !engineNewSql || !engineOldSql || engineNewSql.trim() === engineOldSql.trim())
     return []
   const model = modelNameFromPath(file.path)
   const raw = await runner.structuralDiff(engineOldSql, engineNewSql)
@@ -946,6 +1068,8 @@ async function piiClassifyLane(
   ctx: ModelContext,
   runner: ReviewRunner,
   dialect: string,
+  /** The file's raw base as `rawBaseCode` reads it, parsed once per file. */
+  baseLacks: (column: string) => boolean,
 ): Promise<{ findings: Finding[]; classifiedColumns: Set<string>; completed: boolean }> {
   const empty = { findings: [], classifiedColumns: new Set<string>(), completed: false }
   if (!runner.classifyPii) return empty
@@ -990,14 +1114,19 @@ async function piiClassifyLane(
   // apply (`missingGrainTestLane` also includes `intermediate`): an internal
   // intermediate model surfacing PII is a warning, not a hard block.
   const highExposureLayer = /(^|\/)(marts|reporting)\//.test(file.path)
+  // Without a compiled base, every head column counts as "introduced", so a
+  // pre-existing column can't be told apart: never escalate to critical then,
+  // unless the raw base provably lacks the output (`baseLacks`: it cannot have exposed it).
+  const baseUnknown = hasOldSide(file) && !ctx.engineOldSql
   for (const p of pii) {
     const classification = String(p.classification ?? "")
     const lowRiskClass = PII_LOW_RISK_CLASS.test(classification)
     const minConfidence = lowRiskClass ? PII_LOW_RISK_MIN_CONFIDENCE : PII_DEFAULT_MIN_CONFIDENCE
     if (p.confidence < minConfidence || !p.column) continue
     const col = p.column.toLowerCase()
+    const undecided = baseUnknown && !baseLacks(col)
     const highConfidence = p.confidence >= 0.9
-    const severity: Severity = highExposureLayer && highConfidence && !lowRiskClass ? "critical" : "warning"
+    const severity: Severity = highExposureLayer && highConfidence && !lowRiskClass && !undecided ? "critical" : "warning"
     out.push(
       makeFinding({
         severity: clampSeverity("pii_exposure", severity, highConfidence ? "high" : "medium"),
@@ -1009,7 +1138,9 @@ async function piiClassifyLane(
           (p.masking ? `; suggested masking: \`${p.masking}\`.` : "."),
         file: file.path,
         model,
-        confidence: highConfidence ? "high" : "medium",
+        // Without a base, exposure is undecided: `unknown` keeps these warnings
+        // out of the warning-pattern count, so they never block.
+        confidence: undecided ? "unknown" : highConfidence ? "high" : "medium",
         evidence: { tool: "altimate_core.classify_pii", result: p },
         ruleKey: `pii_exposure:${col}`,
       }),
@@ -1018,22 +1149,62 @@ async function piiClassifyLane(
   return { findings: out, classifiedColumns, completed: true }
 }
 
-function piiLane(file: ChangedFile & { kind: string }, columns: string[]): Finding[] {
+/** `undecided(column)`: the file had a previous version but its base SQL could
+ *  not be compiled and its raw code does not prove the column absent, so the
+ *  column may predate the PR. Those are reported as a warning (never blocking)
+ *  instead of a critical "newly exposed" finding. */
+function piiLane(
+  file: ChangedFile & { kind: string },
+  columns: string[],
+  undecided: (column: string) => boolean = () => false,
+  undecidedWhy: string = PII_UNDECIDED_BASE_UNKNOWN,
+): Finding[] {
   if (file.status === "deleted" || !columns.length) return []
+  const provenColumns = columns.filter((c) => !undecided(c))
+  const undecidedColumns = columns.filter((c) => undecided(c))
+  return [
+    ...piiLaneFinding(file, provenColumns, false, "pii:exposure"),
+    // Its own key when beside a proven finding: findings with one fingerprint
+    // are merged into one. The finding has no line, so it is never an inline
+    // comment and no later run matches it by fingerprint.
+    ...piiLaneFinding(
+      file,
+      undecidedColumns,
+      true,
+      provenColumns.length ? "pii:exposure:undecided" : "pii:exposure",
+      undecidedWhy,
+    ),
+  ]
+}
+/** Why an undecided PII column may predate the PR, appended to its finding. */
+const PII_UNDECIDED_BASE_UNKNOWN =
+  " These columns may already be exposed before this PR: the base version could not be compiled, or it read a table under another schema that the model's code does not explain."
+const PII_UNDECIDED_BASE_UNANALYSED =
+  " The base model could not be analysed, so whether this column is new could not be decided."
+function piiLaneFinding(
+  file: ChangedFile & { kind: string },
+  columns: string[],
+  undecided: boolean,
+  ruleKey: string,
+  undecidedWhy: string = PII_UNDECIDED_BASE_UNKNOWN,
+): Finding[] {
+  if (!columns.length) return []
   const model = modelNameFromPath(file.path)
   return [
     makeFinding({
-      severity: "critical",
+      severity: undecided ? "warning" : "critical",
       category: "pii_exposure",
       title: `${model}: exposes PII column${columns.length !== 1 ? "s" : ""} (${columns.join(", ")})`,
       body:
         `This model surfaces PII-classified column(s): ${columns.map((c) => `\`${c}\``).join(", ")}.` +
-        ` Confirm masking/access policy before merging to a non-restricted schema.`,
+        ` Confirm masking/access policy before merging to a non-restricted schema.` +
+        (undecided ? undecidedWhy : ""),
       file: file.path,
       model,
-      confidence: "high",
+      // `unknown`: undecided exposure never counts toward the warning pattern.
+      confidence: undecided ? "unknown" : "high",
       evidence: { tool: "schema.detect_pii", result: { columns } },
-      ruleKey: "pii:exposure",
+      ruleKey,
     }),
   ]
 }
@@ -1055,8 +1226,146 @@ interface ModelContext {
   complex?: boolean
 }
 
+/**
+ * The raw (uncompiled) base cannot expose any of the source columns `names`:
+ * none appears in it as a word outside comments, no select item reads a `*`, its
+ * only Jinja expressions are `ref`, `source`, `config` or `this`, and its only
+ * Jinja statements are control flow (`if`/`for`/`set` and their ends), which
+ * emit no text of their own. A macro (`dbt_utils.star(…)`), a variable, a
+ * `{{ col }}` loop, an `{% include %}` or a `{% call %}` block could emit any
+ * column, so any other tag proves nothing. String literals still count as
+ * evidence: a JSON path (`payload:ssn`, `'$.ssn'`) can expose the column.
+ * A `*` is any `*` token not preceded by a word (`*`, `c.*`, `*except(email)`,
+ * `as struct *`, `object_construct(*)`, `* like 'e%'`); `count(*)` reads no
+ * column. Spaced multiplication (`a * b`) also matches, which only leaves the
+ * base undecided. A DuckDB `COLUMNS(…)` selector picks columns by a pattern or
+ * a lambda (`COLUMNS('^e')`), so it counts like a `*`.
+ */
+const RAW_BASE_PLAIN_EXPR = /^\{\{-?\s*(?:(?:ref|source|config)\s*\([^{}]*\)|this)\s*-?\}\}$/
+const RAW_BASE_STAR = /(?:^|[\s.(])\*(?=\s|$|[a-z(),])|(?<![\w$."`])columns\s*\(/i
+/** One left-to-right pass over a raw base, so each construct is read by one
+ *  grammar: Jinja comments, expressions and tags, SQL comments (`--`, block, and a
+ *  Snowflake `//` one only at the start of a line: elsewhere it may divide),
+ *  single-quoted literals (`''` and backslash escapes), double-quoted and
+ *  backtick names, and dollar-quoted strings. */
+const RAW_BASE_TOKEN =
+  /\{#[\s\S]*?#\}|\{\{[\s\S]*?\}\}|\{%[\s\S]*?%\}|\/\*[\s\S]*?\*\/|--[^\n]*|^[ \t]*\/\/[^\n]*|'(?:[^'\\]|''|\\[\s\S])*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`|(?<![\w$])\$([A-Za-z_]\w*)?\$[\s\S]*?\$\1\$/gm
+/** The same pass where a backslash in a single-quoted literal is plain text. */
+const RAW_BASE_TOKEN_PLAIN_BACKSLASH = new RegExp(RAW_BASE_TOKEN.source.replace(String.raw`'(?:[^'\\]|''|\\[\s\S])*'`, "'(?:[^']|'')*'"), "gm")
+/** Text outside every `RAW_BASE_TOKEN` that opens one it never closes. */
+const RAW_BASE_UNCLOSED = /['"`]|\/\*|\{[{#%]|(?<![\w$])\$(?:[A-Za-z_]\w*)?\$/
+/** From that pass: the base's `code` (comments blanked; literals, quoted names,
+ *  Jinja and a `//` line kept, as each may name a column) and the `readable`
+ *  text the select-list parser reads (also without the `//` line, with literal
+ *  contents emptied and parentheses in quoted names blanked, so `'it\'s'`,
+ *  `$$x$$` and `"total (usd)"` parse). `undefined` when a construct is left
+ *  unclosed: the pass cannot tell where it ends. */
+function rawBaseTexts(sql: string, grammar = RAW_BASE_TOKEN): { code: string; readable: string } | undefined {
+  let code = ""
+  let readable = ""
+  let at = 0
+  let escapedQuote = false
+  for (const m of sql.matchAll(grammar)) {
+    const gap = sql.slice(at, m.index)
+    if (RAW_BASE_UNCLOSED.test(gap)) return undefined
+    const token = m[0]
+    if (token.startsWith("'") && /\\'/.test(token.slice(1, -1))) escapedQuote = true
+    const comment = /^(?:\{#|\/\*|--)/.test(token)
+    const slashes = !comment && /^[ \t]*\/\//.test(token)
+    code += gap + (comment ? " " : token)
+    readable +=
+      gap +
+      (comment || slashes ? " " : /^\{[{%]/.test(token) ? token : /^['$]/.test(token) ? "''" : token.replace(/[()]/g, "_"))
+    at = m.index + token.length
+  }
+  const rest = sql.slice(at)
+  if (RAW_BASE_UNCLOSED.test(rest)) return undefined
+  // `\'` escapes the quote on Snowflake and BigQuery and ends the literal on
+  // Postgres and DuckDB. When the base also reads fully the second way, the
+  // pass cannot tell which text is code.
+  if (escapedQuote && grammar === RAW_BASE_TOKEN && rawBaseTexts(sql, RAW_BASE_TOKEN_PLAIN_BACKSLASH)) return undefined
+  return { code: code + rest, readable: readable + rest }
+}
+/** What `rawBaseLacks` reads from a raw base, parsed once per file: its code
+ *  without comments, or `undefined` when the base is undecided for every column. */
+function rawBaseCode(oldSql: string | undefined): string | undefined {
+  if (!oldSql) return undefined
+  if (!(oldSql.match(/\{\{[\s\S]*?\}\}/g) ?? []).every((e) => RAW_BASE_PLAIN_EXPR.test(e))) return undefined
+  if (!(oldSql.match(/\{%[\s\S]*?%\}/g) ?? []).every((t) => SILENT_JINJA_TAG.test(t))) return undefined
+  const texts = rawBaseTexts(oldSql)
+  if (!texts) return undefined
+  const { code, readable } = texts
+  // Only the final query's own select lists can prove a column absent: a CTE's
+  // list does not (`with u as (select id from c) table c`), nor a final query
+  // without one, nor a whole row or a struct expansion (`select c`, `unnest(s)`).
+  // The base must be read fully.
+  if (!explicitProjection(readable)) return undefined
+  // A Unicode-escaped name (`U&"e\006Dail"` is `email`) is not searched as written.
+  if (/(?<![\w$])U&["']/i.test(oldSql)) return undefined
+  if (selectItems(oldSql).some((i) => RAW_BASE_STAR.test(i.text.replace(/\bcount\s*\(\s*\*\s*\)/gi, " "))))
+    return undefined
+  return code
+}
+function rawBaseLacks(code: string | undefined, names: string[]): boolean {
+  if (code === undefined || !names.length) return false
+  return names.every((n) => !new RegExp(`(?<![\\w$])${n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w$])`, "i").test(code))
+}
+
+/** A changed `schema:`/`database:`/`identifier:` key: block style (a column-0
+ *  list item too), quoted, or inside a flow mapping (`- {name: crm, schema: raw}`;
+ *  a comma outside one, `description: raw rows, schema: x`, is text). */
+const SOURCE_KEY_EDIT =
+  /^[+-](?:\s*-)?\s*["']?(?:schema|database|identifier)["']?\s*:|^[+-][^{]*\{(?:[^{}]*,)?\s*["']?(?:schema|database|identifier)["']?\s*:/
+
+/** The pull request may have moved a source: `file` is a source YAML (its
+ *  content or diff declares `sources:`, or no content is available, the
+ *  one-sided choice; never `dbt_project.yml`, whose `sources:` block holds
+ *  configs) and it changed a `SOURCE_KEY_EDIT` key, was deleted, or has no
+ *  diff to read. */
+async function sourceYamlEdited(
+  file: ChangedFile,
+  getContent: OrchestrateInput["getContent"],
+  layout?: DbtProjectLayout,
+): Promise<boolean> {
+  if (!/\.ya?ml$/i.test(file.path) || classifyDbtFile(file.path, layout) === "project_config") return false
+  const read = (path: string, side: "old" | "new") => Promise.resolve(getContent?.(path, side)).catch(() => undefined)
+  const contents = (
+    await Promise.all([
+      file.status !== "deleted" ? read(file.path, "new") : undefined,
+      file.status !== "added" ? read(file.oldPath ?? file.path, "old") : undefined,
+    ])
+  ).filter((c): c is string => !!c?.trim())
+  const declaresSources = contents.some((c) => /^["']?sources["']?\s*:/m.test(c)) || looksLikeSourceYml(file.diff)
+  if (contents.length && !declaresSources) return false
+  if (file.status === "deleted" || !file.diff?.trim()) return true
+  // A key whose line changed only in its trailing comment or spacing did not move.
+  const keyLines = file.diff.split("\n").filter((line) => !/^(?:\+\+\+|---)(?:\s|$)/.test(line) && SOURCE_KEY_EDIT.test(line))
+  const written = (sign: string) =>
+    keyLines
+      .filter((line) => line.startsWith(sign))
+      .map((line) => line.slice(1).replace(/\s+#.*$/, "").trim())
+      .sort()
+      .join("\n")
+  return keyLines.length > 0 && written("-") !== written("+")
+}
+
+/** Names of the engine checks in a parse-abstention reason. */
+const ABSTAIN_CHECK_NAME: Record<string, string> = {
+  check: "SQL",
+  structuralDiff: "structural diff",
+  dbtConfigDiff: "dbt config diff",
+  dbtConfigLint: "dbt config lint",
+  columnLineage: "column lineage",
+  lexicalScan: "lexical scan",
+  grain: "grain",
+  sourceFilters: "source filter",
+  equivalence: "equivalence",
+}
+
+const abstainReason = (method: string) => `the ${ABSTAIN_CHECK_NAME[method] ?? method} check could not parse the SQL`
+
 export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelope> {
-  const reviewable = filterChangedFiles(input.changedFiles, input.rubric.exclusions.excludeGlobs)
+  const reviewable = filterChangedFiles(input.changedFiles, input.rubric.exclusions.excludeGlobs, input.layout)
   const dialect = input.config.dialect
   const getContent = input.getContent
   const getCompiled = input.getCompiled
@@ -1066,35 +1375,116 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   // both SQL sides. This avoids duplicate engine calls and lets tiering see PII.
   const modelFiles = reviewable.filter((f) => f.kind === "model_sql" || f.kind === "python_model")
   const ctxByPath = new Map<string, ModelContext>()
+  const unverified: NonNullable<ReviewScope["unverified"]> = []
+  const disabledModels: string[] = []
   let anyManifest = false
   if (input.runner.manifestAvailable) {
     anyManifest = await input.runner.manifestAvailable().catch(() => false)
   }
+  // PR-level lanes (across files) that threw: reported with the engine errors.
+  const laneErrors: Array<{ method: string; reason: string; count: number; category: FailureCategory }> = []
+  const prLevel = (method: string, lane: Promise<Finding[]>) =>
+    lane.catch((err) => {
+      laneErrors.push({ method, reason: reportFailure("internal_error", { check: method }, err).message, count: 1, category: "internal_error" })
+      return [] as Finding[]
+    })
+  // A file's review threw (`err`), or a side of it could not be read (`side`).
+  const failedFile = (file: { path: string }, err: unknown, side?: "head" | "base") => {
+    const failure = side
+      ? reportFailure("file_unreadable", { path: file.path, side })
+      : reportFailure("internal_error", { path: file.path }, err)
+    unverified.push({
+      path: file.path,
+      reason: failure.message,
+      kind: "failed",
+      category: failure.category,
+    })
+  }
   await Promise.all(
     modelFiles.map(async (file) => {
-      const model = modelNameFromPath(file.path)
-      // For renames the previous content lives at oldPath, not the new path.
-      const oldRef = file.oldPath ?? file.path
-      const [newSql, oldSql, compiledNew, compiledOld] = await Promise.all([
-        file.status !== "deleted" ? getContent?.(file.path, "new") : Promise.resolve(undefined),
-        file.status === "modified" ? getContent?.(oldRef, "old") : Promise.resolve(undefined),
-        file.status !== "deleted" ? getCompiled?.(file.path, "new") : Promise.resolve(undefined),
-        file.status === "modified" ? getCompiled?.(oldRef, "old") : Promise.resolve(undefined),
-      ])
-      // Engine lanes prefer dbt-compiled SQL (correct rendered SQL); raw is the
-      // fallback. The dbt-patterns lane always uses raw (it needs the Jinja).
-      const engineNewSql = compiledNew ?? newSql
-      const engineOldSql = compiledOld ?? oldSql
-      const impact = await input.runner.impact(model)
-      if (impact.hasManifest) anyManifest = true
-      const pii = engineNewSql ? (await input.runner.detectPii(engineNewSql, dialect)).columns : []
-      const complex = engineNewSql && input.runner.isComplex ? await input.runner.isComplex(engineNewSql) : false
-      ctxByPath.set(file.path, { file, impact, pii, newSql, oldSql, engineNewSql, engineOldSql, complex })
+      try {
+        const model = modelNameFromPath(file.path)
+        // For renames the previous content lives at oldPath, not the new path.
+        const oldRef = file.oldPath ?? file.path
+        const withOld = hasOldSide(file)
+        const [newSql, oldSql, compiledNew, compiledOld] = await Promise.all([
+          file.status !== "deleted" ? getContent?.(file.path, "new") : Promise.resolve(undefined),
+          withOld ? getContent?.(oldRef, "old") : Promise.resolve(undefined),
+          file.status !== "deleted" ? getCompiled?.(file.path, "new") : Promise.resolve(undefined),
+          withOld ? getCompiled?.(oldRef, "old") : Promise.resolve(undefined),
+        ])
+        // The content resolvers return undefined on a git or filesystem error. A
+        // side the diff says exists but that could not be read was not reviewed.
+        if (getContent) {
+          if (file.status !== "deleted" && newSql === undefined) failedFile(file, undefined, "head")
+          if (withOld && oldSql === undefined) failedFile(file, undefined, "base")
+        }
+        // Engine lanes need dbt-compiled SQL. Raw SQL is used only when it holds
+        // no Jinja: the AST engine reads `{{ config() }}` as an injection attempt
+        // and a mixed raw-vs-compiled pair can never be proven equivalent, so a
+        // Jinja model without compiled output is marked unverified instead of
+        // producing warnings about its template syntax. The dbt-patterns lane
+        // always uses raw (it needs the Jinja).
+        // A blank compiled file is no SQL at all, on either side.
+        const engineSql = (compiled: string | undefined, raw: string | undefined) =>
+          compiled !== undefined
+            ? compiled.trim()
+              ? compiled
+              : undefined
+            : file.kind === "model_sql" && hasJinja(raw)
+              ? undefined
+              : raw
+        const engineNewSql = engineSql(compiledNew, newSql)
+        const engineOldSql = engineSql(compiledOld, oldSql)
+        // A model the manifest marks disabled is listed. dbt does not build it,
+        // so missing compiled SQL is expected and not a gap; every check that
+        // reads its own SQL still runs, since "disabled" comes from the PR's own
+        // manifest and must not let a PR switch off its review.
+        const disabled = file.status !== "deleted" && input.isDisabledModel?.(file.path) === true
+        if (disabled) disabledModels.push(file.path)
+        if (file.status !== "deleted" && newSql && !engineNewSql && !disabled) {
+          unverified.push({
+            path: file.path,
+            // An empty compiled file is a broken compile, not a missing one.
+            reason:
+              compiledNew !== undefined && !compiledNew.trim()
+                ? "the compiled SQL for the head is empty (re-run dbt compile)"
+                : "no compiled SQL for the head (run dbt compile)",
+            kind: "not_compiled",
+            side: "head",
+          })
+        } else if (withOld && oldSql && !engineOldSql)
+          unverified.push({
+            path: file.path,
+            reason: "no compiled SQL for the base (compile the base into target-base)",
+            kind: "not_compiled",
+            side: "base",
+          })
+        const impact = await input.runner.impact(model)
+        if (impact.hasManifest) anyManifest = true
+        const piiRes = engineNewSql ? await input.runner.detectPii(engineNewSql, dialect) : { columns: [] }
+        // A Python model is not SQL: the SQL PII parser always abstains on it, which
+        // would mark every PR touching one "not fully verified".
+        if (piiRes.abstained && file.kind !== "python_model")
+          unverified.push({ path: file.path, reason: "the PII check could not analyse this model", kind: "abstained" })
+        const pii = piiRes.columns
+        // Python is not SQL: core cannot tell its complexity.
+        const complex =
+          engineNewSql && file.kind !== "python_model" && input.runner.isComplex
+            ? await input.runner.isComplex(engineNewSql, dialect)
+            : false
+        ctxByPath.set(file.path, { file, impact, pii, newSql, oldSql, engineNewSql, engineOldSql, complex })
+      } catch (err) {
+        // One file's failure (unreadable content, an engine crash) degrades that
+        // file only; it must not abort the whole review.
+        failedFile(file, err)
+      }
     }),
   )
 
   // A run is degraded when model files exist but none resolved against a manifest.
-  const runDegraded = modelFiles.length > 0 ? !anyManifest : reviewable.length === 0
+  // Nothing to resolve (yml-only, pure moves) is not a lint-only run.
+  const runDegraded = modelFiles.length > 0 && !anyManifest
 
   // High-risk path tokens are user-configured (billing/pci/patient/etc.) —
   // the reviewer core carries no default list. `undefined` when no
@@ -1149,21 +1539,226 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
       ]
     : tierResult.reasons
 
-  const lanes = new Set(input.config.reviewers.length ? input.config.reviewers : TIER_LANES[tier])
+  const reviewers = knownReviewers(input.config.reviewers).lanes
+  const lanes = new Set(reviewers.length ? reviewers : TIER_LANES[tier])
 
   const all: Finding[][] = []
   // Files where the diff-scoped PII classifier completed (looked at the change),
   // those where it actually emitted a finding, and — per file — the lowercased
-  // columns it classified. These drive column-aware dedup of the coarse regex
-  // PII twins in the merge step below.
+  // columns it classified and those it flagged. These drive column-aware dedup
+  // of the coarse regex PII twins in the merge step below.
   const diffScopedPiiCompletedFiles = new Set<string>()
   const diffScopedPiiFindingFiles = new Set<string>()
   const classifiedPiiColumnsByFile = new Map<string, Set<string>>()
+  const flaggedPiiColumnsByFile = new Map<string, Set<string>>()
+  // Per file: PII columns the compiled base already exposed. Neither the broad
+  // fallback nor the regex twins report these (this PR did not expose them).
+  const basePiiColumnsByFile = new Map<string, Set<string>>()
+  // Per file, the final output of the base and head models, parsed from the SQL
+  // the engine reads (compiled, or raw only when it holds no Jinja): a raw Jinja
+  // base would credit it with every `{% if %}` branch, including ones the target
+  // never renders. No engine SQL → nothing is known exposed.
+  const outputsByFile = new Map<string, FinalOutputs>()
+  const outputs = (file: string, side: "old" | "new") => {
+    const key = `${side}\u0000${file}`
+    let parsed = outputsByFile.get(key)
+    if (!parsed) {
+      const ctx = ctxByPath.get(file)
+      parsed = finalOutputs((side === "old" ? ctx?.engineOldSql : ctx?.engineNewSql) ?? "")
+      outputsByFile.set(key, parsed)
+    }
+    return parsed
+  }
+  // The schema prefixes the base reads tables under: a base compiled into
+  // another environment (prod `target-base`, a `+schema` change) reads the same
+  // tables under different prefixes, which `refCovered` then ignores, but only
+  // for tables the raw model code names the same way on both sides.
+  // A source YAML edit may move a `source()` whose text in the model is unchanged.
+  const sourcesEdited = (await Promise.all(input.changedFiles.map((f) => sourceYamlEdited(f, getContent, input.layout)))).some(
+    Boolean,
+  )
+  // Parsed only when a prefix difference needs it: it re-parses both raw sides.
+  const relationMatchByFile = new Map<string, (table: string) => RelationMatch>()
+  const relationMatch = (file: string, table: string) => {
+    let matchesRaw = relationMatchByFile.get(file)
+    if (!matchesRaw) {
+      const ctx = ctxByPath.get(file)
+      relationMatchByFile.set(file, (matchesRaw = rawRelationsMatch(ctx?.oldSql, ctx?.newSql, sourcesEdited)))
+    }
+    return matchesRaw(table)
+  }
+  // `unknownAsSame`: whether a prefix difference the raw code cannot decide
+  // counts as the same table; `unknownAsked` records that one was asked.
+  const envOf = (
+    file: string,
+    opts: { unknownAsSame?: boolean; unknownAsked?: { value: boolean } } = {},
+  ): RelationPrefixes => ({
+    base: outputs(file, "old").prefixes,
+    sameRelation: (table) => {
+      const match = relationMatch(file, table)
+      if (match === "unknown" && opts.unknownAsked) opts.unknownAsked.value = true
+      return match === "same" || (match === "unknown" && !!opts.unknownAsSame)
+    },
+  })
+  // `source.column` refs the base exposed raw under a name its PII detection
+  // reported: named in its final select, or passed through its plain `*`
+  // (`select * from customers` exposes `customers.ssn` when `ssn` is base PII).
+  const baseRawPiiByFile = new Map<string, Set<string>>()
+  const baseRawPii = (file: string) => {
+    const cached = baseRawPiiByFile.get(file)
+    if (cached) return cached
+    const basePii = basePiiColumnsByFile.get(file)
+    const refs = new Set<string>()
+    if (!basePii) return refs
+    const base = outputs(file, "old")
+    for (const name of basePii) {
+      for (const ref of base.raw.get(name) ?? []) refs.add(ref)
+      if (!base.names.has(name) && base.passthrough) for (const ref of base.starRaw(name)) refs.add(ref)
+    }
+    baseRawPiiByFile.set(file, refs)
+    return refs
+  }
+  // A regex twin's SOURCE column (`ssn`, with its output alias when it has one) is
+  // already exposed only when the head reads it raw from sources that a base PII
+  // output also exposed raw: same table and column (`c.ssn` → `cust.ssn` on
+  // `customers` is not new; `s.ssn` from `spouses` is). An alias alone is not
+  // proof (`c.email as contact` → `c.ssn as contact` newly exposes `ssn`), and
+  // neither is a base output that only masks the column (`sha2(c.ssn) as ssn_hash`)
+  // or a CTE's own alias that never reaches the final select. A column the head's
+  // final output doesn't expose raw under that name is reported.
+  // The output name comes from the head's final-select item that spans the line
+  // and reads the column raw, so an alias on the next line counts; else the
+  // twin's own alias, else the column.
+  const twinOutputNames = (file: string, column: string, alias?: string, line?: string) => {
+    const spanning = line ? headItemsOnLine(file, line).filter((i) => i.scope === ROOT_SCOPE && i.rawColumn === column) : []
+    return spanning.length ? [...new Set(spanning.map((i) => i.name!))] : [alias ?? column]
+  }
+  const isBaseExposed = (file: string, column: string, alias?: string, line?: string) => {
+    const names = twinOutputNames(file, column, alias, line)
+    const head = outputs(file, "new").raw
+    const exposed = baseRawPii(file)
+    return names.every((name) => {
+      const refs = [...(head.get(name) ?? [])].filter((r) => r.endsWith(`.${column}`))
+      // An undecided prefix difference is not the same table: it never drops a twin.
+      return refs.length > 0 && refs.every((r) => refCovered(r, exposed, envOf(file)))
+    })
+  }
+  // A head PII output name the base already exposed. When the head selects a
+  // column raw under it, the base must expose that same source column raw (base
+  // `md5(home_address) as home_address` → head `home_address` is new). A head
+  // output that is not a raw column is base-exposed when every source column its
+  // value is computed from is one a base PII output exposed raw, or when the base
+  // computes the name the same way (same item text with its literals, same
+  // CTEs/subqueries read, over source columns the base's name also read):
+  // `md5(x) as x` → `lower(x) as x` unmasks, and base raw `email` →
+  // `lower(ssn) as email` reads `ssn`. A name the head's final select doesn't
+  // resolve counts as base-exposed only when the head passes it through a plain
+  // `*` and every source column that `*` resolves it to was exposed raw by a
+  // base PII output (named, or through the base's own `*`).
+  const isBaseExposedOutput = (file: string, name: string, basePii: Set<string>, env: RelationPrefixes) => {
+    const head = outputs(file, "new")
+    const rawColumns = head.raw.get(name)
+    if (rawColumns?.size) {
+      const exposed = baseRawPii(file)
+      const covered = (ref: string) => refCovered(ref, exposed, env)
+      if (![...rawColumns].every(covered)) return false
+      // A later UNION branch may compute the name from other columns (base raw
+      // `email` → head adds `lower(ssn) as email`): the raw match alone is not
+      // proof. A read the base exposed raw is covered; so is one the base also
+      // read for this name, when the name is computed as in the base through
+      // the columns it follows (`lineage`), so an unrelated edit to a CTE the
+      // branch reads changes nothing. Anything else falls through.
+      const reads = [...(head.reads.get(name) ?? [])]
+      if (reads.every(covered)) return true
+      const base = outputs(file, "old")
+      const baseReads = base.reads.get(name) ?? new Set<string>()
+      const baseLineage = base.lineage.get(name)
+      if (
+        reads.every((ref) => covered(ref) || refCovered(ref, baseReads, env)) &&
+        !!baseLineage &&
+        [...(head.lineage.get(name) ?? [])].every((sig) => lineageCovered(sig, baseLineage, env, { base, head }))
+      )
+        return true
+    }
+    if (!basePii.has(name)) return false
+    const base = outputs(file, "old")
+    if (head.names.has(name)) {
+      const exposed = baseRawPii(file)
+      const reads = head.reads.get(name)
+      if (reads && [...reads].every((ref) => refCovered(ref, exposed, env))) return true
+      // The same computation counts only over the same source columns: each
+      // lineage record pairs a computation with the columns it reads
+      // (`lower(email)` from `customers` → from `spouses` is new, and so is
+      // `md5` and `lower` swapped between two tables' `email`). A column read
+      // that no source explains keeps its text in the computation.
+      const baseReads = base.reads.get(name) ?? new Set<string>()
+      const sameReads = [...(reads ?? [])]
+        .filter((ref) => !ref.startsWith("?"))
+        .every((ref) => refCovered(ref, baseReads, env))
+      const baseLineage = base.lineage.get(name)
+      return sameReads && [...(head.lineage.get(name) ?? [])].every((record) => lineageCovered(record, baseLineage, env, { base, head }))
+    }
+    // Unresolved only through a plain `*`: a shape the parser does not model (a
+    // parenthesised top-level union, `* except (…)`) is reported. A `*` the
+    // parser resolves is base-exposed only when every source column it passes
+    // the name through was one a base PII output exposed raw.
+    if (!head.passthrough) return false
+    const starRefs = head.starRaw(name)
+    const exposed = baseRawPii(file)
+    return starRefs.size > 0 && [...starRefs].every((ref) => refCovered(ref, exposed, env))
+  }
+  // Exposed whatever the undecided prefix differences are; `undecided` when only
+  // reading them as environment changes makes it exposed; else `new`.
+  // Short-circuiting (`every`) may skip some prefix checks, so `unknownAsked`
+  // can miss one: harmless, since a check that fails without asking about an
+  // undecided prefix fails the same way when undecided prefixes count as same.
+  const baseExposure = (file: string, name: string, basePii: Set<string>) => {
+    const unknownAsked = { value: false }
+    if (isBaseExposedOutput(file, name, basePii, envOf(file, { unknownAsked }))) {
+      // A new UNION branch item whose output name cannot be told may compute this one.
+      const unmapped = outputs(file, "old").unmapped
+      const env = envOf(file)
+      return [...outputs(file, "new").unmapped].every((r) => lineageCovered(r, unmapped, env)) ? "exposed" : "undecided"
+    }
+    // The head reads a column no source explains while the base explained all
+    // of its reads, and the head as a whole is in a shape the parser does not
+    // follow (DuckDB `from … select`): what it computes cannot be compared.
+    const unexplained = (side: "old" | "new") => [...(outputs(file, side).reads.get(name) ?? [])].some((ref) => ref.startsWith("?"))
+    // A UNION whose `*` cannot be placed on one side only (a `*` written out
+    // as columns, or the reverse): the name's records are not comparable.
+    const [was, now] = [outputs(file, "old"), outputs(file, "new")]
+    if (was.unionBranches > 1 && now.unionBranches > 1 && was.unionStar !== now.unionStar) return "undecided"
+    const followed = (side: "old" | "new") => !outputs(file, side).unfollowed
+    if (!followed("new") && followed("old") && unexplained("new") && !unexplained("old") && outputs(file, "old").names.has(name)) return "undecided"
+    if (!unknownAsked.value) return "new"
+    return isBaseExposedOutput(file, name, basePii, envOf(file, { unknownAsSame: true })) ? "undecided" : "new"
+  }
+  // The raw base as `rawBaseLacks` reads it, parsed once per file and only when
+  // a PII lane needs it (the engine lanes and the regex twins share it).
+  const rawBaseCodeByFile = new Map<string, string | undefined>()
+  const baseCode = (file: string) => {
+    if (!rawBaseCodeByFile.has(file)) rawBaseCodeByFile.set(file, rawBaseCode(ctxByPath.get(file)?.oldSql))
+    return rawBaseCodeByFile.get(file)
+  }
+  // The raw base cannot have exposed the head output `column`: it names neither
+  // that output nor any source column the output reads (`email as contact`
+  // over a base that selects `email` is a rename, not a new exposure).
+  const baseLacksOutput = (file: string, column: string) => {
+    const head = outputs(file, "new")
+    // An output the parser does not find in the head: what it reads is unknown.
+    if (!head.names.has(column) && !head.passthrough) return false
+    const reads = [...(head.reads.get(column) ?? [])].map((ref) => ref.slice(ref.lastIndexOf(".") + 1))
+    return rawBaseLacks(baseCode(file), [...new Set([column, ...reads])])
+  }
+  // Indexes of the abstentions recorded while some file's lanes ran.
+  const inFileLanes = new Set<number>()
   for (const ctx of ctxByPath.values()) {
     const tasks: Promise<Finding[]>[] = []
     // Engine lanes consume COMPILED SQL (rendered by dbt) when available.
     if (lanes.has("sql_quality") || lanes.has("warehouse_cost"))
-      tasks.push(qualityLane(ctx.file, input.runner, ctx.engineNewSql, dialect, ctx.engineOldSql))
+      tasks.push(
+        qualityLane(ctx.file, input.runner, ctx.engineNewSql, dialect, ctx.engineOldSql, ctx.engineNewSql === ctx.newSql),
+      )
     if (lanes.has("semantic_change")) {
       tasks.push(dataDiffLane(ctx, input.runner, dialect, input.config.dataDiff))
       tasks.push(grainMismatchLane(ctx, input.runner))
@@ -1180,8 +1775,17 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
       )
     }
     if (lanes.has("lineage_breakage")) {
-      all.push(lineageBreakageLane(ctx.file, ctx.impact, input.rubric))
-      tasks.push(columnBreakageLane(ctx, input.runner, getCompiled, dialect))
+      // Synchronous detectors run as tasks so a throw is isolated to this file.
+      tasks.push(Promise.resolve().then(() => lineageBreakageLane(ctx.file, ctx.impact, input.rubric)))
+      tasks.push(
+        columnBreakageLane(
+          ctx,
+          input.runner,
+          getCompiled,
+          dialect,
+          (reason) => unverified.push({ path: ctx.file.path, reason, kind: "abstained" }),
+        ),
+      )
     }
     if (lanes.has("test_coverage")) tasks.push(missingGrainTestLane(ctx, input.runner))
     // PII classification always runs (cheap name-pattern check, diff-scoped to
@@ -1193,29 +1797,73 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     const currentCtx = ctx
     tasks.push(
       (async () => {
-        const diffScopedPii = await piiClassifyLane(currentCtx, input.runner, dialect)
+        const diffScopedPii = await piiClassifyLane(currentCtx, input.runner, dialect, (col) => baseLacksOutput(currentCtx.file.path, col))
         if (diffScopedPii.completed) {
           diffScopedPiiCompletedFiles.add(currentCtx.file.path)
           classifiedPiiColumnsByFile.set(currentCtx.file.path, diffScopedPii.classifiedColumns)
         }
-        if (diffScopedPii.findings.length) diffScopedPiiFindingFiles.add(currentCtx.file.path)
+        if (diffScopedPii.findings.some((f) => f.confidence !== "unknown")) diffScopedPiiFindingFiles.add(currentCtx.file.path)
+        flaggedPiiColumnsByFile.set(
+          currentCtx.file.path,
+          new Set(diffScopedPii.findings.map((f) => String((f.evidence?.result as any)?.column ?? "").toLowerCase())),
+        )
         const findings = [...diffScopedPii.findings]
+        let basePii = new Set<string>()
+        let baseAbstained = false
+        if (hasOldSide(currentCtx.file) && currentCtx.engineOldSql) {
+          try {
+            const baseRes = await input.runner.detectPii(currentCtx.engineOldSql, dialect)
+            baseAbstained = baseRes.abstained === true
+            basePii = new Set(baseRes.columns.map((c) => c.toLowerCase()))
+          } catch {
+            /* unknown base exposure: report as if new */
+          }
+          basePiiColumnsByFile.set(currentCtx.file.path, basePii)
+        }
         if (lanes.has("pii_exposure")) {
           // The broad fallback covers output PII columns the precise lane did NOT
           // classify (pre-existing columns, or ones core's classifier missed) —
           // dedup against the columns core actually CONSIDERED, never all
           // introduced columns, so a missed column still surfaces here.
-          const fallbackPii = diffScopedPii.completed
+          let fallbackPii = diffScopedPii.completed
             ? currentCtx.pii.filter((col) => !diffScopedPii.classifiedColumns.has(col.toLowerCase()))
             : currentCtx.pii
-          findings.push(...piiLane(currentCtx.file, fallbackPii))
+          // An unanalysable base says nothing about what it exposed: its columns
+          // are reported as undecided (never blocking), not as newly exposed
+          // and not dropped.
+          if (fallbackPii.length && baseAbstained) {
+            unverified.push({
+              path: currentCtx.file.path,
+              reason: "the PII check could not analyse the base model",
+              kind: "abstained",
+            })
+          }
+          // The fallback reports only columns the base did not already expose.
+          const exposure = new Map(
+            fallbackPii.map((col) => [col, baseExposure(currentCtx.file.path, col.toLowerCase(), basePii)]),
+          )
+          fallbackPii = fallbackPii.filter((col) => exposure.get(col) !== "exposed")
+          // Without a compiled base a column is undecided unless the raw base
+          // provably lacks that output (its name and the columns it reads).
+          const baseUnknown = hasOldSide(currentCtx.file) && !currentCtx.engineOldSql
+          findings.push(
+            ...piiLane(
+              currentCtx.file,
+              fallbackPii,
+              (col) =>
+                baseAbstained ||
+                exposure.get(col) === "undecided" ||
+                (baseUnknown && !baseLacksOutput(currentCtx.file.path, col.toLowerCase())),
+              baseAbstained ? PII_UNDECIDED_BASE_UNANALYSED : PII_UNDECIDED_BASE_UNKNOWN,
+            ),
+          )
         }
         return findings
       })(),
     )
     // Deterministic dbt anti-pattern detectors run on RAW SQL + diff (need Jinja).
     if (lanes.has("dbt_patterns")) {
-      all.push(detectModelPatterns(ctx.file, ctx.newSql, input.rubric))
+      tasks.push(Promise.resolve().then(() => detectModelPatterns(ctx.file, ctx.newSql, input.rubric)))
       tasks.push(lexicalLane(ctx.file, input.runner))
     }
     // dbt config/Jinja lint (materialization / incremental / contract) — gate on its
@@ -1230,20 +1878,68 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     if (lanes.has("semantic_change") || lanes.has("dbt_patterns")) {
       tasks.push(structuralChangeLane(ctx, input.runner))
     }
-    all.push(...(await Promise.all(tasks)))
+    // A lane that throws drops only its own findings for this file, recorded
+    // as unverified — never the whole review.
+    let laneFailed = false
+    // Files run one at a time, so a parse abstention recorded while this file's
+    // lanes run (its base, head, or a downstream model it is compared with)
+    // belongs to this file.
+    const abstainedBefore = input.runner.abstentions?.().length ?? 0
+    const settled = await Promise.all(
+      tasks.map((t) =>
+        t.catch((err) => {
+          if (!laneFailed) failedFile(ctx.file, err)
+          laneFailed = true
+          return [] as Finding[]
+        }),
+      ),
+    )
+    all.push(...settled)
+    const abstainedAfter = input.runner.abstentions?.().length ?? 0
+    for (let i = abstainedBefore; i < abstainedAfter; i++) inFileLanes.add(i)
+    // Python models are not SQL; the SQL checks' abstentions say nothing about them.
+    if (ctx.file.kind !== "python_model") {
+      for (const method of new Set((input.runner.abstentions?.() ?? []).slice(abstainedBefore, abstainedAfter).map((a) => a.method)))
+        unverified.push({ path: ctx.file.path, reason: abstainReason(method), kind: "abstained" })
+    }
   }
 
   // PR-level: cross-model sibling filter-consistency (divergent filters on a
   // shared upstream across the changed models).
   if (lanes.has("semantic_change")) {
-    all.push(await siblingConsistencyLane([...ctxByPath.values()], input.runner))
+    all.push(await prLevel("sibling_consistency", siblingConsistencyLane([...ctxByPath.values()], input.runner)))
   }
 
   // PR-level: topology-aware equivalence for merge refactors (N models deleted +
   // 1 added that supersedes them). Per-model equivalence can't see these because
   // the new model has no 1:1 base. Advisory only (capped at warning).
   if (lanes.has("semantic_change")) {
-    all.push(await topologyEquivalenceLane(modelFiles, input.runner, getCompiled, dialect))
+    all.push(await prLevel("topology_equivalence", topologyEquivalenceLane(modelFiles, input.runner, getCompiled, dialect)))
+  }
+
+  // Abstentions of calls made outside one file's lanes (pre-compute, the PR-level
+  // lanes) belong to the changed model whose SQL could not be parsed.
+  const sqlKey = (sql: string | undefined) => sql?.trim().replace(/;\s*$/, "")
+  // Several changed models can share one SQL text (copies, a rename plus its twin).
+  const pathsBySql = new Map<string, string[]>()
+  for (const c of ctxByPath.values()) {
+    if (c.file.kind === "python_model") continue
+    for (const sql of [c.engineNewSql, c.engineOldSql]) {
+      const key = sqlKey(sql)
+      if (!key) continue
+      const paths = pathsBySql.get(key) ?? []
+      if (!paths.includes(c.file.path)) paths.push(c.file.path)
+      pathsBySql.set(key, paths)
+    }
+  }
+  const outsideLanes = new Set<string>()
+  for (const [i, a] of (input.runner.abstentions?.() ?? []).entries()) {
+    if (inFileLanes.has(i)) continue
+    for (const p of new Set((a.sql ?? []).flatMap((sql) => pathsBySql.get(sqlKey(sql) ?? "") ?? []))) {
+      if (outsideLanes.has(`${p}|${a.method}`)) continue
+      outsideLanes.add(`${p}|${a.method}`)
+      unverified.push({ path: p, reason: abstainReason(a.method), kind: "abstained" })
+    }
   }
 
   // schema.yml-level detectors (test removal) — run on changed YAML files
@@ -1271,12 +1967,24 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   if (schemaFiles.length) {
     const schemaFindingSets = await Promise.all(
       schemaFiles.map(async (file) => {
-        const oldRef = file.oldPath ?? file.path
-        const [oldContent, newContent] = await Promise.all([
-          file.status !== "added" ? getContent?.(oldRef, "old") : Promise.resolve(undefined),
-          file.status !== "deleted" ? getContent?.(file.path, "new") : Promise.resolve(undefined),
-        ])
-        return detectSchemaYmlPatterns(file, input.rubric, { oldContent, newContent })
+        try {
+          const oldRef = file.oldPath ?? file.path
+          const [oldContent, newContent] = await Promise.all([
+            file.status !== "added" ? getContent?.(oldRef, "old") : Promise.resolve(undefined),
+            file.status !== "deleted" ? getContent?.(file.path, "new") : Promise.resolve(undefined),
+          ])
+          // The diff fallback misses inline removals (`tests: [unique]` → `tests: []`),
+          // so a side that could not be read leaves the file not fully reviewed.
+          if (getContent) {
+            if (file.status !== "added" && oldContent === undefined) failedFile(file, undefined, "base")
+            if (file.status !== "deleted" && newContent === undefined) failedFile(file, undefined, "head")
+          }
+          return detectSchemaYmlPatterns(file, input.rubric, { oldContent, newContent })
+        } catch (err) {
+          // One malformed schema file degrades that file only.
+          failedFile(file, err)
+          return [] as Finding[]
+        }
       }),
     )
     for (const findings of schemaFindingSets) all.push(findings)
@@ -1296,7 +2004,9 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
       [...ctxByPath.values()].map(async (ctx) => {
         if (!ctx.engineNewSql || ctx.file.status === "deleted") return
         // Cache hit: qualityLane already ran this exact check.
-        const cr = await input.runner.check(ctx.engineNewSql, dialect, ctx.engineOldSql)
+        const cr = await input.runner
+          .check(ctx.engineNewSql, dialect, ctx.engineOldSql)
+          .catch(() => ({ ran: false }) as CheckResult)
         if (cr.ran) coreRanFiles.add(ctx.file.path)
       }),
     )
@@ -1306,9 +2016,46 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   // regex still covers functions core didn't flag (dialect-suppressed / not in
   // core's set) plus reserved words / types / operators that L033 doesn't do.
   const flat = all.flat()
+  // An undecided (unknown-confidence) finding never stands in for another: it
+  // may not block, so a regex twin it dropped could hide a blocking exposure.
   const schemaPiiFiles = new Set(
-    flat.filter((f) => f.category === "pii_exposure" && f.evidence?.tool === "schema.detect_pii").map((f) => f.file),
+    flat
+      .filter((f) => f.category === "pii_exposure" && f.evidence?.tool === "schema.detect_pii" && f.confidence !== "unknown")
+      .map((f) => f.file),
   )
+  // Per file, the output columns an engine PII lane reported as new (not
+  // undecided), at the highest severity it gave each. A regex twin for such a
+  // column at no higher severity only repeats that finding.
+  const enginePiiByFile = new Map<string, Map<string, Severity>>()
+  // Per file, the output columns an engine PII lane reported as undecided.
+  const undecidedPiiByFile = new Map<string, Set<string>>()
+  for (const f of flat) {
+    if (f.category !== "pii_exposure") continue
+    const result = (f.evidence?.result ?? {}) as { column?: string; columns?: string[] }
+    const tool = f.evidence?.tool
+    const columns = tool === "altimate_core.classify_pii" ? [result.column] : tool === "schema.detect_pii" ? (result.columns ?? []) : []
+    for (const c of columns) {
+      if (!c) continue
+      if (f.confidence === "unknown") {
+        undecidedPiiByFile.set(f.file, (undecidedPiiByFile.get(f.file) ?? new Set<string>()).add(c.toLowerCase()))
+        continue
+      }
+      const perFile = enginePiiByFile.get(f.file) ?? new Map<string, Severity>()
+      const prev = perFile.get(c.toLowerCase())
+      if (!prev || SEVERITY_ORDER[f.severity] > SEVERITY_ORDER[prev]) perFile.set(c.toLowerCase(), f.severity)
+      enginePiiByFile.set(f.file, perFile)
+    }
+  }
+  const engineReported = (twin: Finding, output: string) => {
+    const severity = enginePiiByFile.get(twin.file)?.get(output.toLowerCase())
+    return !!severity && SEVERITY_ORDER[severity] >= SEVERITY_ORDER[twin.severity]
+  }
+  // The engine already reports `output` as undecided: a regex twin for it that
+  // is not proven new would report as new what the engine could not decide.
+  // The output is named as `isBaseExposed` names it: by the select item that
+  // spans the twin's line, so an alias on the next line counts.
+  const engineUndecided = (twin: Finding, column: string, alias?: string, line?: string) =>
+    twinOutputNames(twin.file, column, alias, line).every((name) => !!undecidedPiiByFile.get(twin.file)?.has(name.toLowerCase()))
   // Per file, the concatenated rule names core's AST lint actually emitted —
   // so we suppress a regex twin only when core genuinely covered that concern.
   const coreRulesByFile = new Map<string, string>()
@@ -1330,6 +2077,125 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
       }
     }
   }
+  // An added line is a pure reindent (or comment/comma-only edit) only when it
+  // matches a removed line AND every select item it belongs to in the head is the
+  // same item, in the same query scope (CTE, nested query or final select), in the
+  // base. Matching a removed line elsewhere is not enough: `email,` moved from a
+  // CTE into the final select, or `ssn` left behind when `sha2(\n ssn\n) as x`
+  // is unwrapped, exposes something new. The item's FROM/JOIN sources must be
+  // unchanged too: `ssn` reindented while `from customers` became `from
+  // spouses` reads another table's column. Sources the parser cannot name never
+  // match.
+  const reindentByFile = new Map<
+    string,
+    { removed: Set<string>; head: SelectItem[]; headLines: string[]; base: Set<string>; headSources: ReturnType<typeof selectSources> }
+  >()
+  const itemKey = (i: SelectItem, sourcesOf: ReturnType<typeof selectSources>) => {
+    const src = sourcesOf(i.scope, i.branch)
+    return src === undefined ? undefined : `${i.scope}#${i.branch}\u0000${i.text.toLowerCase()}\u0000${src}`
+  }
+  const reindentInfo = (file: string) => {
+    const ctx = ctxByPath.get(file)
+    if (!ctx?.newSql) return undefined
+    let r = reindentByFile.get(file)
+    if (!r) {
+      r = {
+        removed: new Set(splitDiff(ctx.file.diff).removed.map(normalizeSelectLine).filter(Boolean)),
+        // One parse of the head serves the reindent check and the reach analysis.
+        head: headReach(file)!.items,
+        headLines: ctx.newSql.split("\n").map(normalizeSelectLine),
+        base: new Set<string>(),
+        headSources: selectSources(ctx.newSql),
+      }
+      if (ctx.oldSql) {
+        const baseSources = selectSources(ctx.oldSql)
+        for (const i of selectItems(ctx.oldSql)) {
+          const key = itemKey(i, baseSources)
+          if (key !== undefined) r.base.add(key)
+        }
+      }
+      reindentByFile.set(file, r)
+    }
+    return r
+  }
+  // The 1-based head lines equal to `line` (normalised).
+  const headLineNumbers = (file: string, line: string) => {
+    const r = reindentInfo(file)
+    const normalized = normalizeSelectLine(line)
+    if (!r || !normalized) return []
+    return r.headLines.flatMap((l, i) => (l === normalized ? [i + 1] : []))
+  }
+  // Head select items spanning any head line equal to `line` (normalised).
+  const headItemsOnLine = (file: string, line: string) => {
+    const lineNos = headLineNumbers(file, line)
+    return (reindentInfo(file)?.head ?? []).filter((i) => lineNos.some((n) => i.startLine <= n && n <= i.endLine))
+  }
+  const isReindented = (file: string, line: string) => {
+    const r = reindentInfo(file)
+    if (!r || !ctxByPath.get(file)?.oldSql || !r.removed.has(normalizeSelectLine(line))) return false
+    const items = headItemsOnLine(file, line)
+    return items.length > 0 && items.every((i) => {
+      const key = itemKey(i, r.headSources)
+      return key !== undefined && r.base.has(key)
+    })
+  }
+  // Without a compiled base the other PII lanes are undecided (an unknown-
+  // confidence warning) unless `rawBaseLacks` proves the output name new. A
+  // regex twin whose source columns the raw base cannot expose (`rawBaseLacks`)
+  // is proven new, so undecided findings must not stand in for it: it survives
+  // their dedup and keeps its severity below.
+  // The proof is withheld only on evidence, from the head's raw SQL, that the
+  // column does not reach the model's output unmasked. Both must hold:
+  //  - on the twin's line: it lies inside select items and each reads the column
+  //    only inside masking calls or a window clause (`sha2(\n ssn\n) as
+  //    tax_ref`; not `coalesce(\n ssn,\n '')`, which keeps the value), is a `*`
+  //    that excludes it, or sits in a CTE or FROM subquery that no reading query
+  //    passes on unmasked (`rawReach`: hashed or dropped on the way, or read only
+  //    by an `in`/`exists` condition); or it is in no select item but in a
+  //    clause that selects nothing (`order by\n ssn`);
+  //  - in the rest of the head: nothing may expose the column (`mayExpose`). The
+  //    twin fires only on a line that opens with the column, so the same column
+  //    selected elsewhere (`select ssn from …` on one line, a `*` over its
+  //    table) still reaches the output when the twin's own line is dropped.
+  // Anything `rawReach` cannot follow counts as reaching, so the twin blocks.
+  const headReachByFile = new Map<string, RawReach | undefined>()
+  const headReach = (file: string) => {
+    if (!headReachByFile.has(file)) {
+      const sql = ctxByPath.get(file)?.newSql
+      headReachByFile.set(file, sql ? rawReach(sql) : undefined)
+    }
+    return headReachByFile.get(file)
+  }
+  // Asked for each twin in the dedup and again for its severity: kept per finding
+  // (per-token twins share a fingerprint, so the finding itself is the key).
+  const provenByFinding = new WeakMap<Finding, boolean>()
+  const provenNewTwin = (f: Finding) => {
+    let proven = provenByFinding.get(f)
+    if (proven === undefined) provenByFinding.set(f, (proven = proveNewTwin(f)))
+    return proven
+  }
+  const proveNewTwin = (f: Finding) => {
+    const ctx = ctxByPath.get(f.file)
+    // With both sides analysable the engine's own PII lanes decide. They need the head too:
+    // a readable base beside a head that is still raw Jinja leaves only this proof.
+    if (!ctx || !hasOldSide(ctx.file) || (ctx.engineOldSql && ctx.engineNewSql)) return false
+    const result = (f.evidence?.result ?? {}) as { column?: string; line?: string; items?: SelectItemColumn[] }
+    const hits = result.items?.length ? result.items : result.column ? [{ column: result.column, line: result.line ?? "" }] : []
+    if (!hits.length || !rawBaseLacks(baseCode(f.file), hits.map((h) => h.column))) return false
+    const reach = headReach(f.file)
+    const mayReachOutput = (hit: { column: string; line: string }) => {
+      const column = hit.column.toLowerCase()
+      const lineNos = headLineNumbers(f.file, hit.line)
+      if (!reach || !lineNos.length || reach.mayExpose(column)) return true
+      // Any head line with this text counts: the diff does not say which one it is.
+      return lineNos.some((n) => {
+        // The analysis's own items: it knows them by identity.
+        const items = reach.items.filter((i) => i.startLine <= n && n <= i.endLine)
+        return items.length ? items.some((i) => reach.passes(i, column)) : !reach.inClause(n)
+      })
+    }
+    return hits.every(mayReachOutput)
+  }
   const merged = flat.filter((f) => {
     const tool = f.evidence?.tool
     const fallbackRule = String((f.evidence?.result as any)?.rule ?? "").replace(/_/g, "-")
@@ -1343,23 +2209,43 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
       f.category === "pii_exposure" &&
       (fallbackRule === "pii-into-mart" || fallbackRule === "select-pii-columns")
     ) {
+      const proven = provenNewTwin(f)
       // The broad `schema.detect_pii` lane already flagged this file → redundant.
-      if (schemaPiiFiles.has(f.file)) return false
-      if (fallbackRule === "pii-into-mart") {
-        // `pii_into_mart` carries the matched column in `result.line`: suppress
-        // only when core's classifier actually CONSIDERED that column (flagged or
-        // deliberately muted). A column core never classified falls through.
-        const token = PII_TOKEN_RE.exec(String((f.evidence?.result as any)?.line ?? ""))?.[1]?.toLowerCase()
-        if (token && classifiedPiiColumnsByFile.get(f.file)?.has(token)) return false
-        // No recoverable column: defer to the prior file-level behavior so the
-        // twin isn't double-reported when core ran for the file.
-        if (!token && diffScopedPiiCompletedFiles.has(f.file)) return false
-        return true
+      if (schemaPiiFiles.has(f.file) && !proven) return false
+      const result = (f.evidence?.result ?? {}) as {
+        line?: string
+        column?: string
+        alias?: string
+        items?: SelectItemColumn[]
       }
-      // `select-pii-columns` doesn't preserve its column. Suppress only when a
-      // precise detector actually EMITTED a PII finding for the file (so the
-      // exposure is reported by the better source, not silently dropped).
-      if (diffScopedPiiFindingFiles.has(f.file)) return false
+      if (fallbackRule === "pii-into-mart") {
+        // `pii_into_mart` is one finding per column token, carrying the column,
+        // its alias and the line. A reindented base line exposes nothing new.
+        if (result.line && isReindented(f.file, result.line)) return false
+        if (!result.column) return !diffScopedPiiCompletedFiles.has(f.file)
+        if (engineReported(f, result.alias ?? result.column)) return false
+        if (!proven && engineUndecided(f, result.column, result.alias, result.line)) return false
+        // Suppress when core's classifier actually CONSIDERED that column (flagged
+        // or deliberately muted). A column core never classified falls through.
+        // A proven-new twin is dropped only when core muted the column, not when
+        // core flagged it as an undecided warning.
+        const classified = classifiedPiiColumnsByFile.get(f.file)
+        const flagged = flaggedPiiColumnsByFile.get(f.file)
+        const considered = (c?: string) => !!c && !!classified?.has(c) && !(proven && flagged?.has(c))
+        if (considered(result.column) || considered(result.alias)) return false
+        // A column the base already exposed is not newly exposed by this PR.
+        return !isBaseExposed(f.file, result.column, result.alias, result.line)
+      }
+      // `select-pii-columns` keeps every matched column with its alias and line:
+      // drop it when each one is a reindented base line or already base-exposed.
+      const items = result.items ?? []
+      if (items.length && items.every((i) => isReindented(f.file, i.line) || isBaseExposed(f.file, i.column, i.alias, i.line))) return false
+      if (items.length && items.every((i) => engineReported(f, i.alias ?? i.column))) return false
+      if (!proven && items.length && items.every((i) => engineUndecided(f, i.column, i.alias, i.line))) return false
+      // Otherwise suppress only when a precise detector actually EMITTED a PII
+      // finding for the file (so the exposure is reported by the better source,
+      // not silently dropped).
+      if (diffScopedPiiFindingFiles.has(f.file) && !proven) return false
       return true
     }
     if (!coreRanFiles.has(f.file)) return true
@@ -1385,13 +2271,37 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
       return false
     return true
   })
+  // Without a compiled base (raw Jinja on the old side) the regex PII twins can't
+  // tell a new column from one the base already exposed: report them like the
+  // other PII lanes, as a warning of unknown confidence that never blocks.
+  // Unless the raw base proves the column new (`rawBaseLacks`): then the twin
+  // keeps its severity and is marked, so it counts toward the verdict as the
+  // one pattern finding that blocks without being named in `blockingRules`.
+  for (const [i, f] of merged.entries()) {
+    const rule = (f.evidence?.result as { rule?: string } | undefined)?.rule
+    if (f.category !== "pii_exposure" || (rule !== "pii_into_mart" && rule !== "select-pii-columns")) continue
+    const ctx = ctxByPath.get(f.file)
+    if (!ctx || !hasOldSide(ctx.file)) continue
+    if (provenNewTwin(f)) {
+      if (f.evidence) merged[i] = { ...f, evidence: { ...f.evidence, result: { ...(f.evidence.result as object), provenNew: true } } }
+      continue
+    }
+    // A readable base: the twin keeps its severity, as advice.
+    if (ctx.engineOldSql) continue
+    merged[i] = { ...f, severity: f.severity === "critical" ? "warning" : f.severity, confidence: "unknown" }
+  }
 
   // AI reviewer lane — runs AFTER the deterministic lanes so it can be GROUNDED
   // in (and told not to duplicate) the engine findings. Advisory only: its
   // findings are clamped to ≤ warning upstream, so they enrich the review but
   // never change what blocks. Skipped when no aiReview fn is injected (tests /
   // headless-without-model) — the review degrades to deterministic-only.
-  if (lanes.has("ai_review") && input.aiReview) {
+  let aiStatus: AiLaneStatus | undefined
+  if (!lanes.has("ai_review")) {
+    aiStatus = { state: "skipped", reason: `not part of the ${tier} tier` }
+  } else if (!input.aiReview) {
+    aiStatus = { state: "skipped", reason: input.aiDisabledReason ?? "disabled" }
+  } else {
     const aiFiles = [...ctxByPath.values()].map((ctx) => ({
       path: ctx.file.path,
       status: ctx.file.status,
@@ -1400,29 +2310,51 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
       sql: ctx.engineNewSql ?? ctx.newSql,
     }))
     try {
-      const aiFindings = await input.aiReview({
+      const res = await input.aiReview({
         files: aiFiles,
         grounding: merged,
         prTitle: input.prTitle,
         prBody: input.prBody,
+        model: input.aiModel,
       })
+      const aiFindings = Array.isArray(res) ? res : res.findings
+      aiStatus = Array.isArray(res) ? { state: "ok" } : res.status
       // Defense in depth: the AI never blocks, regardless of what it returns.
       for (const f of aiFindings) merged.push(f.severity === "critical" ? { ...f, severity: "warning" } : f)
-    } catch {
-      // A failed AI lane must never fail the review.
+    } catch (err) {
+      // A failed AI lane must never fail the review — but it must say so.
+      aiStatus = { state: "error", reason: reportFailure("ai_error", { check: "request" }, err).message }
     }
   }
 
   // Flatten, drop excluded, dedupe, threshold-filter.
   let findings = dedupe(merged)
   findings = findings.filter((f) => !exclusionReason(f, input.rubric))
+  // Cross-engine portability advice from the regex catalog is noise for a
+  // project that runs on one known engine. Core's dialect-aware check (a
+  // function missing on THIS engine) is a real error and is kept.
+  if (input.suppressPortability) findings = findings.filter((f) => !isSuppressiblePortability(f, dialect))
   const minSev = SEVERITY_ORDER[input.config.severityThreshold]
   findings = findings.filter((f) => SEVERITY_ORDER[f.severity] >= minSev)
   // Sort by severity desc, then file.
   findings.sort((a, b) => SEVERITY_ORDER[b.severity] - SEVERITY_ORDER[a.severity] || a.file.localeCompare(b.file))
 
-  const degraded = runDegraded || findings.some((f) => f.degraded)
+  // Lint-only means no changed model resolved against a manifest. A single
+  // undecidable finding does not make the whole run lint-only; those findings
+  // carry their own `degraded` flag and are counted separately in the summary.
+  const degraded = runDegraded
+  const engineErrors = [...(input.runner.failures?.() ?? []), ...laneErrors]
+
+  // An exception in the review's own code (a lane, a file's pre-compute) is a
+  // fault in the review itself, unlike an engine reporting failure, a missing
+  // compile or a side that could not be read.
+  const internalFailure = laneErrors.length > 0 || unverified.some((u) => u.category === "internal_error")
+
   const envelope = buildEnvelope({
+    engineErrors: engineErrors.length ? engineErrors : undefined,
+    internalFailure,
+    ai: aiStatus,
+    policy: input.policy,
     findings,
     tier,
     mode: input.mode,
@@ -1432,6 +2364,14 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     staleManifest: input.staleManifest,
     generatedAt: input.generatedAt,
     degraded,
+    scope:
+      input.scope || unverified.length || disabledModels.length
+        ? {
+            ...input.scope,
+            disabledModels: disabledModels.length ? disabledModels.sort() : undefined,
+            unverified: unverified.length ? unverified.sort((a, b) => a.path.localeCompare(b.path)) : undefined,
+          }
+        : undefined,
     // Include tierReasons whenever `--explain-tier` / `--force-tier` is set,
     // when a riskTierPathTokens config error was caught above, OR when the
     // classifier lands on `full` tier — a naturally-full run is a customer-

@@ -1,14 +1,26 @@
 import path from "node:path"
 import { readFile, realpath, stat, access } from "node:fs/promises"
 import { Installation } from "../../installation"
-import { loadReviewConfig, resolveRubric } from "./config"
-import type { Severity } from "./finding"
-import { collectChangedFiles, makeContentResolver, defaultBaseRef, gitRepoRoot, manifestHash } from "./git"
-import { makeCompiledResolver, dbtProjectName } from "./compiled"
+import { loadReviewPolicy, policyHash, resolveRubric } from "./config"
+import { SEVERITY_ORDER, type Severity } from "./finding"
+import {
+  collectChangedFiles,
+  makeContentResolver,
+  resolveReviewBase,
+  type ResolvedBase,
+  gitRepoRoot,
+  manifestHash,
+  resolveHeadRef,
+  showAtRef,
+  workingTreeMatchesCommit,
+} from "./git"
+import { makeCompiledResolver, dbtProjectName, dbtProjectLayout, compiledHeadDirs, disabledModelPaths, projectCompiledDir } from "./compiled"
+import { scopeToProject } from "./diff-filter"
 import { buildCatalogSchemaContext } from "./schema-context"
 import { createDispatcherRunner } from "./runner"
 import { runReview } from "./orchestrate"
 import { runAiReview } from "./ai-review"
+import { knownReviewers, TIER_LANES } from "./risk-tier"
 import type { ReviewMode, VerdictEnvelope } from "./verdict"
 import type { ChangedFile } from "./diff-filter"
 
@@ -21,7 +33,7 @@ import type { ChangedFile } from "./diff-filter"
 
 export interface ReviewPullRequestOptions {
   cwd: string
-  /** Base ref; defaults to merge-base with origin/main. */
+  /** Base ref; defaults to the PR target branch from CI (else the remote default branch), reduced to the merge-base. */
   base?: string
   /** Head ref; omit to diff against the working tree. */
   head?: string
@@ -45,6 +57,8 @@ export interface ReviewPullRequestOptions {
   /** PR metadata for the AI reviewer's intent check. */
   prTitle?: string
   prBody?: string
+  /** Explicit `provider/model` for the advisory AI lane. */
+  aiModel?: string
   /** G1 — surface the tier classifier's reasons on the verdict envelope. */
   explainTier?: boolean
   /** G2 — [EXPERIMENTAL] bypass the tier classifier with the supplied tier.
@@ -164,40 +178,13 @@ async function detectStaleManifest(manifestAbs: string, changed: ChangedFile[], 
   try {
     const manifestMtime = (await stat(manifestAbs)).mtimeMs
     for (const f of changed) {
-      // For renamed files, the OLD path is what the manifest still knows about;
-      // check both sides so both a rename-away and a rename-to a
-      // manifest-affecting shape trigger the signal.
-      const paths: string[] = [f.path]
-      if (f.status === "renamed" && f.oldPath) paths.push(f.oldPath)
-      if (!paths.some(isManifestAffecting)) continue
-
-      // Deleted / renamed files no longer exist at their old path on disk, so
-      // stat would fail. The manifest still references them though, so the
-      // metadata is stale by definition — fire immediately.
-      if (f.status === "deleted" || f.status === "renamed") {
+      const why = await staleFor(manifestMtime, f, fsRoot)
+      if (why) {
         process.stderr.write(
-          `⚠️  manifest ${manifestAbs} appears stale — ${f.status} \`${f.path}\` is a manifest-affecting path. ` +
+          `⚠️  manifest ${manifestAbs} appears stale — ${why}. ` +
             `Re-run \`dbt compile\` (or \`dbt build\`) to refresh before reviewing.\n`,
         )
         return true
-      }
-
-      // `changed` paths are repo-root relative (from `git diff --name-status`),
-      // so root at the git top-level rather than the caller's cwd. When the
-      // CLI is invoked from a subdir the naive path.join(cwd, rel) points at
-      // a non-existent path and the stale check silently no-ops.
-      const abs = path.isAbsolute(f.path) ? f.path : path.join(fsRoot, f.path)
-      try {
-        const changedMtime = (await stat(abs)).mtimeMs
-        if (changedMtime > manifestMtime) {
-          process.stderr.write(
-            `⚠️  manifest ${manifestAbs} appears stale — ${f.path} was modified after the manifest was written. ` +
-              `Re-run \`dbt compile\` (or \`dbt build\`) to refresh before reviewing.\n`,
-          )
-          return true
-        }
-      } catch {
-        /* file not on disk for an added/modified entry — skip (rare race) */
       }
     }
   } catch {
@@ -206,33 +193,130 @@ async function detectStaleManifest(manifestAbs: string, changed: ChangedFile[], 
   return false
 }
 
-export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise<VerdictEnvelope> {
-  const config = await loadReviewConfig(opts.cwd)
-  if (opts.manifestPath) config.manifestPath = opts.manifestPath
-  if (opts.mode) config.mode = opts.mode
-  if (opts.severityThreshold) config.severityThreshold = opts.severityThreshold
-  const rubric = resolveRubric(config)
+/** Why the manifest predates changed file `f`, or undefined when it does not. */
+async function staleFor(manifestMtime: number, f: ChangedFile, fsRoot: string): Promise<string | undefined> {
+  // For renamed files, the OLD path is what the manifest still knows about;
+  // check both sides so both a rename-away and a rename-to a
+  // manifest-affecting shape trigger the signal.
+  const paths: string[] = [f.path]
+  if (f.status === "renamed" && f.oldPath) paths.push(f.oldPath)
+  if (!paths.some(isManifestAffecting)) return undefined
 
-  // Only resolve a base ref if we actually need git (to collect changed files
-  // or to read old/new content). A caller that supplies BOTH `changedFiles` and
-  // `getContent` (e.g. a non-git CI integration) must not be forced through a
-  // git lookup that can fail when there's no usable history.
-  const needGit = !opts.changedFiles || !opts.getContent
-  const base = opts.base ?? (needGit ? await defaultBaseRef(opts.cwd) : "")
-  const changedFiles = opts.changedFiles ?? (await collectChangedFiles({ base, head: opts.head, cwd: opts.cwd }))
+  // Deleted / renamed files no longer exist at their old path on disk, so
+  // stat would fail. The manifest still references them though, so the
+  // metadata is stale by definition — fire immediately.
+  if (f.status === "deleted" || f.status === "renamed") return `${f.status} \`${f.path}\` is a manifest-affecting path`
+
+  // `changed` paths are repo-root relative (from `git diff --name-status`),
+  // so root at the git top-level rather than the caller's cwd. When the
+  // CLI is invoked from a subdir the naive path.join(cwd, rel) points at
+  // a non-existent path and the stale check silently no-ops.
+  const abs = path.isAbsolute(f.path) ? f.path : path.join(fsRoot, f.path)
+  try {
+    if ((await stat(abs)).mtimeMs > manifestMtime) return `${f.path} was modified after the manifest was written`
+  } catch {
+    /* file not on disk for an added/modified entry — skip (rare race) */
+  }
+  return undefined
+}
+
+/** Changed files the manifest may not describe: written after it, or not
+ *  readable on disk. Judged by mtime alone, whatever the directory (a project's
+ *  `model-paths` can be anything) and whether renamed or added (a manifest
+ *  compiled after a move knows the new path). */
+async function filesNewerThanManifest(manifestAbs: string, changed: ChangedFile[], fsRoot: string): Promise<Set<string>> {
+  const out = new Set<string>()
+  let manifestMtime: number
+  try {
+    manifestMtime = (await stat(manifestAbs)).mtimeMs
+  } catch {
+    return out // no manifest: it lists no model as disabled, so nothing is exempted
+  }
+  for (const f of changed) {
+    if (f.status === "deleted") continue
+    const abs = path.isAbsolute(f.path) ? f.path : path.join(fsRoot, f.path)
+    try {
+      if ((await stat(abs)).mtimeMs > manifestMtime) out.add(f.path)
+    } catch {
+      out.add(f.path)
+    }
+  }
+  return out
+}
+
+export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise<VerdictEnvelope> {
   // Resolve the repo top-level once; used to root working-tree FS reads, the
   // stale-manifest existence check, and the compiled-SQL resolver's path
   // mapping. Falls back to opts.cwd when we couldn't resolve it (non-git or
   // bare-repo contexts) — safe for the repo-root-invoked case but not helpful
   // in the subdir-invocation case that this addresses.
   const gitRoot = (await gitRepoRoot(opts.cwd)) ?? opts.cwd
-  // Map renamed files → their old path so getContent resolves the "old" side
-  // from where the file lived at `base`.
-  const renames = new Map(
-    changedFiles.filter((f) => f.status === "renamed" && f.oldPath).map((f) => [f.path, f.oldPath as string]),
-  )
-  const getContent =
-    opts.getContent ?? makeContentResolver({ base, head: opts.head, cwd: opts.cwd, renames, gitRoot })
+
+  // Only resolve a base ref if we actually need git (to collect changed files
+  // or to read old/new content). A caller that supplies BOTH `changedFiles` and
+  // `getContent` (e.g. a non-git CI integration) must not be forced through a
+  // git lookup that can fail when there's no usable history.
+  //
+  // The base is always the MERGE-BASE of the PR's target branch and the head:
+  // the diff, and every "old" file version, come from the commit the PR
+  // branched from, so commits the target gained since never leak in as changes.
+  const needGit = !opts.changedFiles || !opts.getContent
+  // `--head` is resolved to a commit once and every later read uses that SHA:
+  // a branch that advances mid-run must not mix two commits' content into one
+  // review. A ref the checkout lacks (a shallow CI clone) is fetched; one that
+  // cannot be is reported as such.
+  const head = needGit && opts.head ? await resolveHeadRef(opts.head, opts.cwd) : opts.head
+  const resolved: ResolvedBase | undefined = needGit
+    ? await resolveReviewBase({ cwd: opts.cwd, base: opts.base, head })
+    : undefined
+
+  // The policy (.altimate/review.yml) comes from the BASE commit, so the PR
+  // under review cannot relax its own rules; what it would change is listed.
+  const cwdRel = await repoRelative(gitRoot, opts.cwd, true)
+  const policy = await loadReviewPolicy({
+    cwd: opts.cwd,
+    readBase:
+      resolved && cwdRel !== undefined
+        ? (rel) => showAtRef(opts.cwd, resolved.sha, path.posix.join(cwdRel, rel))
+        : undefined,
+  })
+  const config = policy.config
+  if (policy.changedInPr.length) {
+    process.stderr.write(
+      `ℹ️  this PR changes .altimate/review (${policy.changedInPr.join(", ")}); the base branch's policy was applied.\n`,
+    )
+  }
+  if (opts.forceTier && config.allowForceTier === false) {
+    throw new Error("--force-tier is disabled by `allowForceTier: false` in the base branch's .altimate/review.yml")
+  }
+  if (opts.manifestPath) config.manifestPath = opts.manifestPath
+  const reviewers = knownReviewers(config.reviewers)
+  if (reviewers.unknown.length) {
+    process.stderr.write(
+      `⚠️  reviewers ignored, they select no review lane: ${reviewers.unknown.join(", ")} ` +
+        `(lanes: ${TIER_LANES.full.join(", ")}).\n`,
+    )
+    config.reviewers = reviewers.lanes
+  }
+  // `--mode` / `--severity` come from the PR-editable workflow. Against a base
+  // policy they may only tighten it: they cannot turn `gate` into `comment`
+  // or hide severities the base policy surfaces.
+  const fromBase = policy.source === "base"
+  if (opts.mode) {
+    if (fromBase && config.mode === "gate" && opts.mode !== "gate") {
+      process.stderr.write(`ℹ️  --mode ${opts.mode} ignored: the base branch's policy sets \`mode: gate\`.\n`)
+    } else config.mode = opts.mode
+  }
+  if (opts.severityThreshold) {
+    if (fromBase && SEVERITY_ORDER[opts.severityThreshold] > SEVERITY_ORDER[config.severityThreshold]) {
+      process.stderr.write(
+        `ℹ️  --severity ${opts.severityThreshold} ignored: the base branch's policy surfaces ${config.severityThreshold} and above.\n`,
+      )
+    } else config.severityThreshold = opts.severityThreshold
+  }
+  // The signed hash describes the policy actually applied, after the flags.
+  policy.hash = policyHash(config)
+  const rubric = resolveRubric(config)
 
   // Resolve the manifest against the PROJECT being reviewed (cwd), not the
   // binary's process.cwd() — otherwise a relative path silently misses when the
@@ -241,11 +325,10 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
     ? config.manifestPath
     : path.join(opts.cwd, config.manifestPath)
   // The "effective dbt project root" for downstream lookups (dbtProjectName,
-  // compiled-SQL resolver). Starts as opts.cwd — G3 auto-discovery updates it
-  // when it finds a dbt_project.yml in an ancestor directory, so the compiled
-  // resolver and project-name lookups target the discovered project rather
-  // than the CLI's working directory (which may be a subdir).
-  let dbtRoot = opts.cwd
+  // compiled-SQL resolver, scope). The nearest dbt_project.yml at or above cwd
+  // (inside the repo); G3 auto-discovery below may refine it.
+  const project = await findDbtProject(opts.cwd, gitRoot, manifestAbs)
+  let dbtRoot = project ?? opts.cwd
   // G3 (Round 18) — auto-discovery when the caller didn't pass `--manifest` and
   // the config-relative resolve above doesn't point at an existing file. Walk
   // upward for the dbt project root and use its `target/manifest.json`. Explicit
@@ -270,6 +353,32 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
       }
     }
   }
+  // The dbt project's location inside the repo ("" = repo root). Undefined
+  // when no dbt_project.yml was found or it lies outside the repo: then
+  // nothing is scoped out and conventional directory names classify files.
+  const projectRootRel = await repoRelative(gitRoot, dbtRoot, project !== undefined || dbtRoot !== opts.cwd)
+  const layout = projectRootRel !== undefined ? await dbtProjectLayout(dbtRoot, projectRootRel) : undefined
+
+  if (resolved && resolved.source !== "flag") {
+    process.stderr.write(`ℹ️  review base: ${resolved.ref} (${resolved.source}), merge-base ${resolved.sha.slice(0, 12)}\n`)
+  }
+  const base = resolved?.sha ?? opts.base ?? ""
+  const collected = opts.changedFiles ?? (await collectChangedFiles({ base, head, cwd: opts.cwd }))
+  const scoped = scopeToProject(collected, projectRootRel, layout)
+  const changedFiles = scoped.inScope
+  if (scoped.outOfScope > 0) {
+    process.stderr.write(
+      `ℹ️  ${scoped.outOfScope} changed file(s) outside the dbt project (${projectRootRel || "."}) were not reviewed.\n`,
+    )
+  }
+  // Map renamed files → their old path so getContent resolves the "old" side
+  // from where the file lived at `base`.
+  const renames = new Map(
+    changedFiles.filter((f) => f.status === "renamed" && f.oldPath).map((f) => [f.path, f.oldPath as string]),
+  )
+  const getContent =
+    opts.getContent ?? makeContentResolver({ base, head, cwd: opts.cwd, renames, gitRoot })
+
   // Freshness check: detect (and warn — non-fatal) when the manifest predates
   // change-affecting files. Runs for both the pinned-head CI shape AND the
   // working-tree local shape — the local scenario "dbt compile once, edit for
@@ -285,7 +394,9 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
   // Resolve the SQL dialect: explicit config wins; otherwise auto-detect from
   // the dbt manifest's `adapter_type` (so a BigQuery/Redshift project isn't
   // analyzed as the snowflake default — wrong-dialect portability suppression).
-  if (!config.dialect) config.dialect = (await detectDialect(manifestAbs)) ?? "snowflake"
+  const detectedDialect = config.dialect ? undefined : await detectDialect(manifestAbs)
+  const dialectKnown = !!config.dialect || !!detectedDialect
+  if (!config.dialect) config.dialect = detectedDialect ?? "snowflake"
 
   // Prefer dbt's catalog.json (real warehouse columns from `dbt docs generate`)
   // for the schema context — complete columns are what make column-lineage
@@ -325,9 +436,40 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
     /* keep original values on realpath failure */
   }
   const pathPrefix = path.relative(gitRootReal, dbtRootReal)
-  const getCompiled = opts.getContent
+  const compiledResolver = opts.getContent
     ? undefined
-    : makeCompiledResolver({ cwd: dbtRootReal, projectName, pathPrefix })
+    : makeCompiledResolver({
+        cwd: dbtRootReal,
+        projectName,
+        pathPrefix,
+        headDirs: await compiledHeadDirs(dbtRootReal, manifestAbs),
+        projectDir: await projectCompiledDir(dbtRootReal),
+      })
+  // dbt compiled the working tree. When `--head` names another commit, a model
+  // whose working-tree file differs from that commit's version has compiled SQL
+  // of the wrong version: it is not used, so the model reads as having no
+  // compiled head SQL instead of being analysed against another commit's SQL.
+  const checkedOut = head ? await resolveHeadRef("HEAD", opts.cwd).catch(() => undefined) : undefined
+  const getCompiled =
+    compiledResolver && head && head !== checkedOut
+      ? async (file: string, side: "old" | "new") => {
+          if (side === "new" && !(await workingTreeMatchesCommit(gitRoot, head, file))) return undefined
+          return compiledResolver(file, side)
+        }
+      : compiledResolver
+  // Manifest paths are dbt-root relative; changed-file paths are repo relative.
+  // A manifest older than the file may predate the PR enabling the model, so
+  // only a current manifest exempts it.
+  const disabled = disabledModelPaths(manifestAbs)
+  const newerThanManifest = disabled.size ? await filesNewerThanManifest(manifestAbs, changedFiles, gitRoot) : new Set<string>()
+  const modelPrefix = pathPrefix ? pathPrefix.replace(/\\/g, "/") + "/" : ""
+  const isDisabledModel = (file: string) =>
+    !newerThanManifest.has(file) &&
+    disabled.has(modelPrefix && file.startsWith(modelPrefix) ? file.slice(modelPrefix.length) : file)
+
+  let aiDisabledReason: string | undefined
+  if (opts.noAi) aiDisabledReason = "disabled by --no-ai"
+  else if (config.ai === false) aiDisabledReason = "disabled by `ai: false` in .altimate/review.yml"
 
   return runReview({
     changedFiles,
@@ -337,6 +479,7 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
     runner,
     getContent,
     getCompiled,
+    isDisabledModel,
     generatedAt: new Date().toISOString(),
     manifestHash: mhash,
     modelVersion: opts.modelVersion,
@@ -348,10 +491,111 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
     // path verdicts (cubic-review PR #1041).
     cliVersion: opts.cliVersion ?? Installation.VERSION,
     aiReview: opts.noAi || config.ai === false ? undefined : runAiReview,
+    aiDisabledReason,
+    aiModel: opts.aiModel,
     prTitle: opts.prTitle,
     prBody: opts.prBody,
     explainTier: opts.explainTier,
     forceTier: opts.forceTier,
     staleManifest,
+    layout,
+    suppressPortability: shouldSuppressPortability(config.portability, dialectKnown),
+    policy: { source: policy.source, hash: policy.hash, changedInPr: policy.changedInPr.length ? policy.changedInPr : undefined },
+    scope: {
+      baseRef: resolved?.ref ?? opts.base,
+      baseSha: resolved?.sha,
+      baseSource: resolved?.source,
+      projectRoot: projectRootRel,
+      outOfScopeFiles: scoped.outOfScope || undefined,
+      movedUnchangedFiles: scoped.movedUnchanged || undefined,
+    },
   })
+}
+
+/** Drop cross-engine portability advice? An explicit `portability` setting
+ *  wins (even when the engine is unknown); unset, drop it once the engine is
+ *  known (configured or detected from the manifest). */
+export function shouldSuppressPortability(portability: boolean | undefined, dialectKnown: boolean): boolean {
+  return portability === undefined ? dialectKnown : !portability
+}
+
+/**
+ * The pull/merge request's title and description from the CI environment, so
+ * the AI lane can check the change against its stated intent. GitHub: the
+ * `pull_request` object in GITHUB_EVENT_PATH. GitLab: CI_MERGE_REQUEST_TITLE /
+ * CI_MERGE_REQUEST_DESCRIPTION. Empty outside a PR/MR run.
+ */
+export async function prContextFromEnv(env: NodeJS.ProcessEnv = process.env): Promise<{ prTitle?: string; prBody?: string }> {
+  if (env.GITHUB_EVENT_PATH) {
+    try {
+      const pr = JSON.parse(await readFile(env.GITHUB_EVENT_PATH, "utf8"))?.pull_request
+      if (pr) {
+        return {
+          prTitle: typeof pr.title === "string" && pr.title ? pr.title : undefined,
+          prBody: typeof pr.body === "string" && pr.body ? pr.body : undefined,
+        }
+      }
+    } catch {
+      /* unreadable event file: try GitLab */
+    }
+  }
+  return {
+    prTitle: env.CI_MERGE_REQUEST_TITLE || undefined,
+    prBody: env.CI_MERGE_REQUEST_DESCRIPTION || undefined,
+  }
+}
+
+/**
+ * The dbt project being reviewed: the nearest directory at or above `cwd`
+ * (not above the repo root) holding dbt_project.yml; else the project that
+ * owns the configured manifest (`<project>/target/manifest.json`).
+ */
+async function findDbtProject(cwd: string, gitRoot: string, manifestAbs: string): Promise<string | undefined> {
+  const hasProjectFile = async (dir: string) => {
+    for (const fn of ["dbt_project.yml", "dbt_project.yaml"]) {
+      try {
+        await access(path.join(dir, fn))
+        return true
+      } catch {
+        /* try next */
+      }
+    }
+    return false
+  }
+  let stop = path.resolve(gitRoot)
+  try {
+    stop = await realpath(stop)
+  } catch {
+    /* keep unresolved */
+  }
+  let dir = path.resolve(cwd)
+  try {
+    dir = await realpath(dir)
+  } catch {
+    /* keep unresolved */
+  }
+  for (;;) {
+    if (await hasProjectFile(dir)) return dir
+    if (dir === stop || path.dirname(dir) === dir) break
+    dir = path.dirname(dir)
+  }
+  const owner = path.dirname(path.dirname(manifestAbs))
+  return (await hasProjectFile(owner)) ? owner : undefined
+}
+
+/** `dir` relative to the repo root in POSIX form, or undefined when unknown
+ *  or outside the repo. */
+async function repoRelative(gitRoot: string, dir: string, known: boolean): Promise<string | undefined> {
+  if (!known) return undefined
+  let a = gitRoot
+  let b = dir
+  try {
+    a = await realpath(gitRoot)
+    b = await realpath(dir)
+  } catch {
+    /* compare unresolved */
+  }
+  const rel = path.relative(a, b).replace(/\\/g, "/")
+  if (rel.startsWith("..") || path.isAbsolute(rel)) return undefined
+  return rel
 }

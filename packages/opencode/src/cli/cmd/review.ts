@@ -3,12 +3,12 @@ import { UI } from "../ui"
 import { cmd } from "./cmd"
 import { bootstrap } from "../bootstrap"
 import { Installation } from "../../installation"
-import { reviewPullRequest } from "../../altimate/review/run"
+import { prContextFromEnv, reviewPullRequest } from "../../altimate/review/run"
 import { renderSummary } from "../../altimate/review/format"
 import { postGitHubReview, resolveGitHubTarget } from "../../altimate/review/post-github"
 // altimate_change — review feature telemetry
 import { classifyPostOutcome, emitReviewPostOutcome, emitReviewRun } from "../../altimate/review/telemetry"
-import type { ReviewMode } from "../../altimate/review/verdict"
+import type { ReviewMode, VerdictEnvelope } from "../../altimate/review/verdict"
 import type { Severity } from "../../altimate/review/finding"
 
 /**
@@ -31,7 +31,7 @@ export const ReviewCommand = cmd({
       // (exit 0, no review runs). With `boolean-negation: false`, `--no-ai` binds
       // to the declared `noAi` boolean flag as authored. B1 fix, Round 18.
       .parserConfiguration({ "boolean-negation": false })
-      .option("base", { type: "string", describe: "base git ref (default: merge-base with origin/main)" })
+      .option("base", { type: "string", describe: "base git ref (default: the PR target branch from CI, else the remote default branch; always reduced to the merge-base)" })
       .option("head", { type: "string", describe: "head git ref (default: working tree)" })
       .option("manifest", { type: "string", describe: "path to dbt manifest.json (auto-discovered under target/ when omitted)" })
       .option("mode", {
@@ -66,6 +66,10 @@ export const ReviewCommand = cmd({
         choices: ["trivial", "lite", "full"] as const,
         describe: "[EXPERIMENTAL / bench debug] override the tier classifier — verdict envelope carries tierForced: true",
       })
+      .option("ai-model", {
+        type: "string",
+        describe: "provider/model for the advisory AI lane (default: the configured default model)",
+      })
       .option("cwd", { type: "string", describe: "project directory (default: current dir)" }),
   async handler(args) {
     const cwd = (args.cwd as string) || process.cwd()
@@ -92,9 +96,13 @@ export const ReviewCommand = cmd({
       // altimate_change — time the engine only. Output writing and posting happen after this and
       // must not be counted as review latency, nor turn a computed review into a failed one.
       const startedAt = Date.now()
+      // PR title/description from the CI event, for the AI lane's intent check.
+      const prContext = await prContextFromEnv()
       let env
       try {
         env = await reviewPullRequest({
+          ...prContext,
+          aiModel: args.aiModel as string | undefined,
           cwd,
           base: args.base as string | undefined,
           head: args.head as string | undefined,
@@ -145,7 +153,8 @@ export const ReviewCommand = cmd({
         if (args.json) {
           process.stdout.write(JSON.stringify(env, null, 2) + "\n")
         } else {
-          process.stdout.write(renderSummary(env) + "\n")
+          // Local output is complete; the size budget applies to the posted comment.
+          process.stdout.write(renderSummary(env, { maxChars: Infinity }) + "\n")
         }
 
         if (args.post) {
@@ -179,11 +188,18 @@ export const ReviewCommand = cmd({
             emitPostOnce(classifyPostOutcome(r), postDuration())
             const where = `${target.owner}/${target.repo}#${target.prNumber}`
             if (r.postError) {
-              UI.println(`⚠️  Posted the summary comment to ${where}, but the review event failed: ${r.postError}`)
+              UI.println(
+                r.reviewId !== undefined
+                  ? `⚠️  Posted the review to ${where} without its inline comments: ${r.postError}`
+                  : `⚠️  Posted the summary comment to ${where}, but the review event failed: ${r.postError}`,
+              )
             } else {
               UI.println(
                 `Posted review to ${where}` +
-                  (r.inlineFellBack ? " (inline comments fell back to summary-only)" : ""),
+                  (r.inlineFellBack ? " (inline comments fell back to summary-only)" : "") +
+                  (r.inlineDropped ? ` (${r.inlineDropped} inline comment(s) on files without a known patch dropped)` : "") +
+                  (r.inlineSkippedAsPosted ? ` (${r.inlineSkippedAsPosted} inline already on the PR)` : "") +
+                  (r.reviewSkipped ? " (summary updated; no new review needed)" : ""),
               )
             }
           }
@@ -195,10 +211,22 @@ export const ReviewCommand = cmd({
       }
       // altimate_change end
 
-      // Gate: exit non-zero when blocking, so CI fails the check.
-      if (env.mode === "gate" && env.verdict === "REQUEST_CHANGES") {
-        process.exitCode = 2
-      }
+      const code = reviewExitCode(env)
+      if (code) process.exitCode = code
     })
   },
 })
+
+/** Exit code when the review hit an internal exception (see `internalFailure`). */
+export const EXIT_INTERNAL_FAILURE = 3
+/** Exit code in gate mode when the verdict blocks. */
+export const EXIT_BLOCKED = 2
+
+/** The process exit code for a completed review: an internal failure fails the
+ *  job in every mode (an uncaught exception did, before failures were caught
+ *  and reported); gate mode also fails it on a blocking verdict. */
+export function reviewExitCode(env: Pick<VerdictEnvelope, "mode" | "verdict" | "internalFailure">): number {
+  if (env.internalFailure) return EXIT_INTERNAL_FAILURE
+  if (env.mode === "gate" && env.verdict === "REQUEST_CHANGES") return EXIT_BLOCKED
+  return 0
+}

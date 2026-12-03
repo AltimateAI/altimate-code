@@ -96,7 +96,7 @@ below it fill gaps and add context without ever overriding a proof.
 
 ## Quick start (local)
 
-Run the reviewer on your working-tree changes against `origin/main`:
+Run the reviewer on your working-tree changes against the branch you will merge into (the remote default branch unless `--base` says otherwise):
 
 ```bash
 altimate review                 # human-readable summary
@@ -108,16 +108,25 @@ Options:
 
 | Flag | Description |
 |------|-------------|
-| `--base <ref>` | Base git ref. Defaults to the merge-base with `origin/main`. |
-| `--head <ref>` | Head git ref. Omit to review the working tree. |
+| `--base <ref>` | Base git ref. Defaults to the pull request's target branch in CI (GitHub `pull_request.base.ref` or `GITHUB_BASE_REF`, GitLab `CI_MERGE_REQUEST_TARGET_BRANCH_NAME`), else the remote default branch. Always reduced to the merge-base with the head, so commits the base gained after the PR branched are never reviewed. In CI, a shallow checkout is handled when the base comes from the PR's target branch: that branch is fetched and the history deepened until the merge-base is found. If that fails (no `origin`, no access, a fetch that times out), the review stops with an error rather than diffing against another branch. An explicit `--base` is never fetched: in a shallow checkout it needs full history (`fetch-depth: 0`). |
+| `--head <ref>` | Head git ref. Omit to review the working tree. A ref the checkout lacks (a shallow CI clone: the PR head behind GitHub's test merge, or `origin/<branch>`) is fetched from `origin`; when that fails, the review stops with an error naming `--head`. |
 | `--manifest <path>` | Path to the compiled `manifest.json`. When omitted, the reviewer walks up from the current directory to find the nearest `dbt_project.yml` and uses its adjacent `target/manifest.json`; the discovered path is logged to stderr. |
-| `--mode comment\|gate` | `comment` never blocks; `gate` exits non-zero on `REQUEST_CHANGES`. |
+| `--mode comment\|gate` | `comment` never fails the job on the verdict; `gate` exits non-zero on `REQUEST_CHANGES`. Either mode exits `3` on an internal exception. See [exit codes](#exit-codes). |
 | `--severity <level>` | Minimum severity to surface: `critical`, `warning`, `suggestion`. |
 | `--post` | Post the verdict to the GitHub PR (uses `GITHUB_TOKEN` + the Actions event). |
 | `--no-ai` | Disable the advisory LLM reviewer lane (no model calls / cost) — deterministic-only. |
 | `--explain-tier` | Emit the classifier's tier-reason list on the verdict envelope so you can see why a diff was rated `trivial`, `lite`, or `full`. Reasons already surface in the PR comment for `full`-tier runs — this flag adds them to `trivial`/`lite` for debugging. |
 | `--force-tier <tier>` | **[EXPERIMENTAL / bench debug]** Bypass the classifier and force `trivial` / `lite` / `full`. The verdict envelope carries `tierForced: true` and the classifier's original decision for audit. |
 | `--json` / `--output <file>` | Emit the verdict envelope as JSON. |
+
+<a id="exit-codes"></a>Exit codes:
+
+| Code | When |
+|------|------|
+| `0` | The review completed without an internal exception, and in `gate` mode the verdict is not `REQUEST_CHANGES`. An engine fault, a model without compiled SQL, or a side of a changed file that could not be read makes the verdict COMMENT and still exits `0`, in both modes. |
+| `2` | `gate` mode, the verdict is `REQUEST_CHANGES`, and there was no internal exception. |
+| `3` | The review hit an internal exception (a check or a file's review threw), in any mode. It takes precedence over `2`. The verdict and comment are still produced and name the failure; the envelope carries `internalFailure: true`, and the verdict is never APPROVE. |
+| `1` | The review could not run at all (bad arguments, no git repository, an unreadable base). |
 
 > **Full vs lint-only.** With a compiled `manifest.json` present, the reviewer
 > proves lineage and equivalence exactly. Without it (or without a warehouse) it
@@ -199,6 +208,38 @@ jobs:
           #                      model_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
 ```
 
+### What the review needs (and what each input unlocks)
+
+| Input | How to produce it | Unlocks |
+|---|---|---|
+| The PR's target branch and the merge-base | Fetched automatically from `origin` when the checkout is shallow; `fetch-depth: 0` avoids the extra fetches | Correct base: the diff starts at the merge-base with the PR's target branch. When it can't be fetched, the review stops with an error, never a silent fallback to `main`. |
+| `target/manifest.json` | `dbt compile` (or `dbt parse` for lint + lineage only) | Blast radius, lineage breakage, tiering. Without it the run is lint-only. |
+| `target/compiled/…` | `dbt compile` | Engine checks on the head (lint, grade, PII, grain). |
+| `target-base/compiled/…` | Compile the base ref into `target-base/` (below) | Equivalence proofs and column-breakage for modified models. |
+| `target/catalog.json` | `dbt docs generate` | Complete warehouse columns for column-lineage breakage. |
+
+Compiling the base (optional, for equivalence and column-breakage):
+
+```yaml
+      - name: Compile the base into target-base/
+        run: |
+          # The review diffs against the merge-base, not the target branch tip.
+          git worktree add ../base "$(git merge-base "origin/${{ github.base_ref }}" HEAD)"
+          (cd ../base && dbt deps && dbt compile --target-path "$GITHUB_WORKSPACE/target-base")
+```
+
+With `project_dir`, compile from that folder and write next to its own
+`target/`: `(cd ../base/<project_dir> && dbt deps && dbt compile --target-path "$GITHUB_WORKSPACE/<project_dir>/target-base")`.
+
+**Monorepos:** set `project_dir` to the folder holding `dbt_project.yml`. Only
+changes inside it are reviewed, `manifest_path` is resolved relative to it, and
+changes elsewhere are counted in the comment.
+
+**What the comment tells you it could not check:** findings the engine could not
+decide, models without compiled SQL, files outside the project, and whether the
+advisory AI lane ran, was skipped, timed out or failed (with the reason). The
+same facts are in the envelope (`scope`, `ai`) and the `review_run` telemetry.
+
 ### Model & credentials for the advisory lane
 
 The deterministic engine (lineage, equivalence, PII, grade, lint — the only layer
@@ -222,6 +263,18 @@ dropped on the next run. `--post` targets **GitHub** PRs (it reads `GITHUB_TOKEN
 run with `--json`/`--output` and post the verdict using that platform's own API —
 native GitLab posting is not yet built in.
 
+The summary comment is updated in place only if the token's own account posted it.
+For a personal access token, the account is the `/user` login. For Actions' own
+`GITHUB_TOKEN`, it is `github-actions[bot]`. A GitHub App installation token cannot
+read `/user`, so set `ALTIMATE_REVIEW_BOT_LOGIN` to the app's bot login (for example
+`my-app[bot]`). Without it, outside Actions, each run posts a new summary comment
+rather than risk editing another bot's comment. Inside Actions, an App token without
+the variable is treated as `github-actions[bot]`: it never finds the summary it
+posted earlier and adds a new one on every run, and if the PR already has a
+`github-actions[bot]` summary it updates that one and no longer recognises its own
+inline comments, so they are posted again. Set `ALTIMATE_REVIEW_BOT_LOGIN` whenever
+the review posts with an App token.
+
 ## Configuration — `.altimate/review.yml`
 
 Per-repo configuration, the analogue of an `AGENTS.md`. Tune the rubric, choose
@@ -232,7 +285,14 @@ mode: comment                 # comment | gate
 severityThreshold: suggestion
 manifestPath: target/manifest.json
 dialect: snowflake
-reviewers: []                 # empty = risk-tier defaults; or pin lanes
+# portability: true           # cross-engine advice. Unset: off once the engine is known
+                              # (configured or detected). An explicit value applies even when
+                              # the engine is unknown. Set true for multi-adapter packages.
+reviewers: []                 # empty = risk-tier defaults; or pin lanes (sql_quality, lineage_breakage,
+                              # semantic_change, contract_violation, pii_exposure, materialization,
+                              # warehouse_cost, test_coverage, dbt_patterns, ai_review); any other
+                              # name selects no lane and is ignored with a warning (idempotency
+                              # checks run in dbt_patterns)
 dataDiff:                     # OFF by default — see "Data-diff in CI" below
   enabled: false
   warehouse: ""               # connection name; empty = default connection
@@ -241,15 +301,221 @@ exclude:
 riskTierPathTokens:           # OFF by default — see "Risk-tier path tokens" below
   finops: [preset:finops]     # promote any FinOps-named path to `full` tier
   pii: [ssn, email, phone]    # or supply your own case-insensitive tokens
+allowForceTier: true          # set false in gate CI: --force-tier is then rejected
 rubric:
   blockOn: [lineage_breakage, contract_violation, pii_exposure, semantic_change]
   warningPatternThreshold: 3
+  blockingRules: []           # catalog rule ids allowed to block (default: engine only)
   thresholds:
     warehouseCostMinRows: 1000000
   exclusions:
     allowSelectStarInStaging: true
     skipNonProdModels: true
 ```
+
+### Which policy applies, and what can block
+
+- **The base branch's `.altimate/review.yml` applies.** The file is read from the
+  commit the PR branched from, so a PR cannot relax the rules it is reviewed
+  under (switch to `comment` mode, drop a `blockOn` category, exclude its own
+  paths). If the PR edits the file, the comment lists the changed settings; they
+  take effect after merge. The applied policy's hash is signed into the envelope
+  (`policy`). The action's `mode` and `severity_threshold` inputs (`--mode`,
+  `--severity`) can only tighten a base policy: they cannot turn `mode: gate`
+  into `comment` or raise its severity threshold. Other workflow steps are still
+  PR-editable, so protect `.github/` with CODEOWNERS or branch rules.
+- **Only the deterministic engine blocks.** Findings carry an `origin`:
+  `engine` (AST, lineage, manifest, equivalence, data-diff), `catalog` (pattern
+  rules) or `ai`. Only `engine` findings count toward REQUEST_CHANGES. A pattern
+  rule you trust can be allowed to block by naming its id in
+  `rubric.blockingRules`. One pattern finding blocks without being named: a
+  highly sensitive PII column proven new when the base or the head cannot be
+  compiled, so the engine has nothing to compare (see the **PII** bullet under
+  "What the PR comment shows"). The advisory AI lane never blocks.
+- **Upgrading a `gate` setup.** Before this policy, any critical finding in a
+  `blockOn` category could block, including pattern rules such as the regex
+  PII check. Now pattern-rule findings comment but don't block, except the one
+  highly sensitive PII finding described in the previous bullet. To keep
+  another pattern rule blocking, add its id to `rubric.blockingRules`.
+- **A blocking review stays until it is dismissed.** The review re-runs on each
+  push and posts its own verdict; an earlier blocking review is not dismissed
+  automatically.
+
+### What the PR comment shows
+
+- **One summary comment**, updated in place on every push, capped at about
+  5,000 characters. Critical findings come first; anything that does not fit is
+  counted, and the full list is always in the job log and the verdict envelope
+  (`altimate review --json --output <file>`). Local CLI output is never truncated.
+- **Repeated findings are grouped:** the same rule and message (ignoring model
+  and column names) at the same severity on three or more models is one bullet
+  listing the models, with each model's own names when they differ. Local CLI output lists every
+  finding with its location.
+- **Inline comments only on lines of the PR's diff.** Findings computed on
+  compiled SQL, or on unchanged lines, stay in the summary.
+- **No re-posting on reruns:** each inline comment carries the finding's
+  fingerprint, so a push does not repeat findings already on the PR, and a
+  non-blocking rerun with nothing new and the same headline as the bot's last
+  review only updates the summary.
+- **PII:** flagged only for PII columns the change newly exposes, not for
+  columns the base already surfaced. A table read under another schema is the
+  same table only when the model's own code reads it the same way on both sides,
+  compiled into another environment: the same `ref` or `source` call or table
+  name (the quote style and spacing inside a `ref` or `source` call aside; a
+  quoted SQL name is compared as written). So qualifying a raw table name
+  (`from customers` → `from analytics.customers`) is reported: the qualified
+  name may be another table. A model whose compiled table name is not the name
+  in its `ref` (an `alias`, a version such as `ref('customers', v=2)`, a custom
+  alias macro, a source `identifier:`) counts as the same table when no
+  relation in the model's code was added or replaced (removing a join to a
+  table with another name is fine). When a relation was replaced, even an unrelated join, the compiled
+  name cannot be tied to the unchanged call, so it counts as a different table
+  and can block; this also holds for a table read through an ephemeral model
+  (its compiled CTE reads a table the model's code never names). A changed
+  schema, `source`, `var` or package (`ref('a', 'm')` → `ref('b', 'm')`) a
+  relation is built from is a different table, and so is one built from a
+  `{% set %}` variable (`{{ s }}.customers`) when a plain string value of that
+  variable was replaced by another (`'masked'` → `"raw"`, in any of its
+  assignments; the quote style and `{# … #}` comments do not count), and,
+  under another schema, a quoted name whose case changed. When the code cannot
+  decide (such a model only gained a relation; its SQL is a shape the review
+  does not fully parse and no relation it lists was replaced, or it lists none,
+  as when a macro emits the query; it reads two different relations with one
+  table name, such as two `source()` calls for `customers`, or a second one was
+  added or removed beside an unchanged one; a `ref` gained or lost a package
+  argument; a `{% set %}` the relation names changed in another way, such as an
+  expression, a block or an added assignment; or another `{% set %}` variable
+  changed while a relation is built from Jinja), the column is reported as a
+  non-blocking warning that may predate the PR. Renaming a CTE or a subquery
+  alias, turning a CTE into a subquery, qualifying a column (`email`,
+  `l.email`, `leads.email`), adding a join, or reading a CTE through `select *`
+  instead of naming its columns, is not a change: a computed PII column
+  (`lower(email) as email`) is compared by how it is computed from the source
+  columns, not by how they are written or what its CTEs are called. Which
+  column sits in which argument does count (`coalesce(m.email, r.email)`
+  reversed, where `m` masks the column, is reported), also between two tables
+  with one name in different schemas (`crm.customers` and `erp.customers`);
+  when those two are `source()` calls compiled into another environment than
+  the base, the review cannot tell them apart, and a model that reads both gets
+  a non-blocking warning. An alias or qualifier inside `over (…)`,
+  `filter (…)` or `within group (…)` is not a change either, while a column
+  there switched to another table is. A read moved from one CTE or subquery to
+  another is reported, and so is one that skips a CTE that filters, joins or
+  groups, unless the new one is the old one plus a filter (fewer rows at most)
+  or is only a new layer on top; editing the CTE it reads is not
+  a change by itself, so a filter removed there is not detected. When a CTE's columns
+  cannot be listed (`* replace (…)`, a struct field), any change to its body
+  counts; when only the new version is in a shape the review does not follow
+  (DuckDB `from … select`), the column is a non-blocking warning. A `ref` or
+  `source` call with a variable argument, a macro call that stands for a
+  relation, and an `{% if %}` that chooses the relation do not name their
+  table: a change around them is a non-blocking warning, never a swap. A source whose schema changes only in YAML
+  is flagged the same way when the same PR edits a `schema:`, `database:` or
+  `identifier:` key in a source YAML (a YAML file that declares `sources:`; a
+  deleted one counts; a schema set through a YAML anchor or a folded
+  multi-line value is not recognised) and also changes a model that reads a source; the warning
+  then covers every `source()` the reviewed models read, not only the edited
+  source. A PR that edits only the YAML gets no PII finding, and a `+schema`
+  set for sources in `dbt_project.yml`, a schema from `var()` or `env_var()`,
+  and changes made outside the PR are not detected. A UNION branch that
+  computes PII under a name the base already exposed (`lower(ssn) as email`) is
+  reported. After a first branch that selects `*` from a CTE or subquery whose
+  columns are all known, each later-branch column is matched to the output
+  column it lands in (`select *, 'web' as channel from c` puts `channel` after
+  all of `c`'s columns). After a `*` over a table, a `ref()`, a CTE that
+  itself selects `*`, or a `using`/`natural` join (which outputs each merged
+  column once), the columns are unknown, so any later-branch column (raw or
+  computed) at or after that `*`'s position may go unreported: it is matched
+  only by its position among the first branch's select items, which the `*`
+  throws off (a column past the last of them is a non-blocking warning). Any column
+  of a later branch that itself selects `*` (`… union all select * from s`)
+  is not reliably detected yet either. That
+  comparison needs the base version's SQL; when it can't be compiled, a PII
+  column is reported as a non-blocking warning that may predate the PR, unless
+  the base file's own SQL cannot have exposed that output column name: then it
+  is reported as new, as with a compiled base, and can block. The base cannot
+  have exposed the name when it does not name it anywhere outside comments
+  (string literals count), its final query has its own select list naming each
+  column (no `*`, though `count(*)` is fine as it reads no column; no dynamic column selector such as `COLUMNS(…)`, no source
+  selected as a whole row such as `select c` or `to_json(c)`, no struct or array
+  expansion such as `unnest(payload)`, no Unicode-escaped name such as
+  `U&"e\006Dail"`; a final `table c` or `from c` selects
+  every column), the review reads that base query fully (comments, string
+  literals and quoted names aside; a CTE column list such as `with x(a, b) as`,
+  a parenthesised UNION, an integer division `//`, a column named like an
+  unaliased `ref`, or a quote, block comment or dollar tag left unclosed leave
+  it undecided), and it holds no Jinja but `ref`, `source`, `config`, `this` and
+  `if`/`for`/`set` tags (a macro call, a variable or an `{% include %}` could
+  emit any column). The proof covers the output name and the source columns it reads:
+  `email as contact` is new only when the base names neither `contact` nor
+  `email`; over a base that already names `email` it is a non-blocking warning. The pattern check also blocks
+  without a compiled base when the diff adds a highly sensitive column (an SSN,
+  a passport or card number, a date of birth) to a `marts/` or `reporting/`
+  model, the base file's own SQL cannot expose that column (by the same test),
+  and the column reaches the model's output unmasked, directly or
+  through CTEs and subqueries, from the added line or from anywhere else in the
+  model. A column that is hashed, masked or dropped everywhere it is read
+  (`sha2(ssn)`, `right(ssn, 4)`, `* exclude (ssn)`) stays a warning; one that
+  only passes through a value-preserving expression (`coalesce(ssn, '')`,
+  `max(ssn)`) still blocks. So does one the review cannot rule out: in SQL it
+  cannot follow (Jinja that builds the select list, lateral or scalar
+  subqueries, unusual syntax), or in a model whose output also takes a `*` or a
+  Jinja column list over a table, whose columns the SQL does not show.
+  A model the PII check could not analyse is listed as not fully verified.
+- **Failures are never a clean pass:** if an engine check fails, a file's
+  review fails, or a changed model has no compiled head SQL (its engine and
+  PII checks were skipped), the comment names it and an otherwise clean
+  verdict becomes COMMENT, never APPROVE (envelope `engineErrors` and
+  `scope.unverified`); a real blocking finding still blocks. A file whose
+  review hit an internal exception, or a check that threw, also makes the CLI
+  exit `3` in every mode ([exit codes](#exit-codes)), so the CI job fails.
+  The comment never shows an error message: engine, git, file system and model
+  errors can quote connection strings, row values or tokens. It names the
+  engine check that failed (with a count), or the file whose review failed
+  with a fixed sentence for the kind of failure. The message itself is in the
+  job log, masked, and cut after the first credential it holds (nothing after
+  it is printed), on a line that starts with `altimate review:`, the kind,
+  and the check or file (for example `altimate review: engine_error
+  check=columnLineage: …`). The envelope records the kind as `category` on
+  `engineErrors` entries (`engine_error`, `internal_error`) and on failed files
+  in `scope.unverified` (`internal_error`, `file_unreadable`); a failed AI lane
+  sets `ai.state` to `error` with a fixed reason and logs `ai_error`. A failed
+  `git fetch` stops the review with a fixed message, and its log line carries
+  `git_fetch_failed` or `git_fetch_timeout`. A project
+  reviewed without `dbt compile` (parse-only) therefore never gets APPROVE for
+  a changed Jinja model. A failure on one file marks that file unverified and
+  the rest of the PR is still reviewed, and so does a changed model whose head
+  or base version could not be read. SQL the engine cannot parse in your
+  dialect is not an engine failure: any engine check that cannot parse it
+  abstains on that model, and the model is listed as not fully verified
+  (envelope `scope.unverified`, kind `abstained`). Such a model does not hold
+  back approval by itself. When the PII check could not analyse the base, a
+  PII column the head exposes cannot be told new or pre-existing: it is shown
+  as a warning (never blocking), which makes the verdict COMMENT. Likewise,
+  when the head of a model with downstream models parses but its output
+  columns cannot be listed (a `select *` over a table), whether it removes a
+  column they read cannot be decided: that is a warning (never blocking), so
+  the verdict is COMMENT. A head the parser could not read is only listed and
+  does not hold back approval. A parse failure on an unchanged downstream model that a changed
+  model is compared with (column lineage) is charged to the changed file. A
+  changed schema YAML file whose base or head version could not be read is
+  listed too. A Python model is not listed for
+  these: the SQL checks cannot parse Python, so their abstention says nothing
+  about it. A changed model whose base has no compiled SQL (the usual CI setup
+  without a `target-base/` compile) only weakens the base comparison: it does
+  not hold back approval, is not counted in the headline's "(N not fully
+  verified)", and is listed as "compared without compiled base SQL". A changed
+  model that the manifest marks disabled (`enabled: false`, or listed only
+  under `disabled`) is not built by dbt, so it has no compiled SQL by design:
+  that is not counted as a gap and does not hold back approval. Every check
+  that reads the model's own SQL still runs (the catalog, dbt patterns, PII,
+  and the engine checks when compiled SQL exists), since "disabled" comes from
+  the PR's own manifest. The model is listed as "disabled in this manifest:
+  dbt does not build them, so no compiled SQL is expected; the checks that
+  read the model's own SQL still ran". The exemption applies only when the
+  manifest is newer than the model file; with an older manifest the model
+  counts as having no compiled head SQL. A model disabled only in some targets
+  (`enabled: "{{ target.name != 'ci' }}"`) is judged by the manifest you pass.
 
 ### Risk-tier path tokens
 
@@ -320,9 +586,16 @@ run against the **same** warehouse (base-compiled vs head-compiled SQL):
  "database":"ANALYTICS","schema":"DBT_CI"}
 ```
 
-When no connection resolves, the data-diff lane **skips silently** — the review
-still runs every other lane. Data-diff never blocks on its own; it surfaces a
-`warning` so a human confirms the data impact is intended.
+When no connection or driver is configured, the data-diff lane **skips
+silently** — the review still runs every other lane. When a configured
+connection fails (it cannot connect, the query fails, or it times out), or the
+`warehouse:` value names a connection that does not exist, that is
+an engine error: the comment names the `dataDiff` check, and the envelope's
+reason says the class of failure (`connection`, `query`, `timeout` or
+`unknown`). The driver's message, which can quote row values, is not written
+anywhere, not even the job log: the log line carries the class only. The run is not approved until a later run completes the data
+diff without error. Data-diff never blocks on its own; it surfaces a `warning`
+so a human confirms the data impact is intended.
 
 > **Least privilege:** use a read-only CI role scoped to the schemas under review.
 > The lane only issues `SELECT`s against the compiled base/head SQL.
@@ -353,11 +626,13 @@ reviewer does **not** re-implement Jinja — it consumes dbt's own compiled outp
    the unified diff to detect structural anti-patterns. This lane needs no
    warehouse and catches the majority of real-world failures.
 2. **Engine lanes** (equivalence, grade, lint, PII) consume **dbt-compiled SQL**
-   from `target/compiled/<project>/…` (HEAD) and `target-base/compiled/…` (BASE),
+   from the head's compiled folder (next to the manifest, else the project's
+   target path, else `target/compiled/<project>/…`) and `target-base/compiled/…` (BASE),
    produced by `dbt compile`. To enable full equivalence verdicts, compile both
    the base and head refs in CI (the base into `target-base/`, the Recce
-   convention). Without compiled SQL the engine lanes fall back to raw and stay
-   *undecidable* (never fabricated) — the `dbt-patterns` lane still runs.
+   convention). A model without compiled SQL is never sent to the engine as raw
+   Jinja: it is listed as **not verified** (with the reason) in the comment and in
+   the envelope's `scope.unverified`, and the `dbt-patterns` lane still runs.
 
 ## What it checks — deterministic rule catalog
 

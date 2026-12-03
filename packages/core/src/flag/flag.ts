@@ -157,6 +157,15 @@ export const Flag = {
     const value = env("ALTIMATE_DISABLE_SCHEMA_VALUES")?.trim().toLowerCase()
     return value !== undefined && value !== "" && value !== "0" && value !== "false"
   },
+  /**
+   * Skips the background install of `@opencode-ai/plugin` into config dirs (see
+   * `ConfigPlugin.shouldInstallDependencies`). The test suite sets it: an install one test
+   * starts is not awaited, outlives the test and runs inside the test process. Same
+   * fail-closed parsing as ALTIMATE_DISABLE_WORKSPACE.
+   */
+  get ALTIMATE_DISABLE_DEPENDENCY_INSTALL() {
+    return killSwitchSet(env("ALTIMATE_DISABLE_DEPENDENCY_INSTALL"))
+  },
   // altimate_change end
 
   // Evaluated at access time (not module load) because tests, the CLI, and

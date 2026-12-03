@@ -114,9 +114,12 @@ describe("assessment mode and plugin dependencies", () => {
   test("no dependency install is planned for a directory that would otherwise get one", async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), "assessment-deps-"))
     const pure = process.env.OPENCODE_PURE
+    // The suite's preload switches dependency installs off; this case needs them on to see assessment mode's effect.
+    const installOff = process.env.ALTIMATE_DISABLE_DEPENDENCY_INSTALL
     try {
       await fs.mkdir(path.join(dir, "node_modules"))
       delete process.env.OPENCODE_PURE
+      delete process.env.ALTIMATE_DISABLE_DEPENDENCY_INSTALL
       delete process.env.ALTIMATE_ASSESSMENT_MODE
       expect(ConfigPlugin.shouldInstallDependencies(dir, undefined)).toBe(true)
       process.env.ALTIMATE_ASSESSMENT_MODE = "1"
@@ -124,6 +127,8 @@ describe("assessment mode and plugin dependencies", () => {
     } finally {
       if (pure === undefined) delete process.env.OPENCODE_PURE
       else process.env.OPENCODE_PURE = pure
+      if (installOff === undefined) delete process.env.ALTIMATE_DISABLE_DEPENDENCY_INSTALL
+      else process.env.ALTIMATE_DISABLE_DEPENDENCY_INSTALL = installOff
       await fs.rm(dir, { recursive: true, force: true })
     }
   })

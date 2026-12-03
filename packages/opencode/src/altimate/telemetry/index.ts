@@ -1650,10 +1650,29 @@ export namespace Telemetry {
         mode?: string
         tier?: string
         tier_forced?: boolean
-        /** The envelope's fidelity flag: no reviewable files, no usable manifest for the changed
-         *  models, OR a surfaced finding whose engine analysis was undecidable. It does NOT mean
-         *  merely "no warehouse". */
+        /** The envelope's fidelity flag: no reviewable files, or no changed model resolved against
+         *  a manifest (lint-only). An undecidable finding alone no longer sets it — see
+         *  `undecided`. It does NOT mean merely "no warehouse". */
         degraded?: boolean
+        /** Surfaced findings whose engine analysis was undecidable. */
+        undecided?: number
+        /** Distinct models without compiled SQL (engine lanes skipped on a side). */
+        unverified_models?: number
+        /** Distinct files whose review failed or whose content could not be read. */
+        failed_files?: number
+        /** Distinct models on which a check could not parse the SQL. */
+        abstained_models?: number
+        /** The run was held back from approval because it did not complete (an engine
+         *  error, a failed file, or a model without compiled head SQL). */
+        incomplete?: boolean
+        /** Advisory AI lane outcome: ok | skipped | timeout | error. */
+        ai_state?: string
+        ai_duration_ms?: number
+        /** Where the review base came from (flag, github_event, default_branch, …). */
+        base_source?: string
+        out_of_scope_files?: number
+        /** Engine calls that threw during the review (their checks did not run). */
+        engine_errors?: number
         stale_manifest?: boolean
         critical?: number
         warning?: number

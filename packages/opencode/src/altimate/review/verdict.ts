@@ -1,6 +1,6 @@
 import z from "zod"
 import { createHmac, createHash } from "node:crypto"
-import { Finding, type Severity } from "./finding"
+import { Finding, type Severity, catalogRuleId, findingOrigin, normalizeRuleId } from "./finding"
 import { Rubric, DEFAULT_RUBRIC, blockingCategories } from "./rubric"
 
 /**
@@ -41,6 +41,33 @@ export const VCS_EVENT: Record<Verdict, "COMMENT" | "REQUEST_CHANGES"> = {
   REQUEST_CHANGES: "REQUEST_CHANGES",
 }
 
+/** A regex PII twin (`pii_into_mart`, `select-pii-columns`) that the review
+ *  marked as proven new without a compiled base. Only the orchestrator sets the
+ *  mark, and only on those two rules. */
+export function provenNewPii(f: Pick<Finding, "category" | "evidence">): boolean {
+  if (f.category !== "pii_exposure") return false
+  const result = f.evidence?.result as { rule?: unknown; provenNew?: unknown } | undefined
+  return result?.provenNew === true && (result.rule === "pii_into_mart" || result.rule === "select-pii-columns")
+}
+
+/** Whether a finding may influence the verdict: deterministic engine
+ *  findings always; catalog (pattern) findings only when the rubric names the
+ *  rule in `blockingRules`; advisory AI findings never.
+ *
+ *  One catalog finding counts without being named: a PII twin the review
+ *  proved new against a base it could not compile (`provenNewPii`). The engine
+ *  cannot decide that case, and an unreported new SSN is the costlier error. */
+export function verdictEligible(f: Finding, rubric: Rubric = DEFAULT_RUBRIC): boolean {
+  const origin = findingOrigin(f)
+  if (origin === "engine") return true
+  if (origin === "ai") return false
+  if (provenNewPii(f)) return true
+  const rule = catalogRuleId(f)
+  if (!rule) return false
+  const id = normalizeRuleId(rule)
+  return rubric.blockingRules.some((r) => normalizeRuleId(r) === id)
+}
+
 /**
  * Compute the verdict purely from findings + rubric. Faithful to Cloudflare's
  * bias-toward-approval rubric:
@@ -48,21 +75,20 @@ export const VCS_EVENT: Record<Verdict, "COMMENT" | "REQUEST_CHANGES"> = {
  *  - >= warningPatternThreshold warnings         → REQUEST_CHANGES (risk pattern)
  *  - any finding at all                          → COMMENT
  *  - nothing                                     → APPROVE
+ * Only verdict-eligible findings (see verdictEligible) count toward a block:
+ * the docs promise that only the deterministic engine blocks, so a regex rule
+ * or the AI lane can comment but never fail the gate on its own.
  */
 export function computeIdealVerdict(findings: Finding[], rubric: Rubric = DEFAULT_RUBRIC): Verdict {
   if (findings.length === 0) return "APPROVE"
   const blockers = blockingCategories(rubric)
-  const hasBlockingCritical = findings.some((f) => f.severity === "critical" && blockers.has(f.category))
+  const eligible = findings.filter((f) => verdictEligible(f, rubric))
+  const hasBlockingCritical = eligible.some((f) => f.severity === "critical" && blockers.has(f.category))
   if (hasBlockingCritical) return "REQUEST_CHANGES"
   // Count only confidently-warned findings toward the risk pattern. Undecidable
   // ("unknown") warnings — e.g. equivalence that couldn't be proven — must not
   // accumulate into a block; that would let unprovable refactors fail the gate.
-  // Advisory LLM findings (layer 3) are EXCLUDED: the lane is advisory-only and must
-  // never influence the verdict, so its warnings cannot accumulate into a block
-  // (otherwise a chatty or prompt-injected AI review could force REQUEST_CHANGES).
-  const warningCount = findings.filter(
-    (f) => f.severity === "warning" && f.confidence !== "unknown" && f.evidence?.tool !== "ai-review",
-  ).length
+  const warningCount = eligible.filter((f) => f.severity === "warning" && f.confidence !== "unknown").length
   if (warningCount >= rubric.warningPatternThreshold) return "REQUEST_CHANGES"
   return "COMMENT"
 }
@@ -88,6 +114,59 @@ export const EngineVersions = z.object({
   cliVersion: z.string().optional(),
 })
 export type EngineVersions = z.infer<typeof EngineVersions>
+
+/** The kind of a failure, as public output shows it (see `failure.ts`):
+ *  an engine call failed; the review's own code threw; a side of a changed file
+ *  could not be read; `git fetch` failed or ran out of time; the AI lane failed. */
+export const FailureCategory = z.enum([
+  "engine_error",
+  "internal_error",
+  "file_unreadable",
+  "git_fetch_failed",
+  "git_fetch_timeout",
+  "ai_error",
+])
+export type FailureCategory = z.infer<typeof FailureCategory>
+
+/** What the review looked at: the resolved base, and files it deliberately
+ *  did not review. Signed with the rest of the envelope so a verdict computed
+ *  against the wrong base, or with models left unverified, is auditable. */
+export const ReviewScope = z.object({
+  /** Ref the base was resolved from (e.g. `origin/deployment`). */
+  baseRef: z.string().optional(),
+  /** Merge-base commit the diff and the old file versions were taken from. */
+  baseSha: z.string().optional(),
+  baseSource: z
+    .enum(["flag", "github_event", "github_env", "gitlab_env", "remote_default", "default_branch", "parent"])
+    .optional(),
+  /** dbt project directory relative to the repository root ("" = root). */
+  projectRoot: z.string().optional(),
+  /** Changed files outside the dbt project: counted, not reviewed. */
+  outOfScopeFiles: z.number().int().nonnegative().optional(),
+  /** Non-model renames with unchanged content, name, role and layer (pure moves): not re-reviewed. */
+  movedUnchangedFiles: z.number().int().nonnegative().optional(),
+  /** Changed models the manifest marks disabled: dbt does not build them, so
+   *  missing compiled SQL is not a gap. Their own SQL is still checked. */
+  disabledModels: z.array(z.string()).optional(),
+  /** Models the engine lanes could not verify, with the reason and its kind:
+   *  `failed` (the file's review threw, or a side the diff names could not be
+   *  read), `abstained` (a check could not analyse
+   *  the SQL), `not_compiled` (no compiled SQL; engine lanes skipped). `side`
+   *  says which version lacked compiled SQL. */
+  unverified: z
+    .array(
+      z.object({
+        path: z.string(),
+        reason: z.string(),
+        kind: z.enum(["failed", "abstained", "not_compiled"]).optional(),
+        /** For a `failed` entry: the failure category. */
+        category: FailureCategory.optional(),
+        side: z.enum(["head", "base"]).optional(),
+      }),
+    )
+    .optional(),
+})
+export type ReviewScope = z.infer<typeof ReviewScope>
 
 export const VerdictEnvelope = z.object({
   version: z.literal("1"),
@@ -120,6 +199,42 @@ export const VerdictEnvelope = z.object({
    *  against out-of-date metadata — a stderr warning alone is easy for CI to
    *  swallow. */
   staleManifest: z.boolean().optional(),
+  /** Base resolution and review coverage (see ReviewScope). */
+  scope: ReviewScope.optional(),
+  /** Engine calls that failed during the review. Their checks did not run, so
+   *  the verdict is never a clean APPROVE when this is present. */
+  engineErrors: z
+    .array(
+      z.object({
+        method: z.string(),
+        reason: z.string(),
+        count: z.number().int().positive(),
+        category: FailureCategory.optional(),
+      }),
+    )
+    .optional(),
+  /** True when the review itself hit an internal exception (a file whose
+   *  review failed, a lane that threw). The CLI then exits non-zero in every
+   *  mode, as an uncaught exception did before these were caught and reported. */
+  internalFailure: z.literal(true).optional(),
+  /** The review policy applied: from the base branch, the working tree, or
+   *  defaults; its hash; and settings the PR changes but that were not applied. */
+  policy: z
+    .object({
+      source: z.enum(["base", "working_tree", "default"]),
+      hash: z.string(),
+      changedInPr: z.array(z.string()).optional(),
+    })
+    .optional(),
+  /** Advisory AI lane outcome: ran, skipped, timed out or failed, and why. */
+  ai: z
+    .object({
+      state: z.enum(["ok", "skipped", "timeout", "error"]),
+      reason: z.string().optional(),
+      model: z.string().optional(),
+      durationMs: z.number().int().nonnegative().optional(),
+    })
+    .optional(),
   /** ISO timestamp; injected by the caller (no clock access in pure code). */
   generatedAt: z.string().optional(),
   /** Optional break-glass override record. */
@@ -178,6 +293,11 @@ export interface BuildEnvelopeInput {
   tierClassified?: RiskTier
   /** True when mtime signals the manifest predates a change-affecting file. */
   staleManifest?: boolean
+  scope?: ReviewScope
+  ai?: VerdictEnvelope["ai"]
+  policy?: VerdictEnvelope["policy"]
+  engineErrors?: VerdictEnvelope["engineErrors"]
+  internalFailure?: boolean
 }
 
 function summarize(findings: Finding[], degraded: boolean): VerdictEnvelope["summary"] {
@@ -186,10 +306,257 @@ function summarize(findings: Finding[], degraded: boolean): VerdictEnvelope["sum
   return { critical: tally.critical, warning: tally.warning, suggestion: tally.suggestion, degraded }
 }
 
+/** A credential-named key (`password`, ODBC `PWD`, `passphrase`, `private_key`,
+ *  `AccountKey`, `credentials`, npm `_auth`, …), also with a short prefix
+ *  (`db_password`, `PGPASSWORD`, `aws_secret_access_key`), or a whole-word SAS
+ *  `sig`, `pass` or `pw` (`bypass=1` is not a key), or a whole-word token
+ *  count (`max_tokens`: a value its exemption does not cover is masked), a
+ *  `:`, `=` or `=>` separator, and its whole value: a quoted value with spaces and escaped
+ *  quotes (to the end of the text when the quote is unterminated), an ODBC
+ *  `{…}` value (a `}` in it is written `}}`), or a bare value to the next
+ *  whitespace, carried on (never across a line) over a separator that spaces
+ *  cut off: `PWD = a;TOKEN = b`, and `PWD: a;TOKEN: b` after a `;`/`&` field. Quantifiers are bounded so the
+ *  pattern stays linear on any input. */
+const SECRET_VALUE_RE =
+  /(["']?)\b((?:[\w-]{0,40}?(?:pwd|passw(?:or)?d|passphrase|private[-_]?key|(?:secret|account|access)[-_]?key|client[-_]?secret|secret|api[-_]?key|(?:auth|access)[-_]?token|token|credentials|sharedaccesssignature|_auth))|sig|pass|pw|(?:max|total)[-_]?tokens)\1(\s{0,16}(?:=>|[:=])\s{0,16})("(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.|'')*(?:'|$)|\{(?:[^}]|\}\})*(?:\}|$)|\S+(?:[ \t]{0,16}(?:=>|[:=])[ \t]{0,16}\S+|(?<=[;&,"'{}()\[\]|!][\w .-]{1,64}["']?[:=>])[ \t]{1,16}\S+){0,64})/gi
+
+/** A PEM or PGP private key, to its END line or to the end of the text. */
+const PEM_KEY_RE = /-----BEGIN [A-Z0-9 ]{0,40}KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]{0,40}KEY(?: BLOCK)?-----|$)/g
+
+/** A three-part JSON Web Token. */
+const JWT_RE = /\beyJ[\w-]{2,}\.[\w-]{2,}\.[\w-]{2,}/g
+
+/** Not a credential although the key names one: a count (`max_token=4096`,
+ *  `TOTAL_TOKEN: 5`), the shell's working directory (`PWD=/home/runner` or
+ *  `OLDPWD=…` as a variable of its own, at the start or after whitespace: an
+ *  ODBC `;PWD=/…`, `MYSQL_PWD=~…` or `key_file_pwd=/…` is a password), or a
+ *  parser naming a token (`Unexpected token: FROM`, `expected token: identifier`,
+ *  `column token: expected string`). */
+function notASecret(key: string, value: string, before: string): boolean {
+  if (/^(?:max|total)[-_]?tokens?$/i.test(key) && /^\d+$/.test(value)) return true
+  if (/^(?:OLD)?PWD$/.test(key) && /^[/~]/.test(value) && (before === "" || /\s$/.test(before))) return true
+  if (!/^token$/i.test(key)) return false
+  return /\b(?:un)?expected\s+$/i.test(before) || /^(?:(?:un)?expected|found|got)$/i.test(value)
+}
+
+/** Words a diagnostic puts after `Basic` or `Bearer` (`Bearer token missing`,
+ *  `expected Bearer but got Basic`, `basic authentication is not enabled`, a
+ *  `WWW-Authenticate: Bearer realm="api"` challenge). Any other value is
+ *  masked, whatever its shape: no decoding or length rule can tell every
+ *  credential (Latin-1 or truncated base64, a raw token) from a word, so an
+ *  unlisted word is masked too, which is the safe direction. */
+const AUTH_SCHEME_WORDS = new Set([
+  "token",
+  "tokens",
+  "missing",
+  "required",
+  "realm",
+  "authentication",
+  "auth",
+  "credentials",
+  "invalid",
+  "expired",
+  "error",
+  "failed",
+  "header",
+  "scheme",
+  "type",
+  "value",
+  "basic",
+  "bearer",
+  "present",
+  "prefix",
+  "supported",
+  "is",
+  "but",
+  "not",
+  "in",
+  "on",
+  "got",
+  "expected",
+  "allowed",
+  "accepted",
+  "rejected",
+  "only",
+  "or",
+  "and",
+  "authorization",
+  "syntax",
+  "has",
+  "was",
+  "were",
+  "are",
+  "for",
+  "from",
+  "could",
+  "must",
+  "with",
+  "signature",
+  "audience",
+  "format",
+  "cannot",
+  "does",
+])
+
+/** True when the value after `Basic`/`Bearer` is a diagnostic word. Trailing
+ *  punctuation and quotes are ignored for the lookup (`Bearer token.`), and so
+ *  is an auth-param's `=` (`realm=`). */
+function authSchemeWord(value: string): boolean {
+  return AUTH_SCHEME_WORDS.has(value.replace(/[.,;:!?)\]}"'=]+$/, "").toLowerCase())
+}
+
+/** `Bearer`/`Basic` and the up to four words after it. */
+const AUTH_PHRASE_RE = /\b(?:bearer|basic)(?:(?:\s{0,16}[:,;]\s{0,16}|\s{1,16})["']?[^\s"',;:]+["']?){1,4}/gi
+const AUTH_PHRASE_WORD = /(\s{0,16}[:,;]?\s{0,16})(["']?)([^\s"',;:]+)(["']?)/g
+
+/** An opaque credential: 20+ token characters (base64 padding only at the
+ *  end) with a digit and either mixed case or `+`, `/` or `=`. Hostnames,
+ *  error codes (`ErrorCode=AADSTS700082`) and class names do not fit. */
+function credentialShaped(word: string): boolean {
+  return (
+    /^[A-Za-z0-9+/_-]{20,}={0,2}$/.test(word) &&
+    /\d/.test(word) &&
+    (/[a-z]/.test(word) && /[A-Z]/.test(word) || /[+/=]/.test(word))
+  )
+}
+
+/** In a `Bearer`/`Basic` phrase, after up to three listed words, a
+ *  credential-shaped word is masked (`Bearer token is <value>`). */
+function maskShapedAfterWords(phrase: string): string {
+  const head = /^(?:bearer|basic)/i.exec(phrase)![0]
+  let listed = 0
+  let done = false
+  const rest = phrase.slice(head.length).replace(AUTH_PHRASE_WORD, (whole, sep, q1, word: string, q2) => {
+    if (done) return whole
+    if (authSchemeWord(word) && listed < 3) {
+      listed++
+      return whole
+    }
+    done = true
+    // Sentence punctuation after the value is not part of it (`… is <value>.`).
+    const tail = /[.,;:!?)\]}]*$/.exec(word)![0]
+    const value = tail ? word.slice(0, -tail.length) : word
+    return listed && credentialShaped(value) ? `${sep}${q1}[REDACTED]${tail}${q2}` : whole
+  })
+  return head + rest
+}
+
+/** Mask the value of every credential-keyed field. A bare value is masked to
+ *  the next whitespace as one span, later `;k=v` / `&k=v` fields included:
+ *  any split point can sit inside a secret, so `Server=x` after it is lost. A
+ *  quoted or `{…}` value ends at its closing quote, and the scan goes on to
+ *  the fields after it. An exempt value (a count, a directory, a parser word)
+ *  is exempt only when, minus trailing punctuation, it is one clean token, so
+ *  nothing can hide behind it (`PWD=/home/runner,password=…`). */
+function maskSecretValues(text: string): string {
+  return text.replace(SECRET_VALUE_RE, (whole, q: string, key: string, sep: string, value: string, offset: number) => {
+    const before = text.slice(Math.max(0, offset - 32), offset)
+    const bare = !/^["'{]/.test(value)
+    const core = bare ? value.replace(/[.,;:!?)\]}"']+$/, "") : value
+    if (!(bare && /[\s;&,"'{}=:>]/.test(core)) && notASecret(key, core, before)) return whole
+    return `${q}${key}${q}${sep}[REDACTED]`
+  })
+}
+
+// Known limits of `errorReason` (not masked): more than 16 spaces or tabs
+// between a key, its separator and its value, or after `Bearer`; a quoted
+// `"Authorization"` key; `Cookie:`/`Set-Cookie:` values; a key with a suffix
+// after the credential word (`SNOWFLAKE_PASSWORD_DEV`) and singular
+// `credential`; AWS `AKIA…`/`ASIA…` key ids and `X-Amz-Credential=`; Google
+// `AIza…` and Stripe `sk_live_…` keys; a value after `Bearer`/`Basic` and listed
+// words that is not credential-shaped (`Bearer token provided is invalid: <v>`
+// masks `provided`, not the value); an Oracle `scott/<pw>@db` string and a
+// schemeless `user:<pw>@host`; netrc `password <pw>`, `mysql -p<pw>` and a
+// pgpass line; a YAML block scalar; URL-encoded keys; look-alike characters in
+// a key; double-encoded JSON; a short value after `Bearer,` or `Bearer token,`;
+// a credential key followed by a quoted value with no separator (`password
+// "<value>" rejected`); and the rest of a bare value followed by a quoted or
+// braced one with spaces (the job-log sink in `failure.ts` withholds
+// everything after the first masked value for that reason). It also
+// over-masks: a long absolute file path reads as a blob, and the word after a
+// credential key is taken as its value.
+
+/** An error as one bounded line, for the job log only. No reason, comment,
+ *  envelope or telemetry field carries its output: those hold a failure
+ *  category and fixed text (`failure.ts`). A driver error can quote a
+ *  connection string, so credentials are masked before the cut: truncating
+ *  first could split a secret past the pattern that recognises it.
+ *
+ *  `redactSecrets` (the upgrade logs' masker) is not used: it masks the word
+ *  after `token`, which turns an engine's `unexpected token FROM` into noise,
+ *  and stops a value at the first space (`password='a b'` would keep `b'`).
+ *  Its credential shapes that apply here are below. */
+export function errorReason(err: unknown, max = 200): string {
+  return maskSecretValues((err instanceof Error ? err.message : String(err)).replace(PEM_KEY_RE, "[REDACTED]"))
+    .replace(/((?:proxy-)?authorization\s{0,16}[:=]\s{0,16})(["']?)\S+.*$/gim, "$1$2[REDACTED]")
+    // Listed words never let a credential-shaped word after them through
+    // (`Bearer token is <value>`, `Bearer credentials for <value>`).
+    .replace(AUTH_PHRASE_RE, maskShapedAfterWords)
+    // A credential can follow a naming word (`Bearer token <value>`,
+    // `Basic auth: <value>`): the word after it is checked too. After a `,`
+    // or `;` the next word usually starts a new clause, so only a
+    // credential-shaped one is masked there.
+    .replace(
+      /\b((?:bearer|basic)(?:\s{0,16}:\s{0,16}|\s{1,16})(?:tokens?|auth|credentials)(?:\s{0,16}:\s{0,16}|\s{1,16}))(["']?)([^\s"',;]+)/gi,
+      (whole, lead, q, value) => (authSchemeWord(value) ? whole : `${lead}${q}[REDACTED]`),
+    )
+    // The whole value up to a delimiter, so a `%`, `:` or `!` inside it does
+    // not leave its tail behind.
+    .replace(/\b((?:bearer|basic)(?:\s{0,16}:\s{0,16}|\s{1,16}))(["']?)([^\s"',;]+)/gi, (whole, kw, q, value) =>
+      authSchemeWord(value) ? whole : `${kw}${q}[REDACTED]`,
+    )
+    // userinfo in a URL of any scheme (`postgresql://user:pass@host`). A driver
+    // prints the password as given, so it may hold `@` or `/`: everything up to
+    // the last `@` of the URL is masked (a path with `@` loses its start too).
+    .replace(/\b([a-z][a-z0-9+.-]{0,30}:\/\/)\S{0,256}@/gi, "$1[REDACTED]@")
+    // An `@` the bounded pass could not reach (userinfo longer than its bound):
+    // the whole URL goes. One greedy match per URL keeps this linear.
+    .replace(/\b([a-z][a-z0-9+.-]{0,30}:\/\/)(\S*)/gi, (whole, scheme: string, rest: string) =>
+      rest.replace(/^\[REDACTED\]@/, "").includes("@") ? `${scheme}[REDACTED]` : whole,
+    )
+    .replace(JWT_RE, "[REDACTED]")
+    // provider-prefixed tokens, which are not key=value shaped
+    .replace(/\b(gh[pousr]_|github_pat_|glpat-|npm_|sk-|xox[baprs]-)[A-Za-z0-9_-]{8,}/g, "$1[REDACTED]")
+    .replace(/\b(dapi)[0-9a-f]{32}/gi, "$1[REDACTED]")
+    // long opaque blobs: hex digests and base64-ish secrets. Exactly 40 hex
+    // characters is a git commit SHA, which reasons quote and which is public.
+    .replace(/\b(?![0-9a-f]{40}\b)[0-9a-f]{32,}\b/gi, "[REDACTED]")
+    .replace(/\b(?![0-9a-f]{40}\b)[A-Za-z0-9+/]{40,}={0,2}\b/gi, "[REDACTED]")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, max)
+}
+
+/** True when the run itself broke: an engine call failed, a file's review
+ *  threw or its content could not be read, or a model had no compiled head SQL
+ *  (its engine and PII checks were skipped). Missing findings then mean "not
+ *  checked", so the run cannot APPROVE. A check that could not parse a model
+ *  (`abstained`) is not a broken run: SQL the engine does not support is
+ *  common, and blocking every such PR from approval would teach people to
+ *  ignore the gate. It is listed as not fully verified instead. A base without
+ *  compiled SQL likewise only weakens the base comparison. */
+export function reviewIncomplete(
+  input: Pick<BuildEnvelopeInput, "engineErrors" | "scope" | "internalFailure">,
+): boolean {
+  if (input.engineErrors?.length || input.internalFailure) return true
+  return (input.scope?.unverified ?? []).some(holdsBackApproval)
+}
+
+/** One `scope.unverified` entry keeps the run from approving: a file whose
+ *  review failed, or a model without compiled head SQL. Shared by the verdict
+ *  and the comment's banner, so the two cannot disagree. */
+export function holdsBackApproval(u: { kind?: string; side?: string }): boolean {
+  return u.kind === "failed" || (u.kind === "not_compiled" && u.side !== "base")
+}
+
 /** Assemble the verdict envelope (unsigned). Call signEnvelope to sign it. */
 export function buildEnvelope(input: BuildEnvelopeInput): VerdictEnvelope {
   const rubric = input.rubric ?? DEFAULT_RUBRIC
-  const ideal = computeIdealVerdict(input.findings, rubric)
+  // An engine failure, a file whose review failed, or a model without compiled
+  // head SQL means the run broke: "no findings" is then unknown, not clean, so
+  // the verdict cannot be APPROVE.
+  const computed = computeIdealVerdict(input.findings, rubric)
+  const ideal = computed === "APPROVE" && reviewIncomplete(input) ? "COMMENT" : computed
   const verdict = applyMode(ideal, input.mode)
   const degraded = input.degraded ?? input.findings.some((f) => f.degraded)
   return VerdictEnvelope.parse({
@@ -201,11 +568,16 @@ export function buildEnvelope(input: BuildEnvelopeInput): VerdictEnvelope {
     tierReasons: input.tierReasons,
     tierForced: input.tierForced,
     tierClassified: input.tierClassified,
-    findings: input.findings,
+    findings: input.findings.map((f) => ({ ...f, origin: findingOrigin(f) })),
     summary: summarize(input.findings, degraded),
     engine: EngineVersions.parse(input.engine ?? {}),
     manifestHash: input.manifestHash,
     staleManifest: input.staleManifest ? true : undefined,
+    scope: input.scope,
+    ai: input.ai,
+    policy: input.policy,
+    engineErrors: input.engineErrors,
+    internalFailure: input.internalFailure ? true : undefined,
     generatedAt: input.generatedAt,
   })
 }

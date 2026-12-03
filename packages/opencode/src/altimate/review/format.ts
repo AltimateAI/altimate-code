@@ -1,5 +1,5 @@
 import { type Finding, type Severity } from "./finding"
-import { type VerdictEnvelope } from "./verdict"
+import { holdsBackApproval, reviewIncomplete, type VerdictEnvelope } from "./verdict"
 
 /**
  * Render a verdict envelope for humans (PR summary markdown) and for the VCS
@@ -27,26 +27,54 @@ export function verdictHeadline(env: VerdictEnvelope): string {
   const counts =
     [critical && `${critical} critical`, warning && `${warning} warning`, suggestion && `${suggestion} suggestion`]
       .filter(Boolean)
-      .join(", ") || "no findings"
+      .join(", ") ||
+    // Without findings, a run that broke would otherwise read as merely quiet.
+    (reviewIncomplete(env) ? "no findings, the review did not complete" : "no findings")
   // tierClassified is optional in the schema — guard against externally-built
   // envelopes that mark tierForced without threading the original classification.
   const tierLabel = env.tierForced
     ? `${env.tier} tier — forced (was ${env.tierClassified ?? "unknown"})`
     : `${env.tier} tier`
-  return `${VERDICT_LABEL[env.verdict]} — ${counts} (${tierLabel})`
+  // An approval with checks left unverified says so where it is read first.
+  const unverified = unverifiedFiles(env)
+  const partial = env.verdict === "APPROVE" && unverified ? ` (${unverified} not fully verified)` : ""
+  return `${VERDICT_LABEL[env.verdict]} — ${counts}${partial} (${tierLabel})`
+}
+
+/** Distinct files listed as not fully verified. A base without compiled SQL
+ *  is not counted: it is the default CI setup and only weakens the base
+ *  comparison (it stays in the coverage notes). */
+function unverifiedFiles(env: VerdictEnvelope): number {
+  const counted = (env.scope?.unverified ?? []).filter((u) => !isBaseCompileGap(u))
+  return new Set(counted.map((u) => u.path)).size
+}
+
+const isBaseCompileGap = (u: { kind?: string; side?: string }) => u.kind === "not_compiled" && u.side === "base"
+
+/** Default size budget for the posted PR comment (characters). */
+export const SUMMARY_BUDGET_CHARS = 5_000
+/** The same rule on this many models or more collapses into one bullet. */
+export const GROUP_MIN_MODELS = 3
+
+export interface RenderOptions {
+  /** Character budget for the comment; findings beyond it are counted, not listed.
+   *  `Infinity` renders everything (local CLI output). */
+  maxChars?: number
 }
 
 /** Full PR/MR summary comment body (markdown), prefixed with the dedup marker. */
-export function renderSummary(env: VerdictEnvelope): string {
+export function renderSummary(env: VerdictEnvelope, opts: RenderOptions = {}): string {
+  const maxChars = opts.maxChars ?? SUMMARY_BUDGET_CHARS
   const lines: string[] = [REVIEW_MARKER, "", `## ${verdictHeadline(env)}`, ""]
 
   if (env.summary.degraded) {
     lines.push(
-      "> ⚙️ **Lint-only run** — no dbt manifest/warehouse was available, so lineage, equivalence and",
+      "> ⚙️ **Lint-only run** — no changed model resolved against a dbt manifest, so lineage, equivalence and",
       "> data-impact checks were skipped. Wire `manifest_path` (and optionally warehouse creds) for the full verdict.",
       "",
     )
   }
+  lines.push(...coverageNotes(env, budget(maxChars, NOTES_SHARE)))
 
   // G1 (Round 18) — surface classifier reasons when --explain-tier populated
   // them, so a customer can see why the review ran at this tier. Also surfaces
@@ -57,62 +85,401 @@ export function renderSummary(env: VerdictEnvelope): string {
   // the signed envelope's tierReasons[]; the summary shows the first 8.
   if (env.tierReasons && env.tierReasons.length) {
     const RENDER_CAP = 8
-    // Pick an inline-code-span fence longer than any backtick run inside `r`
-    // so a path like `packages/…/foo`bar`.sql` cannot terminate the span
-    // (cubic-review P3).
-    const shown = env.tierReasons
-      .slice(0, RENDER_CAP)
-      .map((r) => {
-        const runs = r.match(/`+/g)
-        const maxRun = runs ? Math.max(...runs.map((run) => run.length)) : 0
-        const fence = "`".repeat(maxRun + 1)
-        // If the reason itself starts/ends with a backtick, pad with a space so
-        // the leading/trailing backtick isn't glued to the fence.
-        const pad = /^`|`$/.test(r) ? " " : ""
-        return `${fence}${pad}${r}${pad}${fence}`
-      })
-      .join(", ")
-    const overflow =
-      env.tierReasons.length > RENDER_CAP
-        ? ` (+${env.tierReasons.length - RENDER_CAP} more in verdict envelope)`
-        : ""
-    lines.push(`> 🧭 **Tier: ${env.tier}** — ${shown}${overflow}`, "")
+    const spans = env.tierReasons.slice(0, RENDER_CAP).map(codeSpan)
+    // Whole reasons only, within the tier line's share of the budget.
+    const prefix = `> 🧭 **Tier: ${env.tier}** — `
+    const shown = takeWhole(spans, budget(maxChars, TIER_SHARE) - prefix.length - 60, ", ")
+    const rest = env.tierReasons.length - shown.length
+    const overflow = rest ? `${shown.length ? " " : ""}(+${rest} more in verdict envelope)` : ""
+    lines.push(`${prefix}${shown.join(", ")}${overflow}`, "")
   }
 
-  if (!env.findings.length) {
-    lines.push("No issues found in the changed dbt models. 🎉", "")
-  } else {
-    const grouped = groupBySeverity(env.findings)
-    for (const sev of ["critical", "warning", "suggestion"] as const) {
-      const items = grouped[sev]
-      if (!items.length) continue
-      lines.push(`### ${SEVERITY_EMOJI[sev]} ${capitalize(sev)} (${items.length})`, "")
-      for (const f of items) {
-        const loc = f.file + (f.startLine ? `:${f.startLine}` : "")
-        lines.push(
-          `- **${f.title}**  \n  ${oneLine(f.body)}  \n  <sub>\`${loc}\`${f.degraded ? " · _unverified_" : ""} · ${f.category}</sub>`,
-        )
-      }
-      lines.push("")
-    }
-  }
-
+  const tail: string[] = []
   if (env.override) {
-    lines.push(
-      `> 🔓 **Break-glass override** by @${env.override.by}: ${env.override.reason}`,
+    tail.push(
+      `> 🔓 **Break-glass override** by @${env.override.by}: ${clip(env.override.reason, budget(maxChars, OVERRIDE_SHARE))}`,
       `> (would have been \`${env.override.priorVerdict}\`)`,
       "",
     )
   }
-
-  lines.push(
+  tail.push(
     "---",
     `<sub>altimate dbt-pr-review · verdict \`${env.verdict}\`` +
       (env.signature ? ` · signed \`${env.signature.slice(0, 18)}…\`` : "") +
       (env.manifestHash ? ` · manifest \`${env.manifestHash.slice(0, 10)}\`` : "") +
+      (env.scope?.baseRef ? ` · base \`${env.scope.baseRef}\`` : "") +
+      (env.ai?.state === "ok" && env.ai.model ? ` · AI \`${env.ai.model}\`` : "") +
       "</sub>",
   )
-  return lines.join("\n")
+
+  if (!env.findings.length) {
+    // With a broken run, no findings means not checked, not clean; with files
+    // left unverified it is clean only as far as the checks reached.
+    const unverified = unverifiedFiles(env)
+    lines.push(
+      reviewIncomplete(env)
+        ? "No issues were reported, but the review did not complete (see above)."
+        : unverified
+          ? `No issues found; ${unverified} file(s) not fully verified (see above).`
+          : "No issues found in the changed dbt models. 🎉",
+      "",
+    )
+    return [...lines, ...tail].join("\n")
+  }
+
+  // Findings fill the budget left after the fixed parts, most severe first.
+  // Listing stops at the first bullet that does not fit, so a later, shorter
+  // finding is never shown while a more severe one is hidden. What does not fit
+  // is counted per severity, never silently dropped: the envelope keeps every
+  // finding. The reserve keeps room for the "… N more finding(s)" line.
+  const overflowReserve = 260
+  let used = [...lines, ...tail].join("\n").length + overflowReserve
+  const hidden: Record<Severity, number> = { critical: 0, warning: 0, suggestion: 0 }
+  let full = false
+  const grouped = groupBySeverity(env.findings)
+  for (const sev of ["critical", "warning", "suggestion"] as const) {
+    const items = grouped[sev]
+    if (!items.length) continue
+    // Uncapped (local) output lists every finding with its own location.
+    const bullets = bulletsFor(items, maxChars !== Infinity)
+    const shown: string[] = []
+    let shownCount = 0
+    // Room for the heading in its longest form (`k of N`).
+    let headCost = `### ${SEVERITY_EMOJI[sev]} ${capitalize(sev)} (${items.length} of ${items.length})`.length + 3
+    for (const b of bullets) {
+      const cost = b.text.length + 1 + headCost
+      if (full || used + cost > maxChars) {
+        full = true
+        hidden[sev] += b.count
+        continue
+      }
+      shown.push(b.text)
+      shownCount += b.count
+      used += cost
+      headCost = 0
+    }
+    if (!shown.length) continue
+    const count = shownCount < items.length ? `${shownCount} of ${items.length}` : `${items.length}`
+    lines.push(`### ${SEVERITY_EMOJI[sev]} ${capitalize(sev)} (${count})`, "", ...shown, "")
+  }
+  const hiddenTotal = hidden.critical + hidden.warning + hidden.suggestion
+  if (hiddenTotal) {
+    const bySeverity = (["critical", "warning", "suggestion"] as const)
+      .filter((sev) => hidden[sev])
+      .map((sev) => `${hidden[sev]} ${sev}`)
+      .join(", ")
+    lines.push(
+      `> … ${hiddenTotal} more finding(s) not shown (${bySeverity}) to keep this comment short — the full list is in the job log ` +
+        "and in the verdict envelope (`altimate review --json --output <file>`).",
+      "",
+    )
+  }
+  return [...lines, ...tail].join("\n")
+}
+
+// Shares of the comment budget for the fixed metadata, so it never crowds out
+// the findings or pushes the comment past the budget on its own.
+const TIER_SHARE = 0.15
+const NOTES_SHARE = 0.25
+const OVERRIDE_SHARE = 0.1
+
+/** `share` of a finite budget; unlimited stays unlimited. */
+function budget(maxChars: number, share: number): number {
+  return maxChars === Infinity ? Infinity : Math.floor(maxChars * share)
+}
+
+/** The leading whole units whose `sep`-joined length fits in `max`. */
+function takeWhole(units: string[], max: number, sep: string): string[] {
+  const out: string[] = []
+  let len = 0
+  for (const u of units) {
+    const next = len + (out.length ? sep.length : 0) + u.length
+    if (next > max) break
+    out.push(u)
+    len = next
+  }
+  return out
+}
+
+/** Free text cut at a word boundary to fit `max` (with `…`). */
+function clip(text: string, max: number): string {
+  if (text.length <= max) return text
+  const cut = text.slice(0, Math.max(0, max - 1))
+  return `${cut.replace(/\s+\S*$/, "") || cut}…`
+}
+
+/** Backticked names blanked, so the same rule on different models/columns
+ *  normalizes to the same text. */
+function blankNames(s: string): string {
+  return s.replace(/`[^`]*`/g, "`…`")
+}
+
+/** A finding's title without its leading `model: ` or `file: `, with its model
+ *  name and backticked names blanked: the title half of the grouping key. */
+function groupKeyTitle(f: Finding): string {
+  const prefixes = [f.model, f.file, f.file.split("/").pop()].filter((p): p is string => !!p)
+  const lead = prefixes.find((p) => f.title.startsWith(`${p}: `))
+  let title = lead ? f.title.slice(lead.length + 2) : f.title
+  // `Model orders modified — …`: the model named mid-title, as a whole word.
+  if (f.model)
+    title = title.replace(new RegExp(`(?<![\\w.])${f.model.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w])`, "g"), "…")
+  return blankNames(title)
+}
+
+/** The backticked values in a finding's title and body other than its own model
+ *  and file: what tells one member of a group from another. */
+function distinguishingValues(f: Finding): string[] {
+  const own = new Set([f.model, f.file].filter(Boolean))
+  const values = [...`${f.title} ${f.body}`.matchAll(/`([^`]*)`/g)].map((m) => m[1]).filter((v) => !own.has(v))
+  return [...new Set(values)]
+}
+
+// A budgeted bullet's body is clipped to this, so one long finding cannot fill
+// the comment and hide the titles of the most severe findings.
+const BULLET_BODY_MAX = 600
+// As for the title (a wide model's PII title lists every column), so a single
+// bullet always fits the room the capped notes leave.
+const BULLET_TITLE_MAX = 200
+// A grouped bullet's model list; its body and per-model detail share
+// BULLET_BODY_MAX, so a grouped bullet is no larger than a single one.
+const BULLET_NAMES_MAX = 200
+
+/** `text` as one inline code span, so a reason quoting `@user`, backticks or
+ *  `<!--` can neither ping anyone nor break the comment. The fence is longer
+ *  than any backtick run inside `text`, so a path like `packages/…/foo`bar`.sql`
+ *  cannot terminate the span; a leading or trailing backtick
+ *  is padded with a space so it isn't glued to the fence. */
+function codeSpan(raw: string): string {
+  // A code span cannot hold a blank line: one would end the paragraph and let
+  // the rest of a path render as markdown.
+  const text = raw.replace(/\r\n?|\n/g, " ")
+  const runs = text.match(/`+/g)
+  const fence = "`".repeat((runs ? Math.max(...runs.map((run) => run.length)) : 0) + 1)
+  const pad = /^`|`$/.test(text) ? " " : ""
+  return `${fence}${pad}${text}${pad}${fence}`
+}
+
+/** `clip`, never ending inside a code span: a span left open is cut back to
+ *  its opening run. A span opens on a run of backticks and closes on the next
+ *  run of the same length (a double-backtick span may hold a single backtick),
+ *  and a run the cut splits is dropped whole. Used for titles and for a grouped
+ *  bullet's shortened body. */
+function clipTitle(text: string, max: number): string {
+  const clipped = clip(text, max)
+  if (clipped === text) return clipped
+  let body = clipped.slice(0, -1)
+  if (body.endsWith("`") && text[body.length] === "`") body = body.replace(/`+$/, "")
+  let open: { len: number; at: number } | undefined
+  for (const m of body.matchAll(/`+/g)) {
+    if (!open) open = { len: m[0].length, at: m.index }
+    else if (m[0].length === open.len) open = undefined
+  }
+  if (open) body = body.slice(0, open.at)
+  return body === clipped.slice(0, -1) ? clipped : `${body.trimEnd()}…`
+}
+
+/** Render findings of one severity as bullets. With `group`, findings that say
+ *  the same thing (same category, title and body once names are blanked) on
+ *  GROUP_MIN_MODELS or more distinct models collapse into one bullet. */
+function bulletsFor(items: Finding[], group: boolean): Array<{ text: string; count: number }> {
+  // Budgeted (grouped) output clips bodies; local output keeps them whole.
+  const bodyOf = (text: string) => (group ? clip(text, BULLET_BODY_MAX) : text)
+  const titleOf = (text: string) => (group ? clipTitle(text, BULLET_TITLE_MAX) : text)
+  const groups = new Map<string, Finding[]>()
+  for (const f of items) {
+    // The body is part of the key: one rule with different messages (e.g. a
+    // dialect check naming different functions) is different findings.
+    const key = group ? JSON.stringify([f.category, groupKeyTitle(f), blankNames(oneLine(f.body))]) : f.id
+    const g = groups.get(key)
+    if (g) g.push(f)
+    else groups.set(key, [f])
+  }
+  const out: Array<{ text: string; count: number }> = []
+  for (const g of groups.values()) {
+    // Group by distinct models: several findings of one rule on the SAME model
+    // (e.g. two different columns) are distinct issues and stay separate bullets.
+    const names = [...new Set(g.map((f) => f.model ?? f.file))]
+    if (group && names.length >= GROUP_MIN_MODELS) {
+      // A name longer than the whole list's budget is only counted, so it does
+      // not stop the shorter names after it from being listed.
+      const listed = takeWhole(
+        names
+          .map((n) => `\`${n}\``)
+          .filter((n) => n.length <= BULLET_NAMES_MAX)
+          .slice(0, 8),
+        BULLET_NAMES_MAX,
+        ", ",
+      )
+      const shown = listed.join(", ")
+      const more = names.length > listed.length ? `${listed.length ? " " : ""}(+${names.length - listed.length} more)` : ""
+      // Members that differ by more than their model (another function, a second
+      // column on one model): list each member's own values.
+      const values = g.map((f) => ({ f, v: distinguishingValues(f) }))
+      const differ = values.some(({ v }) => v.join("\u0000") !== values[0].v.join("\u0000"))
+      const hasDetail = differ && values.some(({ v }) => v.length)
+      // Show a body verbatim only when every member says exactly that;
+      // otherwise its names belong to one model, so show the blanked form. With
+      // a per-model detail the body takes half the budget and the detail the rest.
+      const same = g.every((f) => f.body === g[0].body)
+      const bodyText = same ? oneLine(g[0].body) : blankNames(oneLine(g[0].body))
+      const body = hasDetail ? clipTitle(bodyText, BULLET_BODY_MAX / 2) : bodyOf(bodyText)
+      // Whole entries that fit, so a cut never lands inside a code span or drops
+      // the count of the rest.
+      const entries = values
+        .slice(0, 8)
+        .map(({ f, v }) => `\`${f.model ?? f.file}\`: ${v.map((x) => `\`${x}\``).join(", ") || "—"}`)
+      const kept = takeWhole(entries, BULLET_BODY_MAX - body.length, " · ")
+      const rest = values.length - kept.length
+      const detail = hasDetail ? `  ${kept.join(" · ")}${rest ? `${kept.length ? " " : ""}(+${rest} more)` : ""}  \n` : ""
+      const unverified = g.some((f) => f.degraded) ? " · _unverified_" : ""
+      out.push({
+        text:
+          `- **${titleOf(groupKeyTitle(g[0]))}** — ${g.length} findings across ${names.length} model(s): ${shown}${more}  \n` +
+          `  ${body}  \n${detail}  <sub>${g[0].category}${unverified}</sub>`,
+        count: g.length,
+      })
+      continue
+    }
+    for (const f of g) {
+      const loc = f.file + (f.startLine ? `:${f.startLine}` : "")
+      out.push({
+        text: `- **${titleOf(f.title)}**  \n  ${bodyOf(oneLine(f.body))}  \n  <sub>\`${loc}\`${f.degraded ? " · _unverified_" : ""} · ${f.category}</sub>`,
+        count: 1,
+      })
+    }
+  }
+  return out
+}
+
+/**
+ * What the review could not fully check, each on its own line: undecidable
+ * findings, models without compiled SQL, files outside the dbt project, and
+ * the advisory AI lane when it did not run. Kept separate from the lint-only
+ * banner so one undecidable finding never mislabels a manifest-backed run.
+ */
+export function coverageNotes(env: VerdictEnvelope, maxChars = Infinity): string[] {
+  const notes: string[] = []
+  // Diagnostic reasons are clipped only in a budgeted comment; local output is whole.
+  const clipReason = (text: string) => (maxChars === Infinity ? text : clip(text, 200))
+  // Engine and unverified reasons quote engine error text: shown as code spans.
+  const reasonOf = (text: string) => codeSpan(clipReason(text))
+  const undecided = env.findings.filter((f) => f.degraded).length
+  if (undecided) notes.push(`${undecided} finding(s) could not be decided by the engine and are marked _unverified_.`)
+  // The banner is outside the budget: a failed check must always be visible.
+  // Its details lead the other notes but may be cut. Entries are told apart by
+  // category: an engine call that failed, or the review's own code that threw.
+  const failedChecks = env.engineErrors ?? []
+  const internal = failedChecks.filter((e) => e.category === "internal_error")
+  const engine = failedChecks.filter((e) => e.category !== "internal_error")
+  const banner = failedChecks.length
+    ? `> ℹ️ ${[
+        engine.length && `${engine.length} engine check(s) failed`,
+        internal.length && `${internal.length} review check(s) hit an internal error`,
+      ]
+        .filter(Boolean)
+        .join(" and ")}; this verdict is not a clean approval.`
+    : undefined
+  // Check names and counts only: the error text is in the job log.
+  const listOf = (entries: typeof failedChecks) => entries.map((e) => `${codeSpan(e.method)} ×${e.count}`).join(", ")
+  if (engine.length) notes.push(`Engine checks that failed and did not run: ${listOf(engine)}. See the job log for details.`)
+  if (internal.length)
+    notes.push(`Review checks that hit an internal error and did not run: ${listOf(internal)}. See the job log for details.`)
+  // One line per set of reasons: a file appears once whatever number of checks
+  // gave up on it, and files with the same reasons share the line.
+  // A file whose only gap is its compiled base is not called "not fully
+  // verified", matching the headline count (`unverifiedFiles`).
+  // Files that keep the run from approving (a failed review, no compiled head
+  // SQL) lead the list and are named in a banner outside the budget, so the
+  // reason for a non-approval is never the note that gets cut.
+  type PathEntry = { reasons: string[]; notCompiled: boolean; baseOnly: boolean; holdsBack: boolean }
+  const reasonsByPath = new Map<string, PathEntry>()
+  for (const u of env.scope?.unverified ?? []) {
+    const entry = reasonsByPath.get(u.path) ?? { reasons: [], notCompiled: false, baseOnly: true, holdsBack: false }
+    if (!entry.reasons.includes(u.reason)) entry.reasons.push(u.reason)
+    entry.notCompiled ||= u.kind === "not_compiled"
+    entry.baseOnly &&= isBaseCompileGap(u)
+    entry.holdsBack ||= holdsBackApproval(u)
+    reasonsByPath.set(u.path, entry)
+  }
+  const heldBackBy = [...reasonsByPath].filter(([, e]) => e.holdsBack).map(([path]) => path)
+  const incompleteBanner = heldBackBy.length
+    ? `> ℹ️ ${heldBackBy.length} file(s) failed review or have no compiled head SQL; this verdict is not a clean approval: ` +
+      `${heldBackBy.slice(0, 3).map(codeSpan).join(", ")}${heldBackBy.length > 3 ? ` and ${heldBackBy.length - 3} more` : ""}.`
+    : undefined
+  type Group = { reasons: string[]; paths: string[]; notCompiled: boolean; baseOnly: boolean; holdsBack: boolean }
+  const byReason = new Map<string, Group>()
+  for (const [path, { reasons, notCompiled, baseOnly, holdsBack }] of reasonsByPath) {
+    const key = `${baseOnly}\n${holdsBack}\n${reasons.join("\n")}`
+    const group = byReason.get(key) ?? { reasons, paths: [], notCompiled, baseOnly, holdsBack }
+    group.paths.push(path)
+    byReason.set(key, group)
+  }
+  const groups = [...byReason.values()].sort((a, b) => Number(b.holdsBack) - Number(a.holdsBack))
+  for (const { reasons, paths, baseOnly } of groups) {
+    const what = baseOnly ? "compared without compiled base SQL" : "not fully verified"
+    const label = `${paths.length} file(s) ${what} — ${reasons.map(reasonOf).join("; ")}`
+    // Whole paths only: at most 5, within an even share of the notes budget,
+    // and always the first, so a line never names no file at all.
+    const listed = paths.slice(0, 5).map(codeSpan)
+    const fits = takeWhole(listed, maxChars / (byReason.size + 1) - label.length - 30, ", ")
+    const shown = fits.length ? fits : listed.slice(0, 1)
+    const more = paths.length > shown.length ? ` and ${paths.length - shown.length} more` : ""
+    notes.push(`${label}: ${shown.join(", ")}${more}.`)
+  }
+  if ([...byReason.values()].some((g) => g.notCompiled))
+    notes.push("Run `dbt compile` (and compile the base into `target-base/`) for equivalence and lineage checks.")
+  if ((env.scope?.unverified ?? []).some((u) => u.kind === "abstained"))
+    // The PII sentence only when such a warning exists: the notes share a
+    // budget, and a longer note crowds out the ones after it.
+    notes.push(
+      "A check that could not parse a model is listed here; it does not hold back approval by itself." +
+        (env.findings.some((f) => f.category === "pii_exposure" && f.confidence === "unknown")
+          ? " A PII column whose newness it leaves undecided is shown as a warning."
+          : ""),
+    )
+  if (env.scope?.disabledModels?.length) {
+    const paths = env.scope.disabledModels
+    notes.push(
+      `${paths.length} model(s) disabled in this manifest: dbt does not build them, so no compiled SQL is expected; ` +
+        "the checks that read the model's own SQL still ran: " +
+        `${paths.slice(0, 5).map(codeSpan).join(", ")}${paths.length > 5 ? ` and ${paths.length - 5} more` : ""}.`,
+    )
+  }
+  if (env.scope?.outOfScopeFiles)
+    notes.push(`${env.scope.outOfScopeFiles} changed file(s) outside the dbt project were not reviewed.`)
+  if (env.scope?.movedUnchangedFiles)
+    notes.push(
+      `${env.scope.movedUnchangedFiles} file(s) moved without edits (no content changes to review). ` +
+        "Folder-level config in `dbt_project.yml` (`+schema`, `+materialized`, `+tags`) can still change where and how a moved model builds.",
+    )
+  if (env.policy?.changedInPr?.length) {
+    notes.push(
+      `This PR changes the review policy (\`.altimate/review.yml\`: ${env.policy.changedInPr.join(", ")}). ` +
+        "The base branch's policy was applied; the change takes effect after merge.",
+    )
+  }
+  if (env.ai && env.ai.state !== "ok") {
+    const what = { skipped: "skipped", timeout: "timed out", error: "failed" }[env.ai.state]
+    // The reason is fixed text (`failure.ts`), never the model's or provider's message.
+    notes.push(`Advisory AI review ${what}${env.ai.reason ? `: ${clipReason(env.ai.reason).replace(/\.$/, "")}` : ""}.`)
+  }
+  // Whole notes within the budget; one that does not fit is skipped, not the
+  // end of the list, so a long note cannot push out every later one. The
+  // skipped ones are counted.
+  const banners = [banner, incompleteBanner].filter((b): b is string => !!b)
+  const budgetLeft = maxChars - 80 - banners.reduce((n, b) => n + b.length + 1, 0)
+  const lines: string[] = []
+  let used = 0
+  for (const note of notes) {
+    const line = `> ℹ️ ${note}`
+    const next = used + (lines.length ? 1 : 0) + line.length
+    if (next > budgetLeft) continue
+    lines.push(line)
+    used = next
+  }
+  if (lines.length < notes.length) lines.push(`> ℹ️ +${notes.length - lines.length} more note(s) in the verdict envelope.`)
+  lines.unshift(...banners)
+  return lines.length ? [...lines, ""] : []
 }
 
 /** GitHub `pulls.createReview` inline comments — only findings with a line. */
@@ -123,14 +490,77 @@ export interface InlineComment {
   body: string
 }
 
-export function inlineComments(env: VerdictEnvelope): InlineComment[] {
+/** Hidden per-finding marker on inline comments, keyed by the finding's stable
+ *  fingerprint (rule, file, model, column — not the line), so a rerun can tell
+ *  which findings are already on the PR. */
+export function findingMarker(id: string): string {
+  return `<!-- altimate-finding:${id} -->`
+}
+
+/** Finding ids already posted, read from existing inline comment bodies. Only
+ *  the marker `inlineComments` appends at the very end counts: one inside the
+ *  body can be echoed PR text (SQL or an AI finding quoting it). */
+export function postedFindingIds(bodies: Array<string | null | undefined>): Set<string> {
+  const out = new Set<string>()
+  for (const b of bodies) {
+    const m = /<!-- altimate-finding:([\w-]+) -->\s*$/.exec(b ?? "")
+    if (m) out.add(m[1])
+  }
+  return out
+}
+
+/** Line numbers on the head side of a unified diff that GitHub accepts for an
+ *  inline comment: added lines and context lines inside a hunk. */
+export function commentableLines(diff: string | undefined): Set<number> {
+  const out = new Set<number>()
+  if (!diff) return out
+  let right = 0
+  let inHunk = false
+  const rows = diff.split("\n")
+  if (rows[rows.length - 1] === "") rows.pop() // the diff's trailing newline, not a line
+  for (const line of rows) {
+    const h = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line)
+    if (h) {
+      right = Number(h[1])
+      inHunk = true
+      continue
+    }
+    // File headers (`--- a/…`, `+++ b/…`) only occur outside a hunk.
+    if (!inHunk || line.startsWith("\\")) continue
+    // A blank context line may have lost its leading space in transit.
+    if (line.startsWith("+") || line.startsWith(" ") || line === "") out.add(right++)
+    else if (!line.startsWith("-")) inHunk = false
+  }
+  return out
+}
+
+/**
+ * Inline comments for findings with a line. With `commentable` (every file the
+ * PR lists, mapped to its head-side commentable lines, see `commentableLines`),
+ * only lines inside the PR's diff hunks are kept: GitHub rejects the whole batch
+ * over one line outside the diff. A file listed with `undefined` lines has
+ * unknown hunks (GitHub omits the patch for large diffs): its lines are
+ * attempted, and the 422 fallback covers a miss. A file the PR does not list
+ * gets no inline comment. The finding keeps its line in the envelope and summary.
+ */
+export function inlineComments(
+  env: VerdictEnvelope,
+  alreadyPosted: Set<string> = new Set(),
+  commentable?: Map<string, Set<number> | undefined>,
+): InlineComment[] {
+  const onDiff = (file: string, line: number) => {
+    if (!commentable) return true
+    if (!commentable.has(file)) return false
+    const lines = commentable.get(file)
+    return !lines || lines.has(line)
+  }
   return env.findings
-    .filter((f) => typeof f.startLine === "number")
+    .filter((f) => typeof f.startLine === "number" && !alreadyPosted.has(f.id) && onDiff(f.file, f.startLine))
     .map((f) => ({
       path: f.file,
       line: f.startLine!,
       side: "RIGHT" as const,
-      body: `${SEVERITY_EMOJI[f.severity]} **${f.title}**\n\n${f.body}`,
+      body: `${SEVERITY_EMOJI[f.severity]} **${f.title}**\n\n${f.body}\n\n${findingMarker(f.id)}`,
     }))
 }
 

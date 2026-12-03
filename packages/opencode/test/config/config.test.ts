@@ -1063,6 +1063,18 @@ const loadConfigDirWithDependencies = (
 describe("config dir plugin dependency install", () => {
   const npmIt = testEffect(Layer.mergeAll(infra, FSUtil.defaultLayer))
 
+  // The suite's preload switches the background install off. These cases check when the app
+  // asks for one, through a recording installer that never reaches the network.
+  let installOff: string | undefined
+  beforeEach(() => {
+    installOff = process.env["ALTIMATE_DISABLE_DEPENDENCY_INSTALL"]
+    delete process.env["ALTIMATE_DISABLE_DEPENDENCY_INSTALL"]
+  })
+  afterEach(() => {
+    if (installOff === undefined) delete process.env["ALTIMATE_DISABLE_DEPENDENCY_INSTALL"]
+    else process.env["ALTIMATE_DISABLE_DEPENDENCY_INSTALL"] = installOff
+  })
+
   npmIt.effect("skips the install in a bare writable config dir but still writes .gitignore", () =>
     Effect.gen(function* () {
       const npm = recordingNpm()
@@ -1083,6 +1095,18 @@ describe("config dir plugin dependency install", () => {
       yield* FSUtil.use.writeWithDirs(path.join(configDir, "tools", "hello.ts"), "export default {}\n")
       yield* loadConfigDirWithDependencies(dir, configDir, npm)
       expect(npm.dirs).toContain(configDir)
+    }).pipe(Effect.provide(testInstanceStoreLayer), Effect.provide(CrossSpawnSpawner.defaultLayer)),
+  )
+
+  npmIt.effect("ALTIMATE_DISABLE_DEPENDENCY_INSTALL=1 asks for no install even with a local tool source", () =>
+    Effect.gen(function* () {
+      process.env["ALTIMATE_DISABLE_DEPENDENCY_INSTALL"] = "1"
+      const npm = recordingNpm()
+      const dir = yield* tmpdirScoped()
+      const configDir = path.join(dir, "configdir")
+      yield* FSUtil.use.writeWithDirs(path.join(configDir, "tools", "hello.ts"), "export default {}\n")
+      yield* loadConfigDirWithDependencies(dir, configDir, npm)
+      expect(npm.dirs).toEqual([])
     }).pipe(Effect.provide(testInstanceStoreLayer), Effect.provide(CrossSpawnSpawner.defaultLayer)),
   )
 
