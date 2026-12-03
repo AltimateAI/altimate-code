@@ -17,6 +17,7 @@ type SavingsMetadata = {
   warehouses_checked?: number
   clusters_checked?: number
   jobs_checked?: number
+  submitted_workloads_checked?: number
   skipped?: { check: string; reason: string }[]
   limited?: string[]
   warehouses?: { id: string; workspace_id?: string | null; name: string; type: string; size: string | null; window_cost: number }[]
@@ -42,6 +43,14 @@ const tenths = (value: unknown) =>
 const aboutTenths = (value: unknown) => {
   const text = tenths(value)
   return text === "under 0.1" ? text : `about ${text}`
+}
+
+/** Who submits a workload, as a reader names them. */
+const ORCHESTRATORS: Record<string, string> = {
+  ADF: "Azure Data Factory",
+  API_SUBMIT: "the Jobs API",
+  MLFLOW: "MLflow",
+  AUTOML: "AutoML",
 }
 
 /** What a finding rests on, one short line each. */
@@ -70,6 +79,11 @@ export function evidenceLines(finding: DatabricksSavingsFinding): string[] {
         `${Number(e.task_runs).toLocaleString("en-US")} task ${Number(e.task_runs) === 1 ? "run" : "runs"} (${String(e.trigger_type).toLowerCase()}), ${tenths(e.task_hours)} hours on all-purpose compute, ${aboutTenths(e.estimated_dbus)} DBUs, most on cluster ${JSON.stringify(oneLine(e.host_cluster_name) || oneLine(e.host_cluster_id))}`,
         `$${Number(e.all_purpose_rate_per_dbu).toFixed(3)} a DBU now; a job cluster would be about $${Number(e.jobs_rate_per_dbu).toFixed(3)}${e.jobs_rate_estimated ? " (estimated: the workspace billed no jobs compute)" : ""}`,
       ]
+    case "submit_run_on_all_purpose":
+      return [
+        `${Number(e.submit_runs).toLocaleString("en-US")} one-time ${Number(e.submit_runs) === 1 ? "run" : "runs"} submitted by ${ORCHESTRATORS[e.orchestrator] ?? oneLine(e.orchestrator)}, ${tenths(e.run_hours)} hours on all-purpose compute, ${aboutTenths(e.estimated_dbus)} DBUs, most on cluster ${JSON.stringify(oneLine(e.host_cluster_name) || oneLine(e.host_cluster_id))}`,
+        `$${Number(e.all_purpose_rate_per_dbu).toFixed(3)} a DBU now; submitted to job compute it would be about $${Number(e.jobs_rate_per_dbu).toFixed(3)}${e.jobs_rate_estimated ? " (estimated: the workspace billed no jobs compute)" : ""}`,
+      ]
     default:
       return []
   }
@@ -82,6 +96,7 @@ export function formatSavings(result: DatabricksSavingsResult): string {
     `${result.warehouses_checked ?? 0} SQL warehouses`,
     `${result.clusters_checked ?? 0} all-purpose clusters`,
     `${result.jobs_checked ?? 0} jobs`,
+    `${result.submitted_workloads_checked ?? 0} submitted workloads`,
   ].join(", ")
   const lines: string[] = [`Databricks savings: ${counted} checked, the ${report.lookback_days} days to ${result.window.end}, at list price.`]
   // Reasons come from warehouse errors and can hold control or invisible characters.
@@ -113,7 +128,7 @@ export function formatSavings(result: DatabricksSavingsResult): string {
 
 export const FinopsDatabricksSavingsTool = Tool.define("finops_databricks_savings", {
   description:
-    `Check a Databricks workspace for savings with Altimate's rules: SQL warehouses that would cost less as serverless or smaller, idle all-purpose clusters, and scheduled or continuous jobs running on all-purpose clusters. Read-only queries over seven days of system tables (billing, compute, query history, jobs), covering every workspace those tables show, on the connection's SQL warehouse, which Databricks starts if it is stopped and bills while the check runs; the check stops after ${SAVINGS_RUN_LIMIT_MINUTES} minutes, cancelling any query still running. In an altimate-code session the user is asked for permission before the first query; altimate-code tool run cannot ask, so a caller using it must get the user's go-ahead first, and over MCP the check is refused unless the server allows writes. Returns each finding with its monthly dollar range and evidence, and what each flagged warehouse would cost at other sizes.`,
+    `Check a Databricks workspace for savings with Altimate's rules: SQL warehouses that would cost less as serverless or smaller, idle all-purpose clusters, scheduled or continuous jobs running on all-purpose clusters, and workloads submitted again and again as one-time runs (Azure Data Factory, the Jobs API, MLflow, AutoML) onto all-purpose clusters. Read-only queries over seven days of system tables (billing, compute, query history, jobs), covering every workspace those tables show, on the connection's SQL warehouse, which Databricks starts if it is stopped and bills while the check runs; the check stops after ${SAVINGS_RUN_LIMIT_MINUTES} minutes, cancelling any query still running. In an altimate-code session the user is asked for permission before the first query; altimate-code tool run cannot ask, so a caller using it must get the user's go-ahead first, and over MCP the check is refused unless the server allows writes. Returns each finding with its monthly dollar range and evidence, and what each flagged warehouse would cost at other sizes.`,
   parameters: z.object({
     warehouse: z
       .string()
@@ -170,6 +185,7 @@ export const FinopsDatabricksSavingsTool = Tool.define("finops_databricks_saving
           warehouses_checked: result.warehouses_checked,
           clusters_checked: result.clusters_checked,
           jobs_checked: result.jobs_checked,
+          submitted_workloads_checked: result.submitted_workloads_checked,
           skipped: result.skipped,
           limited: result.limited,
           warehouses: result.warehouses,

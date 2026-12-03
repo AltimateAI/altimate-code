@@ -1,6 +1,6 @@
 {
   "generated_by": "generate.ts",
-  "core_commit": "d6bbf67a",
+  "core_commit": "04fd9b10",
   "input": {
     "lookback_days": 7,
     "warehouses": [
@@ -122,6 +122,21 @@
         "host_cluster_name": "synthetic always-on cluster",
         "task_runs": 1,
         "task_hours": 150,
+        "host_cluster_cost": 1400,
+        "host_cluster_dbus": 700,
+        "host_cluster_billed_hours": 160,
+        "jobs_rate_per_dbu": null
+      }
+    ],
+    "submit_runs": [
+      {
+        "workspace_id": "1000000000000002",
+        "orchestrator": "ADF",
+        "run_name": "ADF_synthetic_pipeline",
+        "host_cluster_id": "cluster-no-autostop",
+        "host_cluster_name": "synthetic always-on cluster",
+        "submit_runs": 30,
+        "run_hours": 20,
         "host_cluster_cost": 1400,
         "host_cluster_dbus": 700,
         "host_cluster_billed_hours": 160,
@@ -287,11 +302,11 @@
       },
       {
         "check_id": "jobs_on_all_purpose_compute",
-        "daily_max": 40,
-        "daily_min": 26.67,
+        "daily_max": 35.29,
+        "daily_min": 23.53,
         "evidence": {
           "all_purpose_rate_per_dbu": 2,
-          "estimated_dbus": 388.8888888888889,
+          "estimated_dbus": 343.13725490196083,
           "host_cluster_id": "cluster-no-autostop",
           "host_cluster_name": "synthetic always-on cluster",
           "jobs_rate_estimated": true,
@@ -300,10 +315,10 @@
           "task_hours": 150,
           "task_runs": 1,
           "trigger_type": "CONTINUOUS",
-          "wasted_cost": 311.11111111111114
+          "wasted_cost": 274.5098039215687
         },
-        "monthly_max": 1200,
-        "monthly_min": 800.1,
+        "monthly_max": 1058.7,
+        "monthly_min": 705.9000000000001,
         "resource_id": "1002",
         "resource_name": "synthetic continuous job",
         "resource_type": "job",
@@ -336,13 +351,39 @@
         "severity": "medium",
         "title": "Job Running on All-Purpose Compute",
         "workspace_id": "1000000000000001"
+      },
+      {
+        "check_id": "submit_run_on_all_purpose_compute",
+        "daily_max": 4.71,
+        "daily_min": 3.14,
+        "evidence": {
+          "all_purpose_rate_per_dbu": 2,
+          "estimated_dbus": 45.751633986928105,
+          "host_cluster_id": "cluster-no-autostop",
+          "host_cluster_name": "synthetic always-on cluster",
+          "jobs_rate_estimated": true,
+          "jobs_rate_per_dbu": 1.2,
+          "kind": "submit_run_on_all_purpose",
+          "orchestrator": "ADF",
+          "run_hours": 20,
+          "submit_runs": 30,
+          "wasted_cost": 36.60130718954249
+        },
+        "monthly_max": 141.3,
+        "monthly_min": 94.2,
+        "resource_id": "ADF:ADF_synthetic_pipeline",
+        "resource_name": "ADF_synthetic_pipeline",
+        "resource_type": "workload",
+        "severity": "medium",
+        "title": "Repeated Submitted Runs on All-Purpose Compute",
+        "workspace_id": "1000000000000002"
       }
     ],
     "lookback_days": 7,
     "total": {
-      "monthly_max": 19267.300000000003,
-      "monthly_min": 13305.157142857144,
-      "resources": 7
+      "monthly_max": 19267.3,
+      "monthly_min": 13305.157142857146,
+      "resources": 8
     },
     "what_if": [
       {

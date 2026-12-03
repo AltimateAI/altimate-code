@@ -31,6 +31,7 @@ const DATABRICKS_FIELDS: Fields<DatabricksSavingsEvidence> = {
   over_sized: ["kind", "current_size", "recommended_size", "available_cores", "p99_utilization", "parallelism_query_count", "no_spill_query_pct", "no_queue_query_pct", "current_dbu_per_hour", "recommended_dbu_per_hour", "total_cost", "wasted_cost"],
   idle_cluster: ["kind", "idle_pattern", "idle_ratio", "auto_termination_minutes", "active_days", "avg_cpu_active_pct", "peak_cpu_active_pct", "total_cost", "wasted_cost"],
   job_on_all_purpose: ["kind", "host_cluster_id", "host_cluster_name", "trigger_type", "task_runs", "task_hours", "estimated_dbus", "all_purpose_rate_per_dbu", "jobs_rate_per_dbu", "jobs_rate_estimated", "wasted_cost"],
+  submit_run_on_all_purpose: ["kind", "orchestrator", "host_cluster_id", "host_cluster_name", "submit_runs", "run_hours", "estimated_dbus", "all_purpose_rate_per_dbu", "jobs_rate_per_dbu", "jobs_rate_estimated", "wasted_cost"],
 }
 const SNOWFLAKE_FIELDS: Fields<SnowflakeSavingsEvidence> = {
   high_idle_time: ["kind", "idle_ratio", "idle_seconds", "active_seconds", "flagged_days", "credits_used", "price_per_credit", "wasted_cost"],

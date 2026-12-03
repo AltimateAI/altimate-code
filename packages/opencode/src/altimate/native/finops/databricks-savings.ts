@@ -28,6 +28,8 @@ const WINDOW_END_MS = 6 * 3_600_000
 /** Rows read per query; a query that fills it says so in the result. */
 export const ROW_LIMIT = 10_000
 
+const SUBMITTED_CHECK = "Repeated Submitted Runs on All-Purpose Compute"
+
 export { SAVINGS_RUN_LIMIT_MS } from "./savings-run"
 
 /** A SQL warehouse's id in a connection's HTTP path (`/sql/1.0/warehouses/<id>`, or the older `/sql/1.0/endpoints/<id>`). */
@@ -214,20 +216,12 @@ ORDER BY COALESCE(bill.total_cost, 0.0) DESC, inv.cluster_name
 `
 
 /**
- * Per job task of every workspace the connection's system tables cover that ran on an all-purpose
- * cluster (created from the UI or API, not deleted) in the window, one row per job, task, cluster
- * and trigger: its runs and hours, what started them, and the cluster's own all-purpose billing and
- * the workspace's jobs-compute rate to price them. The task timeline names the compute a run used
- * (billing does not name the job on all-purpose compute). It splits a run into contiguous rows cut
- * at each hour, so a run's hours are the sum of its rows, credited to the cluster it spent most of
- * them on. Deleted jobs are left out. Job ids repeat across workspaces, so every key pairs the
- * workspace with the id. Seven full days before the window end, the parameter.
+ * Task runs on live all-purpose clusters (created from the UI or API, not deleted) in the window,
+ * through the compute the task timeline names: each timeline row counted once, for the lowest
+ * cluster id it names, then summed per run, task and cluster. Shared by the job and submitted-run
+ * queries, so both see the same runs.
  */
-export const DATABRICKS_JOB_FACTS_SQL = `
-WITH p AS (
-  SELECT CAST(? AS DATE) AS we_date
-),
-clusters AS (
+const ALL_PURPOSE_RUN_CTES = `clusters AS (
   SELECT workspace_id, cluster_id, cluster_name FROM (
     SELECT workspace_id, cluster_id, cluster_name, cluster_source, delete_time
     FROM system.compute.clusters
@@ -255,28 +249,14 @@ run_on_cluster AS (
   SELECT workspace_id, job_id, task_key, job_run_id, cluster_id, SUM(seconds) AS seconds
   FROM timeline_row
   GROUP BY workspace_id, job_id, task_key, job_run_id, cluster_id
-),
-task_run AS (
-  SELECT workspace_id, job_id, task_key, job_run_id,
-         MIN_BY(cluster_id, struct(-seconds, cluster_id)) AS cluster_id,
-         SUM(seconds) / 3600.0 AS hours
-  FROM run_on_cluster
-  GROUP BY workspace_id, job_id, task_key, job_run_id
-),
-run_trigger AS (
-  SELECT r.workspace_id, r.run_id, MAX(r.trigger_type) AS trigger_type
-  FROM system.lakeflow.job_run_timeline r CROSS JOIN p
-  WHERE r.period_start_time >= CAST(DATE_SUB(p.we_date, 7) AS TIMESTAMP) AND r.period_start_time < CAST(p.we_date AS TIMESTAMP)
-  GROUP BY r.workspace_id, r.run_id
-),
-task AS (
-  SELECT tr.workspace_id, tr.job_id, tr.task_key, tr.cluster_id, rt.trigger_type,
-         COUNT(*) AS task_runs, SUM(tr.hours) AS task_hours
-  FROM task_run tr
-  LEFT JOIN run_trigger rt ON rt.workspace_id = tr.workspace_id AND rt.run_id = tr.job_run_id
-  GROUP BY tr.workspace_id, tr.job_id, tr.task_key, tr.cluster_id, rt.trigger_type
-),
-bill AS (
+)`
+
+/**
+ * Each cluster's all-purpose billing in the window (each billed period once, however many SKUs bill
+ * it) and each workspace's jobs-compute rate. Shared by the job and submitted-run queries: core
+ * refuses rows that disagree on them.
+ */
+const CLUSTER_BILL_CTES = `bill AS (
   SELECT u.workspace_id, u.usage_metadata.cluster_id AS cluster_id, u.billing_origin_product AS product,
          u.usage_start_time, u.usage_end_time, u.usage_quantity AS dbus, u.usage_quantity * lp.pricing.default AS cost
   FROM system.billing.usage u CROSS JOIN p
@@ -298,7 +278,44 @@ cluster_bill AS (
 jobs_rate AS (
   SELECT workspace_id, CASE WHEN SUM(dbus) > 0 THEN SUM(COALESCE(cost, 0)) / SUM(dbus) END AS rate
   FROM bill WHERE product = 'JOBS' GROUP BY workspace_id
+)`
+
+/**
+ * Per job task of every workspace the connection's system tables cover that ran on an all-purpose
+ * cluster (created from the UI or API, not deleted) in the window, one row per job, task, cluster
+ * and trigger: its runs and hours, what started them, and the cluster's own all-purpose billing and
+ * the workspace's jobs-compute rate to price them. The task timeline names the compute a run used
+ * (billing does not name the job on all-purpose compute). It splits a run into contiguous rows cut
+ * at each hour, so a run's hours are the sum of its rows, credited to the cluster it spent most of
+ * them on. Deleted jobs are left out. Job ids repeat across workspaces, so every key pairs the
+ * workspace with the id. Seven full days before the window end, the parameter.
+ */
+export const DATABRICKS_JOB_FACTS_SQL = `
+WITH p AS (
+  SELECT CAST(? AS DATE) AS we_date
 ),
+${ALL_PURPOSE_RUN_CTES},
+task_run AS (
+  SELECT workspace_id, job_id, task_key, job_run_id,
+         MIN_BY(cluster_id, struct(-seconds, cluster_id)) AS cluster_id,
+         SUM(seconds) / 3600.0 AS hours
+  FROM run_on_cluster
+  GROUP BY workspace_id, job_id, task_key, job_run_id
+),
+run_trigger AS (
+  SELECT r.workspace_id, r.run_id, MAX(r.trigger_type) AS trigger_type
+  FROM system.lakeflow.job_run_timeline r CROSS JOIN p
+  WHERE r.period_start_time >= CAST(DATE_SUB(p.we_date, 7) AS TIMESTAMP) AND r.period_start_time < CAST(p.we_date AS TIMESTAMP)
+  GROUP BY r.workspace_id, r.run_id
+),
+task AS (
+  SELECT tr.workspace_id, tr.job_id, tr.task_key, tr.cluster_id, rt.trigger_type,
+         COUNT(*) AS task_runs, SUM(tr.hours) AS task_hours
+  FROM task_run tr
+  LEFT JOIN run_trigger rt ON rt.workspace_id = tr.workspace_id AND rt.run_id = tr.job_run_id
+  GROUP BY tr.workspace_id, tr.job_id, tr.task_key, tr.cluster_id, rt.trigger_type
+),
+${CLUSTER_BILL_CTES},
 inv AS (
   SELECT workspace_id, job_id, name, delete_time FROM system.lakeflow.jobs
   QUALIFY ROW_NUMBER() OVER (PARTITION BY workspace_id, job_id ORDER BY change_time DESC) = 1
@@ -318,6 +335,102 @@ LEFT JOIN cluster_bill cb ON cb.workspace_id = t.workspace_id AND cb.cluster_id 
 LEFT JOIN jobs_rate jr ON jr.workspace_id = t.workspace_id
 WHERE inv.delete_time IS NULL
 ORDER BY t.task_hours DESC, t.workspace_id, t.job_id, t.task_key, t.cluster_id, t.trigger_type
+`
+
+/**
+ * Per-run tokens a submitted run's name carries: UUIDs (dashed or underscored), dates with an
+ * optional time and zone, `yyyymmdd_hhmmss` stamps, and runs of 10 or more digits. Shorter numbers
+ * are usually part of the name and stay. The list and the folding below are Altimate's pipeline's,
+ * so a workload is named here as the pipeline names it.
+ */
+export const RUN_NAME_TOKENS = [
+  "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
+  "[0-9a-fA-F]{8}_[0-9a-fA-F]{4}_[0-9a-fA-F]{4}_[0-9a-fA-F]{4}_[0-9a-fA-F]{12}",
+  "[0-9]{4}[-_/][0-9]{2}[-_/][0-9]{2}([-_ T][0-9]{2}[-_:][0-9]{2}([-_:][0-9]{2})?([.][0-9]{1,6})?([+-][0-9]{2}:?[0-9]{2}|Z)?)?",
+  "[0-9]{8}[-_][0-9]{6}",
+  "[0-9]{10,}",
+] as const
+/** Two or more separators left where a token was are folded into one `_`. */
+const RUN_NAME_SEPARATORS = "[-_. ]{2,}"
+const RUN_NAME_TRAILING = "[-_ .:]+$"
+
+/** The run name with its per-run tokens removed, in JavaScript; the query does the same in SQL. */
+export function normalizeRunName(name: string): string {
+  let out = name
+  for (const token of RUN_NAME_TOKENS) out = out.replace(new RegExp(token, "g"), "")
+  return out.replace(new RegExp(RUN_NAME_SEPARATORS, "g"), "_").replace(new RegExp(RUN_NAME_TRAILING), "").trim()
+}
+
+function normalizedRunNameSql(column: string): string {
+  let out = `COALESCE(${column}, '')`
+  for (const token of RUN_NAME_TOKENS) out = `regexp_replace(${out}, '${token}', '')`
+  return `TRIM(regexp_replace(regexp_replace(${out}, '${RUN_NAME_SEPARATORS}', '_'), '${RUN_NAME_TRAILING}', ''))`
+}
+
+/**
+ * Per workload of one-time submissions (`SUBMIT_RUN`) on an all-purpose cluster, across every
+ * workspace the connection's system tables cover: one row per orchestrator, normalized run name
+ * and cluster, with its submissions and hours, and the cluster's billing and the workspace's
+ * jobs-compute rate as the job query reads them. Each submission mints a new job id, so the run
+ * name names the workload. A run goes to the cluster its task runs spent most time on, with all
+ * their hours. A name under 3 characters once its tokens are removed, or `Untitled`, names no
+ * workload. The orchestrator is read from the raw name as Altimate's pipeline reads it. Seven
+ * full days before the window end, the parameter.
+ */
+export const DATABRICKS_SUBMIT_RUN_FACTS_SQL = `
+WITH p AS (
+  SELECT CAST(? AS DATE) AS we_date
+),
+${ALL_PURPOSE_RUN_CTES},
+run_cluster AS (
+  SELECT workspace_id, job_run_id,
+         MIN_BY(cluster_id, struct(-seconds, cluster_id)) AS cluster_id,
+         SUM(seconds) / 3600.0 AS hours
+  FROM (
+    SELECT workspace_id, job_run_id, cluster_id, SUM(seconds) AS seconds
+    FROM run_on_cluster GROUP BY workspace_id, job_run_id, cluster_id
+  )
+  GROUP BY workspace_id, job_run_id
+),
+submitted AS (
+  SELECT r.workspace_id, r.run_id, MAX(r.run_name) AS raw_name
+  FROM system.lakeflow.job_run_timeline r CROSS JOIN p
+  WHERE r.period_start_time >= CAST(DATE_SUB(p.we_date, 7) AS TIMESTAMP) AND r.period_start_time < CAST(p.we_date AS TIMESTAMP)
+    AND r.run_type = 'SUBMIT_RUN'
+  GROUP BY r.workspace_id, r.run_id
+),
+named AS (
+  SELECT workspace_id, run_id,
+         CASE
+           WHEN left(raw_name, 4) = 'ADF_' THEN 'ADF'
+           WHEN raw_name LIKE 'MLflow Run for%' THEN 'MLFLOW'
+           WHEN lower(raw_name) LIKE 'automl%' THEN 'AUTOML'
+           ELSE 'API_SUBMIT'
+         END AS orchestrator,
+         ${normalizedRunNameSql("raw_name")} AS run_name
+  FROM submitted WHERE raw_name IS NOT NULL AND raw_name <> ''
+),
+workload AS (
+  SELECT n.workspace_id, n.orchestrator, n.run_name, rc.cluster_id,
+         COUNT(*) AS submit_runs, SUM(rc.hours) AS run_hours
+  FROM named n
+  JOIN run_cluster rc ON rc.workspace_id = n.workspace_id AND rc.job_run_id = n.run_id
+  WHERE length(n.run_name) >= 3 AND lower(n.run_name) <> 'untitled'
+  GROUP BY n.workspace_id, n.orchestrator, n.run_name, rc.cluster_id
+),
+${CLUSTER_BILL_CTES}
+SELECT w.workspace_id, w.orchestrator, w.run_name, w.cluster_id AS host_cluster_id,
+       COALESCE(NULLIF(TRIM(c.cluster_name), ''), w.cluster_id) AS host_cluster_name,
+       w.submit_runs, w.run_hours,
+       COALESCE(cb.cost, 0) AS host_cluster_cost,
+       COALESCE(cb.dbus, 0) AS host_cluster_dbus,
+       COALESCE(cb.billed_hours, 0) AS host_cluster_billed_hours,
+       jr.rate AS jobs_rate_per_dbu
+FROM workload w
+JOIN clusters c ON c.workspace_id = w.workspace_id AND c.cluster_id = w.cluster_id
+LEFT JOIN cluster_bill cb ON cb.workspace_id = w.workspace_id AND cb.cluster_id = w.cluster_id
+LEFT JOIN jobs_rate jr ON jr.workspace_id = w.workspace_id
+ORDER BY w.run_hours DESC, w.workspace_id, w.orchestrator, w.run_name, w.cluster_id
 `
 
 /** Core's rules: a `DatabricksSavingsInput` as JSON in, the report out. */
@@ -417,6 +530,57 @@ export function toJobFacts(row: Record<string, unknown>) {
   }
 }
 
+/** One submitted-workload row as the facts core reads. */
+export function toSubmitRunFacts(row: Record<string, unknown>) {
+  const cluster = String(row.host_cluster_id ?? "")
+  const rate = row.jobs_rate_per_dbu
+  return {
+    workspace_id: row.workspace_id == null ? null : String(row.workspace_id),
+    orchestrator: String(row.orchestrator ?? ""),
+    run_name: String(row.run_name ?? ""),
+    host_cluster_id: cluster,
+    host_cluster_name: String(row.host_cluster_name || cluster),
+    submit_runs: Math.round(num(row.submit_runs)),
+    run_hours: num(row.run_hours),
+    host_cluster_cost: num(row.host_cluster_cost),
+    host_cluster_dbus: num(row.host_cluster_dbus),
+    host_cluster_billed_hours: num(row.host_cluster_billed_hours),
+    jobs_rate_per_dbu: rate == null ? null : num(rate),
+  }
+}
+
+type BilledRow = Pick<
+  ReturnType<typeof toJobFacts>,
+  "workspace_id" | "host_cluster_id" | "host_cluster_cost" | "host_cluster_dbus" | "host_cluster_billed_hours" | "jobs_rate_per_dbu"
+>
+
+/**
+ * The job and submitted-run queries read billing separately, and billing rows can land between
+ * them; core refuses rows that disagree on a cluster's bill or a workspace's jobs rate. A
+ * submitted row takes the job rows' figures where both name the cluster or workspace.
+ */
+export function alignBilling<T extends BilledRow>(jobs: BilledRow[], submitted: T[]): T[] {
+  const clusters = new Map<string, BilledRow>()
+  const rates = new Map<string, number | null>()
+  for (const job of jobs) {
+    clusters.set(`${job.workspace_id ?? ""}/${job.host_cluster_id.trim()}`, job)
+    rates.set(job.workspace_id ?? "", job.jobs_rate_per_dbu)
+  }
+  return submitted.map((row) => {
+    const bill = clusters.get(`${row.workspace_id ?? ""}/${row.host_cluster_id.trim()}`)
+    const workspace = row.workspace_id ?? ""
+    return {
+      ...row,
+      ...(bill && {
+        host_cluster_cost: bill.host_cluster_cost,
+        host_cluster_dbus: bill.host_cluster_dbus,
+        host_cluster_billed_hours: bill.host_cluster_billed_hours,
+      }),
+      ...(rates.has(workspace) && { jobs_rate_per_dbu: rates.get(workspace) ?? null }),
+    }
+  })
+}
+
 function records(result: { columns: string[]; rows: unknown[][] }): Record<string, unknown>[] {
   return result.rows.map((row) => Object.fromEntries(result.columns.map((name, at) => [name, row[at]])))
 }
@@ -507,11 +671,19 @@ export async function databricksSavings(
     }
     const clusters = await optional("Idle Cluster Detection", "all-purpose clusters", DATABRICKS_CLUSTER_FACTS_SQL)
     const jobs = await optional("Job Running on All-Purpose Compute", "jobs", DATABRICKS_JOB_FACTS_SQL, "job task rows")
+    const submitted = await optional(
+      SUBMITTED_CHECK,
+      "submitted runs",
+      DATABRICKS_SUBMIT_RUN_FACTS_SQL,
+      "submitted workload rows",
+    )
+    const jobFacts = jobs.map(toJobFacts)
     const input = {
       lookback_days: LOOKBACK_DAYS,
       warehouses: warehouses.map(toFacts),
       clusters: clusters.map(toClusterFacts),
-      jobs: jobs.map(toJobFacts),
+      jobs: jobFacts,
+      submit_runs: alignBilling(jobFacts, submitted.map(toSubmitRunFacts)),
     }
     let report: DatabricksSavingsReport
     try {
@@ -519,17 +691,19 @@ export async function databricksSavings(
     } catch (e) {
       // Core refuses the whole input over one bad value. If the warehouses alone pass, the
       // cluster and job checks are named as skipped instead of losing every finding.
-      if (input.clusters.length === 0 && input.jobs.length === 0) throw e
-      report = rules(JSON.stringify({ ...input, clusters: [], jobs: [] }))
+      if (input.clusters.length === 0 && input.jobs.length === 0 && input.submit_runs.length === 0) throw e
+      report = rules(JSON.stringify({ ...input, clusters: [], jobs: [], submit_runs: [] }))
       const reason = `core refused their facts: ${reasonOf(e, 240)}`
       if (input.clusters.length > 0) skipped.push({ check: "Idle Cluster Detection", reason })
       if (input.jobs.length > 0) skipped.push({ check: "Job Running on All-Purpose Compute", reason })
+      if (input.submit_runs.length > 0) skipped.push({ check: SUBMITTED_CHECK, reason })
       clusters.length = 0
       jobs.length = 0
+      submitted.length = 0
     }
     // Every workspace a checked row came from, whether or not it has a finding or a SQL warehouse.
     const workspaces = new Set(
-      [...warehouses, ...clusters, ...jobs]
+      [...warehouses, ...clusters, ...jobs, ...submitted]
         .map((row) => (row.workspace_id == null ? "" : String(row.workspace_id).trim()))
         .filter((id) => id !== ""),
     )
@@ -543,6 +717,10 @@ export async function databricksSavings(
       clusters_checked: clusters.length,
       // The query gives a row per task, cluster and trigger: each job is counted once.
       jobs_checked: new Set(jobs.map((row) => `${row.workspace_id ?? ""}/${row.job_id}`)).size,
+      // A row per workload and cluster: each workload is counted once.
+      submitted_workloads_checked: new Set(
+        submitted.map((row) => `${row.workspace_id ?? ""}/${row.orchestrator}/${row.run_name}`),
+      ).size,
       skipped,
       limited,
       // What each warehouse is and costs now, so a later run can tell what changed.

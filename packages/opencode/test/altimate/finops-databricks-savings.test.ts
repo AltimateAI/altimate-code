@@ -7,7 +7,11 @@ import { RunBudget } from "../../src/altimate/run-budget"
 import {
   DATABRICKS_CLUSTER_FACTS_SQL,
   DATABRICKS_JOB_FACTS_SQL,
+  DATABRICKS_SUBMIT_RUN_FACTS_SQL,
   DATABRICKS_WAREHOUSE_FACTS_SQL,
+  RUN_NAME_TOKENS,
+  alignBilling,
+  normalizeRunName,
   SAVINGS_RUN_LIMIT_MS,
   databricksSavings,
   rulesEngine,
@@ -15,6 +19,7 @@ import {
   toClusterFacts,
   toFacts,
   toJobFacts,
+  toSubmitRunFacts,
 } from "../../src/altimate/native/finops/databricks-savings"
 import { FinopsDatabricksSavingsTool, formatSavings } from "../../src/altimate/tools/finops-databricks-savings"
 import type { DatabricksSavingsResult } from "../../src/altimate/native/types"
@@ -276,7 +281,7 @@ describe("finops_databricks_savings tool", () => {
     }))
     const tool = await initTool(FinopsDatabricksSavingsTool)
     const result = await tool.execute({}, stubCtx())
-    expect(result.output).toContain("5 SQL warehouses, 0 all-purpose clusters, 0 jobs checked")
+    expect(result.output).toContain("5 SQL warehouses, 0 all-purpose clusters, 0 jobs, 0 submitted workloads checked")
     expect(result.output).toEndWith("No savings found.")
   })
 
@@ -448,7 +453,7 @@ describe("cluster and job findings", () => {
     }))
     const tool = await initTool(FinopsDatabricksSavingsTool)
     const result = await tool.execute({}, stubCtx())
-    expect(result.output).toContain("5 SQL warehouses, 3 all-purpose clusters, 4 jobs checked")
+    expect(result.output).toContain("5 SQL warehouses, 3 all-purpose clusters, 4 jobs, 0 submitted workloads checked")
     expect(result.output).toContain("Not checked: Job Running on All-Purpose Compute ([INSUFFICIENT_PERMISSIONS] system.lakeflow.jobs)")
     expect(result.output).toContain("shared-analytics (cluster) · Idle Cluster Detection · $765–$1,530 a month (critical)")
     expect(result.output).toContain("All-purpose cluster 85% idle across 5 active days (zombie), average worker CPU 8%, peak 30%")
@@ -598,7 +603,12 @@ describe("databricks savings handler over a stubbed connection", () => {
     expect(result.skipped).toEqual([{ check: "Idle Cluster Detection", reason: "[INSUFFICIENT_PERMISSIONS] system.compute.node_timeline" }])
     expect([result.warehouses_checked, result.clusters_checked, result.jobs_checked]).toEqual([1, 0, 1])
     // Every query takes only the window end: it reads every workspace the system tables show.
-    expect(calls.map((one) => one.sql)).toEqual([DATABRICKS_WAREHOUSE_FACTS_SQL, DATABRICKS_CLUSTER_FACTS_SQL, DATABRICKS_JOB_FACTS_SQL])
+    expect(calls.map((one) => one.sql)).toEqual([
+      DATABRICKS_WAREHOUSE_FACTS_SQL,
+      DATABRICKS_CLUSTER_FACTS_SQL,
+      DATABRICKS_JOB_FACTS_SQL,
+      DATABRICKS_SUBMIT_RUN_FACTS_SQL,
+    ])
     for (const one of calls) expect(one.binds).toEqual(["2026-11-18"])
     // Each query gets what is left of the check's 9 minutes, cancelled on the warehouse when it runs
     // out; none sets a client-only timeout that would abandon a query still running.
@@ -684,6 +694,10 @@ describe("databricks savings handler over a stubbed connection", () => {
     expect(result.skipped).toEqual([
       { check: "Idle Cluster Detection", reason: "The all-purpose clusters query was not started: it would run past the check's 9-minute limit." },
       { check: "Job Running on All-Purpose Compute", reason: "The jobs query was not started: it would run past the check's 9-minute limit." },
+      {
+        check: "Repeated Submitted Runs on All-Purpose Compute",
+        reason: "The submitted runs query was not started: it would run past the check's 9-minute limit.",
+      },
     ])
   })
 
@@ -776,7 +790,11 @@ describe("databricks savings handler over a stubbed connection", () => {
     expect(result.success).toBe(true)
     expect(calls.length).toBe(2)
     expect(sent.warehouses[0].warehouse_id).toBe("abc123")
-    expect(result.skipped?.map((one) => one.check)).toEqual(["Idle Cluster Detection", "Job Running on All-Purpose Compute"])
+    expect(result.skipped?.map((one) => one.check)).toEqual([
+      "Idle Cluster Detection",
+      "Job Running on All-Purpose Compute",
+      "Repeated Submitted Runs on All-Purpose Compute",
+    ])
     expect(result.skipped?.[0]?.reason).toContain("core refused their facts: invalid input: jobs[0].task_hours")
     expect([result.clusters_checked, result.jobs_checked]).toEqual([0, 0])
   })
@@ -827,5 +845,113 @@ describe("every workspace", () => {
     Registry.reset()
     expect(result.success).toBe(true)
     expect(result.ran_on).toBe("abc123")
+  })
+})
+
+describe("submitted-run workloads", () => {
+  test("run names lose their per-run tokens as Altimate's pipeline removes them", () => {
+    const cases: [string, string][] = [
+      ["ADF_pl_load_orders_3f2b1c9e-0a1b-4c2d-8e9f-0123456789ab", "ADF_pl_load_orders"],
+      ["ADF_pl_load_orders_3f2b1c9e_0a1b_4c2d_8e9f_0123456789ab", "ADF_pl_load_orders"],
+      ["nightly-2026-11-18T05:40:16.123+00:00-export", "nightly_export"],
+      ["export_2026/11/18", "export"],
+      ["feed_20261118_054016", "feed"],
+      ["MLflow Run for train 1732000000123", "MLflow Run for train"],
+      // Shorter numbers are part of the name.
+      ["load_phase2_v10", "load_phase2_v10"],
+      ["3f2b1c9e-0a1b-4c2d-8e9f-0123456789ab", ""],
+    ]
+    for (const [raw, normalized] of cases) expect(normalizeRunName(raw)).toBe(normalized)
+  })
+
+  test("the query removes the same tokens in SQL, with no backslash for the SQL string to eat", () => {
+    for (const token of RUN_NAME_TOKENS) expect(DATABRICKS_SUBMIT_RUN_FACTS_SQL).toContain(`'${token}', '')`)
+    expect(DATABRICKS_SUBMIT_RUN_FACTS_SQL).toContain(`'[-_. ]{2,}', '_'), '[-_ .:]+$', ''))`)
+    expect(DATABRICKS_SUBMIT_RUN_FACTS_SQL).not.toContain("\\")
+  })
+
+  test("the query reads one-time submissions on live all-purpose clusters, one row per orchestrator, name and cluster", () => {
+    const sql = DATABRICKS_SUBMIT_RUN_FACTS_SQL
+    // The regexes hold `?` quantifiers; the one bind is the window end.
+    expect(sql.match(/CAST\(\? AS DATE\)/g)).toHaveLength(1)
+    expect(sql.match(/\?/g)?.length).toBe(1 + RUN_NAME_TOKENS.join("").match(/\?/g)!.length)
+    expect(sql).toContain("AND r.run_type = 'SUBMIT_RUN'")
+    expect(sql).toContain("WHEN left(raw_name, 4) = 'ADF_' THEN 'ADF'")
+    expect(sql).toContain("WHEN raw_name LIKE 'MLflow Run for%' THEN 'MLFLOW'")
+    expect(sql).toContain("WHEN lower(raw_name) LIKE 'automl%' THEN 'AUTOML'")
+    expect(sql).toContain("ELSE 'API_SUBMIT'")
+    expect(sql).toContain("WHERE length(n.run_name) >= 3 AND lower(n.run_name) <> 'untitled'")
+    expect(sql).toContain("GROUP BY n.workspace_id, n.orchestrator, n.run_name, rc.cluster_id")
+    expect(sql).toContain("rc.workspace_id = n.workspace_id AND rc.job_run_id = n.run_id")
+    expect(sql).toContain("MIN_BY(cluster_id, struct(-seconds, cluster_id)) AS cluster_id")
+    // The cluster filter, run timeline and billing are the job query's own text.
+    for (const part of [
+      "WHERE delete_time IS NULL AND cluster_source IN ('UI', 'API')",
+      "explode(t.compute_ids) AS compute_id",
+      "GROUP BY workspace_id, job_id, task_key, job_run_id, cluster_id",
+      "SUM(cost) AS cost, SUM(dbus) AS dbus, SUM(seconds) / 3600.0 AS billed_hours",
+      "FROM bill WHERE product = 'JOBS' GROUP BY workspace_id",
+    ]) {
+      expect(sql).toContain(part)
+      expect(DATABRICKS_JOB_FACTS_SQL).toContain(part)
+    }
+    for (const column of ["orchestrator", "run_name", "host_cluster_id", "host_cluster_name", "submit_runs", "run_hours", "host_cluster_cost", "host_cluster_dbus", "host_cluster_billed_hours", "jobs_rate_per_dbu"]) {
+      expect(sql).toMatch(new RegExp(`(AS |w\\.)${column}\\b`))
+    }
+    expect(sql).toContain("ORDER BY w.run_hours DESC")
+  })
+
+  test("a submitted row is coerced to the facts core reads", () => {
+    const row = toSubmitRunFacts({ workspace_id: 222n, orchestrator: "ADF", run_name: "pl_load", host_cluster_id: "c1", host_cluster_name: "", submit_runs: 12n, run_hours: "3.5", host_cluster_cost: "55", host_cluster_dbus: 100, host_cluster_billed_hours: "10", jobs_rate_per_dbu: null })
+    expect(row).toEqual({ workspace_id: "222", orchestrator: "ADF", run_name: "pl_load", host_cluster_id: "c1", host_cluster_name: "c1", submit_runs: 12, run_hours: 3.5, host_cluster_cost: 55, host_cluster_dbus: 100, host_cluster_billed_hours: 10, jobs_rate_per_dbu: null })
+  })
+
+  test("a submitted row takes the job rows' bill and jobs rate, so core never sees the two disagree", () => {
+    const job = toJobFacts({ workspace_id: "222", job_id: "j", host_cluster_id: "c1", host_cluster_cost: 55, host_cluster_dbus: 100, host_cluster_billed_hours: 10, jobs_rate_per_dbu: 0.15 })
+    const later = toSubmitRunFacts({ workspace_id: "222", orchestrator: "ADF", run_name: "w", host_cluster_id: "c1 ", host_cluster_cost: 56, host_cluster_dbus: 101, host_cluster_billed_hours: 11, jobs_rate_per_dbu: 0.16 })
+    const elsewhere = toSubmitRunFacts({ workspace_id: "333", orchestrator: "ADF", run_name: "w", host_cluster_id: "c1", host_cluster_cost: 9, host_cluster_dbus: 9, host_cluster_billed_hours: 9, jobs_rate_per_dbu: 0.2 })
+    const [aligned, untouched] = alignBilling([job], [later, elsewhere])
+    expect(aligned).toMatchObject({ host_cluster_cost: 55, host_cluster_dbus: 100, host_cluster_billed_hours: 10, jobs_rate_per_dbu: 0.15, run_name: "w" })
+    expect(untouched).toEqual(elsewhere)
+  })
+
+  test("a submitted workload's evidence names the orchestrator and reaches the output", () => {
+    const finding = {
+      check_id: "submit_run_on_all_purpose_compute" as const,
+      title: "Repeated Submitted Runs on All-Purpose Compute",
+      resource_type: "workload" as const,
+      resource_id: "ADF:pl_load_orders",
+      resource_name: "pl_load_orders",
+      workspace_id: "222",
+      severity: "medium" as const,
+      daily_min: 6.86,
+      daily_max: 10.29,
+      monthly_min: 205.8,
+      monthly_max: 308.7,
+      evidence: {
+        kind: "submit_run_on_all_purpose" as const,
+        orchestrator: "ADF",
+        host_cluster_id: "c1",
+        host_cluster_name: "shared",
+        submit_runs: 1234,
+        run_hours: 20,
+        estimated_dbus: 200,
+        all_purpose_rate_per_dbu: 0.55,
+        jobs_rate_per_dbu: 0.15,
+        jobs_rate_estimated: false,
+        wasted_cost: 80,
+      },
+    }
+    const output = formatSavings({
+      success: true,
+      window: { start: "2026-11-05", end: "2026-11-12" },
+      warehouses_checked: 1,
+      submitted_workloads_checked: 3,
+      report: { lookback_days: 7, findings: [finding], total: { monthly_min: 205.8, monthly_max: 308.7, resources: 1 }, what_if: [] },
+    })
+    expect(output).toContain("0 jobs, 3 submitted workloads checked")
+    expect(output).toContain("pl_load_orders (workload, workspace 222) · Repeated Submitted Runs on All-Purpose Compute")
+    expect(output).toContain('1,234 one-time runs submitted by Azure Data Factory, 20.0 hours on all-purpose compute, about 200.0 DBUs, most on cluster "shared"')
+    expect(output).toContain("$0.550 a DBU now; submitted to job compute it would be about $0.150")
   })
 })

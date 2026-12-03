@@ -646,9 +646,15 @@ export interface DatabricksSavingsParams {
 
 /** One saving on one resource, as altimate-core reports it. */
 export interface DatabricksSavingsFinding {
-  check_id: "wh_classic_pro_to_serverless" | "wh_oversized" | "ap_idle_cluster" | "jobs_on_all_purpose_compute"
+  check_id:
+    | "wh_classic_pro_to_serverless"
+    | "wh_oversized"
+    | "ap_idle_cluster"
+    | "jobs_on_all_purpose_compute"
+    | "submit_run_on_all_purpose_compute"
   title: string
-  resource_type: "sql_warehouse" | "cluster" | "job"
+  /** `workload`: a submitted workload, its id the orchestrator and run name joined by `:`. */
+  resource_type: "sql_warehouse" | "cluster" | "job" | "workload"
   resource_id: string
   resource_name: string
   /** The workspace the resource is in. */
@@ -714,6 +720,19 @@ export type DatabricksSavingsEvidence =
       jobs_rate_estimated: boolean
       wasted_cost: number
     }
+  | {
+      kind: "submit_run_on_all_purpose"
+      orchestrator: string
+      host_cluster_id: string
+      host_cluster_name: string
+      submit_runs: number
+      run_hours: number
+      estimated_dbus: number
+      all_purpose_rate_per_dbu: number
+      jobs_rate_per_dbu: number
+      jobs_rate_estimated: boolean
+      wasted_cost: number
+    }
 
 /** A flagged SQL warehouse's cost at each alternative, as altimate-core computes it. */
 export interface DatabricksWhatIf {
@@ -746,6 +765,8 @@ export interface DatabricksSavingsResult {
   warehouses_checked?: number
   clusters_checked?: number
   jobs_checked?: number
+  /** Distinct workloads of one-time submissions (orchestrator and run name) checked. */
+  submitted_workloads_checked?: number
   /** Checks whose system tables the connection could not read. */
   skipped?: { check: string; reason: string }[]
   /** What a query read only the first 10,000 of, e.g. `job task rows`. */

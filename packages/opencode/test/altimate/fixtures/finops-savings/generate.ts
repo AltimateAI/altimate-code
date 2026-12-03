@@ -113,6 +113,22 @@ const databricks = {
       jobs_rate_per_dbu: null,
     },
   ],
+  // Submitted again and again onto the continuous job's cluster, sharing its bill.
+  submit_runs: [
+    {
+      workspace_id: OTHER_WORKSPACE,
+      orchestrator: "ADF",
+      run_name: "ADF_synthetic_pipeline",
+      host_cluster_id: "cluster-no-autostop",
+      host_cluster_name: "synthetic always-on cluster",
+      submit_runs: 30,
+      run_hours: 20,
+      host_cluster_cost: 1_400,
+      host_cluster_dbus: 700,
+      host_cluster_billed_hours: 160,
+      jobs_rate_per_dbu: null,
+    },
+  ],
 }
 
 const sfWarehouse = (over: Record<string, unknown>) => ({
