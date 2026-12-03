@@ -403,7 +403,10 @@ function maskShapedAfterWords(phrase: string): string {
       return whole
     }
     done = true
-    return listed && credentialShaped(word) ? `${sep}${q1}[REDACTED]${q2}` : whole
+    // Sentence punctuation after the value is not part of it (`… is <value>.`).
+    const tail = /[.,;:!?)\]}]*$/.exec(word)![0]
+    const value = tail ? word.slice(0, -tail.length) : word
+    return listed && credentialShaped(value) ? `${sep}${q1}[REDACTED]${tail}${q2}` : whole
   })
   return head + rest
 }
@@ -447,10 +450,6 @@ export function errorReason(err: unknown, max = 200): string {
     .replace(
       /\b((?:bearer|basic)(?:\s{0,16}:\s{0,16}|\s{1,16})(?:tokens?|auth|credentials)(?:\s{0,16}:\s{0,16}|\s{1,16}))(["']?)([^\s"',;]+)/gi,
       (whole, lead, q, value) => (authSchemeWord(value) ? whole : `${lead}${q}[REDACTED]`),
-    )
-    .replace(
-      /\b((?:bearer|basic)(?:\s{0,16}:\s{0,16}|\s{1,16})(?:tokens?|auth|credentials)\s{0,16}[,;]\s{0,16})(["']?)([^\s"',;]+)/gi,
-      (whole, lead, q, value) => (credentialShaped(value) ? `${lead}${q}[REDACTED]` : whole),
     )
     // The whole value up to a delimiter, so a `%`, `:` or `!` inside it does
     // not leave its tail behind.

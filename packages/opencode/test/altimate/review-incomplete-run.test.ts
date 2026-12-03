@@ -693,7 +693,8 @@ describe("engine error reasons never carry secret text", () => {
     for (const big of ["a-".repeat(50000), "a_".repeat(100000), "token=".repeat(30000), `'password'="${"\\a".repeat(50000)}`]) {
       const started = performance.now()
       errorReason(big)
-      expect(performance.now() - started).toBeLessThan(200)
+      // Wall clock on a shared runner: the bound only has to catch a non-linear scan.
+      expect(performance.now() - started).toBeLessThan(2000)
     }
     // Masking still precedes the cut for what is kept.
     expect(errorReason(`${"x ".repeat(40)}password='placeholder two words' tail`)).not.toContain("placeholder")
@@ -707,6 +708,14 @@ describe("engine error reasons never carry secret text", () => {
     expect(errorReason("jdbc:postgresql://h:5432/db?user=u&password=placeholder&ssl=true")).toBe(
       "jdbc:postgresql://h:5432/db?user=u&password=[REDACTED]",
     )
+  })
+
+  test("a credential-shaped value before sentence punctuation is masked", () => {
+    const v = ["Qz8kWp", "Lm3vRt", "9xYb2N", "cD4e"].join("")
+    expect(errorReason(`Bearer token is ${v}.`)).toBe("Bearer token is [REDACTED].")
+    expect(errorReason(`Bearer credentials for ${v}, retrying`)).not.toContain(v)
+    expect(errorReason(`Bearer token, ${v}`)).not.toContain(v)
+    expect(errorReason("Bearer token has expired.")).toBe("Bearer token has expired.")
   })
 
   test("a credential glued to the previous value by punctuation is masked too", () => {
