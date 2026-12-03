@@ -308,6 +308,16 @@ function notASecret(key: string, value: string, before: string): boolean {
   return /\b(?:un)?expected\s+$/i.test(before) || /^(?:(?:un)?expected|found|got)$/i.test(value)
 }
 
+/** A value after `Bearer`/`Basic` that looks like a credential: 8+ characters
+ *  with a digit or a non-letter, or 20+ characters of any kind (an opaque
+ *  all-letter token). A plain word (`basic authentication is not enabled`,
+ *  `Bearer token missing`) is kept. A value under 8 characters
+ *  (`Bearer ab12cd`) is kept too: too short to tell from a word, and too
+ *  short to be a usable credential. */
+function credentialShaped(value: string): boolean {
+  return value.length >= 20 || (value.length >= 8 && /[^A-Za-z]/.test(value))
+}
+
 /** Where a bare value ends: at the next `;` in an ODBC/JDBC `k=v;k=v` string,
  *  at the next `&` in a URL query, else at whitespace (a free-text
  *  `Password=pl@ce;holder` is one value). */
@@ -336,11 +346,20 @@ export function errorReason(err: unknown, max = 200): string {
       return `${q}${key}${q}${sep}[REDACTED]${value.slice(end)}`
     })
     .replace(/((?:proxy-)?authorization\s{0,16}[:=]\s{0,16})(["']?)\S+.*$/gim, "$1$2[REDACTED]")
-    .replace(/\b(bearer(?:\s{0,16}:\s{0,16}|\s{1,16})|basic\s{1,16})\S+/gi, "$1[REDACTED]")
+    // The whole value up to a delimiter, so a `%`, `:` or `!` inside it does
+    // not leave its tail behind.
+    .replace(/\b((?:bearer|basic)(?:\s{0,16}:\s{0,16}|\s{1,16}))(["']?)([^\s"',;]+)/gi, (whole, kw, q, value) =>
+      credentialShaped(value) ? `${kw}${q}[REDACTED]` : whole,
+    )
     // userinfo in a URL of any scheme (`postgresql://user:pass@host`). A driver
     // prints the password as given, so it may hold `@` or `/`: everything up to
     // the last `@` of the URL is masked (a path with `@` loses its start too).
     .replace(/\b([a-z][a-z0-9+.-]{0,30}:\/\/)\S{0,256}@/gi, "$1[REDACTED]@")
+    // An `@` the bounded pass could not reach (userinfo longer than its bound):
+    // the whole URL goes. One greedy match per URL keeps this linear.
+    .replace(/\b([a-z][a-z0-9+.-]{0,30}:\/\/)(\S*)/gi, (whole, scheme: string, rest: string) =>
+      rest.replace(/^\[REDACTED\]@/, "").includes("@") ? `${scheme}[REDACTED]` : whole,
+    )
     .replace(JWT_RE, "[REDACTED]")
     // provider-prefixed tokens, which are not key=value shaped
     .replace(/\b(gh[pousr]_|github_pat_|glpat-|npm_|sk-|xox[baprs]-)[A-Za-z0-9_-]{8,}/g, "$1[REDACTED]")

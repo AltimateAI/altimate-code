@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test"
-import { writeFileSync, mkdirSync } from "node:fs"
+import { existsSync, writeFileSync, mkdirSync, utimesSync } from "node:fs"
 import { execFileSync } from "node:child_process"
 import path from "node:path"
 import { createDispatcherRunner } from "../../src/altimate/review/runner"
@@ -7,6 +7,7 @@ import { Dispatcher } from "../../src/altimate/native"
 import { buildEnvelope, errorReason, signEnvelope } from "../../src/altimate/review/verdict"
 import { renderSummary } from "../../src/altimate/review/format"
 import { reviewPullRequest } from "../../src/altimate/review/run"
+import { resolveHeadRef } from "../../src/altimate/review/git"
 import { compiledHeadDirs, disabledModelPaths, makeCompiledResolver } from "../../src/altimate/review/compiled"
 import { tmpdir } from "../fixture/fixture"
 
@@ -142,6 +143,17 @@ describe("--head is pinned to the commit it names", () => {
 
 })
 
+describe("--head is never read as a git option", () => {
+  test("`origin/--upload-pack=…` is rejected before any fetch, and the command never runs", async () => {
+    await using tmp = await tmpdir({ git: true })
+    const marker = path.join(tmp.path, "ran")
+    execFileSync("git", ["remote", "add", "origin", path.join(tmp.path, "no-such-remote")], { cwd: tmp.path })
+    for (const ref of [`origin/--upload-pack=touch ${marker}`, "origin/-x"])
+      await expect(resolveHeadRef(ref, tmp.path)).rejects.toThrow('a git ref cannot start with "-"')
+    expect(existsSync(marker)).toBe(false)
+  })
+})
+
 describe("--head that the checkout lacks", () => {
   // A depth-1 checkout of GitHub's test merge (or of the PR head) has neither the
   // PR head commit behind the merge nor `origin/<branch>`.
@@ -235,6 +247,12 @@ describe("the head's compiled SQL is read where dbt wrote it", () => {
     head?: string
     build: Record<string, string>
     manifestPath?: string
+    /** Touch the model after the build, so the manifest predates it. */
+    editedAfterBuild?: boolean
+    /** The model's base content. */
+    base?: string
+    /** The PR moves the model to this path (with `git mv`) instead of editing it. */
+    renameTo?: string
   }) {
     await using tmp = await tmpdir({ git: true })
     const dir = tmp.path
@@ -246,14 +264,22 @@ describe("the head's compiled SQL is read where dbt wrote it", () => {
     }
     put("dbt_project.yml", opts.project ?? PROJECT)
     put(".gitignore", "target/\ntarget-base/\nci_target/\n")
-    put("models/m.sql", "select id from {{ ref('a') }}\n")
+    put("models/m.sql", opts.base ?? "select id from {{ ref('a') }}\n")
     g("add", "-A")
     g("commit", "-qm", "base")
     g("checkout", "-q", "-b", "pr")
-    put("models/m.sql", opts.head ?? "select id\nfrom {{ ref('a') }}\n")
+    const modelPath = opts.renameTo ?? "models/m.sql"
+    if (opts.renameTo) {
+      mkdirSync(path.dirname(path.join(dir, opts.renameTo)), { recursive: true })
+      g("mv", "models/m.sql", opts.renameTo)
+    } else put("models/m.sql", opts.head ?? "select id\nfrom {{ ref('a') }}\n")
     g("add", "-A")
     g("commit", "-qm", "pr")
     for (const [rel, body] of Object.entries(opts.build)) put(rel, body)
+    if (opts.editedAfterBuild) {
+      const later = new Date(Date.now() + 60_000)
+      utimesSync(path.join(dir, modelPath), later, later)
+    }
     spy?.mockRestore()
     spy = spyOn(Dispatcher, "call").mockImplementation((async () => ({ success: true, data: {} })) as any)
     const env = await reviewPullRequest({
@@ -291,6 +317,19 @@ describe("the head's compiled SQL is read where dbt wrote it", () => {
         build: { "target/manifest.json": manifest({ "model.demo.m": model("m", { config: { enabled: false } }) }) },
       }),
     ).toEqual([])
+    // A manifest older than the model may predate the PR enabling it: not exempt.
+    expect(
+      await review({ head, editedAfterBuild: true, build: { "target/manifest.json": manifest({}, { "model.demo.m": [model("m")] }) } }),
+    ).toHaveLength(1)
+    // A disabled model moved with `git mv`: a manifest written after the move
+    // knows its new path; one written before it does not.
+    const moved = "models/archive/m.sql"
+    const movedManifest = manifest({}, { "model.demo.m": [{ ...model("m"), original_file_path: moved }] })
+    const disabledBase = "{{ config(enabled=false) }}\nselect id from {{ ref('a') }}\n"
+    expect(await review({ base: disabledBase, renameTo: moved, build: { "target/manifest.json": movedManifest } })).toEqual([])
+    expect(
+      await review({ base: disabledBase, renameTo: moved, editedAfterBuild: true, build: { "target/manifest.json": movedManifest } }),
+    ).toHaveLength(1)
     // An enabled model without compiled SQL is still reported.
     expect(await review({ build: { "target/manifest.json": manifest({ "model.demo.m": model("m") }) } })).toHaveLength(1)
   }, 60000)
@@ -330,6 +369,22 @@ describe("the head's compiled SQL is read where dbt wrote it", () => {
     })
     expect(await resolve("models/m.sql", "new")).toBe("built")
     expect(await resolve("models/m.sql", "old")).toBe("base")
+    // A head read from outside the project's target path is announced once.
+    const notes: string[] = []
+    const stderr = spyOn(process.stderr, "write").mockImplementation(((chunk: any) => {
+      notes.push(String(chunk))
+      return true
+    }) as any)
+    try {
+      const elsewhere = makeCompiledResolver({ cwd: tmp.path, projectName: "demo", headDirs: ["target/compiled"], projectDir: "built/compiled" })
+      await elsewhere("models/m.sql", "new")
+      await elsewhere("models/m.sql", "new")
+      const own = makeCompiledResolver({ cwd: tmp.path, projectName: "demo", headDirs: ["built/compiled"], projectDir: "built/compiled" })
+      await own("models/m.sql", "new")
+    } finally {
+      stderr.mockRestore()
+    }
+    expect(notes.filter((n) => n.includes("reading compiled head SQL from"))).toHaveLength(1)
   })
 
   test("disabled model paths: disabled-only nodes and enabled:false, unless another node with that path is enabled", async () => {

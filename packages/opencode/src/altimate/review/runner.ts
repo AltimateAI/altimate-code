@@ -4,6 +4,9 @@ import { parseManifest } from "../native/dbt/manifest"
 import type { CheckResult, EquivalenceResult, GradeResult, ImpactResult, ReviewRunner } from "./orchestrate"
 import { buildReviewSchemaContext, type SchemaContext } from "./schema-context"
 import { errorReason } from "./verdict"
+import { Log } from "@/altimate/util/log"
+
+const log = Log.create({ service: "review", tag: "runner" })
 
 /**
  * Production ReviewRunner backed by the native Dispatcher (the Rust core).
@@ -327,13 +330,21 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
           .filter((i: any) => /pii|sensitive/i.test(String(i.category ?? i.rule ?? i.code ?? i.kind ?? "")))
           .map(piiColumnOf),
       ].filter((c): c is string => typeof c === "string" && !!c)
+      // Core reports every exception of its PII pass as `parse_error`. Either
+      // way the PII columns are unknown (an empty list would read as "this
+      // side exposed nothing" and make every column of the other side look
+      // new). Only a parser message is a plain abstention; anything else is
+      // also an engine fault. The rest of the composite result still stands.
+      const piiError = (data.pii as any)?.parse_error
+      const piiAbstained = !!piiError
+      if (piiError && !isParseFailure(String(piiError))) fail("check", new Error(String(piiError)))
       // ran=true: the core parsed and analyzed the SQL (even if zero issues).
       // This lets the orchestrator defer structural checks to the AST lint.
       out = {
         issues,
         piiColumns: [...new Set(piiColumns)],
         ran: true,
-        piiAbstained: !!(data.pii as any)?.parse_error,
+        piiAbstained,
       }
     } catch (err) {
       fail("check", err)
@@ -486,7 +497,8 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
         const res = await callCore("altimate_core.metadata", { sql, dialect })
         const d = (res.data ?? {}) as Record<string, any>
         return !!(d.has_window_functions || d.has_subqueries || (typeof d.node_count === "number" && d.node_count >= 12))
-      } catch {
+      } catch (err) {
+        log.debug("complexity probe failed; tiering treats the model as not complex", { error: errorReason(err) })
         return false
       }
     },
@@ -571,7 +583,8 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
           target: String(e.target ?? ""),
         }))
       } catch (err) {
-        fail("columnLineage", err)
+        // The SQL lets a lane tell its own input's parse failure from another's.
+        fail("columnLineage", err, [sql])
         return []
       }
     },

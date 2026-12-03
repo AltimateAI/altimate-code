@@ -577,7 +577,13 @@ async function columnBreakageLane(
   // report every base column removed, and say so, since "no removed column" was
   // not established.
   if (!newCols.size) {
-    abstain("the column lineage check could not resolve the head's output columns")
+    // A head the engine could not parse is already listed by the runner's
+    // abstention ("could not parse the SQL"); listing it again here would
+    // show one failure twice.
+    const headUnparsed = (runner.abstentions?.() ?? []).some(
+      (a) => a.method === "columnLineage" && a.sql?.includes(engineNewSql),
+    )
+    if (!headUnparsed) abstain("the column lineage check could not resolve the head's output columns")
     return []
   }
   const removed = [...oldCols].filter((c) => !newCols.has(c))
@@ -1127,6 +1133,7 @@ function piiLane(
   file: ChangedFile & { kind: string },
   columns: string[],
   undecided: (column: string) => boolean = () => false,
+  undecidedWhy: string = PII_UNDECIDED_BASE_UNKNOWN,
 ): Finding[] {
   if (file.status === "deleted" || !columns.length) return []
   const provenColumns = columns.filter((c) => !undecided(c))
@@ -1136,14 +1143,26 @@ function piiLane(
     // Its own key when beside a proven finding: findings with one fingerprint
     // are merged into one. The finding has no line, so it is never an inline
     // comment and no later run matches it by fingerprint.
-    ...piiLaneFinding(file, undecidedColumns, true, provenColumns.length ? "pii:exposure:undecided" : "pii:exposure"),
+    ...piiLaneFinding(
+      file,
+      undecidedColumns,
+      true,
+      provenColumns.length ? "pii:exposure:undecided" : "pii:exposure",
+      undecidedWhy,
+    ),
   ]
 }
+/** Why an undecided PII column may predate the PR, appended to its finding. */
+const PII_UNDECIDED_BASE_UNKNOWN =
+  " These columns may already be exposed before this PR: the base version could not be compiled, or it read a table under another schema that the model's code does not explain."
+const PII_UNDECIDED_BASE_UNANALYSED =
+  " The base model could not be analysed, so whether this column is new could not be decided."
 function piiLaneFinding(
   file: ChangedFile & { kind: string },
   columns: string[],
   undecided: boolean,
   ruleKey: string,
+  undecidedWhy: string = PII_UNDECIDED_BASE_UNKNOWN,
 ): Finding[] {
   if (!columns.length) return []
   const model = modelNameFromPath(file.path)
@@ -1155,9 +1174,7 @@ function piiLaneFinding(
       body:
         `This model surfaces PII-classified column(s): ${columns.map((c) => `\`${c}\``).join(", ")}.` +
         ` Confirm masking/access policy before merging to a non-restricted schema.` +
-        (undecided
-          ? " These columns may already be exposed before this PR: the base version could not be compiled, or it read a table under another schema that the model's code does not explain."
-          : ""),
+        (undecided ? undecidedWhy : ""),
       file: file.path,
       model,
       // `unknown`: undecided exposure never counts toward the warning pattern.
@@ -1762,15 +1779,15 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
           let fallbackPii = diffScopedPii.completed
             ? currentCtx.pii.filter((col) => !diffScopedPii.classifiedColumns.has(col.toLowerCase()))
             : currentCtx.pii
-          // An unanalysable base says nothing about what it exposed; reporting
-          // every head column as newly exposed would be a false positive.
+          // An unanalysable base says nothing about what it exposed: its columns
+          // are reported as undecided (never blocking), not as newly exposed
+          // and not dropped.
           if (fallbackPii.length && baseAbstained) {
             unverified.push({
               path: currentCtx.file.path,
               reason: "the PII check could not analyse the base model",
               kind: "abstained",
             })
-            fallbackPii = []
           }
           // The fallback reports only columns the base did not already expose.
           const exposure = new Map(
@@ -1785,8 +1802,10 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
               currentCtx.file,
               fallbackPii,
               (col) =>
+                baseAbstained ||
                 exposure.get(col) === "undecided" ||
                 (baseUnknown && !baseLacksOutput(currentCtx.file.path, col.toLowerCase())),
+              baseAbstained ? PII_UNDECIDED_BASE_UNANALYSED : PII_UNDECIDED_BASE_UNKNOWN,
             ),
           )
         }

@@ -281,8 +281,9 @@ dialect: snowflake
                               # the engine is unknown. Set true for multi-adapter packages.
 reviewers: []                 # empty = risk-tier defaults; or pin lanes (sql_quality, lineage_breakage,
                               # semantic_change, contract_violation, pii_exposure, materialization,
-                              # warehouse_cost, test_coverage, idempotency, dbt_patterns, ai_review);
-                              # an unknown name is ignored with a warning
+                              # warehouse_cost, test_coverage, dbt_patterns, ai_review); any other
+                              # name selects no lane and is ignored with a warning (idempotency
+                              # checks run in dbt_patterns)
 dataDiff:                     # OFF by default — see "Data-diff in CI" below
   enabled: false
   warehouse: ""               # connection name; empty = default connection
@@ -464,7 +465,9 @@ rubric:
   dialect is not an engine failure: any engine check that cannot parse it
   abstains on that model, and the model is listed as not fully verified
   (envelope `scope.unverified`, kind `abstained`). Such a model does not hold
-  back approval. A parse failure on an unchanged downstream model that a changed
+  back approval by itself. When the PII check could not analyse the base, a
+  PII column the head exposes cannot be told new or pre-existing: it is shown
+  as a warning (never blocking), which makes the verdict COMMENT. A parse failure on an unchanged downstream model that a changed
   model is compared with (column lineage) is charged to the changed file. A
   changed schema YAML file whose base or head version could not be read is
   listed too. A Python model is not listed for

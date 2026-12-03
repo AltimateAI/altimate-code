@@ -13,7 +13,7 @@ import {
   resolveHeadRef,
   showAtRef,
 } from "./git"
-import { makeCompiledResolver, dbtProjectName, dbtProjectLayout, compiledHeadDirs, disabledModelPaths } from "./compiled"
+import { makeCompiledResolver, dbtProjectName, dbtProjectLayout, compiledHeadDirs, disabledModelPaths, projectCompiledDir } from "./compiled"
 import { scopeToProject } from "./diff-filter"
 import { buildCatalogSchemaContext } from "./schema-context"
 import { createDispatcherRunner } from "./runner"
@@ -177,46 +177,66 @@ async function detectStaleManifest(manifestAbs: string, changed: ChangedFile[], 
   try {
     const manifestMtime = (await stat(manifestAbs)).mtimeMs
     for (const f of changed) {
-      // For renamed files, the OLD path is what the manifest still knows about;
-      // check both sides so both a rename-away and a rename-to a
-      // manifest-affecting shape trigger the signal.
-      const paths: string[] = [f.path]
-      if (f.status === "renamed" && f.oldPath) paths.push(f.oldPath)
-      if (!paths.some(isManifestAffecting)) continue
-
-      // Deleted / renamed files no longer exist at their old path on disk, so
-      // stat would fail. The manifest still references them though, so the
-      // metadata is stale by definition — fire immediately.
-      if (f.status === "deleted" || f.status === "renamed") {
+      const why = await staleFor(manifestMtime, f, fsRoot)
+      if (why) {
         process.stderr.write(
-          `⚠️  manifest ${manifestAbs} appears stale — ${f.status} \`${f.path}\` is a manifest-affecting path. ` +
+          `⚠️  manifest ${manifestAbs} appears stale — ${why}. ` +
             `Re-run \`dbt compile\` (or \`dbt build\`) to refresh before reviewing.\n`,
         )
         return true
-      }
-
-      // `changed` paths are repo-root relative (from `git diff --name-status`),
-      // so root at the git top-level rather than the caller's cwd. When the
-      // CLI is invoked from a subdir the naive path.join(cwd, rel) points at
-      // a non-existent path and the stale check silently no-ops.
-      const abs = path.isAbsolute(f.path) ? f.path : path.join(fsRoot, f.path)
-      try {
-        const changedMtime = (await stat(abs)).mtimeMs
-        if (changedMtime > manifestMtime) {
-          process.stderr.write(
-            `⚠️  manifest ${manifestAbs} appears stale — ${f.path} was modified after the manifest was written. ` +
-              `Re-run \`dbt compile\` (or \`dbt build\`) to refresh before reviewing.\n`,
-          )
-          return true
-        }
-      } catch {
-        /* file not on disk for an added/modified entry — skip (rare race) */
       }
     }
   } catch {
     /* manifest unreadable → detectDialect will have already returned undefined */
   }
   return false
+}
+
+/** Why the manifest predates changed file `f`, or undefined when it does not.
+ *  `renameIsStale: false` judges a renamed file by its mtime like any other:
+ *  a manifest compiled after the move knows the new path. */
+async function staleFor(
+  manifestMtime: number,
+  f: ChangedFile,
+  fsRoot: string,
+  renameIsStale = true,
+): Promise<string | undefined> {
+  // For renamed files, the OLD path is what the manifest still knows about;
+  // check both sides so both a rename-away and a rename-to a
+  // manifest-affecting shape trigger the signal.
+  const paths: string[] = [f.path]
+  if (f.status === "renamed" && f.oldPath) paths.push(f.oldPath)
+  if (!paths.some(isManifestAffecting)) return undefined
+
+  // Deleted / renamed files no longer exist at their old path on disk, so
+  // stat would fail. The manifest still references them though, so the
+  // metadata is stale by definition — fire immediately.
+  if (f.status === "deleted" || (renameIsStale && f.status === "renamed"))
+    return `${f.status} \`${f.path}\` is a manifest-affecting path`
+
+  // `changed` paths are repo-root relative (from `git diff --name-status`),
+  // so root at the git top-level rather than the caller's cwd. When the
+  // CLI is invoked from a subdir the naive path.join(cwd, rel) points at
+  // a non-existent path and the stale check silently no-ops.
+  const abs = path.isAbsolute(f.path) ? f.path : path.join(fsRoot, f.path)
+  try {
+    if ((await stat(abs)).mtimeMs > manifestMtime) return `${f.path} was modified after the manifest was written`
+  } catch {
+    /* file not on disk for an added/modified entry — skip (rare race) */
+  }
+  return undefined
+}
+
+/** Changed files the manifest predates: what it says about them may be out of date. */
+async function filesNewerThanManifest(manifestAbs: string, changed: ChangedFile[], fsRoot: string): Promise<Set<string>> {
+  const out = new Set<string>()
+  try {
+    const manifestMtime = (await stat(manifestAbs)).mtimeMs
+    for (const f of changed) if (await staleFor(manifestMtime, f, fsRoot, false)) out.add(f.path)
+  } catch {
+    /* no manifest: nothing is exempted from it either */
+  }
+  return out
 }
 
 export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise<VerdictEnvelope> {
@@ -268,7 +288,8 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
   const reviewers = knownReviewers(config.reviewers)
   if (reviewers.unknown.length) {
     process.stderr.write(
-      `⚠️  unknown reviewers ignored: ${reviewers.unknown.join(", ")} (known: ${TIER_LANES.full.join(", ")}).\n`,
+      `⚠️  reviewers ignored, they select no review lane: ${reviewers.unknown.join(", ")} ` +
+        `(lanes: ${TIER_LANES.full.join(", ")}).\n`,
     )
     config.reviewers = reviewers.lanes
   }
@@ -417,11 +438,16 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
         projectName,
         pathPrefix,
         headDirs: await compiledHeadDirs(dbtRootReal, manifestAbs),
+        projectDir: await projectCompiledDir(dbtRootReal),
       })
   // Manifest paths are dbt-root relative; changed-file paths are repo relative.
+  // A manifest older than the file may predate the PR enabling the model, so
+  // only a current manifest exempts it.
   const disabled = disabledModelPaths(manifestAbs)
+  const newerThanManifest = disabled.size ? await filesNewerThanManifest(manifestAbs, changedFiles, gitRoot) : new Set<string>()
   const modelPrefix = pathPrefix ? pathPrefix.replace(/\\/g, "/") + "/" : ""
   const isDisabledModel = (file: string) =>
+    !newerThanManifest.has(file) &&
     disabled.has(modelPrefix && file.startsWith(modelPrefix) ? file.slice(modelPrefix.length) : file)
 
   let aiDisabledReason: string | undefined

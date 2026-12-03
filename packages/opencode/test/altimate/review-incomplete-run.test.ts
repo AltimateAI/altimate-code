@@ -8,8 +8,9 @@ import { DEFAULT_RUBRIC } from "../../src/altimate/review/rubric"
 import { createDispatcherRunner, isParseFailure } from "../../src/altimate/review/runner"
 import { Dispatcher } from "../../src/altimate/native"
 import { buildEnvelope, computeIdealVerdict, errorReason, type VerdictEnvelope } from "../../src/altimate/review/verdict"
-import { coverageNotes, renderSummary } from "../../src/altimate/review/format"
+import { coverageNotes, renderSummary, verdictHeadline } from "../../src/altimate/review/format"
 import { resolveReviewBase } from "../../src/altimate/review/git"
+import { knownReviewers, TIER_LANES } from "../../src/altimate/review/risk-tier"
 import { tmpdir } from "../fixture/fixture"
 
 /**
@@ -171,6 +172,36 @@ describe("a parse failure is an abstention: listed, not an engine error, approva
     expectAbstained(env, "the column lineage check could not resolve the head's output columns")
   })
 
+  test("a head the lineage check could not parse is listed once, with the parse reason", async () => {
+    const abstentions: Array<{ method: string; sql?: string[] }> = []
+    const env = await runReview({
+      changedFiles: [modified],
+      config: { ...DEFAULT_REVIEW_CONFIG, reviewers: ["lineage_breakage"] },
+      rubric: DEFAULT_RUBRIC,
+      mode: "gate",
+      runner: fake({
+        async columnLineage(sql: string) {
+          if (sql === BASE) return [{ source: "src.id", target: "id" }]
+          if (sql === HEAD) {
+            abstentions.push({ method: "columnLineage", sql: [sql] })
+            return []
+          }
+          return [{ source: "m.id", target: "id" }]
+        },
+        async downstreamModels() {
+          return [{ name: "d", path: "models/d.sql" }]
+        },
+        abstentions: () => [...abstentions],
+      }),
+      getContent: async (_f, side) => (side === "old" ? BASE : HEAD),
+      getCompiled: async (f, side) => (f.endsWith("d.sql") ? "select id from m" : side === "old" ? BASE : HEAD),
+    })
+    expect(env.scope?.unverified).toEqual([
+      { path: "models/m.sql", reason: "the column lineage check could not parse the SQL", kind: "abstained" },
+    ])
+    expectAbstained(env, "the column lineage check could not parse the SQL")
+  })
+
   test("an empty base lineage (a `select *` base) has nothing to report removed: no finding, no abstention", async () => {
     const env = await runReview({
       changedFiles: [modified],
@@ -211,6 +242,77 @@ describe("a parse failure is an abstention: listed, not an engine error, approva
       expectAbstained(env, `the ${label} check could not parse the SQL`)
     })
   }
+})
+
+describe("core's PII `parse_error` is an abstention only when it is a parser message", () => {
+  const piiError = (parse_error: string) => (method: string) =>
+    method === "altimate_core.check" ? { success: true, data: { lint: { findings: [] }, pii: { parse_error } } } : undefined
+
+  test("a parser message: the PII check abstains, no engine error, approval not held back", async () => {
+    const env = await runWithCore(piiError(PARSE), ["sql_quality"])
+    expectAbstained(env, "the PII check could not analyse this model")
+  })
+
+  test("any other exception: also an engine error, the run is not approved, the rest of the check stands", async () => {
+    const env = await runWithCore(piiError("PII pass panicked: index out of bounds"), ["sql_quality"])
+    expect(env.engineErrors).toEqual([
+      expect.objectContaining({ method: "check", reason: "PII pass panicked: index out of bounds" }),
+    ])
+    // The PII columns are unknown either way, so the model is listed too.
+    expect(env.scope?.unverified).toContainEqual({
+      path: "models/m.sql",
+      reason: "the PII check could not analyse this model",
+      kind: "abstained",
+    })
+    expect(env.idealVerdict).toBe("COMMENT")
+    // The lint half of the composite result is kept.
+    await withManifest(async (manifestPath) => {
+      spy?.mockRestore()
+      spy = spyOn(Dispatcher, "call").mockImplementation((async () => ({
+        success: true,
+        data: {
+          lint: { findings: [{ code: "L001", rule: "placeholder_rule", severity: "warning", message: "m" }] },
+          pii: { parse_error: "PII pass panicked" },
+        },
+      })) as any)
+      const runner = createDispatcherRunner({ manifestPath })
+      const res = await runner.check(HEAD, "duckdb")
+      expect(res.ran).toBe(true)
+      expect(res.issues).toHaveLength(1)
+      expect((await runner.detectPii(HEAD, "duckdb")).abstained).toBe(true)
+    })
+  })
+
+  test("a base PII engine fault leaves a column the base already had undecided, not newly exposed", async () => {
+    const base = "select id, email from raw.users"
+    const head = "select id, email, 1 as x from raw.users"
+    const env = await withManifest(async (manifestPath) => {
+      spy?.mockRestore()
+      spy = spyOn(Dispatcher, "call").mockImplementation((async (method: string, params: any) => {
+        if (method !== "altimate_core.check") return { success: true, data: {} }
+        if (params.sql === base)
+          return { success: true, data: { lint: { findings: [] }, pii: { parse_error: "PII pass panicked: index out of bounds" } } }
+        return {
+          success: true,
+          data: { lint: { findings: [] }, pii: { pii_columns: [{ table: "users", column: "email", query_targets: ["email"] }] } },
+        }
+      }) as any)
+      return runReview({
+        changedFiles: [{ path: "models/m.sql", status: "modified" as const, diff: `-${base}\n+${head}\n` }],
+        config: { ...DEFAULT_REVIEW_CONFIG, reviewers: ["pii_exposure"] },
+        rubric: DEFAULT_RUBRIC,
+        mode: "gate",
+        runner: createDispatcherRunner({ manifestPath }),
+        getContent: async (_f, side) => (side === "old" ? base : head),
+        scope: ACTION_SCOPE,
+      })
+    })
+    expect(env.engineErrors).toEqual([expect.objectContaining({ method: "check", reason: "PII pass panicked: index out of bounds" })])
+    const pii = env.findings.filter((f) => f.category === "pii_exposure")
+    expect(pii.map((f) => [f.severity, f.confidence])).toEqual([["warning", "unknown"]])
+    expect(env.findings.some((f) => f.severity === "critical")).toBe(false)
+    expect(env.verdict).toBe("COMMENT")
+  })
 })
 
 describe("an abstention outside a file's lanes reaches every model with that SQL", () => {
@@ -422,8 +524,40 @@ describe("a run that did not complete is never summarised as clean", () => {
       expect(md).not.toContain("No issues found")
       expect(md).toContain("the review did not complete")
     }
-    for (const clean of [env([]), env([entry({ kind: "abstained" })]), env([entry({ kind: "not_compiled", side: "base" })])])
-      expect(renderSummary(clean)).toContain("No issues found in the changed dbt models.")
+    expect(renderSummary(env([]))).toContain("No issues found in the changed dbt models. 🎉")
+    for (const partial of [env([entry({ kind: "abstained" })]), env([entry({ kind: "not_compiled", side: "base" })])])
+      expect(renderSummary(partial)).toContain("No issues found; 1 file(s) not fully verified (see above).")
+  })
+})
+
+describe("a clean run with files not fully verified says so", () => {
+  const env = (unverified: any[]) => buildEnvelope({ findings: [], tier: "lite", mode: "gate", scope: { unverified } })
+  const entry = (path: string, kind: string, side?: string) => ({ path, reason: "r", kind, ...(side ? { side } : {}) })
+  const partial = env([
+    entry("models/a.sql", "abstained"),
+    entry("models/a.sql", "not_compiled", "base"),
+    entry("models/b.sql", "not_compiled", "base"),
+  ])
+
+  test("the summary counts the files and drops the 🎉", () => {
+    const md = renderSummary(partial)
+    expect(md).toContain("No issues found; 2 file(s) not fully verified (see above).")
+    expect(md).not.toContain("🎉")
+    expect(renderSummary(env([]))).toContain("No issues found in the changed dbt models. 🎉")
+  })
+
+  test("the approval headline carries the count; a clean one does not", () => {
+    expect(partial.verdict).toBe("APPROVE")
+    expect(verdictHeadline(partial)).toBe("✅ Approved — no findings (2 not fully verified) (lite tier)")
+    expect(verdictHeadline(env([]))).toBe("✅ Approved — no findings (lite tier)")
+  })
+})
+
+describe("the reviewer allowlist is the set of names that select a lane", () => {
+  test("every allowed name selects a lane in the orchestrator, and `idempotency` is not one", async () => {
+    const source = await Bun.file(path.join(import.meta.dir, "../../src/altimate/review/orchestrate.ts")).text()
+    for (const lane of TIER_LANES.full) expect(source).toContain(`lanes.has("${lane}")`)
+    expect(knownReviewers(["idempotency", "pii_exposure"])).toEqual({ lanes: ["pii_exposure"], unknown: ["idempotency"] })
   })
 })
 
@@ -605,6 +739,43 @@ describe("engine error reasons never carry secret text", () => {
     // Other hex lengths are still opaque blobs, and a real token value is masked.
     expect(errorReason(`digest ${"ab".repeat(16)} and ${"ab".repeat(21)}`)).toBe("digest [REDACTED] and [REDACTED]")
     expect(errorReason("token: PLACEHOLDERzz9")).toBe("token: [REDACTED]")
+  })
+
+  test("a URL whose userinfo is longer than the bounded pass is redacted whole, in linear time", () => {
+    const secret = ["PLACE", "HOLDER"].join("") + "x".repeat(300)
+    const out = errorReason(`connect failed: postgres://u:${secret}@db.example/x tail`, 2000)
+    expect(out).toBe("connect failed: postgres://[REDACTED] tail")
+    // A URL the bounded pass handled, or one without userinfo, is unchanged by the second pass.
+    expect(errorReason("postgres://u:pw@db.example/x")).toBe("postgres://[REDACTED]@db.example/x")
+    expect(errorReason("see https://docs.example/a/b")).toBe("see https://docs.example/a/b")
+    const big = `x://${"a".repeat(500000)}@${"b".repeat(500000)} ${"y://".repeat(20000)}`
+    const started = performance.now()
+    errorReason(big)
+    expect(performance.now() - started).toBeLessThan(200)
+  })
+
+  test("`Basic`/`Bearer` mask a credential-shaped value, not an ordinary word", () => {
+    const tok = ["PLACE", "HOLDER", "zz9"].join("")
+    const P = ["PLACE", "HOLDER"].join("")
+    for (const c of [
+      "basic authentication is not enabled",
+      "Bearer authentication failed",
+      "BASIC CREDENTIALS rejected",
+      "bearer token missing",
+      'WWW-Authenticate: Bearer realm="api"',
+      // Under 8 characters: kept (see credentialShaped).
+      "Bearer ab12cd rejected",
+    ])
+      expect(errorReason(c)).toBe(c)
+    // The whole value goes, whatever characters it holds.
+    for (const value of [`ab%2Bcd${P}xyz`, `ab:cd${P}xyz`, `ab!cd${P}xyz`, "q".repeat(21), "Q".repeat(21)])
+      expect(errorReason(`Bearer ${value} rejected`)).toBe("Bearer [REDACTED] rejected")
+    expect(errorReason(`Bearer: ${tok}`)).toBe("Bearer: [REDACTED]")
+    expect(errorReason(`Bearer ${tok} rejected`)).toBe("Bearer [REDACTED] rejected")
+    expect(errorReason(`basic ${btoa("u:" + tok)}`)).toBe("basic [REDACTED]")
+    expect(errorReason(`Authorization: Basic ${btoa("u:" + tok)}`)).toBe("Authorization: [REDACTED]")
+    expect(errorReason(`Authorization: Bearer ${tok}`)).toBe("Authorization: [REDACTED]")
+    expect(errorReason(`header bearer "${tok}" sent`)).toBe('header bearer "[REDACTED]" sent')
   })
 
   test("a failed data.diff records a fixed reason, never the driver's message", async () => {

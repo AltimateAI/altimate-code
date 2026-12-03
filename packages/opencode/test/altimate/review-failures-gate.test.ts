@@ -217,7 +217,7 @@ describe("a model without compiled SQL", () => {
 })
 
 describe("PII abstention", () => {
-  test("an unanalysable base does not report every head PII column as newly exposed", async () => {
+  test("an unanalysable base reports its head PII columns as undecided, not newly exposed and not dropped", async () => {
     const env = await runReview({
       changedFiles: [{ path: "models/a.sql", status: "modified" as const, diff: "-select 1 as id\n+select email from users\n" }],
       config: { ...DEFAULT_REVIEW_CONFIG, reviewers: ["pii_exposure"] },
@@ -230,7 +230,18 @@ describe("PII abstention", () => {
       }),
       getContent: async (_f, side) => (side === "new" ? "select email from users" : "select 1 as id"),
     })
-    expect(env.findings.filter((f) => f.category === "pii_exposure")).toHaveLength(0)
+    const pii = env.findings.filter((f) => f.category === "pii_exposure")
+    expect(pii).toHaveLength(1)
+    expect(pii[0]).toMatchObject({ severity: "warning", confidence: "unknown" })
+    expect(pii[0].title).toContain("email")
+    expect(pii[0].body).toContain("The base model could not be analysed, so whether this column is new could not be decided.")
+    expect(pii[0].body).not.toContain("could not be compiled")
+    expect(renderSummary(env)).toContain(
+      "it does not hold back approval by itself. A PII column whose newness it leaves undecided is shown as a warning.",
+    )
+    // A warning is reviewed with comments: not APPROVE, and (confidence unknown) never a block.
+    expect(env.idealVerdict).toBe("COMMENT")
+    expect(env.verdict).toBe("COMMENT")
     expect(env.scope?.unverified).toContainEqual({
       path: "models/a.sql",
       reason: "the PII check could not analyse the base model",
@@ -255,6 +266,9 @@ describe("PII abstention", () => {
       { path: "models/a.sql", reason: "the PII check could not analyse this model", kind: "abstained" },
     ])
     expect(renderSummary(env)).toContain("the PII check could not analyse this model")
+    // Without an undecided PII warning the note stops at approval.
+    expect(renderSummary(env)).toContain("it does not hold back approval by itself.")
+    expect(renderSummary(env)).not.toContain("shown as a warning")
     // Listed, but it does not hold back approval.
     expect(env.idealVerdict).toBe("APPROVE")
   })

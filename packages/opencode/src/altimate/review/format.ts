@@ -33,7 +33,15 @@ export function verdictHeadline(env: VerdictEnvelope): string {
   const tierLabel = env.tierForced
     ? `${env.tier} tier — forced (was ${env.tierClassified ?? "unknown"})`
     : `${env.tier} tier`
-  return `${VERDICT_LABEL[env.verdict]} — ${counts} (${tierLabel})`
+  // An approval with checks left unverified says so where it is read first.
+  const unverified = unverifiedFiles(env)
+  const partial = env.verdict === "APPROVE" && unverified ? ` (${unverified} not fully verified)` : ""
+  return `${VERDICT_LABEL[env.verdict]} — ${counts}${partial} (${tierLabel})`
+}
+
+/** Distinct files listed as not fully verified. */
+function unverifiedFiles(env: VerdictEnvelope): number {
+  return new Set((env.scope?.unverified ?? []).map((u) => u.path)).size
 }
 
 /** Default size budget for the posted PR comment (characters). */
@@ -98,11 +106,15 @@ export function renderSummary(env: VerdictEnvelope, opts: RenderOptions = {}): s
   )
 
   if (!env.findings.length) {
-    // With a broken run, no findings means not checked, not clean.
+    // With a broken run, no findings means not checked, not clean; with files
+    // left unverified it is clean only as far as the checks reached.
+    const unverified = unverifiedFiles(env)
     lines.push(
       reviewIncomplete(env)
         ? "No issues were reported, but the review did not complete (see above)."
-        : "No issues found in the changed dbt models. 🎉",
+        : unverified
+          ? `No issues found; ${unverified} file(s) not fully verified (see above).`
+          : "No issues found in the changed dbt models. 🎉",
       "",
     )
     return [...lines, ...tail].join("\n")
@@ -381,7 +393,14 @@ export function coverageNotes(env: VerdictEnvelope, maxChars = Infinity): string
   if ([...byReason.values()].some((g) => g.notCompiled))
     notes.push("Run `dbt compile` (and compile the base into `target-base/`) for equivalence and lineage checks.")
   if ((env.scope?.unverified ?? []).some((u) => u.kind === "abstained"))
-    notes.push("A check that could not parse a model is listed here; it does not hold back approval.")
+    // The PII sentence only when such a warning exists: the notes share a
+    // budget, and a longer note crowds out the ones after it.
+    notes.push(
+      "A check that could not parse a model is listed here; it does not hold back approval by itself." +
+        (env.findings.some((f) => f.category === "pii_exposure" && f.confidence === "unknown")
+          ? " A PII column whose newness it leaves undecided is shown as a warning."
+          : ""),
+    )
   if (env.scope?.outOfScopeFiles)
     notes.push(`${env.scope.outOfScopeFiles} changed file(s) outside the dbt project were not reviewed.`)
   if (env.scope?.movedUnchangedFiles)

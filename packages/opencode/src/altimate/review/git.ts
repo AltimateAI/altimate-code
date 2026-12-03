@@ -302,7 +302,11 @@ async function fetchTargetHistory(
     // In a shallow checkout, fetch only recent target history; the loop below
     // deepens it. A full fetch would pull the target branch's whole history.
     const depth = (await shallow()) ? ["--depth=50"] : []
-    await gitFetch(["fetch", "--no-tags", ...depth, "origin", `+refs/heads/${branch}:refs/remotes/origin/${branch}`], cwd, timeoutMs)
+    await gitFetch(
+      ["fetch", "--no-tags", ...depth, "--end-of-options", "origin", `+refs/heads/${branch}:refs/remotes/origin/${branch}`],
+      cwd,
+      timeoutMs,
+    )
   } catch (e) {
     throw fetchFailure(e)
   }
@@ -316,12 +320,12 @@ async function fetchTargetHistory(
       // it was.
       const headSha = (await git(["rev-parse", "--verify", `${head}^{commit}`], cwd)).trim()
       const target = `+refs/heads/${branch}:refs/remotes/origin/${branch}`
-      await deepen(["fetch", "--no-tags", `--deepen=${depth}`, "origin", target])
+      await deepen(["fetch", "--no-tags", `--deepen=${depth}`, "--end-of-options", "origin", target])
       if (await found()) return true
       // A head the remote does not serve (a local commit, a fork's head) is not
       // fatal: the target's own deepening may still reach the merge-base. A
       // timeout is: the remote is stalled, and the next deepen would stall too.
-      await deepen(["fetch", "--no-tags", `--deepen=${depth}`, "origin", target, headSha]).catch((e) => {
+      await deepen(["fetch", "--no-tags", `--deepen=${depth}`, "--end-of-options", "origin", target, headSha]).catch((e) => {
         if (timedOut(e)) throw e
       })
     } catch (e) {
@@ -447,10 +451,17 @@ export async function resolveHeadRef(ref: string, cwd: string, timeoutMs = FETCH
   const local = await resolveCommit(ref, cwd)
   if (local) return local
   const remoteRef = ref.replace(/^origin\//, "")
+  // Checked again after the prefix is stripped: `origin/--upload-pack=…` would
+  // otherwise reach `git fetch` as an option. `--end-of-options` also guards it.
+  if (remoteRef.startsWith("-")) throw new Error(`--head ${ref}: a git ref cannot start with "-".`)
   let why = ""
   try {
     const shallow = (await git(["rev-parse", "--is-shallow-repository"], cwd)).trim() === "true"
-    await gitFetch(["fetch", "--no-tags", ...(shallow ? ["--depth=50"] : []), "origin", remoteRef], cwd, timeoutMs)
+    await gitFetch(
+      ["fetch", "--no-tags", ...(shallow ? ["--depth=50"] : []), "--end-of-options", "origin", remoteRef],
+      cwd,
+      timeoutMs,
+    )
     const fetched = await resolveCommit("FETCH_HEAD", cwd)
     if (fetched) return fetched
   } catch (e) {

@@ -82,6 +82,10 @@ export interface CompiledResolverOptions {
   /** HEAD-side compiled directories (absolute or relative to cwd), tried in
    *  order; overrides `headDir`. */
   headDirs?: string[]
+  /** The project's own compiled directory (its target path). Reading the head
+   *  from any other folder is announced once on stderr, so a stale or
+   *  unexpected folder is visible. */
+  projectDir?: string
   /** Directory holding BASE-side compiled SQL (relative to cwd). */
   baseDir?: string
   /** Prefix within the repo-relative file path that maps to `cwd`.
@@ -101,6 +105,8 @@ export function makeCompiledResolver(opts: CompiledResolverOptions) {
   const project = opts.projectName
   const headDirs = opts.headDirs?.length ? opts.headDirs : [opts.headDir ?? "target/compiled"]
   const baseDir = opts.baseDir ?? "target-base/compiled"
+  const projectDir = opts.projectDir ? path.resolve(opts.cwd, opts.projectDir) : undefined
+  let announced = false
   // Normalise the prefix so both "" and "." mean "no prefix". Match against
   // git-style forward slashes because `git diff --name-status` always emits
   // POSIX separators regardless of platform. `path.relative()` on Windows
@@ -126,7 +132,13 @@ export function makeCompiledResolver(opts: CompiledResolverOptions) {
       // symlink-safe read so a future tweak to the containment logic can't
       // leave one call site behind.
       const sql = await safeReadInside(compiledRoot, rel)
-      if (sql !== undefined) return sql
+      if (sql === undefined) continue
+      const dir = path.resolve(opts.cwd, root)
+      if (side === "new" && projectDir && dir !== projectDir && !announced) {
+        announced = true
+        process.stderr.write(`ℹ️  reading compiled head SQL from ${dir} (project target: ${projectDir}).\n`)
+      }
+      return sql
     }
     return undefined
   }
@@ -142,10 +154,15 @@ export function makeCompiledResolver(opts: CompiledResolverOptions) {
 export async function compiledHeadDirs(dbtRoot: string, manifestPath?: string): Promise<string[]> {
   const dirs = [
     ...(manifestPath ? [path.join(path.dirname(path.resolve(dbtRoot, manifestPath)), "compiled")] : []),
-    path.join(await resolveDbtTargetPath(dbtRoot), "compiled"),
+    await projectCompiledDir(dbtRoot),
     path.join(dbtRoot, "target", "compiled"),
   ]
   return [...new Set(dirs.map((d) => path.resolve(d)))]
+}
+
+/** The compiled folder of the project's target path (`DBT_TARGET_PATH`, `target-path:`, else `target`). */
+export async function projectCompiledDir(dbtRoot: string): Promise<string> {
+  return path.resolve(await resolveDbtTargetPath(dbtRoot), "compiled")
 }
 
 /**
