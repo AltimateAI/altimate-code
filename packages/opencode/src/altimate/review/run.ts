@@ -495,6 +495,9 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
       read: (p) => showAtRef(gitRoot, resolved.sha, p),
       side: "base",
     })
+    // A failed base read holds back approval like a head one: the comparison
+    // that would show a list this PR removes did not run.
+    consumerLists.errors.push(...atBase.errors)
     consumerLists.dropped = atBase.errors.length
       ? [{ path: ".altimate/review.yml", reason: "consumerColumnLists: the base's lists could not be read, so a list this PR removes would go unnoticed" }]
       : droppedLists(atBase.lists, consumerLists.lists)

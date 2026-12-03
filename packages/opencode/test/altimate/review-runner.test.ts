@@ -281,6 +281,7 @@ describe("column lineage and consumers from the manifest", () => {
       exposures: [{ name: "dash", type: "dashboard" }],
       contractEnforced: true,
       contractColumns: ["id", "amount"],
+      name: "fct",
     })
     expect(await runner.modelConsumers!("missing")).toBeUndefined()
   })

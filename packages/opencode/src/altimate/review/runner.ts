@@ -508,18 +508,34 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
         const raw = loadRawManifest(opts.manifestPath)
         if (!raw) return undefined
         const nodes = Object.entries<any>(raw.nodes ?? {}).filter(([id]) => id.startsWith("model."))
-        // By file first: a versioned model (`fct_orders_v2.sql`) is named
-        // `fct_orders` with `version: 2`. Manifest paths are project-relative,
-        // the changed file repository-relative.
-        const byPath = (n: any) => {
-          const p = typeof n?.original_file_path === "string" ? n.original_file_path.replace(/\\/g, "/") : ""
-          return !!file && !!p && (file === p || file.endsWith(`/${p}`))
+        // By file first, across every package: a versioned model
+        // (`fct_orders_v2.sql`) is named `fct_orders` with `version: 2`, and a
+        // file under a local package is that package's model, whatever the
+        // root project names. Manifest paths are project-relative, the changed
+        // file repository-relative: an exact path wins over a suffix, and the
+        // root project's model breaks a tie. Then by name, root project first.
+        const project = typeof raw.metadata?.project_name === "string" ? raw.metadata.project_name : undefined
+        const isRoot = (n: any) => !!project && n?.package_name === project
+        const pathOf = (n: any) => (typeof n?.original_file_path === "string" ? n.original_file_path.replace(/\\/g, "/") : "")
+        const narrow = (pool: Array<[string, any]>) => {
+          if (pool.length < 2) return pool
+          const root = pool.filter(([, n]) => isRoot(n))
+          return root.length ? root : pool
         }
-        const hit =
-          nodes.find(([, n]) => byPath(n)) ??
-          nodes.find(([, n]) => n?.name === model) ??
-          nodes.find(([, n]) => n?.version != null && `${n.name}_v${n.version}` === model)
-        if (!hit) return undefined
+        let candidates: Array<[string, any]> = []
+        if (file) {
+          const exact = nodes.filter(([, n]) => pathOf(n) === file)
+          const suffix = nodes.filter(([, n]) => !!pathOf(n) && file.endsWith(`/${pathOf(n)}`))
+          candidates = narrow(exact.length ? exact : suffix)
+        }
+        for (const test of [(n: any) => n?.name === model, (n: any) => n?.version != null && `${n.name}_v${n.version}` === model]) {
+          if (candidates.length) break
+          candidates = narrow(nodes.filter(([, n]) => test(n)))
+        }
+        if (!candidates.length) return undefined
+        // Several nodes fit equally: which one the file is cannot be told.
+        if (candidates.length > 1) return { exposures: [], contractEnforced: false, contractColumns: [], ambiguous: true }
+        const hit = candidates[0]
         const [uid, node] = hit
         const exposures = Object.values<any>(raw.exposures ?? {})
           .filter((e) => Array.isArray(e?.depends_on?.nodes) && e.depends_on.nodes.includes(uid))
@@ -528,7 +544,8 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
         const contractColumns = contractEnforced
           ? Object.values<any>(node.columns ?? {}).map((c) => String(c?.name ?? "").toLowerCase()).filter(Boolean)
           : []
-        return { exposures, contractEnforced, contractColumns }
+        const version = node.version != null ? String(node.version) : undefined
+        return { exposures, contractEnforced, contractColumns, name: String(node.name ?? model), ...(version ? { version } : {}) }
       } catch (err) {
         fail("modelConsumers", err)
         return undefined

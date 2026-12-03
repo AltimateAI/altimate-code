@@ -18,7 +18,8 @@ const inlineCode = (x: string) => codeSpan(x.replace(/\s+/g, " "))
 
 interface UnitTest {
   name?: string
-  model?: string
+  /** Any YAML value: read as text. */
+  model?: unknown
   given?: Array<{ input?: string; rows?: unknown; format?: string }>
   expect?: { rows?: unknown; format?: string }
 }
@@ -28,7 +29,9 @@ function unitTestsOf(doc: unknown): Map<string, UnitTest> {
   const list = (doc as { unit_tests?: unknown })?.unit_tests
   if (!Array.isArray(list)) return out
   for (const t of list) {
-    if (t && typeof t === "object" && typeof (t as UnitTest).name === "string") out.set((t as UnitTest).name!, t as UnitTest)
+    // dbt identifies a unit test by its model and its name.
+    if (t && typeof t === "object" && typeof (t as UnitTest).name === "string")
+      out.set(`${String((t as UnitTest).model ?? "")}\u0000${(t as UnitTest).name}`, t as UnitTest)
   }
   return out
 }
@@ -47,14 +50,16 @@ export function detectUnitTestFixtures(file: ChangedFile, oldContent?: string, n
   }
   const before = unitTestsOf(oldDoc)
   const out: Finding[] = []
-  for (const [name, test] of unitTestsOf(newDoc)) {
-    const prev = before.get(name)
+  for (const [key, test] of unitTestsOf(newDoc)) {
+    const name = test.name!
+    const prev = before.get(key)
     if (prev && JSON.stringify(prev) === JSON.stringify(test)) continue
     const given = Array.isArray(test.given) ? test.given : []
     const allInputsEmpty = given.length > 0 && given.every((g) => isDict(g?.format) && Array.isArray(g?.rows) && g.rows.length === 0)
     const expectRows = test.expect?.rows
     if (!allInputsEmpty || !isDict(test.expect?.format) || !Array.isArray(expectRows)) continue
-    const model = test.model ?? ""
+    // YAML may give a number or a boolean: names are text.
+    const model = test.model == null ? "" : String(test.model)
     const passesAnyway = expectRows.length === 0
     out.push(
       makeFinding({
@@ -74,7 +79,7 @@ export function detectUnitTestFixtures(file: ChangedFile, oldContent?: string, n
         model: model || undefined,
         confidence: "high",
         evidence: { tool: "unit-test-fixtures", result: { rule: passesAnyway ? "unit_test_no_input_rows" : "unit_test_empty_inputs", test: name } },
-        ruleKey: `test_coverage:unit-test-empty-inputs:${name}`,
+        ruleKey: `test_coverage:unit-test-empty-inputs:${model}:${name}`,
       }),
     )
   }

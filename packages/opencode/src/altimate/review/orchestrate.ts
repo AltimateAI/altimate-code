@@ -48,7 +48,7 @@ import {
   selectItems,
   selectSources,
 } from "./rule-catalog"
-import { listLabel, listMirrorsModel, type ConsumerColumnList, type ConsumerListLoad } from "./consumer-lists"
+import { listKey, listLabel, listMirrorsModel, type ConsumerColumnList, type ConsumerListLoad } from "./consumer-lists"
 import { detectUnitTestFixtures } from "./unit-tests"
 import { type AiLaneStatus, type AiReviewInput, type AiReviewResult } from "./ai-review"
 import { hasInternalFailure, reportFailure } from "./failure"
@@ -186,7 +186,17 @@ export interface ReviewRunner {
     /** The model's repository-relative file, to find a versioned model (`fct_orders_v2.sql`). */
     file?: string,
   ): Promise<
-    { exposures: Array<{ name: string; type?: string }>; contractEnforced: boolean; contractColumns: string[] } | undefined
+    | {
+        exposures: Array<{ name: string; type?: string }>
+        contractEnforced: boolean
+        contractColumns: string[]
+        /** The manifest node's own name and version (`fct_orders`, `2`). */
+        name?: string
+        version?: string
+        /** Several manifest nodes fit the file equally: none was picked. */
+        ambiguous?: boolean
+      }
+    | undefined
   >
   /** Column-lineage edges for a query: source `"table"."col"` → target output column. */
   columnLineage?(sql: string, dialect: string): Promise<Array<{ source: string; target: string }>>
@@ -674,7 +684,6 @@ async function columnBreakageLane(
   ]
 }
 
-/** A query's output columns from column lineage (lowercased); empty when unknown or `*`. */
 /**
  * The model's output column names, read from its final projection (the
  * select-list parser), with a `*` over CTEs or subqueries whose columns are
@@ -692,7 +701,7 @@ function outputColumns(sql: string): Set<string> | undefined {
 
 /** Output columns added and removed by the change; `unknown` when either side's
  *  column list is not complete, so nothing can be said about removals. */
-function columnDelta(ctx: ModelContext): { added: string[]; removed: string[]; unknown: boolean } {
+function columnDelta(ctx: ModelContext): { added: string[]; removed: string[]; unknown: boolean; baseMissing?: boolean } {
   const none = { added: [], removed: [], unknown: false }
   const unknown = { added: [], removed: [], unknown: true }
   const { file, engineNewSql, engineOldSql } = ctx
@@ -700,7 +709,9 @@ function columnDelta(ctx: ModelContext): { added: string[]; removed: string[]; u
   const current = outputColumns(engineNewSql)
   if (!current) return unknown
   if (!hasOldSide(file)) return { added: [...current], removed: [], unknown: false }
-  if (!engineOldSql) return unknown
+  // No base SQL for the engine (not compiled, or unreadable): that gap is
+  // already recorded for the file, under its own reason.
+  if (!engineOldSql) return { ...unknown, baseMissing: true }
   const before = outputColumns(engineOldSql)
   if (!before) return unknown
   return {
@@ -742,9 +753,24 @@ export function ymlModelColumns(texts: string[], model: string): Set<string> {
         for (const v of versions) names(v?.columns)
         continue
       }
-      const v = versions.find((v) => `${name}_v${String(v?.v ?? "").toLowerCase()}` === target)
+      const v = versions.find(
+        (v) => `${name}_v${String(v?.v ?? "").toLowerCase()}` === target || String(v?.defined_in ?? "").toLowerCase() === target,
+      )
       if (v) {
-        names(m.columns)
+        // A version inherits the model's columns through `include` (default
+        // all) less `exclude`; its own entries add to them.
+        const selector = (Array.isArray(v.columns) ? v.columns : []).find(
+          (c: any) => c && typeof c === "object" && ("include" in c || "exclude" in c),
+        )
+        const include = selector?.include ?? "all"
+        const listed = (x: unknown) => new Set((Array.isArray(x) ? x : []).map((c) => String(c).toLowerCase()))
+        const included = listed(include)
+        const excluded = listed(selector?.exclude)
+        for (const c of Array.isArray(m.columns) ? m.columns : []) {
+          const col = String(c?.name ?? "").toLowerCase()
+          if (!col) continue
+          if ((include === "all" || include === "*" || included.has(col)) && !excluded.has(col)) out.add(col)
+        }
         names(v.columns)
       }
     }
@@ -767,10 +793,14 @@ async function consumerContractLane(
   if (!runner.modelConsumers) return []
   const model = modelNameFromPath(ctx.file.path)
   const consumers = await runner.modelConsumers(model, ctx.file.path)
+  if (consumers?.ambiguous) {
+    opts.abstain("several models in the manifest match this file, so its declared consumers were not checked")
+    return []
+  }
   if (!consumers || (!consumers.exposures.length && !consumers.contractEnforced)) return []
-  const { added, removed, unknown } = columnDelta(ctx)
+  const { added, removed, unknown, baseMissing } = columnDelta(ctx)
   if (unknown) {
-    opts.abstain("the model's output columns could not be listed (a `*`, an unnamed expression or SQL the parser does not follow), so its declared consumers were not checked")
+    if (!baseMissing) opts.abstain("the model's output columns could not be listed (a `*`, an unnamed expression or SQL the parser does not follow), so its declared consumers were not checked")
     return []
   }
   const out: Finding[] = []
@@ -804,7 +834,10 @@ async function consumerContractLane(
     const declared = new Set(consumers.contractColumns)
     // A column the PR declares for THIS model in a changed yml is declared even
     // when the manifest predates the PR; another model's columns never count.
-    const inChangedYml = ymlModelColumns(await opts.changedYmlText(), model)
+    // Matched by the manifest node's own name and version: a version with
+    // `defined_in` lives in a file named otherwise.
+    const key = consumers.name ? (consumers.version ? `${consumers.name}_v${consumers.version}` : consumers.name) : model
+    const inChangedYml = ymlModelColumns(await opts.changedYmlText(), key)
     const missing = added.filter((c) => !declared.has(c) && !inChangedYml.has(c))
     if (missing.length)
       out.push(
@@ -835,20 +868,31 @@ async function consumerContractLane(
 function consumerListLane(ctx: ModelContext, lists: ConsumerColumnList[], abstain: (reason: string) => void): Finding[] {
   if (!lists.length || !hasOldSide(ctx.file)) return []
   const model = modelNameFromPath(ctx.file.path)
-  const mirrors = lists.filter((l) => listMirrorsModel(l, model, lists) === true)
-  const undecided = lists.filter((l) => listMirrorsModel(l, model, lists) === undefined)
+  // Each list is classified once, against the lists of its own file only.
+  const byPath = new Map<string, ConsumerColumnList[]>()
+  for (const l of lists) byPath.set(l.path, [...(byPath.get(l.path) ?? []), l])
+  const mirrors: ConsumerColumnList[] = []
+  const undecided: ConsumerColumnList[] = []
+  for (const l of lists) {
+    const state = listMirrorsModel(l, model, byPath.get(l.path))
+    if (state === true) mirrors.push(l)
+    else if (state === undefined) undecided.push(l)
+  }
   if (!mirrors.length && !undecided.length) return []
-  const { added, removed, unknown } = columnDelta(ctx)
+  const { added, removed, unknown, baseMissing } = columnDelta(ctx)
   if (unknown) {
-    abstain("the model's output columns could not be listed (a `*`, an unnamed expression or SQL the parser does not follow), so its consumer column lists were not checked")
+    if (!baseMissing)
+      abstain("the model's output columns could not be listed (a `*`, an unnamed expression or SQL the parser does not follow), so its consumer column lists were not checked")
     return []
   }
   if (!added.length && !removed.length) return []
-  for (const list of undecided)
+  for (const list of undecided) {
+    const label = listLabel(list, byPath.get(list.path))
     abstain(
-      `consumerColumnLists: ${list.path}${listLabel(list, lists) ? ` (${listLabel(list, lists)})` : ""} names this model ` +
+      `consumerColumnLists: ${list.path}${label ? ` (${label})` : ""} names this model ` +
         "only away from the list's own lines, so whether the list mirrors it could not be told; set `model` on the entry",
     )
+  }
   const out: Finding[] = []
   for (const list of mirrors) {
     const have = new Set(list.columns)
@@ -858,7 +902,8 @@ function consumerListLane(ctx: ModelContext, lists: ConsumerColumnList[], abstai
     const parts: string[] = []
     if (missing.length) parts.push(`lacks the new column(s) ${ticks(missing)}`)
     if (stale.length) parts.push(`still lists the removed column(s) ${ticks(stale)}`)
-    const label = listLabel(list, lists)
+    const sameFile = byPath.get(list.path)
+    const label = listLabel(list, sameFile)
     // The path and identifier are the repository's, not ours: code spans, so a
     // backtick or `@` in them can neither break the comment nor ping anyone.
     const named = `${label ? `${inlineCode(label)} in ` : ""}${inlineCode(list.path)}`
@@ -874,7 +919,8 @@ function consumerListLane(ctx: ModelContext, lists: ConsumerColumnList[], abstai
         model,
         confidence: "high",
         evidence: { tool: "consumer-column-list", result: { list: list.path, name: list.name, line: list.line, missing, stale } },
-        ruleKey: `lineage_breakage:consumer-list:${list.path}${label ? `:${label}` : ""}`,
+        // No line number: the fingerprint must survive an edit above the list.
+        ruleKey: `lineage_breakage:consumer-list:${list.path}:${listKey(list, sameFile)}`,
       }),
     )
   }
@@ -2274,7 +2320,11 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
           }
           return [
             ...detectSchemaYmlPatterns(file, input.rubric, { oldContent, newContent }),
-            ...detectUnitTestFixtures(file, oldContent, newContent),
+            // An unreadable base (reported above) cannot tell new unit tests
+            // from unchanged ones: the detector skips the file.
+            ...(getContent && file.status !== "added" && oldContent === undefined
+              ? []
+              : detectUnitTestFixtures(file, oldContent, newContent)),
           ]
         } catch (err) {
           // One malformed schema file degrades that file only.
