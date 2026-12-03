@@ -81,13 +81,24 @@ import { ruleTier } from "./rule-tiers"
 import { hasInternalFailure, reportFailure } from "./failure"
 import {
   dbtProjectFindings,
+  dispatchKwargFindings,
+  dispatchVariants,
+  docRefFindings,
+  isPackageProject,
   jinjaFindings,
   joinTargets,
   missingRefFindings,
   modelConfigFindings,
+  packageLockFindings,
   packagesFindings,
   partitionColumns,
+  projectIncrementalStrategy,
+  quickstartModelFindings,
+  testWindowFindings,
   testsOnNullColumns,
+  type DocLookup,
+  isDbtProjectYaml,
+  yamlParseFindings,
 } from "./project-rules"
 import { codeBlock, codeSpan } from "./format"
 import { capabilityFor } from "./adapter-capabilities"
@@ -3038,7 +3049,14 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
           .catch(() => undefined)
           .then((mc) => [
             ...jinjaFindings(ctx.file, ctx.oldSql, ctx.newSql, { baseUnknown: hasOldSide(ctx.file) && ctx.oldSql === undefined }),
-            ...modelConfigFindings(ctx.file, ctx.newSql && inlineConfigSplats(ctx.newSql), dialect, mc, !!input.dialectKnown),
+            ...modelConfigFindings(
+              ctx.file,
+              ctx.newSql && inlineConfigSplats(ctx.newSql),
+              dialect,
+              mc,
+              !!input.dialectKnown,
+              projectIncrementalStrategy(projectYml, ctx.file.path, input.layout),
+            ),
           ]),
       )
     }
@@ -3113,6 +3131,36 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     for (const findings of sets) all.push(findings)
   }
 
+  // The repository's head files, listed once; undefined when they cannot be listed.
+  let headFiles: Promise<string[] | undefined> | undefined
+  // A listing or search that throws is logged only: the rules that need it stay silent or abstain.
+  const lookupFailed = (check: string) => (err: unknown) => {
+    reportFailure("internal_error", { check }, err)
+    return undefined
+  }
+  const listHeadFiles = () =>
+    (headFiles ??= input.projectFiles ? input.projectFiles().catch(lookupFailed("project-files")) : Promise.resolve(undefined))
+  /** Fixed-string search of the head files `keep` selects; undefined when the search is unavailable or failed. */
+  const searchFiles = async (pattern: string, keep: (path: string) => boolean) => {
+    const files = input.grepFiles ? await listHeadFiles() : undefined
+    if (!files) return undefined
+    const chosen = files.filter(keep)
+    return chosen.length ? input.grepFiles!(pattern, chosen).catch(lookupFailed("project-search")) : []
+  }
+
+  // An `adapter.dispatch` call that now passes a keyword some `<adapter>__` variant in the repo doesn't take.
+  // A failed search finds no variants, so the rule stays silent.
+  const dispatchVariantFindings = async (file: ChangedFile, newSql: string): Promise<Finding[]> => {
+    if (!/\badapter\.dispatch\b/.test(newSql)) return []
+    const texts = new Map<string, string>([[file.path, newSql]])
+    for (const name of new Set([...newSql.matchAll(/\badapter\.dispatch\s*\(\s*['"](?:\w+\.)?(\w+)['"]/g)].map((m) => m[1]))) {
+      const hits = (await searchFiles(`__${name}(`, (p) => /\.sql$/i.test(p))) ?? []
+      for (const path of new Set(hits.map((h) => h.path)))
+        if (!texts.has(path)) texts.set(path, (await Promise.resolve(getContent?.(path, "new")).catch(() => undefined)) ?? "")
+    }
+    return dispatchKwargFindings(file, newSql, (name) => [...texts.values()].flatMap((t) => dispatchVariants(t, name)))
+  }
+
   // Macros: the catalog rules that hold in a SQL template, and vars with no default.
   if (lanes.has("dbt_patterns")) {
     const macros = reviewable.filter((f) => f.kind === "macro" && f.status !== "deleted")
@@ -3139,6 +3187,7 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
           return [
             ...detectMacroPatterns(file, newSql, input.rubric, projectVars, { dialect, dialectKnown: !!input.dialectKnown }),
             ...jinjaFindings(file, oldSql, newSql, { baseUnknown }),
+            ...(await dispatchVariantFindings(file, newSql)),
           ]
         } catch (err) {
           failedFile(file, err)
@@ -3195,7 +3244,10 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
               ...packagesFindings(file, newContent, abstain),
               ...(baseUnknown ? [] : dbtProjectFindings(file, oldContent, newContent, abstain)),
             ]
-          return jinjaFindings(file, oldContent, newContent, { baseUnknown })
+          return [
+            ...jinjaFindings(file, oldContent, newContent, { baseUnknown }),
+            ...(file.kind === "test" && !baseUnknown ? testWindowFindings(file, newContent) : []),
+          ]
         } catch (err) {
           failedFile(file, err)
           return []
@@ -3228,6 +3280,144 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
       outsideLanes.add(`${p}|${a.method}`)
       unverified.push({ path: p, reason: abstainReason(a.method), kind: "abstained" })
     }
+  }
+
+  // A read whose error is written to the job log only: the file is reported by its own lane, or
+  // stays in the not-reviewed list.
+  const readLogged = (path: string, side: "old" | "new", check: string) =>
+    Promise.resolve(getContent?.(path, side)).catch((err) => {
+      reportFailure("file_unreadable", { check, path, side: side === "new" ? "head" : "base" }, err)
+      return undefined
+    })
+  const projectPrefix = input.layout?.root ? `${input.layout.root.replace(/\/+$/, "")}/` : ""
+  const listed = (files: string[] | undefined, path: string) => files?.includes(path)
+
+  // dbt project files whatever their dbt role: YAML that no longer parses, `package-lock.yml`
+  // committed in a package, and new models missing from the quickstart `public_models`. An
+  // "other" file counts as reviewed only when a rule evaluated it (a syntax parse does not count).
+  const otherChecked = new Set<string>()
+  const checkedOther = (file: ChangedFile) => {
+    otherChecked.add(file.path)
+    touch([file])
+  }
+  if (lanes.has("dbt_patterns")) {
+    const ymls = reviewable.filter((f) => f.status !== "deleted" && isDbtProjectYaml(f, input.layout))
+    const sets = await Promise.all(
+      ymls.map(async (file) => {
+        try {
+          // An unreadable head is reported by the file's own lane.
+          const newContent = await readLogged(file.path, "new", "yaml-parse-error")
+          return await yamlParseFindings(
+            file,
+            newContent,
+            () => readLogged(file.oldPath ?? file.path, "old", "yaml-parse-error"),
+            (reason) => unverified.push({ path: file.path, reason, kind: "abstained" }),
+          )
+        } catch (err) {
+          failedFile(file, err)
+          return []
+        }
+      }),
+    )
+    for (const findings of sets) all.push(findings)
+
+    for (const file of reviewable.filter((f) => f.status === "added" && /(^|\/)package-lock\.yml$/.test(f.path))) {
+      const dir = file.path.slice(0, file.path.length - "package-lock.yml".length)
+      const files = await listHeadFiles()
+      // A dbt project directory: its `dbt_project.yml` is listed, or (no listing) readable.
+      const project = files ? listed(files, `${dir}dbt_project.yml`) : (await readLogged(`${dir}dbt_project.yml`, "new", "package-lock-in-package")) !== undefined
+      if (!project) continue
+      // A package carries a dbt project under `integration_tests/` (directly or one level deeper).
+      const nested = new RegExp(`^${escapeRe(dir)}integration_tests/(?:[^/]+/)?dbt_project\\.ya?ml$`)
+      const hasTests = files
+        ? files.some((p) => nested.test(p))
+        : (await readLogged(`${dir}integration_tests/dbt_project.yml`, "new", "package-lock-in-package")) !== undefined
+      checkedOther(file)
+      all.push(packageLockFindings(file, isPackageProject(hasTests)))
+    }
+
+    const newModels = reviewable.filter((f) => f.kind === "model_sql" && f.status === "added")
+    if (newModels.length) {
+      const QUICKSTART = /(^|\/)\.quickstart\/quickstart\.ya?ml$/
+      const changed = reviewable.find((f) => QUICKSTART.test(f.path) && f.status !== "deleted")
+      const qsPath = changed?.path ?? `${projectPrefix}.quickstart/quickstart.yml`
+      // Not read when the listing shows there is none.
+      const files = changed ? undefined : await listHeadFiles()
+      const content = changed || !files || listed(files, qsPath) ? await readLogged(qsPath, "new", "quickstart-public-model-missing") : undefined
+      if (content !== undefined) {
+        if (changed) checkedOther(changed)
+        all.push(quickstartModelFindings(changed ?? newModels[0], qsPath, content, newModels.map((f) => modelNameFromPath(f.path))))
+      }
+    }
+  }
+
+  // Where a `{% docs name %}` block lives (cached per name): the project's `.md` files, then the
+  // installed packages when the project declares any. A search that failed, or packages that are
+  // declared but not in the repository, leave the name unknown.
+  const DOCS_HIT_CAP = 50
+  const docLookups = new Map<string, Promise<DocLookup>>()
+  const searchDocs = async (name: string, keep: (path: string) => boolean): Promise<boolean | undefined> => {
+    const block = new RegExp(`\\{%-?\\s*docs\\s+${name}\\s*-?%\\}`)
+    const hits = await searchFiles(`docs ${name}`, (p) => /\.md$/i.test(p) && keep(p))
+    if (hits === undefined) return undefined
+    if (hits.some((h) => block.test(h.text))) return true
+    // A capped result may have left the block out.
+    return hits.length >= DOCS_HIT_CAP ? undefined : false
+  }
+  const installPath = (() => {
+    const doc = (() => {
+      try {
+        return projectYml ? YAML.parse(projectYml) : undefined
+      } catch {
+        return undefined
+      }
+    })()
+    const p = typeof doc?.["packages-install-path"] === "string" ? doc["packages-install-path"] : "dbt_packages"
+    return `${projectPrefix}${p.replace(/^\.\/|\/+$/g, "")}/`
+  })()
+  /** Whether the project installs packages: true, false, or undefined when it cannot be told. */
+  let declaresPackages: Promise<boolean | undefined> | undefined
+  const projectDeclaresPackages = () =>
+    (declaresPackages ??= (async () => {
+      const files = await listHeadFiles()
+      if (!files) return undefined
+      const declared = ["packages.yml", "dependencies.yml"].map((n) => `${projectPrefix}${n}`).filter((p) => files.includes(p))
+      if (!declared.length) return false
+      for (const p of declared) {
+        const text = await readLogged(p, "new", "doc-block-missing")
+        if (text === undefined) return undefined
+        let doc: any
+        try {
+          doc = YAML.parse(text)
+        } catch {
+          return undefined
+        }
+        if (Array.isArray(doc?.packages) && doc.packages.length) return true
+      }
+      return false
+    })())
+  const docLookup = (name: string) => {
+    if (!docLookups.has(name))
+      docLookups.set(
+        name,
+        (async (): Promise<DocLookup> => {
+          const inProject = await searchDocs(name, (p) => !p.startsWith(installPath))
+          if (inProject === undefined) return "unknown"
+          if (inProject) return "project"
+          const packages = await projectDeclaresPackages()
+          if (packages === undefined) return "unknown"
+          if (!packages) return "missing"
+          // Installed packages are usually not in the repository; when none is, nothing rules the name out.
+          const files = await listHeadFiles()
+          if (!files?.some((p) => p.startsWith(installPath))) return "unknown"
+          const inPackage = await searchDocs(name, (p) => p.startsWith(installPath))
+          return inPackage === undefined ? "unknown" : inPackage ? "package" : "missing"
+        })().catch((err) => {
+          reportFailure("internal_error", { check: "doc-block-missing" }, err)
+          return "unknown" as const
+        }),
+      )
+    return docLookups.get(name)!
   }
 
   // schema.yml-level detectors (test removal) — run on changed YAML files
@@ -3292,6 +3482,7 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
             : detectUnitTestFixtures(file, oldContent, newContent)),
           ...snapshotYmlFindings(file, oldContent, newContent, abstainOn(file)),
           ...detectTestAdequacy({ file, oldContent, newContent, projectYml, layout: input.layout, baseTests, abstain: abstainOn(file) }),
+          ...(lanes.has("dbt_patterns") && input.grepFiles ? await docRefFindings(file, oldContent, newContent, docLookup, abstainOn(file)) : []),
         ])
       } catch (err) {
         // One malformed schema file degrades that file only.
@@ -3818,7 +4009,7 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     ...(input.scope?.notReviewed ?? []),
     ...dropped,
     ...reviewable
-      .filter((f) => f.kind === "other" || f.kind === "analysis")
+      .filter((f) => (f.kind === "other" && !otherChecked.has(f.path)) || f.kind === "analysis")
       .map((f) => ({ path: f.path, reason: "not a dbt model/macro/test/yml/seed file" })),
     ...reviewable
       .filter((f) => !touched.has(f.path))

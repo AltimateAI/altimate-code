@@ -22,7 +22,7 @@ import { capabilityFor, type AdapterCapability } from "./adapter-capabilities"
  * Redshift/Databricks anti-pattern docs, r/dataengineering, dbt-core issues.
  */
 
-export type RuleKind = "model_sql" | "schema_yml" | "snapshot" | "any"
+export type RuleKind = "model_sql" | "schema_yml" | "snapshot" | "macro" | "any"
 
 export interface RuleExample {
   add?: string // text treated as added (+) lines
@@ -125,6 +125,84 @@ function stripComments(s: string): string {
  */
 export function stripLiterals(s: string): string {
   return s.replace(/'(?:[^']|'')*'/g, "''")
+}
+
+/** A `{{ … }}` select item that can render several columns: a list filter or join, a star macro,
+ *  or a name for a column list. A single expression (`{{ date_column }}`, `cast({{ c }} as date)`) is one column. */
+const JINJA_COLUMN_LIST =
+  /\|\s*join\b|\bstar\s*\(|\bget_columns\w*|\b\w*(?:columns|cols|fields|dims|dimensions|group_by\w*|select_list|column_list)\b/i
+
+/** Split on top-level commas (outside parentheses, brackets and Jinja braces). */
+function splitTopLevelCommas(text: string): string[] {
+  const out: string[] = []
+  let depth = 0
+  let last = 0
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]
+    if ("([{".includes(ch)) depth++
+    else if (")]}".includes(ch)) depth = Math.max(0, depth - 1)
+    else if (ch === "," && depth === 0) {
+      out.push(text.slice(last, i))
+      last = i + 1
+    }
+  }
+  out.push(text.slice(last))
+  return out
+}
+
+/** Whether a select item makes the positions after it depend on the caller. */
+function variableWidthItem(item: string): boolean {
+  if (/\{%-?\s*(for|if|elif|else|endfor|endif)\b/i.test(item)) return true
+  const t = item.trim()
+  const only = /^\{\{([\s\S]*)\}\}$/.exec(t)
+  return !!only && !/\}\}[\s\S]*\{\{/.test(t) && JINJA_COLUMN_LIST.test(only[1])
+}
+
+/**
+ * True when an added `GROUP BY <n>[, <m>…]` line refers to a position at or after a SELECT-list item
+ * that Jinja builds with a variable number of columns. A fixed list (`cast({{ c }} as date) as day,
+ * count(*)`) is silent. The positions are read across lines (`group by 1\n , 2` is two positions).
+ * `sql` has comments and string contents blanked.
+ */
+export function groupByOrdinalOverJinja(sql: string, added: string[]): boolean {
+  const flat = (l: string) => stripStrings(stripComments(l)).replace(/\s+/g, " ").trim().toLowerCase()
+  const addedLines = new Set(added.map(flat))
+  const lines = sql.split("\n")
+  const lineStart = (n: number) => lines.slice(0, n).reduce((a, l) => a + l.length + 1, 0)
+  // Frames: one per parenthesis, so a GROUP BY pairs with the SELECT at its own depth.
+  const tokens = [...sql.matchAll(/[()]|\bselect\b|\bfrom\b|\bgroup\s+by\b/gi)]
+  for (const [li, line] of lines.entries()) {
+    const g = /\bgroup\s+by\s+\d+\b(?!\s*,)/i.exec(line)
+    if (!g || !addedLines.has(flat(line))) continue
+    const at = lineStart(li) + g.index
+    // The SELECT of this GROUP BY: the last one before it in the same parenthesis.
+    const stack: number[] = [0]
+    let frames = 0
+    let select: { end: number; frame: number } | undefined
+    let from: number | undefined
+    for (const t of tokens) {
+      if (t.index! >= at) break
+      const w = t[0].toLowerCase()
+      if (w === "(") stack.push(++frames)
+      else if (w === ")") stack.length > 1 && stack.pop()
+      else if (w === "select") {
+        select = { end: t.index! + t[0].length, frame: stack[stack.length - 1] }
+        from = undefined
+      } else if (w === "from" && select && select.frame === stack[stack.length - 1] && from === undefined) from = t.index!
+    }
+    if (!select || select.frame !== stack[stack.length - 1]) continue
+    const list = sql.slice(select.end, from ?? at).replace(/^\s*(distinct|all)\b/i, "")
+    const items = splitTopLevelCommas(list)
+    // The positions: integers in the clause up to its end (HAVING, ORDER BY, … or a closing parenthesis).
+    const clause = sql.slice(at + g[0].length - g[0].replace(/^group\s+by\s+/i, "").length)
+    const end = clause.search(/\b(having|order\s+by|limit|qualify|window|union|intersect|except)\b|[);]|\{%/i)
+    const positions = splitTopLevelCommas(end < 0 ? clause : clause.slice(0, end))
+      .map((p) => p.trim())
+      .filter((p) => /^\d+$/.test(p))
+      .map(Number)
+    if (positions.some((n) => items.slice(0, n).some(variableWidthItem))) return true
+  }
+  return false
 }
 
 export interface RuleInput {
@@ -3420,7 +3498,13 @@ export function evaluateCatalog(
 /** Build a RuleInput from an example (for the catalog self-test). */
 export function inputFromExample(ex: RuleExample, kind: RuleKind = "model_sql"): RuleInput {
   const defaultPath =
-    kind === "schema_yml" ? "models/marts/_models.yml" : kind === "snapshot" ? "snapshots/s.sql" : "models/marts/m.sql"
+    kind === "schema_yml"
+      ? "models/marts/_models.yml"
+      : kind === "snapshot"
+        ? "snapshots/s.sql"
+        : kind === "macro"
+          ? "macros/m.sql"
+          : "models/marts/m.sql"
   const file: ChangedFile = { path: ex.path ?? defaultPath, status: "modified" }
   const added = ex.add ? ex.add.split("\n") : []
   const removed = ex.remove ? ex.remove.split("\n") : []
@@ -3806,6 +3890,36 @@ const CORRECTNESS: Rule[] = [
     { added: /\bgroup\s+by\s+\d+(\s*,\s*\d+)+/i, macros: true },
     { add: "group by 1, 2" },
     { add: "group by customer_id" },
+  ),
+  r(
+    "jinja-concat-missing-space",
+    "sql_correctness",
+    "suggestion",
+    "SQL text concatenated in Jinja without a space",
+    "A string of SQL is joined with `~` to a macro call or variable with no space at the seam, so the rendered SQL runs the two together (`ticket_id` + `, source_relation` works, `ticket_id` + `source_relation` does not). Put a space inside the string next to `~`.",
+    {
+      // A literal holding SQL (it has whitespace) that ends, or starts, with a word character right at the `~`,
+      // inside an open `{{`/`{%` on the line (a bare `col ~ 'a b'` is a Postgres regex match, not Jinja).
+      added:
+        // The whitespace check is a lookahead so the literal is scanned once (no split backtracking on long lines).
+        /\{[{%](?:(?![}%]\}).)*?(?:'(?=[^'\n]*\s)[^'\n]*[A-Za-z0-9]'\s*~\s*[A-Za-z_][\w.]*|[\w)]\s*~\s*'[A-Za-z0-9](?=[^'\n]*\s)[^'\n]*')/,
+      // Messages are not SQL.
+      unless: /\b(?:log|print|raise_compiler_error|warn)\s*\(/,
+      macros: true,
+    },
+    { add: "{{ dbt.datediff('a', 'lead(a) over (partition by ticket_id' ~ pkg.partition_cols() ~ ' order by a)', 'second') }}" },
+    { add: "{{ dbt.datediff('a', 'lead(a) over (partition by ticket_id ' ~ pkg.partition_cols() ~ ' order by a)', 'second') }}" },
+  ),
+  r(
+    "macro-group-by-ordinal",
+    "sql_quality",
+    "suggestion",
+    "GROUP BY a column position in macro SQL",
+    "The SELECT list before this position is built by Jinja (a loop, a condition, or an expression that renders a column list), so the column at that position depends on the caller. `GROUP BY <n>` then groups by whichever column lands there. Group by the column name or expression.",
+    // A single position on the line; two or more on one line are `group-by-positional`.
+    { added: /\bgroup\s+by\s+\d+\b(?!\s*,)/i, kind: "macro", check: (sql, added) => groupByOrdinalOverJinja(sql, added) },
+    { add: "    SELECT {% for d in dims %}{{ d }}, {% endfor %} count(*) AS n\n    FROM t\n    GROUP BY 1" },
+    { add: "    SELECT cast({{ date_column }} as date) AS day, count(*) AS n\n    FROM t\n    GROUP BY 1" },
   ),
   r(
     "order-by-positional",

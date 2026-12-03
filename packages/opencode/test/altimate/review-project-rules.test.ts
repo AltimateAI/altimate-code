@@ -2,18 +2,31 @@ import { describe, test, expect, spyOn } from "bun:test"
 import YAML from "yaml"
 import {
   dbtProjectFindings,
+  dispatchKwargFindings,
+  dispatchVariants,
+  docRefFindings,
   jinjaBalance,
   jinjaFindings,
   joinTargets,
   literalNullColumns,
   missingRefFindings,
   modelConfigFindings,
+  packageLockFindings,
   packagesFindings,
+  quickstartModelFindings,
+  projectIncrementalStrategy,
+  testWindowFindings,
   testsOnNullColumns,
+  type DocLookup,
+  isDbtProjectYaml,
+  yamlError,
+  yamlParseFindings,
+  YAML_CHECK_MAX_BYTES,
+  YAML_CHECK_MAX_KEYS,
 } from "../../src/altimate/review/project-rules"
 import { CATALOG, evaluateCatalog, ruleMatches, leftJoinNullifiedByWhere } from "../../src/altimate/review/rule-catalog"
-import { isSuppressiblePortability } from "../../src/altimate/review/orchestrate"
-import { detectMacroPatterns } from "../../src/altimate/review/dbt-patterns"
+import { inlineConfigSplats, isSuppressiblePortability } from "../../src/altimate/review/orchestrate"
+import { detectMacroPatterns, detectModelPatterns } from "../../src/altimate/review/dbt-patterns"
 import { DEFAULT_RUBRIC } from "../../src/altimate/review/rubric"
 import type { ChangedFile } from "../../src/altimate/review/diff-filter"
 import { runReview, type ReviewRunner } from "../../src/altimate/review/orchestrate"
@@ -814,4 +827,736 @@ describe("no error text from this PR's checks reaches the comment, the envelope 
       }
       if (line) expect(log).toMatch(line)
     })
+})
+
+describe("GROUP BY a position over a SELECT list that Jinja builds, in macro SQL", () => {
+  const macro = (body: string, path = "macros/tables/hub.sql") =>
+    detectMacroPatterns({ path, status: "modified", diff: plus(body) }, body, DEFAULT_RUBRIC, new Set())
+  const ordinal = <T extends { rule?: string }>(fs: T[]) => fs.filter((f) => f.rule === "rule-catalog:macro-group-by-ordinal")
+  const looped = "{% macro counts(dims) %}\nselect\n  {% for d in dims %}{{ d }}, {% endfor %}\n  count(*) as n\nfrom t\ngroup by 1\n{% endmacro %}"
+  test("a loop-built SELECT list before the position: fires on the added GROUP BY line", () => {
+    const hits = ordinal(macro(looped))
+    expect(hits).toHaveLength(1)
+    expect((hits[0].evidence?.result as { line?: string }).line).toBe("group by 1")
+  })
+  test("an expression that renders a column list, or a conditional column, before the position fires", () => {
+    expect(ordinal(macro("{% macro m(cols) %}\nselect {{ cols | join(', ') }}, count(*) as n\nfrom t\ngroup by 1\n{% endmacro %}"))).toHaveLength(1)
+    expect(ordinal(macro("{% macro m(x) %}\nselect a,\n{% if x %} b, {% endif %}\n c, count(*) as n\nfrom t\ngroup by 2\n{% endmacro %}"))).toHaveLength(1)
+  })
+  test("a fixed SELECT list is silent (the corpus macro and the stored adversarial shapes)", () => {
+    const rowCounts =
+      "{% macro row_counts_by_day(relation, date_column) %}\nselect\n    cast({{ date_column }} as date) as day,\n    count(*) as row_count\nfrom {{ relation }}\ngroup by 1\n{% endmacro %}"
+    const c10 = "select\n  region,\n  count(distinct\n    ssn\n  ) as people,\n  count(*) as n\nfrom {{ ref('stg_customers') }}\ngroup by 1"
+    const c19 = "select\n  region,\n  count(customers) as n,\n  count(distinct\n    ssn\n  ) as people\nfrom {{ ref('customers') }}\ngroup by 1"
+    const hub = "{% macro hub(src_loaded_at) %}\nSELECT max(t.{{ src_loaded_at }}) AS {{ src_loaded_at }},\n'x' AS src_label\nFROM {{ this }} t\nGROUP BY 2\n{% endmacro %}"
+    for (const body of [rowCounts, c10, c19, hub]) expect(ordinal(macro(body))).toHaveLength(0)
+  })
+  test("a conditional column after the position does not move it", () => {
+    expect(ordinal(macro("{% macro m(x) %}\nselect a, count(*) as n\n{% if x %}, max(b) as b{% endif %}\nfrom t\ngroup by 1\n{% endmacro %}"))).toHaveLength(0)
+  })
+  test("`group by 1\\n , 2` is read as two positions", () => {
+    const fixed = "{% macro m() %}\nselect a, b, count(*) as n\nfrom t\ngroup by 1\n  , 2\n{% endmacro %}"
+    expect(ordinal(macro(fixed))).toHaveLength(0)
+    // The second position follows a loop-built column, so it depends on the caller.
+    const second = "{% macro m(dims) %}\nselect a, {% for d in dims %}{{ d }}, {% endfor %} count(*) as n\nfrom t\ngroup by 1\n  , 2\n{% endmacro %}"
+    expect(ordinal(macro(second))).toHaveLength(1)
+  })
+  test("two positions on one line stay with group-by-positional; a model's GROUP BY 1 is not this rule", () => {
+    expect(ordinal(macro(looped.replace("group by 1", "group by 1, 2")))).toHaveLength(0)
+    const sql = "select {% for d in dims %}{{ d }}, {% endfor %} count(*) from t\ngroup by 1"
+    const model = evaluateCatalog({ path: "models/m.sql", status: "modified" }, sql, sql.split("\n"), [], DEFAULT_RUBRIC)
+    expect(ordinal(model)).toHaveLength(0)
+  })
+  test("an unchanged GROUP BY line is not this change", () => {
+    const f: ChangedFile = { path: "macros/m.sql", status: "modified", diff: "@@ -2 +2 @@\n-select\n+select\n" }
+    expect(ordinal(detectMacroPatterns(f, looped, DEFAULT_RUBRIC, new Set()))).toHaveLength(0)
+  })
+})
+
+describe("parameter added to an existing macro without a default", () => {
+  const noDefault = (diff: string, old: string, head: string, path = "macros/tests/anomalies.sql") =>
+    jinjaFindings({ path, status: "modified", diff }, old, head).filter((f) => f.rule === "dbt-project-rules:macro-param-no-default")
+  const old = "{% test anomalies(\n    model,\n    days_back,\n    sensitivity=3\n) %}\nselect 1\n{% endtest %}"
+  const head = (p: string) => `{% test anomalies(\n    model,\n    days_back,\n    sensitivity=3,\n    ${p}\n) %}\nselect 1\n{% endtest %}`
+  const diff = (p: string) => `@@ -2,3 +2,4 @@\n     model,\n     days_back,\n-    sensitivity=3\n+    sensitivity=3,\n+    ${p}\n`
+  test("fires on the added parameter line of a test block", () => {
+    const fs = noDefault(diff("floor_value"), old, head("floor_value"))
+    expect(fs).toHaveLength(1)
+    expect(fs[0].startLine).toBe(5)
+    expect((fs[0].evidence!.result as { line?: string }).line).toBe("    floor_value")
+  })
+  test("twin: the same parameter with `=none` is silent", () => {
+    expect(noDefault(diff("floor_value=none"), old, head("floor_value=none"))).toHaveLength(0)
+  })
+  test("a new macro, or a parameter that already existed, is not a new required parameter", () => {
+    expect(jinjaFindings({ path: "macros/m.sql", status: "added", diff: plus(head("floor_value")) }, undefined, head("floor_value")).filter((f) => f.rule === "dbt-project-rules:macro-param-no-default")).toHaveLength(0)
+    const reformatted = "@@ -1 +1 @@\n-{% macro m(a, b) %}\n+{% macro m(a, b) -%}\n"
+    expect(noDefault(reformatted, "{% macro m(a, b) %}{% endmacro %}", "{% macro m(a, b) -%}{% endmacro %}", "macros/m.sql")).toHaveLength(0)
+  })
+  test("an adapter variant gets every argument from its dispatcher: silent", () => {
+    const o = "{% macro snowflake__sat(a, b) %}{% endmacro %}"
+    const h = "{% macro snowflake__sat(a, b, skip_hwm) %}{% endmacro %}"
+    expect(noDefault(`@@ -1 +1 @@\n-${o}\n+${h}\n`, o, h, "macros/sat.sql")).toHaveLength(0)
+    const g = "{% macro sat(a, b, skip_hwm) %}{% endmacro %}"
+    expect(noDefault(`@@ -1 +1 @@\n-${o.replace("snowflake__", "")}\n+${g}\n`, o.replace("snowflake__", ""), g, "macros/sat.sql")).toHaveLength(1)
+  })
+  test("a variant for an adapter outside the review's list (teradata) is a variant too; a `legacy__` macro is not", () => {
+    const dispatcher = "{% macro cents(column_name, scale=2, round_to=none) %}{{ return(adapter.dispatch('cents')(column_name, scale, round_to)) }}{% endmacro %}\n"
+    for (const [name, n] of [["teradata__cents", 0], ["acme__cents", 0], ["legacy__other", 1]] as const) {
+      const o = `${dispatcher}{% macro ${name}(column_name, scale) %}{% endmacro %}`
+      const h = `${dispatcher}{% macro ${name}(column_name, scale, round_to) %}{% endmacro %}`
+      expect(noDefault(`@@ -2 +2 @@\n-{% macro ${name}(column_name, scale) %}{% endmacro %}\n+{% macro ${name}(column_name, scale, round_to) %}{% endmacro %}\n`, o, h, "macros/cents.sql")).toHaveLength(n)
+    }
+  })
+  test("a renamed parameter is not a new parameter every earlier call omits", () => {
+    const o = "{% macro m(relation, col) %}{% endmacro %}"
+    const h = "{% macro m(model, col) %}{% endmacro %}"
+    expect(noDefault(`@@ -1 +1 @@\n-${o}\n+${h}\n`, o, h, "macros/m.sql")).toHaveLength(0)
+  })
+  test("a parameter inserted mid-signature is one finding: the positional shift", () => {
+    const o = "{% macro m(a, b) %}{% endmacro %}"
+    const h = "{% macro m(a, c, b) %}{% endmacro %}"
+    const fs = jinjaFindings({ path: "macros/m.sql", status: "modified", diff: `@@ -1 +1 @@\n-${o}\n+${h}\n` }, o, h)
+    expect(fs.map((f) => f.rule)).toEqual(["dbt-project-rules:macro-param-shifted"])
+  })
+  test("defaults holding calls and lists do not split the parameter list", () => {
+    const o = "{% macro m(a, cols=['x', 'y'], ts=dbt.current_timestamp()) %}{% endmacro %}"
+    const h = "{% macro m(a, cols=['x', 'y'], ts=dbt.current_timestamp(), b) %}{% endmacro %}"
+    const fs = noDefault(`@@ -1 +1 @@\n-${o}\n+${h}\n`, o, h, "macros/m.sql")
+    expect(fs.map((f) => f.title)).toEqual(["m: new parameter `b` of `m` has no default"])
+  })
+})
+
+describe("adapter.dispatch keyword a variant does not take", () => {
+  const head = (variantParams: string, body = "select 1", prefix = "snowflake") =>
+    [
+      "{%- macro ghost(col, dtype, size=none, scale=none) -%}",
+      "{{ return(adapter.dispatch('ghost', 'pkg')(col=col,",
+      "                                            dtype=dtype,",
+      "                                            size=size,",
+      "                                            scale=scale)) }}",
+      "{%- endmacro -%}",
+      "",
+      "{%- macro default__ghost(col, dtype, size, scale=none) -%}select 1{%- endmacro -%}",
+      `{%- macro ${prefix}__ghost(${variantParams}) -%}${body}{%- endmacro -%}`,
+    ].join("\n")
+  const diff = "@@ -3,2 +3,3 @@\n                                             dtype=dtype,\n                                             size=size,\n+                                            scale=scale)) }}\n"
+  const run = (sql: string) => {
+    const f: ChangedFile = { path: "macros/ghost.sql", status: "modified", diff }
+    return dispatchKwargFindings(f, sql, (name) => dispatchVariants(sql, name))
+  }
+  test("a variant without the new keyword: fires on the added keyword line", () => {
+    const fs = run(head("col, dtype, size"))
+    expect(fs).toHaveLength(1)
+    expect(fs[0].rule).toBe("dbt-project-rules:dispatch-kwarg-not-in-variant")
+    expect(fs[0].startLine).toBe(5)
+    expect(fs[0].body).toContain("`snowflake__ghost`")
+    expect(fs[0].body).not.toContain("`default__ghost`")
+  })
+  test("twin: every variant takes the keyword", () => {
+    expect(run(head("col, dtype, size, scale=none"))).toHaveLength(0)
+  })
+  test("a macro whose prefix is not an adapter is never dispatched to", () => {
+    expect(run(head("col, dtype, size", "select 1", "legacy"))).toHaveLength(0)
+    expect(dispatchVariants(head("col", "select 1", "legacy"), "ghost").map((v) => v.macro)).toEqual(["default__ghost"])
+  })
+  test("a variant that reads `kwargs` accepts any keyword", () => {
+    expect(run(head("col, dtype, size", "{{ kwargs.get('scale') }}"))).toHaveLength(0)
+  })
+  test("`varargs` or a `kwargs` mention in a comment or string does not accept keywords", () => {
+    expect(run(head("col, dtype, size", "{{ varargs }}"))).toHaveLength(1)
+    expect(run(head("col, dtype, size", "{# no kwargs here #}"))).toHaveLength(1)
+    expect(run(head("col, dtype, size", "{{ log('kwargs ignored') }}"))).toHaveLength(1)
+  })
+  test("a `{% test %}` block named like a variant is skipped, not a crash", () => {
+    const sql = head("col, dtype, size, scale=none") + "\n{% test bigquery__ghost(model) %}select 1{% endtest %}"
+    expect(dispatchVariants(sql, "ghost").map((v) => v.macro)).toEqual(["default__ghost", "snowflake__ghost"])
+  })
+  test("keywords on unchanged lines are not this change", () => {
+    const f: ChangedFile = { path: "macros/ghost.sql", status: "modified", diff: "@@ -9 +9 @@\n-x\n+y\n" }
+    const sql = head("col, dtype, size")
+    expect(dispatchKwargFindings(f, sql, (name) => dispatchVariants(sql, name))).toHaveLength(0)
+  })
+})
+
+describe("singular test lookback window shortened", () => {
+  const edit = (before: string, after: string, content?: (line: string) => string) =>
+    testWindowFindings(
+      { path: "tests/recent_rows.sql", status: "modified", diff: `@@ -5,3 +5,3 @@\n from t\n-${before}\n+${after}\n group by 1\n` },
+      content?.(after),
+    )
+  test("1 day to 30 minutes: fires on the added line", () => {
+    const fs = edit(
+      "where event_at >= timestamp_sub(current_timestamp(), interval 1 day)",
+      "where event_at >= timestamp_sub(current_timestamp(), interval 30 minute)",
+    )
+    expect(fs).toHaveLength(1)
+    expect(fs[0].startLine).toBe(6)
+    expect(fs[0].body).toContain("from 1 day to 30 minutes")
+  })
+  test("dbt.dateadd with a negative day count", () => {
+    expect(edit("where d >= {{ dbt.dateadd('day', -7, 'current_date') }}", "where d >= {{ dbt.dateadd('day', -3, 'current_date') }}")).toHaveLength(1)
+  })
+  test("twin: the same window written another way, or a longer window, is silent", () => {
+    expect(edit("where d >= current_date - interval 1 day", "where d >= current_date - interval 24 hour")).toHaveLength(0)
+    expect(edit("where d >= current_date - interval 1 day", "where d >= current_date - interval 2 day")).toHaveLength(0)
+  })
+  test("a shorter window that makes the test stricter is silent (future bound, or column below the clock)", () => {
+    expect(edit("where ts > current_timestamp + interval '2 day'", "where ts > current_timestamp + interval '1 day'")).toHaveLength(0)
+    expect(edit("where ts < {{ dbt.dateadd('day', -30, 'current_date') }}", "where ts < {{ dbt.dateadd('day', -7, 'current_date') }}")).toHaveLength(0)
+  })
+  test("clock on the left of `<=` is still a lookback", () => {
+    expect(edit("where current_date - interval 7 day <= d", "where current_date - interval 3 day <= d")).toHaveLength(1)
+  })
+  test("a rewritten filter (window replaced by a var) is not a literal shrink", () => {
+    expect(edit("where d >= timestamp_sub(ts, interval 1 hour)", "where d >= timestamp('{{ var(\"batch_start\") }}')")).toHaveLength(0)
+  })
+  test("a window in a SELECT-list CASE, with the WHERE unchanged, is not the tested row set", () => {
+    const before = "  case when ts >= current_date - interval '7 day' then 1 end as recent,"
+    const after = "  case when ts >= current_date - interval '3 day' then 1 end as recent,"
+    // The head file places the line in the SELECT list; the WHERE below it is unchanged.
+    const content = (line: string) => `select\n  id,\n  ts,\n  name,\n${line}\n  1 as one\nfrom t\nwhere id is null\n`
+    expect(edit(before, after, content)).toHaveLength(0)
+    // Without the head file, the line itself shows the CASE.
+    expect(edit(before, after)).toHaveLength(0)
+    // The same window in the WHERE clause of the head file fires.
+    const where = (line: string) => `select *\nfrom t\nwhere id is null\n  and\n${line.replace(/^\s*case when /, "  ").replace(/ then 1 end as recent,$/, "")}\n`
+    expect(
+      edit("  ts >= current_date - interval '7 day'", "  ts >= current_date - interval '3 day'", (l) => where(`case when ${l.trim()} then 1 end as recent,`)),
+    ).toHaveLength(1)
+  })
+})
+
+/** A head-side repository for `projectFiles` / `grepFiles`: fixed-string search, ≤50 hits. */
+function fakeRepo(tree: Record<string, string>, opts: { listing?: boolean; grep?: (pattern: string) => void } = {}) {
+  return {
+    projectFiles: opts.listing === false ? undefined : async () => Object.keys(tree),
+    grepFiles: async (pattern: string, files: string[]) => {
+      opts.grep?.(pattern)
+      const hits: { path: string; line: number; text: string }[] = []
+      for (const p of files)
+        for (const [i, text] of (tree[p] ?? "").split("\n").entries()) if (text.includes(pattern)) hits.push({ path: p, line: i + 1, text })
+      return hits.slice(0, 50)
+    },
+  }
+}
+
+/** A whole review over files given as head/base contents (diff = every head line added). */
+async function prReview(
+  files: { path: string; status?: ChangedFile["status"]; head?: string; base?: string; diff?: string }[],
+  extra: Partial<Parameters<typeof runReview>[0]> & { tree?: Record<string, string> } = {},
+) {
+  const runner: ReviewRunner = {
+    async impact() {
+      return { hasManifest: true, severity: "SAFE", directCount: 0, transitiveCount: 0, testCount: 0 }
+    },
+    async grade() {
+      return { grade: "A" }
+    },
+    async check() {
+      return { issues: [], ran: true }
+    },
+    async equivalence() {
+      return { decided: true, equivalent: true, differences: [], confidence: "high" } as any
+    },
+    async detectPii() {
+      return { columns: [] }
+    },
+  }
+  const byPath = new Map(files.map((f) => [f.path, f]))
+  const { tree = {}, ...rest } = extra
+  return runReview({
+    changedFiles: files.map((f) => ({ path: f.path, status: f.status ?? "modified", diff: f.diff ?? plus(f.head ?? "") })),
+    config: { ...DEFAULT_REVIEW_CONFIG, reviewers: ["dbt_patterns"] },
+    rubric: DEFAULT_RUBRIC,
+    mode: "comment",
+    runner,
+    forceTier: "full",
+    getContent: async (p, side) => (side === "old" ? byPath.get(p)?.base : (byPath.get(p)?.head ?? tree[p])),
+    ...rest,
+  })
+}
+const ruleIds = (fs: { rule?: string }[]) => fs.map((f) => f.rule)
+const notReviewed = (env: { scope?: { notReviewed?: { path: string }[] } }) => (env.scope?.notReviewed ?? []).map((n) => n.path)
+
+describe("YAML that stops parsing", () => {
+  const base = "models:\n  - name: stg_orders\n    description: Orders\n    config:\n      materialized: view\n"
+  const good = base + "  - name: stg_refunds\n    description: Refunds\n"
+  const bad = base + "  - name: stg_refunds\n    description: Refunds\n    description: Refund rows\n"
+  const f = (status: ChangedFile["status"] = "modified"): ChangedFile => ({
+    path: "models/staging/_staging.yml",
+    status,
+    diff: "@@ -5,0 +6,3 @@\n+  - name: stg_refunds\n+    description: Refunds\n+    description: Refund rows\n",
+  })
+  const check = (file: ChangedFile, head: string, baseText: string | undefined, abstain?: (r: string) => void) =>
+    yamlParseFindings(file, head, async () => baseText, abstain)
+  test("a key defined twice: fires at the parser's position, with no file text", async () => {
+    const fs = await check(f(), bad, base)
+    expect(fs).toHaveLength(1)
+    expect(fs[0].rule).toBe("dbt-project-rules:yaml-parse-error")
+    expect(fs[0].title).toContain("YAML key defined twice")
+    expect(fs[0].startLine).toBe(8)
+    expect(fs[0].body).toContain("(line 8, column 5)")
+    expect(fs[0].evidence!.result).toEqual({ rule: "yaml-parse-error" })
+    expect(fs[0].body).not.toContain("Refund rows")
+  })
+  test("twin: the same key at the right indentation is silent", async () => {
+    expect(await check(f(), good, base)).toHaveLength(0)
+  })
+  test("a file that already failed at base, or whose base could not be read, is not this change", async () => {
+    expect(await check(f(), bad, bad)).toHaveLength(0)
+    expect(await check(f(), bad, undefined)).toHaveLength(0)
+  })
+  test("the base is read only when the head fails", async () => {
+    let reads = 0
+    const readBase = async () => {
+      reads++
+      return base
+    }
+    await yamlParseFindings(f(), good, readBase)
+    expect(reads).toBe(0)
+    await yamlParseFindings(f(), bad, readBase)
+    expect(reads).toBe(1)
+  })
+  test("several `<<:` merge keys in one mapping are not a duplicate key (YAML 1.1 merge, as dbt reads it)", async () => {
+    const merged = "x: &a {materialized: view}\ny: &b {tags: [t]}\nmodels:\n  - name: m\n    config:\n      <<: *a\n      <<: *b\n"
+    expect(await check(f("added"), merged, undefined)).toHaveLength(0)
+  })
+  test("a secret on the offending line is never quoted", async () => {
+    const token = ["ghp", "Z".repeat(30)].join("_")
+    const leaky = `vars:\n  api_key: ${token}\n  api_key: ${token}\n`
+    const project: ChangedFile = { path: "dbt_project.yml", status: "modified", diff: plus(`  api_key: ${token}`) }
+    const fs = await check(project, leaky, "vars:\n  api_key: x\n")
+    expect(fs).toHaveLength(1)
+    expect(JSON.stringify(fs)).not.toContain(token)
+    const env = buildEnvelope({ findings: fs, tier: "full", mode: "comment" })
+    expect(renderSummary(env, { maxChars: 100_000 })).not.toContain(token)
+  })
+  test("only dbt project YAML is checked: never CI workflows, compose files or profiles.yml", () => {
+    const yml = (path: string, kind = "other") => isDbtProjectYaml({ path, kind })
+    expect(yml("models/staging/_staging.yml", "schema_yml")).toBe(true)
+    expect(yml("dbt_project.yml", "project_config")).toBe(true)
+    expect(yml("packages.yml", "project_config")).toBe(true)
+    expect(yml("selectors.yml")).toBe(true)
+    expect(yml("macros/schema.yml", "macro")).toBe(true)
+    expect(yml("profiles.yml", "project_config")).toBe(false)
+    expect(yml(".github/workflows/ci.yml")).toBe(false)
+    expect(yml(".github/workflows/schema.yml", "schema_yml")).toBe(false)
+    expect(yml("docker-compose.yml")).toBe(false)
+    expect(yml(".quickstart/quickstart.yml")).toBe(false)
+    expect(yml("package-lock.yml")).toBe(false)
+    // With a layout, the root files count only at the project root.
+    const layout = { root: "transform", dirs: { model: ["models"], snapshot: [], seed: [], macro: [], test: [], analysis: [] } }
+    expect(isDbtProjectYaml({ path: "transform/dbt_project.yml", kind: "project_config" }, layout)).toBe(true)
+    expect(isDbtProjectYaml({ path: "infra/selectors.yml", kind: "other" }, layout)).toBe(false)
+  })
+  test("end to end: a broken CI workflow or profiles.yml is not reported; an other file stays not reviewed", async () => {
+    const env = await prReview([
+      { path: ".github/workflows/ci.yml", head: "on: [push\njobs: x\n", base: "on: push\n" },
+      { path: "profiles.yml", head: "a: 1\na: 2\n", base: "a: 1\n" },
+      { path: "selectors.yml", head: "selectors: []\n", base: "selectors: []\n" },
+    ])
+    expect(ruleIds(env.findings)).not.toContain("dbt-project-rules:yaml-parse-error")
+    // A syntax parse alone does not make a file reviewed.
+    expect(notReviewed(env)).toEqual(expect.arrayContaining([".github/workflows/ci.yml", "selectors.yml"]))
+  })
+  test("a dbt property file that breaks is reported end to end", async () => {
+    const env = await prReview([{ path: "models/staging/_staging.yml", head: bad, base, diff: f().diff }])
+    expect(ruleIds(env.findings)).toContain("dbt-project-rules:yaml-parse-error")
+  })
+  test("a large flat mapping is skipped with a listed abstention, within a time bound", async () => {
+    const big = Array.from({ length: 40_000 }, (_, i) => `key_${i}: value_${i}`).join("\n") + "\nkey_1: again\n"
+    const reasons: string[] = []
+    const t = performance.now()
+    const fs = await check({ path: "models/_big.yml", status: "added", diff: "+key_1: again" }, big, undefined, (r) => reasons.push(r))
+    expect(performance.now() - t).toBeLessThan(500)
+    expect(fs).toHaveLength(0)
+    expect(reasons).toHaveLength(1)
+    expect(yamlError(big)).toEqual({ tooLarge: true })
+    // Under the byte cap but over the key cap.
+    const wide = Array.from({ length: YAML_CHECK_MAX_KEYS + 1 }, (_, i) => `k${i}: 1`).join("\n")
+    expect(wide.length).toBeLessThan(YAML_CHECK_MAX_BYTES)
+    expect(yamlError(wide)).toEqual({ tooLarge: true })
+    // A long list of small mappings (an ordinary schema file) is still checked.
+    const schema = "models:\n" + Array.from({ length: 6_000 }, (_, i) => `  - name: m${i}\n    description: d`).join("\n") + "\n"
+    expect(yamlError(schema)).toBeUndefined()
+  })
+})
+
+describe("new model missing from the quickstart public_models", () => {
+  const qs = 'public_models: [\n  "crm__deals",\n  "crm__contacts",\n  "crm__companies"\n]\n'
+  const model = "select 1 as id"
+  test("a new crm__ model not listed: fires on the quickstart file, which counts as reviewed", async () => {
+    const env = await prReview([
+      { path: ".quickstart/quickstart.yml", head: qs + "# touched\n", base: qs },
+      { path: "models/history/crm__daily_deal_history.sql", status: "added", head: model },
+      { path: "models/intermediate/int_crm__deal_spine.sql", status: "added", head: model },
+    ])
+    const f = env.findings.find((x) => x.rule === "dbt-project-rules:quickstart-public-model-missing")!
+    expect(f.file).toBe(".quickstart/quickstart.yml")
+    expect(f.body).toContain("`crm__daily_deal_history`")
+    expect(f.body).not.toContain("int_crm__deal_spine")
+    expect(notReviewed(env)).not.toContain(".quickstart/quickstart.yml")
+  })
+  test("twin: the new model is listed", async () => {
+    const listed = qs.replace('"crm__companies"', '"crm__companies",\n  "crm__daily_deal_history"')
+    const env = await prReview([
+      { path: ".quickstart/quickstart.yml", head: listed, base: qs },
+      { path: "models/history/crm__daily_deal_history.sql", status: "added", head: model },
+    ])
+    expect(ruleIds(env.findings)).not.toContain("dbt-project-rules:quickstart-public-model-missing")
+  })
+  test("a quickstart file that could not be read stays not reviewed", async () => {
+    const env = await prReview(
+      [
+        { path: ".quickstart/quickstart.yml", head: qs, base: qs },
+        { path: "models/crm__new.sql", status: "added", head: model },
+      ],
+      { getContent: async (p) => (p.endsWith("quickstart.yml") ? undefined : model) },
+    )
+    expect(notReviewed(env)).toContain(".quickstart/quickstart.yml")
+  })
+  test("an unrelated duplicate key elsewhere in the quickstart file doesn't hide the list", () => {
+    const dup = qs + "table_variables:\n  crm_enabled:\n    - a\n  crm_enabled:\n    - b\n"
+    const m: ChangedFile = { path: "models/crm__new.sql", status: "added" }
+    expect(quickstartModelFindings(m, ".quickstart/quickstart.yml", dup, ["crm__new"])).toHaveLength(1)
+    expect(quickstartModelFindings(m, ".quickstart/quickstart.yml", dup, ["crm__deals"])).toHaveLength(0)
+  })
+  test("quickstart unchanged: the finding goes on the new model", () => {
+    const m: ChangedFile = { path: "models/crm__new.sql", status: "added" }
+    expect(quickstartModelFindings(m, ".quickstart/quickstart.yml", qs, ["crm__new"])[0].file).toBe("models/crm__new.sql")
+    expect(quickstartModelFindings(m, ".quickstart/quickstart.yml", qs, ["other__new"])).toHaveLength(0)
+  })
+})
+
+describe("doc() reference with no docs block", () => {
+  const base = "models:\n  - name: stg_ads\n    columns:\n      - name: campaign_id\n        description: \"{{ doc('campaign_id') }}\"\n"
+  const head = (name: string) => base + `      - name: ${name}\n        description: "{{ doc('${name}') }}"\n`
+  const yml = (name: string): ChangedFile => ({
+    path: "models/staging/stg_ads.yml",
+    status: "modified",
+    diff: `@@ -5,0 +6,2 @@\n+      - name: ${name}\n+        description: "{{ doc('${name}') }}"\n`,
+  })
+  const defined = new Set(["campaign_id", "user_id"])
+  const lookup = async (n: string): Promise<DocLookup> => (defined.has(n) ? "project" : "missing")
+  test("a new doc() name no docs block defines: fires on its added line", async () => {
+    const fs = await docRefFindings(yml("audience_id"), base, head("audience_id"), lookup)
+    expect(fs).toHaveLength(1)
+    expect(fs[0].rule).toBe("dbt-project-rules:doc-block-missing")
+    expect((fs[0].evidence!.result as { line?: string }).line).toBe(`        description: "{{ doc('audience_id') }}"`)
+  })
+  test("twin: a doc() name the project defines is silent", async () => {
+    expect(await docRefFindings(yml("user_id"), base, head("user_id"), lookup)).toHaveLength(0)
+  })
+  test("no other doc() in the file resolves locally: silent", async () => {
+    expect(await docRefFindings(yml("audience_id"), base, head("audience_id"), async () => "missing")).toHaveLength(0)
+  })
+  test("a name an installed package may define, when the packages cannot be searched, is listed, not reported", async () => {
+    const reasons: string[] = []
+    const fs = await docRefFindings(yml("email"), base, head("email"), async (n) => (n === "campaign_id" ? "project" : "unknown"), (r) => reasons.push(r))
+    expect(fs).toHaveLength(0)
+    expect(reasons).toHaveLength(1)
+    expect(reasons[0]).toContain("`email`")
+  })
+  test("end to end: the project's .md files are searched; declared packages that are not in the repository abstain", async () => {
+    const searched: string[] = []
+    const tree = { "models/docs.md": "{% docs campaign_id %}\nCampaign\n{% enddocs %}\n" }
+    const env = await prReview([{ path: "models/staging/stg_ads.yml", head: head("audience_id"), base, diff: yml("audience_id").diff }], {
+      tree,
+      ...fakeRepo(tree, { grep: (p) => searched.push(p) }),
+    })
+    expect(ruleIds(env.findings)).toContain("dbt-project-rules:doc-block-missing")
+    expect(searched).toContain("docs audience_id")
+    // The project installs packages that are not in the repository: the name may come from one.
+    const withPkgs = { ...tree, "packages.yml": "packages:\n  - package: fivetran/hubspot\n    version: 1.0.0\n" }
+    const pkgEnv = await prReview([{ path: "models/staging/stg_ads.yml", head: head("email"), base, diff: yml("email").diff }], {
+      tree: withPkgs,
+      ...fakeRepo(withPkgs),
+    })
+    expect(ruleIds(pkgEnv.findings)).not.toContain("dbt-project-rules:doc-block-missing")
+    expect((pkgEnv.scope?.unverified ?? []).filter((u) => u.kind === "abstained").map((u) => u.path)).toContain("models/staging/stg_ads.yml")
+    expect(pkgEnv.verdict).not.toBe("REQUEST_CHANGES")
+    // Packages committed under dbt_packages/ are searched: a block there resolves the name.
+    const installed = { ...withPkgs, "dbt_packages/hubspot/models/docs.md": "{% docs email %}\nEmail\n{% enddocs %}\n" }
+    const inPkg = await prReview([{ path: "models/staging/stg_ads.yml", head: head("email"), base, diff: yml("email").diff }], {
+      tree: installed,
+      ...fakeRepo(installed),
+    })
+    expect(ruleIds(inPkg.findings)).not.toContain("dbt-project-rules:doc-block-missing")
+    expect((inPkg.scope?.unverified ?? []).filter((u) => u.kind === "abstained")).toEqual([])
+  })
+})
+
+describe("package-lock.yml added to a dbt package", () => {
+  const lock = "packages:\n  - package: dbt-labs/dbt_utils\n    version: 1.3.0\nsha1_hash: abc\n"
+  const run = (tree: Record<string, string>, listing = true) =>
+    prReview([{ path: "package-lock.yml", status: "added", head: lock }], { tree, ...fakeRepo({ ...tree, "package-lock.yml": lock }, { listing }) })
+  test("a package (integration_tests project present): fires with a fixed sentence, and the file counts as reviewed", async () => {
+    for (const listing of [true, false]) {
+      const env = await run({ "dbt_project.yml": "name: pkg\nprofile: dev\n", "integration_tests/dbt_project.yml": "name: pkg_tests\nprofile: ci\n" }, listing)
+      const f = env.findings.find((x) => x.rule === "dbt-project-rules:package-lock-in-package")!
+      expect(f.file).toBe("package-lock.yml")
+      expect(f.evidence!.result).toEqual({ rule: "package-lock-in-package" })
+      expect(notReviewed(env)).not.toContain("package-lock.yml")
+    }
+  })
+  test("a package whose integration project is nested under integration_tests/<name>/", async () => {
+    const env = await run({ "dbt_project.yml": "name: pkg\nprofile: dev\n", "integration_tests/project/dbt_project.yml": "name: pkg_tests\n" })
+    expect(ruleIds(env.findings)).toContain("dbt-project-rules:package-lock-in-package")
+  })
+  test("a project with no profile and no integration tests (dbt Cloud) is not a package", async () => {
+    expect(ruleIds((await run({ "dbt_project.yml": "name: pkg\n" })).findings)).not.toContain("dbt-project-rules:package-lock-in-package")
+  })
+  test("twin: an application project (profile, no integration_tests) commits its lock file", async () => {
+    expect(ruleIds((await run({ "dbt_project.yml": "name: app\nprofile: warehouse\n" })).findings)).not.toContain("dbt-project-rules:package-lock-in-package")
+  })
+  test("no dbt project next to the lock file: not checked, stays not reviewed", async () => {
+    const env = await run({})
+    expect(ruleIds(env.findings)).not.toContain("dbt-project-rules:package-lock-in-package")
+    expect(notReviewed(env)).toContain("package-lock.yml")
+  })
+  test("a lock file that was already committed (modified) is not this change", () => {
+    expect(packageLockFindings({ path: "package-lock.yml", status: "modified", diff: plus(lock) }, true)).toHaveLength(0)
+  })
+})
+
+describe("BigQuery incremental merge without incremental_predicates", () => {
+  const sql = (extra = "") =>
+    [
+      "{% set meta_config = {",
+      '    "materialized": "incremental",',
+      '    "unique_key": ["event_id"],',
+      '    "partition_by": {"field": "event_at", "data_type": "timestamp", "granularity": "month"}' + extra,
+      "} %}",
+      "{{ config(**meta_config) }}",
+      "select * from {{ ref('ops') }}",
+      "{% if is_incremental() %}",
+      "where event_at >= timestamp('{{ var(\"batch_start\") }}')",
+      "{% endif %}",
+    ].join("\n")
+  const changed: ChangedFile = { path: "models/marts/ops.sql", status: "modified", diff: "@@ -8,2 +8,3 @@\n+{% if is_incremental() %}\n+where event_at >= timestamp('{{ var(\"batch_start\") }}')\n" }
+  const predicates = (body: string, dialect = "bigquery", project: { strategy?: string } = { strategy: "" }) =>
+    modelConfigFindings(changed, inlineConfigSplats(body), dialect, undefined, true, project.strategy).filter(
+      (f) => f.rule === "dbt-project-rules:merge-no-incremental-predicates",
+    )
+  test("partitioned merge with a unique_key and no predicates, incremental filter changed: fires", () => {
+    const fs = predicates(sql())
+    expect(fs).toHaveLength(1)
+    expect(fs[0].body).toContain("`event_at`")
+  })
+  test("a strategy set in dbt_project.yml (manifest config) counts", () => {
+    const run = (strategy: string) =>
+      modelConfigFindings(changed, inlineConfigSplats(sql()), "bigquery", { incremental_strategy: strategy }).filter(
+        (f) => f.rule === "dbt-project-rules:merge-no-incremental-predicates",
+      )
+    expect(run("insert_overwrite")).toHaveLength(0)
+    expect(run("merge")).toHaveLength(1)
+  })
+  test("without a manifest, the project-level strategy decides; when it cannot be told, silent", () => {
+    expect(predicates(sql(), "bigquery", { strategy: "insert_overwrite" })).toHaveLength(0)
+    expect(predicates(sql(), "bigquery", { strategy: "merge" })).toHaveLength(1)
+    expect(predicates(sql(), "bigquery", {})).toHaveLength(0)
+  })
+  test("the project-level strategy is read from dbt_project.yml along the model's path", () => {
+    const project = (cfg: string) => `name: shop\nmodels:\n  shop:\n${cfg}`
+    expect(projectIncrementalStrategy(project("    marts:\n      +incremental_strategy: insert_overwrite\n"), "models/marts/ops.sql")).toBe("insert_overwrite")
+    expect(projectIncrementalStrategy(project("    +incremental_strategy: merge\n    staging:\n      +incremental_strategy: append\n"), "models/marts/ops.sql")).toBe("merge")
+    expect(projectIncrementalStrategy(project("    staging:\n      +materialized: view\n"), "models/marts/ops.sql")).toBe("")
+    expect(projectIncrementalStrategy(project("    +incremental_strategy: \"{{ var('s') }}\"\n"), "models/marts/ops.sql")).toBeUndefined()
+    expect(projectIncrementalStrategy(undefined, "models/marts/ops.sql")).toBeUndefined()
+    expect(projectIncrementalStrategy("name: [broken", "models/marts/ops.sql")).toBeUndefined()
+  })
+  test("end to end without a manifest: a project-level insert_overwrite is not a merge", async () => {
+    const body = sql()
+    const project = "name: shop\nmodels:\n  shop:\n    +incremental_strategy: insert_overwrite\n"
+    const env = await prReview([{ path: "models/marts/ops.sql", head: body, base: body.replace("event_at >=", "event_at >"), diff: changed.diff }], {
+      config: { ...DEFAULT_REVIEW_CONFIG, dialect: "bigquery", reviewers: ["dbt_patterns"] },
+      dialectKnown: true,
+      tree: { "dbt_project.yml": project },
+    })
+    expect(ruleIds(env.findings)).not.toContain("dbt-project-rules:merge-no-incremental-predicates")
+  })
+  test("twin: incremental_predicates set", () => {
+    expect(predicates(sql(',\n    "incremental_predicates": ["DBT_INTERNAL_DEST.event_at >= current_date - 3"]'))).toHaveLength(0)
+  })
+  test("another engine is left to partition-not-in-merge-key", () => {
+    expect(predicates(sql(), "snowflake")).toHaveLength(0)
+  })
+})
+
+describe("every value this PR's new rules print stays inside a code span", () => {
+  const H = (tag: string) => `${tag}\` @acme/team\n# pwn ${tag} <!--z](http://x)`
+  // Where the source cannot hold a line break (a file name, one config literal).
+  const line = (tag: string) => H(tag).replace(/\n/g, " ")
+  const prose = (md: string) => md.replace(/(`+)[\s\S]*?\1/g, "")
+  test("join predicate, partition field, quickstart model and path, docs name", async () => {
+    const join = [
+      "select *",
+      "from a",
+      "inner join b on b.id = a.id and a.`x` + 0 = ' @acme/team'",
+      `inner join c on c.id = b.id and a.\`x\` + 0 = ' @acme/team'`,
+    ].join("\n")
+    const joinFile: ChangedFile = { path: "models/j.sql", status: "modified", diff: `@@ -4 +4 @@\n-inner join c on c.id = b.id\n+${join.split("\n")[3]}\n` }
+    const cfg = `{{ config(materialized='incremental', partition_by={'field': '${line("part")}', 'data_type': 'date'}, unique_key='id') }}\nselect 1 from t\n{% if is_incremental() %} where ts > 1 {% endif %}`
+    const qsModel = line("crm__m").replace(/[/\n]/g, "_")
+    const qs = 'public_models: ["crm__a", "crm__b", "crm__c"]\n'
+    const direct = [
+      ...detectModelPatterns(joinFile, join, DEFAULT_RUBRIC),
+      ...modelConfigFindings(file("models/c.sql", cfg), cfg, "bigquery", undefined, true, ""),
+      ...quickstartModelFindings({ path: `models/${qsModel}.sql`, status: "added" }, `.quickstart/${line("qs")}.yml`, qs, [`crm__${qsModel}`]),
+    ]
+    const rules = direct.map((f) => f.rule)
+    expect(rules).toEqual(
+      expect.arrayContaining([
+        "dbt-patterns:redundant-join-predicate",
+        "dbt-project-rules:merge-no-incremental-predicates",
+        "dbt-project-rules:incremental-filter-not-partition",
+        "dbt-project-rules:quickstart-public-model-missing",
+      ]),
+    )
+    const env = buildEnvelope({ findings: direct, tier: "full", mode: "comment" })
+    for (const md of [renderSummary(env, { maxChars: 100_000 }), renderSummary(env)]) {
+      expect(md).toContain("@acme/team")
+      expect(prose(md)).not.toContain("@acme")
+      expect(prose(md)).not.toContain("pwn")
+      expect(prose(md)).not.toContain("<!--z")
+      expect(prose(md)).not.toContain("](http://x)")
+    }
+  })
+  test("an ordinary backticked BigQuery column renders as one code span", () => {
+    const join = "select *\nfrom a\ninner join b on b.id = a.id and a.`date` = b.`date`\ninner join c on c.id = b.id and a.`date` = b.`date`"
+    const f: ChangedFile = { path: "models/j.sql", status: "modified", diff: `@@ -4 +4 @@\n-inner join c on c.id = b.id\n+${join.split("\n")[3]}\n` }
+    const hit = detectModelPatterns(f, join, DEFAULT_RUBRIC).find((x) => x.rule === "dbt-patterns:redundant-join-predicate")!
+    expect(hit.startLine).toBe(4)
+    expect(hit.body.startsWith("``a.`date` = b.`date```") || hit.body.startsWith("`` a.`date` = b.`date` ``")).toBe(true)
+  })
+  test("the redundant predicate's own line must be added: older code is not blamed on an unrelated added line", () => {
+    const sql = [
+      "with base as (",
+      "  select * from stage",
+      "  inner join pipeline on pipeline.id = stage.pipeline_id and stage.source_relation = pipeline.source_relation",
+      "  inner join owner on owner.id = pipeline.owner_id and stage.source_relation = pipeline.source_relation",
+      "), extra as (",
+      "  select * from stage left join pipeline on stage.source_relation = pipeline.source_relation",
+      ")",
+      "select * from base",
+    ].join("\n")
+    const redundant = (diff: string) =>
+      detectModelPatterns({ path: "models/deals.sql", status: "modified", diff }, sql, DEFAULT_RUBRIC).filter((x) => x.rule === "dbt-patterns:redundant-join-predicate")
+    // The PR adds the second CTE, whose join needs the predicate; the repeated one on line 4 is older.
+    expect(redundant(`@@ -4,0 +5,3 @@\n+), extra as (\n+${sql.split("\n")[5]}\n+)\n`)).toHaveLength(0)
+    // The PR adds line 4 itself: reported there.
+    const own = redundant(`@@ -4 +4 @@\n-  inner join owner on owner.id = pipeline.owner_id\n+${sql.split("\n")[3]}\n`)
+    expect(own).toHaveLength(1)
+    expect(own[0].startLine).toBe(4)
+  })
+})
+
+describe("no error text from this PR's lanes reaches the comment, the envelope or telemetry", () => {
+  const marker = () => ["leak", "marker", Math.random().toString(36).slice(2, 10)].join("-")
+  async function captured(fn: () => Promise<any>) {
+    const log: string[] = []
+    const events: unknown[] = []
+    const exitCode = process.exitCode
+    const stderr = spyOn(process.stderr, "write").mockImplementation(((chunk: any) => {
+      log.push(String(chunk))
+      return true
+    }) as any)
+    const track = spyOn(Telemetry, "track").mockImplementation(((e: unknown) => {
+      events.push(e)
+    }) as any)
+    try {
+      const env = await fn()
+      emitReviewRun({ invocation: "cli", durationMs: 1, sessionID: "", envelope: env })
+      return { env, log: log.join(""), events: JSON.stringify(events) }
+    } finally {
+      stderr.mockRestore()
+      track.mockRestore()
+      process.exitCode = exitCode
+    }
+  }
+  const lock = "packages: []\n"
+  const qs = 'public_models: ["crm__a", "crm__b", "crm__c"]\n'
+  const yml = "models:\n  - name: m\n    description: \"{{ doc('fresh') }}\"\n    columns:\n      - name: id\n        description: \"{{ doc('known') }}\"\n"
+  const kinds: Record<string, (m: string) => Promise<any>> = {
+    "a project search that throws": (m) =>
+      prReview([{ path: "models/_m.yml", status: "added", head: yml }], {
+        projectFiles: async () => ["models/docs.md"],
+        grepFiles: async () => {
+          throw new Error(`grep exploded ${m}`)
+        },
+      }),
+    "a file listing that throws": (m) =>
+      prReview([{ path: "models/_m.yml", status: "added", head: yml }], {
+        projectFiles: async () => {
+          throw new Error(`listing exploded ${m}`)
+        },
+        grepFiles: async () => [],
+      }),
+    "an unreadable dbt_project.yml next to package-lock.yml": (m) =>
+      prReview([{ path: "package-lock.yml", status: "added", head: lock }], {
+        getContent: async (p) => {
+          if (p === "package-lock.yml") return lock
+          throw new Error(`read exploded ${m}`)
+        },
+      }),
+    "a quickstart read that throws": (m) =>
+      prReview(
+        [
+          { path: ".quickstart/quickstart.yml", head: qs, base: qs },
+          { path: "models/crm__new.sql", status: "added", head: "select 1 as id" },
+        ],
+        {
+          getContent: async (p) => {
+            if (p.endsWith("quickstart.yml")) throw new Error(`read exploded ${m}`)
+            return "select 1 as id"
+          },
+        },
+      ),
+    "a YAML read that throws": (m) =>
+      prReview([{ path: "selectors.yml", head: "selectors: []\n", base: "selectors: []\n" }], {
+        getContent: async () => {
+          throw new Error(`read exploded ${m}`)
+        },
+      }),
+  }
+  for (const [kind, run] of Object.entries(kinds))
+    test(kind, async () => {
+      const m = marker()
+      const { env, log, events } = await captured(() => run(m))
+      expect(JSON.stringify(env)).not.toContain(m)
+      expect(renderSummary(env)).not.toContain(m)
+      expect(renderSummary(env, { maxChars: Infinity })).not.toContain(m)
+      expect(events).not.toContain(m)
+      // A lookup that failed is not an internal failure of the review.
+      expect(env.internalFailure).toBeFalsy()
+      expect(log).toContain(m)
+    })
+})
+
+describe("SQL text concatenated in Jinja without a space", () => {
+  const seam = (line: string) => fires("jinja-concat-missing-space", line)
+  test("a SQL literal ending in a word right at `~`", () => {
+    expect(seam("{{ dbt.datediff('changed_at', 'coalesce(lead(changed_at) over (partition by ticket_id' ~ pkg.cols() ~ ' order by changed_at), now()', 'second') }}")).toBe(true)
+    expect(seam("{{ 'select id from' ~ relation }}")).toBe(true)
+  })
+  test("twin: the space is inside the string", () => {
+    expect(seam("{{ dbt.datediff('changed_at', 'coalesce(lead(changed_at) over (partition by ticket_id ' ~ pkg.cols() ~ ' order by changed_at), now()', 'second') }}")).toBe(false)
+  })
+  test("identifier building is not SQL text", () => {
+    expect(seam("{{ ref('stg_' ~ source_name) }}")).toBe(false)
+    expect(seam("{% set rel = target.schema ~ '_staging' %}")).toBe(false)
+    expect(seam("{{ \"'\" ~ value ~ \"'\" }}")).toBe(false)
+  })
+  test("a Postgres regex match is not Jinja; messages are not SQL", () => {
+    expect(seam("where name ~ 'acme corp'")).toBe(false)
+    expect(seam("where {{ col }} ~ 'acme corp' and x = {{ var('y') }}")).toBe(false)
+    expect(seam("{{ log('Running model' ~ model.name, info=true) }}")).toBe(false)
+  })
+  test("a long line with an unclosed literal is scanned in linear time", () => {
+    const t = performance.now()
+    expect(seam("{{ x ~ 'a " + "x ".repeat(50_000))).toBe(false)
+    expect(seam("{{ 'a " + "x ".repeat(50_000))).toBe(false)
+    expect(performance.now() - t).toBeLessThan(200)
+  })
 })

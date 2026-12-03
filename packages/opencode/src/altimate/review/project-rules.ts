@@ -3,11 +3,12 @@
 import path from "path"
 import YAML from "yaml"
 import { type Finding, type ReviewCategory, type Severity, makeFinding } from "./finding"
-import { type ChangedFile, walkDiffLines } from "./diff-filter"
+import { type ChangedFile, type DbtProjectLayout, relativeToRoot, walkDiffLines, walkDiffRows } from "./diff-filter"
 import { incrementalFilter, inlineConfig } from "./incremental-semantics"
 import { parenBody, topLevel } from "./rule-catalog"
 import { codeSpan, stripUrlUserinfo } from "./format"
 import { capabilityFor } from "./adapter-capabilities"
+import { ADAPTERS } from "./dbt-patterns"
 
 const nameOf = (p: string) => path.basename(p).replace(/\.(sql|py|ya?ml|csv)$/i, "")
 /** A value from the repository as a code span: a backtick, `@team` or a line break inside cannot break out. */
@@ -257,6 +258,52 @@ const macroSignatures = (sql: string | undefined) => {
   return out
 }
 
+/** Each `{% macro name(…) %}` / `{% test name(…) %}` with its parameters (name and whether it has a default)
+ *  and the head line range of its signature. Defaults may hold calls and lists. */
+function signatures(sql: string | undefined) {
+  const out = new Map<string, { params: { name: string; hasDefault: boolean }[]; first: number; last: number; test: boolean }>()
+  const text = sql ?? ""
+  for (const m of text.matchAll(/\{%-?\s*(macro|test)\s+([\w.]+)\s*\(/g)) {
+    const open = m.index! + m[0].length - 1
+    const body = parenBody(text, open)
+    const params: { name: string; hasDefault: boolean }[] = []
+    let depth = 0
+    let cur = ""
+    for (const ch of body + ",") {
+      if ("([{".includes(ch)) depth++
+      else if (")]}".includes(ch)) depth--
+      if (ch === "," && depth === 0) {
+        const name = /^\s*(\w+)/.exec(cur)?.[1]
+        if (name) params.push({ name, hasDefault: /=/.test(cur) })
+        cur = ""
+      } else cur += ch
+    }
+    const first = text.slice(0, m.index).split("\n").length
+    out.set(m[2], { params, first, last: first + (m[0] + body).split("\n").length - 1, test: m[1] === "test" })
+  }
+  return out
+}
+
+/** Adapter names dbt dispatches to (`<adapter>__<macro>`): the review's adapters and other
+ *  maintained adapters. A `legacy__x` or `old__x` macro is never a dispatch variant. */
+const DISPATCH_ADAPTERS = [
+  ...ADAPTERS,
+  ...["teradata", "mysql", "sqlite", "vertica", "firebolt", "dremio", "materialize", "glue", "hive", "impala", "singlestore"],
+  ...["greenplum", "risingwave", "starrocks", "doris", "databend", "db2", "netezza", "yellowbrick", "tidb", "maxcompute"],
+  ...["azuresql", "motherduck", "starburst", "questdb", "cratedb", "watsonx"],
+]
+const DISPATCH_VARIANT = new RegExp(`^(default|${DISPATCH_ADAPTERS.join("|")})__\\w`, "i")
+
+/** Whether macro `macro` is an adapter variant of a dispatched macro: an `<adapter>__` prefix,
+ *  or a `<x>__<name>` whose `<name>` this file dispatches (`adapter.dispatch('<name>')`). */
+function isDispatchVariant(macro: string, dispatchedHere: Set<string> = new Set()): boolean {
+  if (DISPATCH_VARIANT.test(macro)) return true
+  return [...dispatchedHere].some((name) => macro !== name && macro.endsWith(`__${name}`))
+}
+
+const dispatchedNames = (sql: string) =>
+  new Set([...sql.matchAll(/\badapter\.dispatch\s*\(\s*['"](?:\w+\.)?(\w+)['"]/g)].map((m) => m[1]))
+
 /** The comment text on a line (`-- …`, `/* … *\/`, `{# … #}`), or "". */
 const commentOf = (l: string) => /--(.*)$|\/\*(.*?)(\*\/|$)|\{#(.*?)(#\}|$)/.exec(l)?.slice(1).filter(Boolean).join(" ") ?? ""
 const TEMP_MARKER =
@@ -289,6 +336,8 @@ export function jinjaFindings(
 
   // A parameter inserted before existing ones rebinds every positional call.
   if (oldContent) {
+    // Macros reported here are not reported again as a parameter with no default.
+    const shiftedMacros = new Set<string>()
     const before = macroSignatures(oldContent)
     for (const [name, params] of macroSignatures(newContent)) {
       const old = before.get(name)
@@ -296,6 +345,7 @@ export function jinjaFindings(
       const kept = old.filter((p) => params.includes(p))
       const shifted = kept.filter((p) => params.indexOf(p) !== old.indexOf(p))
       if (!shifted.length) continue
+      shiftedMacros.add(name)
       const at = signatureAnchor(file, newContent, name)
       const f = finding(
         file,
@@ -308,6 +358,40 @@ export function jinjaFindings(
         name,
       )
       out.push(at ? { ...f, startLine: at.line, endLine: at.line } : f)
+    }
+
+    // A parameter added to an existing macro with no default: every existing caller omits it, and Jinja
+    // binds an omitted parameter to Undefined, which is not `none` (an `is none` fallback never runs).
+    const oldSigs = signatures(oldContent)
+    const dispatched = dispatchedNames(newContent)
+    for (const [name, sig] of signatures(newContent)) {
+      const old = oldSigs.get(name)
+      // An adapter variant is called only by its dispatcher, which passes every argument.
+      if (!old || shiftedMacros.has(name) || isDispatchVariant(name, dispatched)) continue
+      const known = new Set(old.params.map((p) => p.name))
+      const kept = new Set(sig.params.map((p) => p.name))
+      for (const [i, p] of sig.params.entries()) {
+        // dbt itself passes `model` / `column_name` to a generic test.
+        if (p.hasDefault || known.has(p.name) || (sig.test && ["model", "column_name"].includes(p.name))) continue
+        // A rename: the parameter takes the place of one that is gone, so positional calls still bind it.
+        const replaced = old.params[i]
+        if (replaced && !kept.has(replaced.name)) continue
+        const at = [...walkDiffLines(file.diff)].find(
+          (r) => r.kind === "+" && r.line >= sig.first && r.line <= sig.last && new RegExp(`\\b${p.name}\\b`).test(r.text),
+        )
+        if (!at) continue
+        const f = finding(
+          file,
+          "macro-param-no-default",
+          "warning",
+          "sql_correctness",
+          `new parameter ${code(p.name)} of ${code(name)} has no default`,
+          `${code(p.name)} was added to the existing ${sig.test ? "test" : "macro"} ${code(name)} without a default. Every call written before this change omits it, and Jinja passes an omitted parameter as Undefined, not \`none\`: an \`is none\` fallback is skipped and the value renders as an empty string. Give it a default (${code(`${p.name}=none`)}) unless every caller is updated in this change.`,
+          at.text,
+          `${name}.${p.name}`,
+        )
+        out.push({ ...f, startLine: at.line, endLine: at.line })
+      }
     }
 
     // A var() key renamed with no fallback: projects that set the old key lose their override silently.
@@ -367,6 +451,415 @@ export function jinjaFindings(
   return out
 }
 
+// ── YAML structure ──────────────────────────────────────────────────────────
+
+/** Above either bound the YAML syntax check is skipped: the parser's duplicate-key check is
+ *  quadratic in the size of one mapping (a flat 20,000-key file takes seconds). */
+export const YAML_CHECK_MAX_BYTES = 256 * 1024
+export const YAML_CHECK_MAX_KEYS = 5_000
+
+/** dbt files outside the resource directories: the project file and the package and selector files. */
+const DBT_ROOT_YAML = /^(dbt_project|packages|dependencies|selectors)\.ya?ml$/i
+
+/**
+ * Whether a changed YAML file belongs to the dbt project: `dbt_project.yml`, `packages.yml`,
+ * `dependencies.yml` or `selectors.yml` at the project root, or a property file under the
+ * resource paths (models, seeds, snapshots, macros, tests, analyses). Never `profiles.yml`
+ * (it holds credentials), and never a file under a hidden directory (`.github/workflows`).
+ */
+export function isDbtProjectYaml(file: Pick<ChangedFile, "path"> & { kind?: string }, layout?: DbtProjectLayout): boolean {
+  const p = file.path.replace(/\\/g, "/")
+  if (!/\.ya?ml$/i.test(p)) return false
+  const segments = p.split("/")
+  const base = segments.pop()!
+  if (segments.some((s) => s.startsWith("."))) return false
+  if (/^profiles\.ya?ml$/i.test(base)) return false
+  if (DBT_ROOT_YAML.test(base)) return !layout || relativeToRoot(p, layout.root) === base
+  return ["schema_yml", "source_yml", "macro", "analysis"].includes(file.kind ?? "")
+}
+
+/** The largest number of keys one block mapping holds, estimated line by line (a line of a
+ *  block scalar that looks like a key counts too; flow mappings are not counted). */
+function largestMapping(text: string): number {
+  const counts = new Map<number, number>()
+  let max = 0
+  for (const line of text.split("\n")) {
+    const m = /^( *)(- +)?[^\s#-][^\n]*?:(?:\s|$)/.exec(line)
+    if (!m) continue
+    const indent = m[1].length + (m[2]?.length ?? 0)
+    // A shallower key ends every deeper mapping; a list item starts a new mapping at its indent.
+    for (const k of [...counts.keys()]) if (k > indent || (m[2] && k === indent)) counts.delete(k)
+    const n = (counts.get(indent) ?? 0) + 1
+    counts.set(indent, n)
+    if (n > max) max = n
+  }
+  return max
+}
+
+export type YamlCheck = { tooLarge: true } | { tooLarge?: false; line?: number; col?: number; duplicate: boolean } | undefined
+
+/** The first YAML error in `text` (all documents) as a position only; `tooLarge` when the
+ *  check was skipped; undefined when it parses. Merge keys follow YAML 1.1 as dbt's parser
+ *  does: several `<<:` keys in one mapping are not a duplicate key. */
+export function yamlError(text: string): YamlCheck {
+  if (text.length > YAML_CHECK_MAX_BYTES || largestMapping(text) > YAML_CHECK_MAX_KEYS) return { tooLarge: true }
+  for (const doc of YAML.parseAllDocuments(text, { merge: true })) {
+    const e = doc.errors?.[0]
+    if (e) return { line: e.linePos?.[0]?.line, col: e.linePos?.[0]?.col, duplicate: e.code === "DUPLICATE_KEY" }
+  }
+  return undefined
+}
+
+/**
+ * A dbt YAML file that no longer parses (a mis-indented key often becomes a duplicate key of the
+ * entry above it). Reports the parser's position and a fixed sentence, never the file's text: a
+ * YAML file can hold secrets. A modified file is reported only when its base parsed, and the
+ * base is read only when the head fails. A file too large to check is listed through `abstain`.
+ */
+export async function yamlParseFindings(
+  file: ChangedFile,
+  newContent: string | undefined,
+  readBase: () => Promise<string | undefined>,
+  abstain?: (reason: string) => void,
+): Promise<Finding[]> {
+  if (!/\.ya?ml$/i.test(file.path) || file.status === "deleted" || !newContent) return []
+  const tooLarge = () =>
+    abstain?.(`the file is larger than the YAML syntax check reads (${YAML_CHECK_MAX_BYTES / 1024} KB or ${YAML_CHECK_MAX_KEYS} keys in one mapping), so it was not checked`)
+  const err = yamlError(newContent)
+  if (!err) return []
+  if (err.tooLarge) {
+    tooLarge()
+    return []
+  }
+  if (file.status !== "added") {
+    // A base that could not be read, failed too, or was too large to check: nothing is established.
+    const base = await readBase()
+    if (base === undefined) return []
+    const baseErr = yamlError(base)
+    if (baseErr?.tooLarge) tooLarge()
+    if (baseErr) return []
+  }
+  const at = err.line ? ` (line ${err.line}${err.col ? `, column ${err.col}` : ""})` : ""
+  const f = finding(
+    file,
+    "yaml-parse-error",
+    "warning",
+    "sql_correctness",
+    err.duplicate ? "YAML key defined twice" : file.status === "added" ? "file does not parse as YAML" : "file no longer parses as YAML",
+    err.duplicate
+      ? `A key is defined twice in one mapping${at}. A key indented one level too deep becomes a second entry of the mapping above it; YAML parsers either reject the file or keep only one of the values. Check the indentation of the keys added here.`
+      : `The YAML parser stops${at}. ${file.status === "added" ? "dbt fails to read the file." : "The file parsed before this change; dbt fails to read it now."}`,
+  )
+  return [err.line ? { ...f, startLine: err.line, endLine: err.line } : f]
+}
+
+/** New models named like the public models a `.quickstart/quickstart.yml` lists, but missing from
+ *  its `public_models`: the quickstart setup won't expose them. */
+export function quickstartModelFindings(
+  /** Where the finding goes: the quickstart file when the PR changes it, else the new model. */
+  target: ChangedFile,
+  quickstartPath: string,
+  content: string | undefined,
+  newModels: string[],
+): Finding[] {
+  // Lenient like PyYAML: a duplicate key elsewhere in the file must not hide the list.
+  let doc: any
+  try {
+    doc = YAML.parse(content ?? "", { uniqueKeys: false })
+  } catch {
+    return []
+  }
+  const listed: string[] = Array.isArray(doc?.public_models) ? doc.public_models.filter((x: unknown) => typeof x === "string") : []
+  if (listed.length < 3) return []
+  // The package prefix (`hubspot__…`) most public models share.
+  const counts = new Map<string, number>()
+  for (const m of listed) {
+    const p = /^([a-z0-9_]+?)__/i.exec(m)?.[1]
+    if (p) counts.set(p, (counts.get(p) ?? 0) + 1)
+  }
+  const [prefix, n] = [...counts.entries()].sort((a, b) => b[1] - a[1])[0] ?? ["", 0]
+  if (!prefix || n < listed.length * 0.8) return []
+  const have = new Set(listed.map((m) => m.toLowerCase()))
+  const missing = newModels.filter((m) => m.toLowerCase().startsWith(`${prefix.toLowerCase()}__`) && !have.has(m.toLowerCase()))
+  if (!missing.length) return []
+  return [
+    finding(
+      target,
+      "quickstart-public-model-missing",
+      "suggestion",
+      "materialization",
+      `new model${missing.length === 1 ? "" : "s"} missing from \`public_models\``,
+      `${codes(missing)} ${missing.length === 1 ? "is" : "are"} new and named like the ${listed.length} models ${code(quickstartPath)} lists in \`public_models\`, but ${missing.length === 1 ? "isn't" : "aren't"} listed. Add ${missing.length === 1 ? "it" : "them"}, or confirm ${missing.length === 1 ? "it is" : "they are"} meant to stay internal.`,
+    ),
+  ]
+}
+
+// ── package-lock.yml ────────────────────────────────────────────────────────
+
+/** True when the dbt project is a package others install: it carries a dbt project under
+ *  `integration_tests/` (directly or one level deeper). A missing `profile:` is no signal:
+ *  dbt Cloud projects leave it out. */
+export function isPackageProject(hasIntegrationTests: boolean): boolean {
+  return hasIntegrationTests
+}
+
+/** `package-lock.yml` added to a package: it pins the package's own dev dependencies, which
+ *  projects installing the package never read, and drifts from `packages.yml` ranges. The lock
+ *  file's text is never quoted (a private `git:` URL can carry a token). */
+export function packageLockFindings(file: ChangedFile, isPackage: boolean): Finding[] {
+  if (!/(^|\/)package-lock\.yml$/.test(file.path) || file.status !== "added" || !isPackage) return []
+  return [
+    finding(
+      file,
+      "package-lock-in-package",
+      "suggestion",
+      "materialization",
+      "`package-lock.yml` committed in a dbt package",
+      "This repository is a dbt package (it has an `integration_tests/` project). Projects that install it resolve their own dependencies and never read this lock file, while it pins the package's development installs to versions that drift from the `packages.yml` ranges. Leave it out (add it to `.gitignore`) unless the package deliberately locks its CI.",
+    ),
+  ]
+}
+
+// ── doc() references ────────────────────────────────────────────────────────
+
+const DOC_REF = /\bdoc\s*\(\s*['"](\w+)['"]\s*\)/g
+
+/** Where a docs block name resolves: in the project's `.md` files, in an installed package,
+ *  nowhere, or `unknown` when a search failed or the installed packages could not be read. */
+export type DocLookup = "project" | "package" | "missing" | "unknown"
+
+/** `doc('x')` names this change adds to a yml file that no docs block defines: dbt fails to
+ *  parse the project. Only when another `doc()` in the file resolves in the project. A name
+ *  that may come from an installed package that could not be searched is listed through
+ *  `abstain`, not reported. */
+export async function docRefFindings(
+  file: ChangedFile,
+  oldContent: string | undefined,
+  newContent: string | undefined,
+  lookup: (name: string) => Promise<DocLookup>,
+  abstain?: (reason: string) => void,
+): Promise<Finding[]> {
+  if (!newContent || file.status === "deleted") return []
+  const before = new Set([...(oldContent ?? "").matchAll(DOC_REF)].map((m) => m[1]))
+  const lines = new Map<string, string>()
+  for (const l of addedLines(file.diff)) for (const m of l.matchAll(DOC_REF)) if (!before.has(m[1]) && !lines.has(m[1])) lines.set(m[1], l)
+  if (!lines.size) return []
+  const missing: string[] = []
+  const unknown: string[] = []
+  for (const name of [...lines.keys()].slice(0, 10)) {
+    const where = await lookup(name)
+    if (where === "missing") missing.push(name)
+    else if (where === "unknown") unknown.push(name)
+  }
+  const others = [...new Set([...newContent.matchAll(DOC_REF)].map((m) => m[1]))]
+    .filter((n) => !missing.includes(n) && !unknown.includes(n))
+    .slice(0, 5)
+  let resolves = false
+  for (const n of others) if ((resolves = (await lookup(n)) === "project")) break
+  if (!resolves) return []
+  if (unknown.length)
+    abstain?.(
+      `${unknown.length === 1 ? "no docs block" : "no docs blocks"} for ${codes(unknown)} ${unknown.length === 1 ? "was" : "were"} found in the project, and the installed packages could not be searched, so ${unknown.length === 1 ? "this \`doc()\` reference was" : "these \`doc()\` references were"} not checked`,
+    )
+  return missing.map((name) =>
+    finding(
+      file,
+      "doc-block-missing",
+      "warning",
+      "sql_correctness",
+      `${code(`doc('${name}')`)} has no docs block`,
+      `No ${code(`{% docs ${name} %}`)} block exists in the project's \`.md\` files or its installed packages, while the other \`doc()\` references in this file resolve. dbt fails to parse the project on a \`doc()\` it can't resolve. Add the docs block, or fix the name.`,
+      lines.get(name),
+      name,
+    ),
+  )
+}
+
+// ── singular test windows ───────────────────────────────────────────────────
+
+const UNIT_SECONDS: Record<string, number> = { second: 1, minute: 60, hour: 3600, day: 86400, week: 604800, month: 2592000, quarter: 7776000, year: 31536000 }
+const UNIT = "(second|minute|hour|day|week|month|quarter|year)s?"
+// `interval 1 day`, `interval '1' day`, `interval '30 minutes'`, `dateadd('day', -3, …)` / `dbt.dateadd(datepart='day', interval=-3, …)`.
+const WINDOW_RES = [
+  new RegExp(`\\binterval\\s+'?\\s*(\\d+)\\s*'?\\s*'?${UNIT}\\b'?`, "gi"),
+  new RegExp(`\\bdate_?add\\s*\\(\\s*(?:datepart\\s*=\\s*)?['"]?${UNIT}['"]?\\s*,\\s*(?:interval\\s*=\\s*)?-\\s*(\\d+)`, "gi"),
+]
+
+const COMPARISON = /(>=|<=|<>|!=|>|<|\bbetween\b)/gi
+
+/**
+ * Whether the window at `at..end` of `line` is a lookback a column must fall inside: the clock minus
+ * the window (`- interval`, `*_sub(…, interval …)`, or a negative `dateadd` count) on the right of
+ * `>`/`>=`/`between`, or on the left of `<`/`<=`. Shrinking any other window (`ts < now - 30 days`,
+ * `ts > now + interval '2 day'`) makes the test check more rows or a stricter bound, not fewer.
+ */
+function isLookback(line: string, at: number, end: number, kind: number): boolean {
+  const before = line.slice(0, at)
+  if (kind === 0 && !/-\s*$/.test(before) && !/\w*sub\s*\([^()]*(?:\([^()]*\)[^()]*)*$/i.test(before)) return false
+  const ops = [...line.matchAll(COMPARISON)]
+  const left = ops.filter((o) => o.index! < at).pop()
+  if (left) return /^(>=?|between)$/i.test(left[0])
+  const right = ops.find((o) => o.index! >= end)
+  return !!right && /^<=?$/.test(right[0])
+}
+
+/** Lookback window lengths on a line in seconds, and the line with every window masked (for pairing edits). */
+function windows(line: string): { secs: number[]; shape: string } {
+  const secs: number[] = []
+  let shape = line.replace(/--.*$/, "")
+  WINDOW_RES.forEach((re, i) => {
+    const src = shape
+    shape = shape.replace(re, (m, a: string, b: string, at: number) => {
+      const [n, unit] = i === 0 ? [a, b] : [b, a]
+      if (!isLookback(src, at, at + m.length, i)) return m
+      secs.push(Number(n) * UNIT_SECONDS[unit.toLowerCase()])
+      return "<window>"
+    })
+  })
+  return { secs, shape: shape.replace(/\s+/g, " ").trim().toLowerCase() }
+}
+
+const FILTER_CLAUSES = new Set(["where", "having", "qualify", "on"])
+
+/** The clause of `sql` at `offset` (`select`, `where`, `on`, …), outside comments and literals.
+ *  A parenthesis keeps its parent's clause until a keyword inside it opens another. */
+function clauseAt(sql: string, offset: number): string | undefined {
+  const text = sql
+    .slice(0, offset)
+    .replace(/--[^\n]*|\/\*[\s\S]*?\*\/|\{#[\s\S]*?#\}/g, " ")
+    .replace(/'(?:[^']|'')*'/g, "''")
+  const stack: (string | undefined)[] = [undefined]
+  for (const m of text.matchAll(/[()]|\b(select|from|where|having|qualify|on|join|group\s+by|order\s+by|limit|window)\b/gi)) {
+    if (m[0] === "(") stack.push(stack[stack.length - 1])
+    else if (m[0] === ")") {
+      if (stack.length > 1) stack.pop()
+    } else stack[stack.length - 1] = m[1].toLowerCase().replace(/\s+/g, " ")
+  }
+  return stack[stack.length - 1]
+}
+
+/** Whether the first window on head line `line` (1-based) filters rows: it sits in a WHERE,
+ *  HAVING, QUALIFY or ON clause, not in a SELECT-list expression such as a CASE. Without the
+ *  head file, a window after `case`/`when`/`then` on its own line is taken as a select expression. */
+function windowFilters(text: string, line: number, newContent: string | undefined): boolean {
+  const at = Math.min(...WINDOW_RES.map((re) => new RegExp(re.source, "i").exec(text)?.index ?? Infinity))
+  if (!Number.isFinite(at)) return false
+  const lines = newContent?.split("\n")
+  const strip = (l: string | undefined) => l?.replace(/\r$/, "")
+  if (!lines || strip(lines[line - 1]) !== strip(text)) return !/\b(case|when|then|else)\b/i.test(text.slice(0, at))
+  const start = lines.slice(0, line - 1).reduce((n, l) => n + l.length + 1, 0)
+  return FILTER_CLAUSES.has(clauseAt(newContent!, start + at) ?? "")
+}
+
+/** A singular test whose lookback window literal got shorter: it now checks less data. Only a
+ *  window that filters the tested rows counts (`newContent` places it in its clause). */
+export function testWindowFindings(file: ChangedFile, newContent?: string): Finding[] {
+  if (file.status !== "modified" || !/\.sql$/i.test(file.path)) return []
+  const rows = [...walkDiffRows(file.diff)]
+  const removed = rows.filter((r) => r.kind === "-").map((r) => windows(r.text)).filter((w) => w.secs.length)
+  if (!removed.length) return []
+  for (const r of rows) {
+    if (r.kind !== "+") continue
+    const now = windows(r.text)
+    if (!now.secs.length || !windowFilters(r.text, r.line, newContent)) continue
+    const was = removed.find((w) => w.shape === now.shape && w.secs.length === now.secs.length)
+    const shrunk = was && now.secs.some((s, i) => s < was.secs[i])
+    if (!was || !shrunk) continue
+    const fmt = (s: number) => {
+      const [u, n] = Object.entries(UNIT_SECONDS).reverse().find(([, n]) => s % n === 0 && s >= n) ?? ["second", 1]
+      return `${s / n} ${u}${s / n === 1 ? "" : "s"}`
+    }
+    const i = now.secs.findIndex((s, k) => s < was.secs[k])
+    const f = finding(
+      file,
+      "test-window-shrunk",
+      "suggestion",
+      "test_coverage",
+      "test lookback window got shorter",
+      `The window this test checks shrank from ${fmt(was.secs[i])} to ${fmt(now.secs[i])}, so rows outside the new window are no longer tested. If the test now runs on that schedule, say so; otherwise keep the longer window.`,
+      r.text,
+    )
+    return [{ ...f, startLine: r.line, endLine: r.line }]
+  }
+  return []
+}
+
+// ── adapter.dispatch variants ───────────────────────────────────────────────
+
+/** `adapter.dispatch('name', …)(…)` calls whose argument list carries `kw=` keywords on added
+ *  lines: the dispatched macro name, and each such keyword with the raw added line. */
+export function addedDispatchKwargs(file: ChangedFile, sql: string): { name: string; kwargs: { kw: string; line: number; text: string }[] }[] {
+  const added = [...walkDiffLines(file.diff)].filter((r) => r.kind === "+")
+  const lineAt = (i: number) => sql.slice(0, i).split("\n").length
+  const out: { name: string; kwargs: { kw: string; line: number; text: string }[] }[] = []
+  for (const m of sql.matchAll(/\badapter\.dispatch\s*\(\s*['"]([\w.]+)['"]/g)) {
+    const open = m.index! + m[0].indexOf("(")
+    const head = parenBody(sql, open)
+    const after = open + head.length + 2
+    const call = /^\s*\(/.exec(sql.slice(after))
+    if (!call) continue
+    const argsOpen = after + call[0].length - 1
+    const args = parenBody(sql, argsOpen)
+    const first = lineAt(argsOpen)
+    const last = first + args.split("\n").length - 1
+    const kws = [...topLevel(args).matchAll(/(?:^|,)\s*(\w+)\s*=(?!=)/g)].map((k) => k[1])
+    const kwargs = kws.flatMap((kw) => {
+      const hit = added.find((r) => r.line >= first && r.line <= last && new RegExp(`\\b${kw}\\s*=(?!=)`).test(r.text))
+      return hit ? [{ kw, line: hit.line, text: hit.text }] : []
+    })
+    if (kwargs.length) out.push({ name: m[1].split(".").pop()!, kwargs })
+  }
+  return out
+}
+
+/** Every `{% macro <prefix>__<name>(…) %}` in `text`: its parameters, and whether its body reads
+ *  `kwargs` outside comments and strings (Jinja then accepts any extra keyword). */
+export function dispatchVariants(text: string, name: string): { macro: string; params: string[]; acceptsKwargs: boolean }[] {
+  const out: { macro: string; params: string[]; acceptsKwargs: boolean }[] = []
+  for (const [macro, sig] of signatures(text)) {
+    // `{% test %}` blocks are never dispatch targets.
+    if (sig.test || !macro.endsWith(`__${name}`) || macro === name || !DISPATCH_VARIANT.test(macro)) continue
+    const at = new RegExp(`\\{%-?\\s*macro\\s+${escapeRe(macro)}\\s*\\(`).exec(text)?.index
+    if (at === undefined) continue
+    const end = text.slice(at).search(/\{%-?\s*endmacro\b/)
+    const body = text.slice(at, end < 0 ? undefined : at + end)
+    // Only a real `kwargs` read takes extra keywords (`varargs` takes extra positionals only); a
+    // mention in a comment or string literal does not.
+    const code = body.replace(/\{#[\s\S]*?#\}/g, " ").replace(/'[^'\n]*'|"[^"\n]*"/g, "''")
+    out.push({ macro, params: sig.params.map((p) => p.name), acceptsKwargs: /\bkwargs\b/.test(code) })
+  }
+  return out
+}
+
+/** Keywords a changed `adapter.dispatch` call now passes that an in-repo variant does not take:
+ *  on that adapter dbt fails with "takes no keyword argument". */
+export function dispatchKwargFindings(
+  file: ChangedFile,
+  sql: string,
+  variantsOf: (name: string) => { macro: string; params: string[]; acceptsKwargs: boolean }[],
+): Finding[] {
+  const out: Finding[] = []
+  for (const call of addedDispatchKwargs(file, sql)) {
+    const variants = variantsOf(call.name)
+    for (const { kw, line, text } of call.kwargs) {
+      const missing = variants.filter((v) => !v.acceptsKwargs && !v.params.includes(kw)).map((v) => v.macro)
+      if (!missing.length) continue
+      const f = finding(
+        file,
+        "dispatch-kwarg-not-in-variant",
+        "warning",
+        "sql_correctness",
+        `${code(call.name)} now passes ${code(kw)}, which ${missing.length === 1 ? "a variant doesn't" : "some variants don't"} accept`,
+        `The ${code(`adapter.dispatch('${call.name}')`)} call passes ${code(`${kw}=`)}, but ${codes(missing)} ${missing.length === 1 ? "has" : "have"} no ${code(kw)} parameter. On ${missing.length === 1 ? "that adapter" : "those adapters"} dbt fails with ${code(`takes no keyword argument '${kw}'`)}. Add the parameter (with a default) to every variant.`,
+        text,
+        `${call.name}.${kw}`,
+      )
+      out.push({ ...f, startLine: line, endLine: line })
+    }
+  }
+  return out
+}
+
 // ── model config combinations ───────────────────────────────────────────────
 
 const unquote = (v: string | undefined) => (v ?? "").trim().replace(/^['"]|['"]$/g, "")
@@ -388,6 +881,38 @@ function valueLiterals(v: string | undefined, sql: string): string[] {
   return set ? literals(set[1]) : []
 }
 
+/**
+ * The `+incremental_strategy` (or `incremental_strategy`) `dbt_project.yml` sets for the model at
+ * `modelPath`: the deepest value on its path under `models:` → project name → directories.
+ * "" when none is set; undefined when it cannot be told (no readable or parseable file, a
+ * non-literal value, or a model outside the model paths).
+ */
+export function projectIncrementalStrategy(projectYml: string | undefined, modelPath: string, layout?: DbtProjectLayout): string | undefined {
+  const doc = parseYaml(projectYml)
+  if (!doc || typeof doc !== "object") return undefined
+  const rel = layout ? relativeToRoot(modelPath.replace(/\\/g, "/"), layout.root) : modelPath.replace(/\\/g, "/")
+  if (rel === undefined) return undefined
+  const modelDirs: string[] = Array.isArray(doc["model-paths"]) ? doc["model-paths"].map(String) : ["models"]
+  const dir = modelDirs.map((d) => d.replace(/^\.\/|\/+$/g, "")).find((d) => d === "" || d === "." || rel.startsWith(`${d}/`))
+  if (dir === undefined) return undefined
+  const segments = (dir === "" || dir === "." ? rel : rel.slice(dir.length + 1)).split("/").slice(0, -1)
+  let value: unknown = ""
+  const read = (node: any) => {
+    if (!node || typeof node !== "object") return false
+    for (const k of ["+incremental_strategy", "incremental_strategy"]) if (k in node) value = node[k]
+    return true
+  }
+  let node: any = doc.models
+  if (!read(node)) return ""
+  node = typeof doc.name === "string" ? node[doc.name] : undefined
+  for (const seg of [undefined, ...segments]) {
+    if (seg !== undefined) node = node?.[seg]
+    if (!read(node)) break
+  }
+  if (value === null || value === "") return ""
+  return typeof value === "string" && /^\w+$/.test(value.trim()) ? value.trim() : undefined
+}
+
 export function modelConfigFindings(
   file: ChangedFile,
   newSql: string | undefined,
@@ -396,6 +921,9 @@ export function modelConfigFindings(
   manifestConfig?: Record<string, unknown>,
   /** False when `dialect` is a default guess, not read from config or the manifest. */
   dialectKnown = true,
+  /** The `+incremental_strategy` `dbt_project.yml` sets for this model ("" when none; undefined
+   *  when it cannot be told). Used only without a manifest. */
+  projectStrategy?: string,
 ): Finding[] {
   if (!newSql || file.status === "deleted") return []
   const cfg = inlineConfig(newSql)
@@ -404,7 +932,7 @@ export function modelConfigFindings(
   if (!/config\s*\(|unique_key|partition_by|batch_size|materialized|incremental|is_incremental/i.test(touched)) return []
   const out: Finding[] = []
   const materialized = (unquote(cfg.materialized) || String(manifestConfig?.materialized ?? "")).toLowerCase()
-  const strategy = unquote(cfg.incremental_strategy).toLowerCase()
+  const strategy = (unquote(cfg.incremental_strategy) || String(manifestConfig?.incremental_strategy ?? "")).toLowerCase()
 
   if (cfg.unique_key && (materialized === "table" || materialized === "view"))
     out.push(
@@ -462,6 +990,26 @@ export function modelConfigFindings(
           ),
         )
     }
+    // BigQuery merges scan the whole target unless `incremental_predicates` bound it: the merge
+    // condition alone never prunes target partitions. (`merge` is BigQuery's default strategy.)
+    const bigquery = dialectKnown ? /bigquery/i.test(dialect) : /['"]field['"]\s*:/.test(cfg.partition_by ?? "")
+    const predicates = cfg.incremental_predicates ?? manifestConfig?.incremental_predicates
+    const hasPredicates = Array.isArray(predicates) ? predicates.length > 0 : !!predicates && !/^\s*(none|\[\s*\])\s*$/i.test(String(predicates))
+    // Without the inline config or a manifest, the project-level strategy decides; when that
+    // cannot be told either, the strategy is unknown and nothing is reported.
+    const mergeStrategy = (cfg.incremental_strategy || manifestConfig) ? strategy : projectStrategy?.toLowerCase()
+    if (bigquery && parts.length && uk.length && (mergeStrategy === "merge" || mergeStrategy === "") && !hasPredicates)
+      out.push(
+        finding(
+          file,
+          "merge-no-incremental-predicates",
+          "suggestion",
+          "warehouse_cost",
+          "incremental merge has no `incremental_predicates`",
+          `This model merges on \`unique_key\` into a table partitioned by ${codes(parts)}, with no \`incremental_predicates\`. BigQuery can't prune the target from the merge condition, so every run scans the whole table. Add a predicate on the partition column, e.g. ${code(`incremental_predicates=["DBT_INTERNAL_DEST.${parts[0]} >= <lookback>"]`)}.`,
+          addedLine(file, /\b(unique_key|partition_by|incremental_strategy)\b/) ?? addedLine(file, /\bis_incremental\s*\(/),
+        ),
+      )
     // The incremental filter should constrain the partition column, or each run scans every partition.
     const filter = incrementalFilter(newSql)
     if (parts.length && filter && !parts.some((p) => new RegExp(`(?<!\\w)${escapeRegExp(p)}(?!\\w)`, "i").test(filter)))

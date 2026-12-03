@@ -2,7 +2,8 @@ import path from "node:path"
 import YAML from "yaml"
 import { Log } from "@/altimate/util/log"
 import { type Finding, type Severity, type ReviewCategory, makeFinding } from "./finding"
-import { type ChangedFile, fileKind } from "./diff-filter"
+import { type ChangedFile, fileKind, walkDiffLines } from "./diff-filter"
+import { codeSpan } from "./format"
 import { type Rubric, clampSeverity, exclusionReason } from "./rubric"
 import { evaluateCatalog, selectItemColumns, stripLiterals, type CatalogContext } from "./rule-catalog"
 
@@ -930,6 +931,177 @@ const detectMultiCountDistinct: Detector = (c) => {
   )
 }
 
+/** A redundant join predicate as written (whitespace collapsed) and the head lines it spans. */
+export interface RedundantPredicate {
+  text: string
+  firstLine: number
+  lastLine: number
+}
+
+const JOIN_TYPE_GAP = /^\s*(?:(?:natural|inner|left|right|full|cross)\s+)?(?:outer\s+)?$/i
+const JOIN_CLAUSE_END = /^(?:join|where|group\s+by|order\s+by|qualify|having|union|limit|window|left|right|inner|full|cross|natural|lateral|select|from)\b|^;/i
+
+/**
+ * Normalised equality/comparison predicate: whitespace dropped and lowercased outside quoted
+ * literals (literal contents stay exact, so `'X'` and `'x'` differ), `a=b` with sides sorted.
+ */
+function predKey(p: string): string {
+  const t = p
+    .split(/('(?:[^']|'')*')/)
+    .map((part, i) => (i % 2 ? part : part.replace(/\s+/g, "").toLowerCase()))
+    .join("")
+  const eq = /^([^=<>!]+)=([^=<>!]+)$/.exec(t)
+  return eq ? [eq[1], eq[2]].sort().join("=") : t
+}
+
+/**
+ * Predicates in a JOIN's ON clause that an earlier INNER join of the same join chain already states
+ * and that don't reference the newly joined relation: the inner join already dropped every row they
+ * would reject, so they filter nothing. (After a LEFT join the same predicate is not redundant: the
+ * left join keeps the rows it rejects.) Literals are compared as written. Returns each such
+ * predicate as written (whitespace collapsed).
+ */
+export function redundantJoinPredicates(sql: string): RedundantPredicate[] {
+  // Literal text stays (`= 'a'` and `= 'b'` differ); `and`/parens inside a literal are rare enough here.
+  // Every replacement keeps the line breaks it removes, so offsets map to the file's lines.
+  const keepLines = (rep: string) => (m: string) => rep + m.replace(/[^\n]/g, "")
+  const s = sql
+    .replace(/\/\*[\s\S]*?\*\//g, keepLines(" "))
+    .replace(/--[^\n]*/g, " ")
+    .replace(/\{#[\s\S]*?#\}/g, keepLines(" "))
+    .replace(/\{\{[\s\S]*?\}\}/g, keepLines("__jinja__"))
+    .replace(/\{%[\s\S]*?%\}/g, keepLines(" "))
+  const lineAt = (offset: number) => s.slice(0, offset).split("\n").length
+  const joins: {
+    alias?: string
+    preds: { raw: string; key: string; first: number; last: number }[]
+    start: number
+    end: number
+    inner: boolean
+    /** RIGHT/FULL join: re-introduces rows an earlier inner join dropped. */
+    outer: boolean
+  }[] = []
+  for (const m of s.matchAll(/\bjoin\b/gi)) {
+    const before = s.slice(Math.max(0, m.index! - 20), m.index)
+    const inner = !/\b(left|right|full|cross|natural|outer)\s+(?:outer\s+)?$/i.test(before)
+    const outer = /\b(right|full)\s+(?:outer\s+)?$/i.test(before)
+    let i = m.index! + 4
+    const rest = s.slice(i)
+    let rel = /^\s*(\S+)/.exec(rest)
+    if (rest.trimStart().startsWith("(")) {
+      const open = i + rest.indexOf("(")
+      let depth = 0
+      for (i = open; i < s.length; i++) {
+        if (s[i] === "(") depth++
+        else if (s[i] === ")" && --depth === 0) break
+      }
+      i++
+      rel = null
+    } else if (rel) i += rel[0].length
+    const tail = /^\s+(?:as\s+)?(\w+)\s+on\b/i.exec(s.slice(i)) ?? /^\s+on\b/i.exec(s.slice(i))
+    if (!tail) {
+      joins.push({ preds: [], start: m.index!, end: i, inner, outer })
+      continue
+    }
+    const fallback = rel?.[1].split(".").pop()?.toLowerCase()
+    const alias = tail[1] && tail[1].toLowerCase() !== "on" ? tail[1].toLowerCase() : fallback
+    // An unaliased table function (`join unnest(a.arr) on ...`) has no name to qualify columns with,
+    // so which predicates reference it is unknown: abstain for this join.
+    if (!alias || !/^\w+$/.test(alias)) {
+      joins.push({ preds: [], start: m.index!, end: i, inner, outer })
+      continue
+    }
+    let j = i + tail[0].length
+    const onStart = j
+    let depth = 0
+    for (; j < s.length; j++) {
+      const ch = s[j]
+      if (ch === "(") depth++
+      else if (ch === ")") {
+        if (depth === 0) break
+        depth--
+      } else if (depth === 0 && /\W/.test(s[j - 1]) && JOIN_CLAUSE_END.test(s.slice(j, j + 12))) break
+    }
+    const clause = s.slice(onStart, j)
+    const preds = /\bor\b/i.test(clause)
+      ? []
+      : topLevelAnd(clause)
+          .map(({ text: raw, start }) => ({
+            raw: raw.replace(/\s+/g, " ").trim(),
+            key: predKey(raw),
+            first: lineAt(onStart + start),
+            last: lineAt(onStart + start + raw.length),
+          }))
+          .filter((p) => p.key)
+    joins.push({ alias, preds, start: m.index!, end: j, inner, outer })
+  }
+  const out: RedundantPredicate[] = []
+  let seen: Set<string> = new Set()
+  for (let k = 0; k < joins.length; k++) {
+    const prev = joins[k - 1]
+    // A join nested inside a parenthesised relation starts before `prev.end`: not a chain link.
+    const chained = prev && prev.end <= joins[k].start && JOIN_TYPE_GAP.test(s.slice(prev.end, joins[k].start))
+    if (!chained || joins[k].outer) seen = new Set()
+    const { alias, preds } = joins[k]
+    const ownRef = alias ? new RegExp(`\\b${alias}\\.`, "i") : undefined
+    for (const p of preds)
+      if (chained && seen.has(p.key) && /=/.test(p.key) && !ownRef?.test(p.raw)) out.push({ text: p.raw, firstLine: p.first, lastLine: p.last })
+    if (joins[k].inner) for (const p of preds) seen.add(p.key)
+  }
+  return out
+}
+
+/** Split a predicate list on top-level AND: each part trimmed, with its offset in `clause`. */
+function topLevelAnd(clause: string): { text: string; start: number }[] {
+  const parts: { text: string; start: number }[] = []
+  let depth = 0
+  let last = 0
+  const push = (end: number) => {
+    const raw = clause.slice(last, end)
+    const text = raw.trim()
+    if (text) parts.push({ text, start: last + raw.indexOf(text) })
+  }
+  for (const m of clause.matchAll(/[()]|\band\b/gi)) {
+    if (m[0] === "(") depth++
+    else if (m[0] === ")") depth--
+    else if (depth === 0) {
+      push(m.index!)
+      last = m.index! + m[0].length
+    }
+  }
+  push(clause.length)
+  return parts
+}
+
+// 46. A join predicate an earlier INNER join of the same chain already states. Anchored on the
+// redundant predicate's own line, which this change must add (an older redundant predicate is not
+// blamed on an unrelated added line).
+const detectRedundantJoinPredicate: Detector = (c) => {
+  if (!c.added.some((l) => /=/.test(l))) return null
+  const numbered = addedLineNumbers(c.file.diff)
+  const added = [...walkDiffLines(c.file.diff)].filter((r) => r.kind === "+")
+  const sqlLines = c.newSql.split("\n")
+  for (const pred of redundantJoinPredicates(c.newSql)) {
+    // Without hunk headers, an added line with the same text as one of the predicate's own lines.
+    const own = new Set(sqlLines.slice(pred.firstLine - 1, pred.lastLine).map((l) => l.trim()))
+    const hit = numbered
+      ? added.find((r) => r.line >= pred.firstLine && r.line <= pred.lastLine)
+      : c.added.filter((l) => own.has(l.trim())).map((text) => ({ text, line: undefined }))[0]
+    if (!hit) continue
+    const f = pattern(
+      c,
+      "sql_quality",
+      "suggestion",
+      "redundant-join-predicate",
+      "join repeats a predicate an earlier join already applies",
+      `${codeSpan(pred.text)} doesn't involve the relation this join adds and is already in an earlier join's ON clause, so it filters nothing. Remove it, or compare the joined relation's own column if that was the intent.`,
+      hit.text,
+    )
+    return hit.line === undefined ? f : { ...f, startLine: hit.line, endLine: hit.line }
+  }
+  return null
+}
+
 const MODEL_DETECTORS: Detector[] = [
   detectClock,
   detectCrossJoin,
@@ -964,6 +1136,7 @@ const MODEL_DETECTORS: Detector[] = [
   detectBooleanPrecedence,
   detectOffsetNoOrder,
   detectMultiCountDistinct,
+  detectRedundantJoinPredicate,
 ]
 
 /**

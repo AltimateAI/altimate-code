@@ -925,6 +925,67 @@ The deterministic rules group into four families:
   without a known keyed default (Databricks, which shares its dialect with
   dbt-spark) are not checked. A hash whose inputs cannot be told (an
   expression in the key list, a Jinja variable) is not reported.
+- **Macros, joins, docs and project files.** These rules are on the `summary`
+  tier (one line in the summary, no inline comment). None of them counts toward
+  the verdict by default, so none can request changes; like any finding, one of
+  them keeps a run from showing APPROVE (COMMENT instead). Add a rule to
+  `blockingRules` to make it block. Values they print (names, predicates,
+  partition fields, paths) are shown as code.
+    - `rule-catalog:macro-group-by-ordinal` (suggestion): an added
+      `GROUP BY <n>` in a macro, where the SELECT list before position `n` is
+      built by Jinja (a `{% for %}` loop, a `{% if %}` column, or an expression
+      that renders a column list such as `{{ cols | join(', ') }}`). A fixed
+      SELECT list is not reported. Positions are read across lines
+      (`group by 1` then `, 2` is two positions); two or more positions on one
+      line are `group-by-positional`;
+    - `rule-catalog:jinja-concat-missing-space` (suggestion): SQL text joined
+      with `~` to a macro call or variable with no space at the seam;
+    - `dbt-patterns:redundant-join-predicate` (suggestion): a join predicate an
+      earlier INNER join of the same chain already applies, that doesn't
+      involve the joined relation. Reported only when the PR adds the line that
+      holds the repeated predicate;
+    - `dbt-project-rules:merge-no-incremental-predicates` (suggestion): a
+      BigQuery incremental model that merges on `unique_key` into a partitioned
+      table with no `incremental_predicates`. The strategy comes from the inline
+      config, the manifest, or (without a manifest) the `+incremental_strategy`
+      `dbt_project.yml` sets on the model's path; when it can't be told, nothing
+      is reported;
+    - `dbt-project-rules:macro-param-no-default` (warning): a parameter added
+      to an existing macro or generic test without a default. Adapter variants
+      (`<adapter>__name`, or a `<x>__name` the file dispatches), renamed
+      parameters, and parameters inserted mid-signature (reported as
+      `macro-param-shifted`) are not reported;
+    - `dbt-project-rules:dispatch-kwarg-not-in-variant` (warning): an
+      `adapter.dispatch` call now passes a keyword that an adapter variant in
+      the repository (`default__` or `<adapter>__`) doesn't accept;
+    - `dbt-project-rules:test-window-shrunk` (suggestion): a singular test's
+      lookback window in its `WHERE`, `HAVING`, `QUALIFY` or `ON` got shorter
+      (a window in a SELECT-list expression is not the tested row set);
+    - `dbt-project-rules:yaml-parse-error` (warning): a dbt YAML file that
+      parsed before the change no longer parses (often a key indented under the
+      entry above it, which becomes a duplicate key). Only dbt project files are
+      checked: `dbt_project.yml`, `packages.yml`, `dependencies.yml` and
+      `selectors.yml` at the project root, and property files under the
+      resource paths. Never `profiles.yml`, CI workflows or other YAML in the
+      repository. The finding gives the parser's line and column and a fixed
+      sentence; it never quotes the file. Several `<<:` merge keys are not a
+      duplicate. A file over 256 KB, or with more than 5,000 keys in one
+      mapping, is listed as not fully verified instead of checked;
+    - `dbt-project-rules:quickstart-public-model-missing` (suggestion): a new
+      model named like the models `.quickstart/quickstart.yml` lists in
+      `public_models`, but not listed;
+    - `dbt-project-rules:doc-block-missing` (warning): a new `doc('name')` in a
+      yml that no docs block in the project defines, while the file's other
+      `doc()` references resolve. When the project installs packages that are
+      not in the repository, a name not found in the project is listed as not
+      fully verified instead (it may come from a package);
+    - `dbt-project-rules:package-lock-in-package` (suggestion): a
+      `package-lock.yml` added to a dbt package (a repository with an
+      `integration_tests/` project). A project without `profile:` is not taken
+      for a package. The lock file is not quoted.
+
+  A changed file outside dbt's roles (a CI workflow, `selectors.yml`) stays in
+  the not-reviewed list; a YAML syntax check alone does not count as a review.
 - **Limit:** a whole-file reformat (every line removed and re-added with other
   whitespace) can attribute existing catalog suggestions to the PR.
 - **SQL that may not parse.** When the review's parser for the project's
