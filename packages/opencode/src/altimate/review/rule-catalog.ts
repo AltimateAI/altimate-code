@@ -2,6 +2,7 @@ import { type Finding, type Severity, type ReviewCategory, makeFinding } from ".
 import { type ChangedFile, fileKind } from "./diff-filter"
 import { type Rubric, clampSeverity, exclusionReason } from "./rubric"
 import path from "node:path"
+import { createHash } from "node:crypto"
 
 /**
  * Declarative rule catalog for dbt/SQL PR review.
@@ -281,15 +282,17 @@ export interface SelectItem {
 
 /**
  * Blank comments, Jinja tags and string-literal contents to spaces, and Jinja
- * expressions to `_`, keeping every offset and newline in place so positions
- * still map to source lines. One left-to-right pass, so `--` inside a literal or
- * a double-quoted identifier, or a quote inside a comment, is not misread.
+ * expressions to `_`, keeping every offset in place so positions still map to
+ * source lines (count lines in the original SQL: a Jinja expression's newlines
+ * are masked too, so `{{ ref('a',\n v=2) }}` stays one token). One
+ * left-to-right pass, so `--` inside a literal or a double-quoted identifier,
+ * or a quote inside a comment, is not misread.
  */
 const MASKED_TOKEN = /\{#[\s\S]*?#\}|\{%[\s\S]*?%\}|\{\{[\s\S]*?\}\}|\/\*[\s\S]*?\*\/|--[^\n]*|'(?:[^']|'')*'|"(?:[^"]|"")*"/g
 function maskSql(sql: string, keepLiterals = false): string {
   return sql.replace(MASKED_TOKEN, (m) => {
     if (m.startsWith('"')) return m
-    if (m.startsWith("{{")) return m.replace(/[^\n]/g, "_")
+    if (m.startsWith("{{")) return "_".repeat(m.length)
     if (m.startsWith("'")) return keepLiterals ? m : `'${m.slice(1, -1).replace(/[^\n]/g, " ")}'`
     return m.replace(/[^\n]/g, " ")
   })
@@ -324,34 +327,72 @@ const TYPED_LITERAL =
   /(?<![\w$."`])(?:(?:date|time|timestamp(?:_[nlt]tz|tz)?|datetime)\s*'(?:[^']|'')*'|interval\s*(?:'(?:[^']|'')*'|[+-]?\d+(?:\.\d+)?)(?:\s+(?:year|quarter|month|week|day|hour|minute|second|millisecond|microsecond)s?\b)?)/gi
 const COLUMN_TOKEN = new RegExp(String.raw`(?<![\w$."\x60])${COLUMN_REF}(?![\w$"\x60])(\s*\()?`, "gi")
 
-/** The column references an expression reads, from masked SQL: function names,
- *  keywords, cast/`::` target types and the clauses that only partition, order
- *  or filter rows (`over (…)`, `filter (…)`, `within group (…)` right after a
- *  call's `)`) are skipped. A word that is only sometimes a keyword (`first`,
- *  `time`, `row`) counts as a column unless it is in its keyword phrase. */
-function columnReads(expr: string): Array<{ qualifier?: string; column: string }> {
-  let e = expr.replace(TYPED_LITERAL, " ").replace(/'(?:[^']|'')*'/g, " ")
-  // `f(…) over (…)` / `filter (…)` / `within group (…)`: cut each clause to its
-  // `)`. `filter(arr, x -> …)` without a call before it is an array function.
+// Skipped text is blanked, not cut, so offsets stay those of the expression.
+const blank = (m: string) => " ".repeat(m.length)
+
+/** `expr` with its literals and its row clauses blanked, and where each clause
+ *  was (`start` to `end`, from after the call's `)`). A row clause is the
+ *  `over (…)`, `filter (…)` or `within group (…)` right after a call's `)`: it
+ *  partitions, orders or filters rows. `filter(arr, x -> …)` without a call
+ *  before it is an array function. */
+function withoutRowClauses(expr: string): { text: string; clauses: Array<[number, number]> } {
+  let text = expr.replace(TYPED_LITERAL, blank).replace(/'(?:[^']|'')*'/g, blank)
+  const clauses: Array<[number, number]> = []
   const clause = /\)\s*(?:over|filter|within\s+group)\s*\(/i
-  for (let m = clause.exec(e); m; m = clause.exec(e)) {
-    const open = m.index + m[0].length - 1
-    e = e.slice(0, m.index + 1) + " " + e.slice(closingParen(e, open) + 1)
+  for (let m = clause.exec(text); m; m = clause.exec(text)) {
+    const close = closingParen(text, m.index + m[0].length - 1)
+    clauses.push([m.index + 1, close + 1])
+    text = text.slice(0, m.index + 1) + blank(text.slice(m.index + 1, close + 1)) + text.slice(close + 1)
   }
-  e = e
-    .replace(/\bnulls\s+(?:first|last)\b|\bat\s+time\s+zone\b|\b(?:respect|ignore)\s+nulls\b/gi, " ")
-    .replace(/::\s*\w+(?:\s*\([\d\s,]*\))?/g, " ")
-    .replace(/\bas\s+\w+(?:\s+\w+)*?(?:\s*\([\d\s,]*\))?\s*(?=\))/gi, " ")
-  const out: Array<{ qualifier?: string; column: string }> = []
+  return { text, clauses }
+}
+
+// Words of a window frame, which are syntax inside a row clause.
+const FRAME_KEYWORDS = new Set("rows range groups unbounded preceding following current row exclude ties no others where select to year quarter month week day hour minute second epoch collate current_date current_time current_timestamp".split(" "))
+
+/** The columns inside an expression's row clauses (`c.id` in
+ *  `over (partition by c.id)`), each with its span in `expr`. */
+function rowClauseReads(expr: string): Array<{ qualifier?: string; column: string; start: number; end: number }> {
+  const literalsBlanked = expr.replace(TYPED_LITERAL, blank).replace(/'(?:[^']|'')*'/g, blank)
+  return withoutRowClauses(expr).clauses.flatMap(([from, to]) =>
+    columnTokens(literalsBlanked.slice(from, to))
+      .filter((read) => read.qualifier !== undefined || !FRAME_KEYWORDS.has(read.column))
+      .map((read) => ({ ...read, start: from + read.start, end: from + read.end })),
+  )
+}
+
+/** The column references in `e` (literals already blanked): function names,
+ *  keywords and cast/`::` target types are skipped. */
+function columnTokens(masked: string): Array<{ qualifier?: string; column: string; start: number; end: number }> {
+  const e = masked
+    .replace(/\bnulls\s+(?:first|last)\b|\bat\s+time\s+zone\b|\b(?:respect|ignore)\s+nulls\b/gi, blank)
+    .replace(/::\s*\w+(?:\s*\([\d\s,]*\))?/g, blank)
+    .replace(/\bas\s+\w+(?:\s+\w+)*?(?:\s*\([\d\s,]*\))?\s*(?=\))/gi, blank)
+  const out: Array<{ qualifier?: string; column: string; start: number; end: number }> = []
   for (const m of e.matchAll(COLUMN_TOKEN)) {
     if (m[3]) continue // a function call
     const column = unquote(m[2])
     // A bare keyword is syntax; a quoted or qualified one is a column.
     if (!m[1] && !/^["\x60]/.test(m[2]) && EXPR_KEYWORDS.has(column)) continue
-    out.push(m[1] ? { qualifier: unquote(m[1]), column } : { column })
+    const span = { start: m.index, end: m.index + m[0].length }
+    out.push(m[1] ? { qualifier: unquote(m[1]), column, ...span } : { column, ...span })
   }
   return out
 }
+
+/** The column references an expression reads, from masked SQL: function names,
+ *  keywords, cast/`::` target types and the clauses that only partition, order
+ *  or filter rows (`over (…)`, `filter (…)`, `within group (…)` right after a
+ *  call's `)`) are skipped. A word that is only sometimes a keyword (`first`,
+ *  `time`, `row`) counts as a column unless it is in its keyword phrase. Each
+ *  read carries its offsets in `expr` (`start` to `end`). The skipped row
+ *  clauses are still part of a computed column's `lineage` text, with each
+ *  column in them replaced by what it reads (see `rowClauseReads`). */
+function columnReadSpans(expr: string): Array<{ qualifier?: string; column: string; start: number; end: number }> {
+  return columnTokens(withoutRowClauses(expr).text)
+}
+const columnReads = (expr: string) =>
+  columnReadSpans(expr).map(({ qualifier, column }) => (qualifier === undefined ? { column } : { qualifier, column }))
 
 /** A select item's expression and its alias (`AS` or implicit), if any. */
 function splitAlias(text: string): { expr: string; alias?: string } {
@@ -412,6 +453,8 @@ interface Source {
   /** A schema-qualified table's last segment, which a column qualifier names it by. */
   short?: string
   alias?: string
+  /** A table's relation exactly as the SQL writes it (Jinja and quoting kept). */
+  text?: string
 }
 
 interface ParsedSelects {
@@ -472,6 +515,10 @@ interface ParsedSelects {
   scopeOpen: Map<string, number>
   /** Per nested query, the scope it is nested in. */
   scopeParent: Map<string, string>
+  /** Per CTE and nested query, its body as written (comments blanked). */
+  scopeBody: Map<string, string>
+  /** The final query as written, from its first `select` (comments blanked). */
+  rootBody: string
 }
 
 /** Offset of the `)` closing the `(` at `open` in masked SQL, or the end. */
@@ -488,7 +535,7 @@ function parseSelects(sql: string): ParsedSelects {
   const s = maskSql(sql)
   const withLiterals = maskSql(sql, true)
   const lineStarts = [0]
-  for (let i = 0; i < s.length; i++) if (s[i] === "\n") lineStarts.push(i + 1)
+  for (let i = 0; i < sql.length; i++) if (sql[i] === "\n") lineStarts.push(i + 1)
   const lineOf = (offset: number) => {
     let lo = 0
     let hi = lineStarts.length - 1
@@ -536,6 +583,9 @@ function parseSelects(sql: string): ParsedSelects {
     /(?<![\w$."\x60*])(?:union|intersect|except|minus)\b(?!\s+(?:all\s+|distinct\s+)?(?:select\b|\())(?!\s*\()/i.test(s)
   const scopeOpen = new Map<string, number>()
   const scopeParent = new Map<string, string>()
+  const scopeBody = new Map<string, string>()
+  // Where the final query's first `select` starts.
+  let rootOpen: number | undefined
   const selectScopes = new Set<string>()
   // The scope each nested query's `(` opens, so a FROM subquery is a named source.
   const parenScope = new Map<number, string>()
@@ -632,6 +682,7 @@ function parseSelects(sql: string): ParsedSelects {
       if (cte && !/^as$/i.test(cte[1])) {
         const name = unquote(cte[1])
         scopes.push(name)
+        scopeBody.set(name, exactView.slice(i + 1, closingParen(s, i)))
         // A column list, a second definition (Jinja alternatives), or a name
         // that came out of Jinja or collides with a nested query's key.
         if (cte[2] || cteNames.has(name) || name.includes(">") || /_{4,}|\{/.test(name)) unmodelled = true
@@ -641,6 +692,7 @@ function parseSelects(sql: string): ParsedSelects {
         parenScope.set(i, scopes[scopes.length - 1])
         scopeOpen.set(scopes[scopes.length - 1], i)
         scopeParent.set(scopes[scopes.length - 1], parent)
+        scopeBody.set(scopes[scopes.length - 1], exactView.slice(i + 1, closingParen(s, i)))
         // The words before the parenthesis, with white space (a comment is
         // blanked to spaces) collapsed, however long it runs.
         const before = textBefore(i)
@@ -683,6 +735,7 @@ function parseSelects(sql: string): ParsedSelects {
     branches.set(scope, branch + 1)
     // The list runs from after `select [distinct [on (…)]|all|top n]` to the first
     // clause keyword, `)` or `;` at its own nesting level.
+    if (scope === ROOT_SCOPE && rootOpen === undefined) rootOpen = i
     let start = i + 6
     const distinctOn = /^\s+distinct\s+on\s*\(/i.exec(s.slice(start, start + 100))
     if (distinctOn) start = closingParen(s, start + distinctOn[0].length - 1) + 1
@@ -807,6 +860,7 @@ function parseSelects(sql: string): ParsedSelects {
         const lead = after + (/^\s*/.exec(s.slice(after, after + 200))?.[0].length ?? 0)
         let name: string | undefined
         let short: string | undefined
+        let text: string | undefined
         let rest = lead
         if (s[lead] === "(") {
           // A FROM subquery is a source under its alias; any other parenthesis
@@ -827,12 +881,14 @@ function parseSelects(sql: string): ParsedSelects {
             // and `public.customers` are different tables.
             name = [...segments.slice(0, -1).map(unquote), short].join(".")
             rest = after + ref[0].length
+            text = sql.slice(rest - ref[1].length, rest)
           }
         }
         if (name) {
           const aliased = aliasRe.exec(s.slice(rest, rest + 200))
           const alias = aliased?.[1]
           const src: Source = short && short !== name ? { name, short } : { name }
+          if (text !== undefined) src.text = text
           if (alias && !NOT_A_SOURCE_ALIAS.has(unquote(alias))) {
             src.alias = unquote(alias)
             // `from c as t(x, y)` renames a CTE's or a subquery's columns.
@@ -886,7 +942,7 @@ function parseSelects(sql: string): ParsedSelects {
   }
   // Every CTE and the final query hold a select (not `table c`, `values`, a macro).
   if (!selectScopes.has(ROOT_SCOPE) || [...cteNames].some((name) => !selectScopes.has(name))) unmodelled = true
-  return { items, sources, sourceText, sourceExact, merged, unknownSources, predicates, unmodelled, misread, jinjaItems, jinjaCalls, sourceRanges, scopeOpen, scopeParent }
+  return { items, sources, sourceText, sourceExact, merged, unknownSources, predicates, unmodelled, misread, jinjaItems, jinjaCalls, sourceRanges, scopeOpen, scopeParent, scopeBody, rootBody: rootOpen === undefined ? "" : exactView.slice(rootOpen) }
 }
 
 /**
@@ -928,6 +984,8 @@ export function selectSources(sql: string): (scope: string, branch: number) => s
 }
 
 const STAR = new RegExp(String.raw`^(?:${SEGMENT}\.)*\*$`)
+/** A `*` with modifiers (`* exclude (a)`, `c.* replace (…)`, `* like 'e%'`). */
+const STAR_PREFIX = new RegExp(String.raw`^(?:${SEGMENT}\.)*\*`)
 
 /** The model's final output, as `finalOutputs` resolves it. */
 export interface FinalOutputs {
@@ -961,21 +1019,58 @@ export interface FinalOutputs {
   /** The database/schema prefix of every table the SQL reads (`""` for an
    *  unqualified one), for `refCovered`'s environment check. */
   prefixes: Set<string>
-  /** Per output name, a signature of how it is computed: the item text (string
-   *  literals as written, each FROM/JOIN alias named by its source) plus the
-   *  full text of every CTE or subquery its select reads. Equal signatures on two sides mean the name is computed the same way. */
-  signatures: Map<string, Set<string>>
+  /** Per output name, how each item computing it is computed, following columns
+   *  and never naming a CTE, subquery, alias or qualifier: per computed item, its
+   *  expression (string literals as written) with each column it reads replaced
+   *  by the records of that column (for a CTE or subquery column, its own
+   *  `lineage`, through a plain `*` the source column the `*` passes on; for a
+   *  table column, the column read as is), paired with the `source.column` refs
+   *  it reads (`lineageCovered` compares them); a column read as is keeps the
+   *  records of what it reads. A record also carries the full refs of each
+   *  column read, in reading order (its slots), so two tables with one name in
+   *  different schemas cannot change places unnoticed; text inside `over (…)`,
+   *  `filter (…)` and `within group (…)` counts as written, without qualifiers
+   *  that name a source. Qualifying a column, another column, a filter, a
+   *  `*` wrapper or a new name for that CTE leaves it unchanged; unmasking the
+   *  column there (`md5(ssn) as ssn` → `ssn`), or moving `md5(…)` to another
+   *  table's column, does not. */
+  lineage: Map<string, Set<string>>
   /** Per output name, every `source.column` ref its value is computed from, raw
    *  or not, resolved like `raw` (`lower(s.ssn) as email` with `spouses s` →
    *  `email: {spouses.ssn}`; through a CTE, what that CTE's column reads). */
   reads: Map<string, Set<string>>
+  /** The `lineage` records of later UNION branch items whose output name cannot
+   *  be told (past a `*` whose columns are unknown): such an item may compute
+   *  any output. */
+  unmapped: Set<string>
+  /** Per CTE and nested query the SQL defines (a CTE's name, a nested query's
+   *  scope key), a digest of its body:
+   *  `lineageCovered` tells a read moved to another of them (new) from an
+   *  edit to the one it read (not a change by itself). */
+  bodies: Map<string, string>
+  /** Per body digest, the body's text as digested (see `pathMoved`). */
+  bodyTexts: Map<string, string>
+  /** The final query's text, digested the same way. */
+  rootText: string
+  /** The final query is a UNION with a `*` whose columns cannot be placed (in a
+   *  later branch, or over a table in the first): its branches' columns
+   *  cannot be matched by name. */
+  unionStar: boolean
+  /** How many UNION branches the final query has (1 without a set operator). */
+  unionBranches: number
+  /** The SQL is in a shape the parser does not follow (see
+   *  `ParsedSelects.unmodelled`, `misread` and `unknownSources`): its outputs
+   *  may be incomplete. */
+  unfollowed: boolean
 }
 
-interface ScopeOutputs extends Omit<FinalOutputs, "passthrough" | "starRaw" | "prefixes"> {
+interface ScopeOutputs extends Omit<FinalOutputs, "passthrough" | "starRaw" | "prefixes" | "bodies" | "bodyTexts" | "rootText" | "unfollowed" | "unionStar" | "unionBranches"> {
   /** `*` items, whose columns pass through unnamed (`select * from customers`). */
   stars: Array<{ branch: number; qualifier?: string }>
-  /** Every item's text, and that of every scope it reads. */
-  body: string
+  /** The output names in column order (`undefined` for an unnamed one), when
+   *  every column is known: no `*` over a table, a `ref()` or a scope whose
+   *  columns are themselves not all known. */
+  layout?: Array<string | undefined>
 }
 
 let unresolvedRefs = 0
@@ -985,7 +1080,7 @@ const splitRef = (ref: string) => {
   return { tables: ref.slice(0, dot).split("|"), column: ref.slice(dot + 1) }
 }
 
-/** A table name split into its database/schema prefix and its own name. A Jinja
+/** A table name split into its database/schema prefix and its unqualified name. A Jinja
  *  `{{ ref(…) }}` name has no prefix. */
 function splitTable(table: string): { prefix: string; name: string } {
   const dot = table.startsWith("{{") ? -1 : table.lastIndexOf(".")
@@ -996,18 +1091,268 @@ function splitTable(table: string): { prefix: string; name: string } {
  *  asks only whether the base already read tables under the head's prefix. */
 export interface RelationPrefixes {
   base: Set<string>
+  /** The compiled table's unqualified name may differ by prefix as an environment
+   *  change: the RAW (uncompiled) model code reads it the same way on both
+   *  sides (`rawRelationsMatch`). Without it, a prefix difference is always a
+   *  different table. */
+  sameRelation?: (table: string) => boolean
+}
+
+/** Whether a prefix difference is an environment change (`same`), a change in
+ *  the model's code (`different`), or cannot be told from the raw code. */
+export type RelationMatch = "same" | "different" | "unknown"
+
+/** A relation as the raw code writes it, for comparing two sides: a Jinja call
+ *  without white space, its strings in one quote style (`{{ ref("a") }}` =
+ *  `{{ref('a')}}`), a quoted identifier as spelled (`"Customers"` is not
+ *  `"customers"`), and anything else lowercased without white space. */
+function normalizeRelation(text: string): string {
+  return text.replace(/\{\{[\s\S]*?\}\}|"(?:[^"]|"")*"|`[^`]*`|[^{"`]+/g, (m) => {
+    if (m.startsWith('"') || m.startsWith("`")) return m
+    if (!m.startsWith("{{")) return m.replace(/\s+/g, "").toLowerCase()
+    const call = m.replace(/^\{\{[-+]?/, "").replace(/[-+]?\}\}$/, "")
+    const flat = call.replace(/'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|\s+/g, (t) =>
+      t.startsWith("'") || t.startsWith('"') ? `'${t.slice(1, -1)}'` : "",
+    )
+    // `version=2` is spelled `v=2` too.
+    return `{{${flat.replace(/'[^']*'|(?<![\w$])version=/g, (t) => (t.startsWith("'") ? t : "v="))}}}`
+  })
+}
+
+/** A normalised relation's unqualified table name, lowercased to compare with a compiled
+ *  name: the last positional string argument of `{{ ref(…) }}` / `{{ source(…) }}`,
+ *  else its last dot-separated segment outside Jinja and quotes. */
+function relationTableName(text: string): string {
+  const call = /^\{\{(?:ref|source)\((.*)\)\}\}$/.exec(text)
+  if (call) {
+    const args = [...call[1].matchAll(/(?<!=)'([^']*)'/g)]
+    if (args.length) return args[args.length - 1][1].toLowerCase()
+  }
+  let dot = -1
+  for (let i = 0; i < text.length; i++) {
+    if (text.startsWith("{{", i)) {
+      const end = text.indexOf("}}", i)
+      if (end < 0) break
+      i = end + 1
+    } else if (text[i] === '"' || text[i] === "`") {
+      const end = text.indexOf(text[i], i + 1)
+      if (end < 0) break
+      i = end
+    } else if (text[i] === ".") dot = i
+  }
+  return unquote(text.slice(dot + 1))
+}
+
+/** Per unqualified table name, the normalised relation texts `sql` reads tables by, and
+ *  whether they are all of them (`complete`): every source was named, and the
+ *  parse modelled the whole query (no shape `parseSelects` marks `unmodelled`
+ *  or `misread`). */
+function relationTexts(sql: string): { byName: Map<string, Set<string>>; all: Set<string>; complete: boolean } {
+  const { items, sources, unknownSources, unmodelled, misread } = parseSelects(sql)
+  const scopes = new Set(items.map((i) => i.scope))
+  const byName = new Map<string, Set<string>>()
+  const all = new Set<string>()
+  for (const list of sources.values())
+    for (const src of list) {
+      if (scopes.has(src.name) || src.text === undefined) continue
+      // The original text, not the parser's name: that masks Jinja to `_`, so two
+      // prefixes of one length (`var('masked')`, `var('raw_db')`) would look alike.
+      const text = normalizeRelation(src.text)
+      const tableName = relationTableName(text)
+      all.add(text)
+      const texts = byName.get(tableName)
+      if (texts) texts.add(text)
+      else byName.set(tableName, new Set([text]))
+    }
+  // A query the parser does not model (a macro that emits the whole query, say) may read
+  // relations it never lists: the relation set then proves nothing.
+  return { byName, all, complete: unknownSources.size === 0 && !unmodelled && !misread }
+}
+
+/** Whether a compiled table's unqualified name may differ by prefix between
+ *  base and head as an environment change, judged from the raw model code. A
+ *  name the raw code reads (`ref('customers')`, `analytics.customers`) is
+ *  `same` when the same single relation text reads it on both sides,
+ *  `different` only when every text for it was replaced (none shared, a
+ *  package argument aside: `ref('core', 'customers')` may be what
+ *  `ref('customers')` resolves to), and `unknown` otherwise: two texts for it
+ *  (two `source()` calls for `customers`: which one the compiled table is
+ *  cannot be told), one added or removed beside an unchanged one, or a side
+ *  that does not read it. A name it never writes (a model with an `alias`,
+ *  a version, a source `identifier:`: `ref('customers', v=2)` compiles to
+ *  `customers_v2`) cannot be tied to one call. Only the FROM/JOIN relations
+ *  are evidence: a replacement (one removed and one added) is `different`;
+ *  with a complete parse, relations only removed or none changed is `same`;
+ *  anything else (relations only added, an incomplete parse, a query whose
+ *  relations the parser cannot list, such as a macro that emits it) is
+ *  `unknown`. A `source()` read while the pull request edits a source YAML
+ *  (`sourcesEdited`) is at best `unknown`: the swap may be there. A relation
+ *  built from a `{% set %}` variable (`{{ s }}.customers`) reads the same text
+ *  whatever the variable holds: it is `different` only when every assignment
+ *  of a variable it names stayed in place and the changed ones replaced one
+ *  plain string literal by another (`'masked'` → `"raw"`), and `unknown` when
+ *  any other `set` changed (an expression, a block, an assignment added or
+ *  removed, or a variable it does not name). A missing side proves nothing. */
+export function rawRelationsMatch(
+  oldSql: string | undefined,
+  newSql: string | undefined,
+  sourcesEdited = false,
+): (table: string) => RelationMatch {
+  if (!oldSql || !newSql) return () => "different"
+  const base = relationTexts(oldSql)
+  const head = relationTexts(newSql)
+  // A package argument (`ref('core', 'm')`) may name the model an unqualified
+  // `ref('m')` resolves to, so the two only overlap (two packages do not).
+  const unpackaged = (t: string) => t.replace(/^\{\{ref\('[^']*',('[^']*'.*)\)\}\}$/, "{{ref($1)}}")
+  const overlaps = (a: Set<string>, b: Set<string>) => {
+    for (const t of a) for (const u of b) if (t === u || unpackaged(t) === u || t === unpackaged(u)) return true
+    return false
+  }
+  const unchangedMatch = (texts: Set<string>): RelationMatch =>
+    sourcesEdited && [...texts].some((t) => t.startsWith("{{source(")) ? "unknown" : "same"
+  const setsWas = setAssignments(oldSql)
+  const setsNow = setAssignments(newSql)
+  const changedSets = [...new Set([...setsWas.keys(), ...setsNow.keys()])].filter(
+    (n) => JSON.stringify(setsWas.get(n) ?? []) !== JSON.stringify(setsNow.get(n) ?? []),
+  )
+  // Every assignment in place, each changed one a plain literal on both sides.
+  const literalReplaced = (n: string) => {
+    const was = setsWas.get(n) ?? []
+    const now = setsNow.get(n) ?? []
+    return was.length === now.length && was.every((v, i) => v === now[i] || (v.startsWith(SET_LITERAL) && now[i].startsWith(SET_LITERAL)))
+  }
+  const setChange = (texts: Iterable<string>): RelationMatch | undefined => {
+    if (!changedSets.length) return undefined
+    // A `ref` / `source` call names its table unless an argument is a variable.
+    const exprs = [...texts]
+      .flatMap((t) => [...t.matchAll(/\{\{([\s\S]*?)\}\}/g)].map((m) => m[1]))
+      .filter((e) => !/^(?:ref|source)\(/.test(e) || VARIABLE_ARGUMENT.test(`{{${e}}}`))
+    if (!exprs.length) return undefined
+    const named = changedSets.filter((n) => exprs.some((e) => new RegExp(`(?<![\\w$'.])${n}(?![\\w$'])`).test(e)))
+    return named.length && named.every(literalReplaced) ? "different" : "unknown"
+  }
+  const removed = [...base.all].some((t) => !head.all.has(t))
+  const added = [...head.all].some((t) => !base.all.has(t))
+  let untied: RelationMatch = "unknown"
+  if (removed && added) untied = "different"
+  else if (base.complete && head.complete && !added) untied = unchangedMatch(base.all)
+  // A name the code does not write is tied to no relation, so a changed `set`
+  // leaves it undecided at most.
+  if (untied !== "different" && setChange([...base.all, ...head.all])) untied = "unknown"
+  // Relation texts that do not say which table they read: a replaced text
+  // holding Jinja other than a `ref` or `source` call with literal arguments
+  // (a variable, a subscript, a concatenation: it may render the same name),
+  // and a macro call in the place of a relation (it may produce a table
+  // of any name, also the one a replaced relation was read by). A replacement
+  // beside one of them is not known to be a swap.
+  const changed = [...base.all, ...head.all].filter((t) => !base.all.has(t) || !head.all.has(t))
+  const setNames = [...new Set([...setsWas.keys(), ...setsNow.keys()])].filter((n) => n !== SET_UNREAD)
+  // A Jinja expression that computes its text: it names a `set` variable or
+  // the target (`target.schema`), or joins or looks up strings
+  // (`'mas' ~ 'ked'`, `rels['c']`).
+  const computed = (text: string) =>
+    [...text.matchAll(/\{\{([\s\S]*?)\}\}/g)].some((m) => {
+      const code = m[1].replace(/'[^']*'/g, "''")
+      return /[~[]|(?<![\w$.])target\./.test(code) || setNames.some((n) => new RegExp(`(?<![\\w$.])${n}(?![\\w$])`).test(code))
+    })
+  const unnamed =
+    changed.some((t) => VARIABLE_ARGUMENT.test(t) || computed(t)) || [...base.all, ...head.all].some((t) => MACRO_RELATION.test(t))
+  // A `{% if %}` or `{% for %}` right after `from` / `join` chooses the relation:
+  // the parser lists one of them, so a change there decides nothing.
+  const conditional = (sql: string) => (sql.match(CONDITIONAL_RELATION) ?? []).map((t) => t.replace(/\s+/g, " ")).join("\n")
+  const conditionalChanged = conditional(oldSql) !== conditional(newSql)
+  const decide = (table: string): RelationMatch => {
+    const a = base.byName.get(table)
+    const b = head.byName.get(table)
+    if (!a && !b) return untied === "different" && unnamed ? "unknown" : untied
+    const set = setChange([...(a ?? []), ...(b ?? [])])
+    if (set === "different") return set
+    // Only a replacement (every text for the name changed) is a swap.
+    if (!a || !b || overlaps(a, b)) {
+      const same = !!a && !!b && a.size === b.size && [...a].every((t) => b.has(t))
+      return same && a!.size === 1 && !set ? unchangedMatch(a!) : "unknown"
+    }
+    // A changed `set` the texts may name leaves the replacement undecided too.
+    return unnamed || set ? "unknown" : "different"
+  }
+  return conditionalChanged ? () => "unknown" : decide
+}
+
+/** A normalised `ref` / `source` call with an argument that is not a string
+ *  literal or a version (`{{source(sch,'customers')}}`, `{{ref(model_name)}}`). */
+const VARIABLE_ARGUMENT = {
+  test: (text: string) => {
+    const call = /^\{\{(?:ref|source)\((.*)\)\}\}$/.exec(text)
+    return !!call && !/^[\s,]*$/.test(call[1].replace(/'[^']*'/g, "").replace(/(?<![\w$])(?:v|version)=\d+/g, ""))
+  },
+}
+/** A normalised relation that is one Jinja call other than `ref` / `source`. */
+const MACRO_RELATION = /^\{\{(?!(?:ref|source)\()[\w.]+\([\s\S]*\)\}\}$/
+/** The text from a `from` / `join` followed by a control tag to its closing tag. */
+const CONDITIONAL_RELATION = /\b(?:from|join)\s+\{%[-+]?\s*(?:if|for)\b[\s\S]*?\{%[-+]?\s*end(?:if|for)\s*[-+]?%\}/gi
+
+/** Marks a `set` value that is one plain string literal (see `setAssignments`). */
+const SET_LITERAL = "\u0001"
+// `{% set name = value %}` (whose string literals may hold `%}`) or
+// `{% set name %}…{% endset %}`.
+const SET_TAG =
+  /\{%[-+]?\s*set\s+([A-Za-z_]\w*)\s*(?:=((?:'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|[^'"%]|%(?!\}))*?)[-+]?%\}|[-+]?%\}([\s\S]*?)\{%[-+]?\s*endset)/g
+/** Any `set` tag, whatever its target (`{% set (a, b) = … %}`, `{% set ns.x = … %}`). */
+const ANY_SET_TAG = /\{%[-+]?\s*set\b(?:'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|[^'"%]|%(?!\}))*%\}/g
+/** The key for the `set` tags `SET_TAG` cannot read: no variable has this name. */
+const SET_UNREAD = "\u0001"
+/** A tag that opens or closes a block under which an assignment may not run,
+ *  or may run more than once. */
+const CONTROL_TAG = /\{%[-+]?\s*(end)?(if|for|macro|call|filter|block)\b[\s\S]*?%\}/g
+
+/** Per `{% set %}` variable, the values it may hold, in order, outside
+ *  `{# … #}`: a plain string literal as `SET_LITERAL` plus its text (the quote
+ *  style aside), anything else with white space outside literals dropped and
+ *  each literal in one quote style. Of the assignments outside every
+ *  `CONTROL_TAG` block only the last counts (the earlier ones are always
+ *  overwritten); one inside such a block may or may not run, so each counts. */
+function setAssignments(sql: string): Map<string, string[]> {
+  const out = new Map<string, string[]>()
+  const top = new Map<string, number>()
+  const commentless = sql.replace(/\{#[\s\S]*?#\}/g, " ")
+  // Offsets where the nesting depth changes, in order.
+  const steps = [...commentless.matchAll(CONTROL_TAG)].map((m) => ({ at: m.index, by: m[1] ? -1 : 1 }))
+  const depthAt = (at: number) => steps.filter((step) => step.at < at).reduce((d, step) => Math.max(0, d + step.by), 0)
+  for (const m of commentless.matchAll(SET_TAG)) {
+    const plain = m[2] === undefined ? undefined : /^\s*(?:'([^'\\]*)'|"([^"\\]*)")\s*$/.exec(m[2])
+    const value = plain
+      ? `${SET_LITERAL}${plain[1] ?? plain[2]}`
+      : (m[2] ?? m[3]).replace(/'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|\s+/g, (t) => (/^['"]/.test(t) ? `'${t.slice(1, -1)}'` : ""))
+    const values = out.get(m[1]) ?? []
+    const entry = m[3] === undefined ? value : `{%set%}${value}`
+    const previous = top.get(m[1])
+    if (depthAt(m.index) > 0) values.push(entry)
+    else if (previous === undefined) top.set(m[1], values.push(entry) - 1)
+    else values[previous] = entry
+    out.set(m[1], values)
+  }
+  // A `set` tag in a form `SET_TAG` does not read is kept as written, so a
+  // change to it is a change to a variable no relation is known to name.
+  const code = sql.replace(/\{#[\s\S]*?#\}/g, " ")
+  const read = new Set([...code.matchAll(SET_TAG)].map((m) => m.index))
+  const unread = [...code.matchAll(ANY_SET_TAG)].filter((m) => !read.has(m.index)).map((m) => m[0].replace(/\s+/g, " "))
+  if (unread.length) out.set(SET_UNREAD, unread)
+  return out
 }
 
 /**
  * Head table `h` and base table `b` are the same table. Equal names are. With
- * the same own name, an unqualified side matches a qualified one, and two
- * different prefixes are different tables when the base already read tables
- * under the head's prefix (that prefix exists in the base's environment, so
- * the head chose another schema): base `restricted.customers` +
- * `public.orders` → head `public.customers` is a swap. A head prefix the base
- * never read is an environment difference: a base compiled into `dbt_prod`
- * and a head into `dbt_ci_pr_42` (or a `+schema` change) read the same tables.
- * Without `env`, names must be equal.
+ * the same unqualified name, a prefix difference is an environment difference (a base
+ * compiled into `dbt_prod` and a head into `dbt_ci_pr_42`, or a `+schema`
+ * change) only when the raw model code reads that table the same way on both
+ * sides (`env.sameRelation`, see `rawRelationsMatch`): compiled SQL alone cannot tell a
+ * remap from a real swap (`masked.customers` → `raw.customers`, or
+ * `source('masked', …)` → `source('raw', …)`). Even then, an unqualified side
+ * matches a qualified one, and two different prefixes are different tables
+ * when the base already read tables under the head's prefix (that prefix
+ * exists in the base's environment, so the head chose another schema): base
+ * `restricted.customers` + `public.orders` → head `public.customers` is a
+ * swap. Without `env`, names must be equal.
  */
 function sameTable(h: string, b: string, env?: RelationPrefixes): boolean {
   if (h === b) return true
@@ -1015,6 +1360,7 @@ function sameTable(h: string, b: string, env?: RelationPrefixes): boolean {
   const x = splitTable(h)
   const y = splitTable(b)
   if (x.name !== y.name) return false
+  if (!env.sameRelation?.(x.name)) return false
   if (!x.prefix || !y.prefix) return true
   return !env.base.has(x.prefix)
 }
@@ -1047,6 +1393,146 @@ export function refCovered(ref: string, exposed: Set<string>, env?: RelationPref
   return false
 }
 
+/** A `lineage` record has three parts separated by `LINEAGE_PARTS`: a digest of
+ *  the item's computation (including the unqualified table name of each column
+ *  it reads); its full refs, separated by `LINEAGE_REF`; and its slots,
+ *  separated by `LINEAGE_SLOT`. A slot is the full refs of one source column
+ *  read, in the order the computation reads them, so two tables with the same
+ *  name in different schemas cannot change places unnoticed. A fourth part,
+ *  when present, holds the CTEs and nested queries the value passed through
+ *  (each a body digest, `VIA_NAME` and its name), separated by `LINEAGE_REF`. */
+const LINEAGE_PARTS = "\u0006"
+const LINEAGE_REF = "\u0007"
+const LINEAGE_SLOT = "\u0008"
+/** Between the inputs hashed into a `lineage` digest. */
+const LINEAGE_HASH_INPUT = "\u0001"
+/** Around the upstream digests that replace one column read in a computation's
+ *  text, and between those digests. */
+const READ_MARK = "\u0004"
+const READ_DIGEST_SEPARATOR = "\u0005"
+/** Past this many slots a record hashes them into its digest instead, each
+ *  table by its unqualified name: two same-named tables are then one. */
+const LINEAGE_MAX_SLOTS = 64
+const splitRefs = (refs: string | undefined) => (refs ? refs.split(LINEAGE_REF) : [])
+/** Between a body digest and the name it is defined under, in a record's fourth part. */
+const VIA_NAME = "\u000b"
+interface ViaEntry {
+  digest: string
+  name: string
+  /** The body keeps or combines rows its own way (a filter, a join, a grouping). */
+  shapes: boolean
+  /** A row clause reads a column through it, and it has rows of its own. */
+  rows: boolean
+}
+const viaEntry = (entry: string): ViaEntry => {
+  const [digest, name = "", flags = ""] = entry.split(VIA_NAME)
+  return { digest, name, shapes: flags.includes("s"), rows: flags.includes("r") }
+}
+/** The CTE and nested-query bodies of one side, for `pathMoved`. */
+type PathBodies = Pick<FinalOutputs, "bodies" | "bodyTexts" | "rootText">
+
+/** `narrower` keeps the rows of `wider` or fewer, and the same values: the same
+ *  body text with `select distinct`, or with a trailing `where` / `qualify` /
+ *  `having` / `limit` / `order by`, or one more `and` condition on its final
+ *  `where`. Never when the added text may widen (`or`, a set operator), nor
+ *  when `wider` computes over its rows (a window or an aggregate picks other
+ *  values from fewer rows). */
+function onlyNarrows(narrower: string, wider: string): boolean {
+  if (narrower === wider) return true
+  const flat = (text: string) => text.replace(/'(?:[^']|'')*'/g, "''")
+  if (/\bover\b|\bgroup\s+by\b|\b(?:min|max|sum|avg|count|any_value|first_value|last_value|listagg|string_agg|array_agg)\s*\(/.test(flat(wider))) return false
+  if (narrower === wider.replace(/^select\s+/, "select distinct ")) return true
+  if (!narrower.startsWith(`${wider} `)) return false
+  const rest = narrower.slice(wider.length + 1)
+  if (/\b(?:or|union|intersect|except|minus)\b/.test(flat(rest))) return false
+  if (/^(?:where|qualify|having|limit|order\s+by)\b/.test(rest)) return true
+  // `and …` extends the body's own final clause only when that is its `where`.
+  let depth = 0
+  let outer = ""
+  for (const c of flat(wider)) {
+    if (c === "(") depth++
+    else if (c === ")") depth--
+    else if (depth === 0) outer += c
+  }
+  const clauses = outer.match(/\b(?:where|group\s+by|having|qualify|order\s+by|limit|union|join|on)\b/g) ?? []
+  return /^and\b/.test(rest) && clauses[clauses.length - 1] === "where"
+}
+
+/**
+ * The value's way through CTEs and nested queries changed its rows: the head
+ * reads it through other bodies than the base did. A body under the same name
+ * (edited in place) or with the same text (renamed) is the same step. Then:
+ * a new step with nothing left behind is a layer on top, not a move (unless a
+ * row clause reads through it and it has rows of its own); a step left behind
+ * with nothing new is a move when that step shaped the rows (a skipped
+ * filter); with both, it is a move unless every step left behind is narrowed
+ * by a new one (`onlyNarrows`), or it is one CTE renamed and edited at once
+ * (its old name and old text are gone, its new name is new).
+ */
+function pathMoved(passed: ViaEntry[], passes: ViaEntry[], base: PathBodies, head: PathBodies): boolean {
+  const same = (list: ViaEntry[]) => {
+    const digests = new Set(list.map((e) => e.digest))
+    const names = new Set(list.map((e) => e.name))
+    return (e: ViaEntry) => digests.has(e.digest) || names.has(e.name)
+  }
+  const left = passed.filter((e) => !same(passes)(e))
+  const entered = passes.filter((e) => !same(passed)(e))
+  if (!left.length) return entered.some((e) => e.rows)
+  const text = (side: PathBodies, e: ViaEntry) => side.bodyTexts.get(e.digest)
+  // A step left behind is made up for by a new step that narrows it, or by
+  // the final query itself doing so (a CTE inlined as the final query).
+  const narrowed = (l: ViaEntry) => {
+    const was = text(base, l)
+    if (was === undefined) return false
+    return onlyNarrows(head.rootText, was) || entered.some((e) => text(head, e) !== undefined && onlyNarrows(text(head, e)!, was))
+  }
+  if (!entered.length) return left.some((e) => e.shapes && !narrowed(e))
+  if (left.every(narrowed)) return false
+  const headDigests = new Set(head.bodies.values())
+  const renamedAndEdited =
+    left.length === 1 &&
+    entered.length === 1 &&
+    !head.bodies.has(left[0].name) &&
+    !headDigests.has(left[0].digest) &&
+    !base.bodies.has(entered[0].name)
+  return !renamedAndEdited
+}
+
+/**
+ * The head `record` (see `FinalOutputs.lineage`) is computed as one of the base
+ * records: the same digest, every ref it reads covered by that record's refs
+ * (`refCovered`, so a table compiled into another environment matches), each
+ * slot's refs covered by the same slot of that record, and, given both
+ * `sides`, a way through CTEs and nested queries that did not move
+ * (`pathMoved`).
+ */
+export function lineageCovered(
+  record: string,
+  base: Set<string> | undefined,
+  env?: RelationPrefixes,
+  sides?: { base: PathBodies; head: PathBodies },
+): boolean {
+  if (!base) return false
+  if (base.has(record)) return true
+  const [digest, refs, slots = "", via = ""] = record.split(LINEAGE_PARTS)
+  const headSlots = slots.split(LINEAGE_SLOT)
+  for (const b of base) {
+    const [baseDigest, baseRefs, baseSlotText = "", baseVia = ""] = b.split(LINEAGE_PARTS)
+    if (baseDigest !== digest) continue
+    if (sides && pathMoved(splitRefs(baseVia).map(viaEntry), splitRefs(via).map(viaEntry), sides.base, sides.head)) continue
+    const covered = new Set(splitRefs(baseRefs))
+    if (!splitRefs(refs).every((ref) => refCovered(ref, covered, env))) continue
+    const baseSlots = baseSlotText.split(LINEAGE_SLOT)
+    if (headSlots.length !== baseSlots.length) continue
+    const slotCovered = (slot: string, i: number) => {
+      const exposed = new Set(splitRefs(baseSlots[i]))
+      return splitRefs(slot).every((ref) => refCovered(ref, exposed, env))
+    }
+    if (headSlots.every(slotCovered)) return true
+  }
+  return false
+}
+
 /** `sql` lowercased except inside string literals, whose case can change what
  *  an expression does (`regexp_replace(email, '[a-z]', '*')`). */
 const lowerOutsideLiterals = (sql: string) =>
@@ -1055,7 +1541,7 @@ const lowerOutsideLiterals = (sql: string) =>
 /** The model's final output: every name it resolves, the source columns each
  *  exposes raw (`raw`), and how each is computed. */
 export function finalOutputs(sql: string): FinalOutputs {
-  const { items, sources, merged } = parseSelects(sql)
+  const { items, sources, merged, scopeBody, rootBody, unmodelled, misread, unknownSources } = parseSelects(sql)
   const byScope = new Map<string, SelectItem[]>()
   for (const item of items) {
     const list = byScope.get(item.scope)
@@ -1083,6 +1569,11 @@ export function finalOutputs(sql: string): FinalOutputs {
   }
   const isDerived = (src: Source, scope: string, seen: Set<string>) =>
     src.name !== scope && byScope.has(src.name) && !seen.has(src.name)
+  // The source a qualifier names: by alias, else by the table's last segment.
+  const sourceNamed = (srcs: Source[], qualifier: string) => {
+    const named = (x: Source) => x.name === qualifier || x.short === qualifier
+    return srcs.find((x) => x.alias === qualifier) ?? srcs.find((x) => !x.alias && named(x)) ?? srcs.find(named)
+  }
   // The `source.column` refs a column read in `scope#branch` resolves to: those
   // it exposes raw (`raw`; a column a CTE computes is none), and every one its
   // value is computed from (`reads`).
@@ -1116,10 +1607,7 @@ export function finalOutputs(sql: string): FinalOutputs {
       return same(unresolved(col))
     }
     if (qualifier) {
-      // A qualifier names its source by alias, else by the table's last segment.
-      const named = (x: Source) => x.name === qualifier || x.short === qualifier
-      const src =
-        srcs.find((x) => x.alias === qualifier) ?? srcs.find((x) => !x.alias && named(x)) ?? srcs.find(named)
+      const src = sourceNamed(srcs, qualifier)
       return src ? fromSource(src) : same(unresolved(col))
     }
     // A column merged by `using (…)` / `natural join` takes values from every
@@ -1141,25 +1629,110 @@ export function finalOutputs(sql: string): FinalOutputs {
     if (open.length > 1) return same(new Set([`${[...new Set(open.map((x) => x.name))].sort().join("|")}.${col}`]))
     return same(unresolved(col))
   }
-  // An item's text for signatures: lowercased outside literals, with each
-  // FROM/JOIN alias replaced by the source it names (a table by its own name,
-  // without database/schema, which `refCovered` compares environment-aware via
-  // `reads`; a CTE or subquery by its scope), so renaming an alias
-  // (`md5(c.ssn)` → `md5(cu.ssn)` on one table) keeps the signature.
-  const signatureText = (item: SelectItem, scope: string) => {
-    const named = new Map<string, string>()
-    for (const src of sources.get(`${scope}#${item.branch}`) ?? [])
-      if (src.alias && src.alias !== src.name) named.set(src.alias, byScope.has(src.name) ? src.name : splitTable(src.name).name)
-    const text = lowerOutsideLiterals(item.exact)
-    if (!named.size) return text
-    return text.replace(/'(?:[^']|'')*'|[^']+/g, (part) =>
-      part.startsWith("'")
-        ? part
-        : part.replace(new RegExp(String.raw`(?<![\w$."\x60])(${SEGMENT})(\s*\.)`, "g"), (m, q: string, dot: string) => {
-            const src = named.get(unquote(q))
-            return src === undefined ? m : `\u0004${src}${dot}`
-          }),
+  // A `lineage` record: a digest of the computation (its text, with each column
+  // read replaced by what it reads, and the unqualified table of each source
+  // column it reads, which an environment change keeps; sorted after the
+  // database/schema is dropped, so their order does not depend on it), then its
+  // full refs. A digest, so a column computed from several upstream columns at
+  // every level of a CTE chain does not grow its key exponentially. A column
+  // read as is has the empty computation over its source column.
+  // `readSlots`: the slots of the columns the computation reads, in order; a
+  // record without them has one slot, its refs.
+  const lineageRecord = (text: string, reads: Set<string>, readSlots: string[] = [], via: string[] = []) => {
+    const known = [...reads].filter((r) => !r.startsWith("?"))
+    const tables = known
+      .map((r) => {
+        const split = splitRef(r)
+        return `${split.tables.map((t) => splitTable(t).name).sort().join("|")}.${split.column}`
+      })
+      .sort()
+    const whole = known.join(LINEAGE_REF)
+    const folded = readSlots.length > LINEAGE_MAX_SLOTS
+    const slots = folded || !readSlots.length ? [whole] : readSlots
+    // Folded slots go into the digest by unqualified table, as `tables` do.
+    const unqualifiedSlot = (slot: string) =>
+      splitRefs(slot)
+        .map((ref) => {
+          const split = splitRef(ref)
+          return `${split.tables.map((t) => splitTable(t).name).sort().join("|")}.${split.column}`
+        })
+        .join(LINEAGE_REF)
+    const digest = createHash("sha256")
+      .update([text, ...tables, ...(folded ? readSlots.map(unqualifiedSlot) : [])].join(LINEAGE_HASH_INPUT))
+      .digest("base64")
+    return `${digest}${LINEAGE_PARTS}${whole}${LINEAGE_PARTS}${slots.join(LINEAGE_SLOT)}${LINEAGE_PARTS}${[...new Set(via)].sort().join(LINEAGE_REF)}`
+  }
+  const lineageVia = (record: string) => splitRefs(record.split(LINEAGE_PARTS)[3])
+  // A digest of a CTE's or nested query's body, white space and case aside,
+  // with each table it reads by its unqualified name: the database and schema
+  // are the environment's.
+  const tableNames = [...new Set([...sources.values()].flat().filter((src) => !byScope.has(src.name)).map((src) => src.name))]
+    .filter((name) => splitTable(name).prefix)
+    .sort((a, b) => b.length - a.length)
+  const bare = (name: string) => name.replace(/["\x60]/g, "").toLowerCase()
+  // Identifier quotes are dropped first, so a quoted relation
+  // (`"analytics"."prod"."customers"`) loses its prefix too.
+  const unqualified = (body: string) =>
+    tableNames.reduce(
+      (text, name) => text.split(bare(name)).join(bare(splitTable(name).name)),
+      body.replace(/'(?:[^']|'')*'|["\x60]/g, (m) => (m.startsWith("'") ? m : "")),
     )
+  // A CTE the body reads stands in it by its own digest, not its name: a
+  // chain renamed as a whole keeps every digest.
+  const cteNames = [...scopeBody.keys()].filter((name) => /^[A-Za-z_]\w*$/.test(name))
+  const named = cteNames.length ? new RegExp(`'(?:[^']|'')*'|(?<![\\w$])(?:${cteNames.join("|")})(?![\\w$])`, "gi") : undefined
+  const bodyTexts = new Map<string, string>()
+  const bodyDigests = new Map<string, string>()
+  // CTEs whose digest is being computed: one that reads itself (a recursive
+  // CTE) keeps its name there.
+  const digesting = new Set<string>()
+  const textOf = (raw: string): string => {
+    const flat = lowerOutsideLiterals(normalizeItem(raw))
+    const text = !named
+      ? flat
+      : flat.replace(named, (m: string): string => {
+          const name = cteNames.find((n) => n.toLowerCase() === m)
+          return m.startsWith("'") || !name || digesting.has(name) ? m : `\u00a7${bodyDigest(name)}`
+        })
+    return unqualified(text)
+  }
+  const bodyText = (scope: string): string => textOf(scopeBody.get(scope) ?? scope)
+  function bodyDigest(scope: string): string {
+    let digest = bodyDigests.get(scope)
+    if (digest === undefined) {
+      digesting.add(scope)
+      const body = bodyText(scope)
+      digesting.delete(scope)
+      digest = createHash("sha256").update(body).digest("base64")
+      bodyDigests.set(scope, digest)
+      bodyTexts.set(digest, body)
+    }
+    return digest
+  }
+  const viaOf = (scope: string, rows = false) =>
+    `${bodyDigest(scope)}${VIA_NAME}${scope}${VIA_NAME}${shapesRows(scope) ? "s" : ""}${rows ? "r" : ""}`
+  // The body keeps or combines rows its own way (a filter, a join, a grouping).
+  const ROW_SHAPING = /\b(?:where|join|group\s+by|having|qualify|limit|distinct|union|intersect|except|sample|tablesample)\b/i
+  const shapesRows = (scope: string) => ROW_SHAPING.test((scopeBody.get(scope) ?? "").replace(/'(?:[^']|'')*'/g, "''"))
+  // The select list of the CTE or nested query hides what a column is: a
+  // modified `*` (`* replace (…)`, `* exclude (…)`) or unnamed columns.
+  const opaqueColumns = (scope: string) =>
+    (byScope.get(scope) ?? []).some((i) => (STAR_PREFIX.test(i.text) && !STAR.test(i.text)) || UNNAMED_COLUMNS.test(i.text))
+  // `record` as read through the CTE or nested query `scope`.
+  const through = (record: string, scope: string) => {
+    const parts = record.split(LINEAGE_PARTS)
+    parts[3] = [...new Set([...splitRefs(parts[3]), viaOf(scope)])].sort().join(LINEAGE_REF)
+    return parts.join(LINEAGE_PARTS)
+  }
+  const lineageDigest = (record: string) => record.split(LINEAGE_PARTS)[0]
+  const lineageSlots = (record: string) => (record.split(LINEAGE_PARTS)[2] ?? "").split(LINEAGE_SLOT)
+  // The records of `column` as the CTE or subquery `src` outputs it: its own,
+  // or, for a column one of its plain `*` items passes on, the source column
+  // that `*` reads, as if named.
+  const passedOn = (src: Source, column: string, seen: Set<string>): string[] => {
+    const out = resolve(src.name, seen)
+    if (out.names.has(column)) return [...(out.lineage.get(column) ?? [])].map((r) => through(r, src.name))
+    return out.stars.map((st) => lineageRecord("", resolveRef(src.name, st.branch, st.qualifier, column, seen).reads, [], [viaOf(src.name)]))
   }
   const resolve = (scope: string, seen: Set<string>): ScopeOutputs => {
     const cached = memo.get(scope)
@@ -1167,9 +1740,10 @@ export function finalOutputs(sql: string): FinalOutputs {
     const inner = innerOf(seen, scope)
     const raw = new Map<string, Set<string>>()
     const names = new Set<string>()
-    const signatures = new Map<string, Set<string>>()
+    const lineage = new Map<string, Set<string>>()
     const reads = new Map<string, Set<string>>()
     const stars: ScopeOutputs["stars"] = []
+    const unmapped = new Set<string>()
     const addTo = (map: Map<string, Set<string>>, name: string, values: Iterable<string>) => {
       const set = map.get(name) ?? new Set<string>()
       for (const v of values) set.add(v)
@@ -1177,11 +1751,35 @@ export function finalOutputs(sql: string): FinalOutputs {
     }
     const scopeItems = byScope.get(scope) ?? []
     const firstNames = new Map(scopeItems.filter((i) => i.branch === 0).map((i) => [i.position, i.name]))
-    const readBodies = new Set<string>()
+    // The columns an item outputs, in order: one; for a `*` over CTEs or
+    // subqueries whose columns are all known, theirs; else unknown (a `*` over
+    // a table, `* exclude (…)`, `unnest(…)`, or over a `using`/`natural` join,
+    // which outputs each merged column once).
+    const columnsOf = (item: SelectItem): Array<string | undefined> | undefined => {
+      if (!STAR.test(item.text)) return STAR_PREFIX.test(item.text) || UNNAMED_COLUMNS.test(item.text) ? undefined : [item.name]
+      if (merged.has(`${scope}#${item.branch}`)) return undefined
+      const q = /([^.]+)\.\*$/.exec(item.text)?.[1]
+      const srcs = (sources.get(`${scope}#${item.branch}`) ?? []).filter((src) => !q || src.alias === unquote(q) || src.name === unquote(q))
+      const parts = srcs.map((src) => (isDerived(src, scope, seen) ? resolve(src.name, inner).layout : undefined))
+      return srcs.length && parts.every((p) => p) ? parts.flatMap((p) => p!) : undefined
+    }
+    // Each item's first output column (unknown past a `*` with unknown columns),
+    // and the first branch's names by column up to its first unknown `*`.
+    const ordinal = new Map<SelectItem, number>()
+    const offsets = new Map<number, number | undefined>()
+    const firstColumns: Array<string | undefined> = []
+    let layout: Array<string | undefined> | undefined = firstColumns
+    for (const item of [...scopeItems].sort((a, b) => a.branch - b.branch || a.position - b.position)) {
+      const offset = offsets.has(item.branch) ? offsets.get(item.branch) : 0
+      const columns = offset === undefined ? undefined : columnsOf(item)
+      if (offset !== undefined) ordinal.set(item, offset)
+      offsets.set(item.branch, columns && offset !== undefined ? offset + columns.length : undefined)
+      if (item.branch !== 0 || !layout) continue
+      if (columns) firstColumns.push(...columns)
+      else layout = undefined
+    }
     for (const item of scopeItems) {
       const derived = (sources.get(`${scope}#${item.branch}`) ?? []).filter((src) => isDerived(src, scope, seen))
-      const bodies = derived.map((src) => resolve(src.name, inner).body).sort()
-      for (const b of bodies) readBodies.add(b)
       if (STAR.test(item.text)) {
         const qualifier = /([^.]+)\.\*$/.exec(item.text)?.[1]
         const q = qualifier ? unquote(qualifier) : undefined
@@ -1191,35 +1789,144 @@ export function finalOutputs(sql: string): FinalOutputs {
           const out = resolve(src.name, inner)
           for (const n of out.names) names.add(n)
           for (const [n, cols] of out.raw) addTo(raw, n, cols)
-          for (const [n, sigs] of out.signatures) addTo(signatures, n, [...sigs].map((sig) => `*${sig}`))
+          for (const [n, records] of out.lineage) addTo(lineage, n, [...records].map((r) => through(r, src.name)))
           for (const [n, cols] of out.reads) addTo(reads, n, cols)
+          for (const r of out.unmapped) unmapped.add(r)
         }
         continue
       }
-      const name = item.branch === 0 ? item.name : firstNames.get(item.position)
-      if (!name) continue
-      names.add(name)
-      addTo(signatures, name, [`${signatureText(item, scope)}\u0001${bodies.join("\u0002")}`])
-      if (item.rawColumn) {
-        const refs = resolveRef(scope, item.branch, item.rawQualifier, item.rawColumn, seen)
-        addTo(raw, name, refs.raw)
-        addTo(reads, name, refs.reads)
-      } else {
-        reads.set(name, reads.get(name) ?? new Set())
-        for (const r of item.reads ?? []) addTo(reads, name, resolveRef(scope, item.branch, r.qualifier, r.column, seen).reads)
-        // An expression whose column reads parse to nothing is not known to read
-        // nothing: it is never "already exposed" by its reads (the signature may
-        // still match). Only a constant reads nothing.
-        if (!item.reads?.length && !item.constant) addTo(reads, name, unresolved(name))
+      // A later branch's item takes the first branch's name at its column: past
+      // a `*` of known columns, through them (`select *, 'web' as channel from c`
+      // puts `channel` after all of `c`'s columns); where a `*`'s columns are
+      // unknown (a table, a `ref()`), at its position among the select items.
+      let name = item.name
+      if (item.branch > 0) {
+        const at = ordinal.get(item)
+        name = at !== undefined && at < firstColumns.length ? firstColumns[at] : firstNames.get(item.position)
       }
+      if (!name && item.branch === 0) continue
+      // Each read follows only the CTE or subquery it comes from: a qualifier
+      // names one source; an unqualified read may come from any that has it.
+      const srcs = sources.get(`${scope}#${item.branch}`) ?? []
+      const fromScopes = (qualifier: string | undefined, column: string) => {
+        const named = qualifier ? sourceNamed(srcs, qualifier) : undefined
+        const from = named ? [named].filter((src) => derived.includes(src)) : derived
+        return from.filter((src) => named || resolve(src.name, inner).names.has(column) || resolve(src.name, inner).stars.length)
+      }
+      // The records of a column read: those of the CTE or subquery column it
+      // reads, else the table column read as is; none when no source explains it.
+      const recordsOf = (qualifier: string | undefined, column: string) => {
+        const passed = fromScopes(qualifier, column).flatMap((src) => passedOn(src, column, inner))
+        if (passed.length) return passed
+        const read = resolveRef(scope, item.branch, qualifier, column, seen).reads
+        return [...read].some((r) => !r.startsWith("?")) ? [lineageRecord("", read)] : []
+      }
+      const refs = item.rawColumn
+        ? resolveRef(scope, item.branch, item.rawQualifier, item.rawColumn, seen)
+        : {
+            raw: new Set<string>(),
+            reads: union((item.reads ?? []).map((r) => resolveRef(scope, item.branch, r.qualifier, r.column, seen).reads)),
+          }
+      // An expression whose column reads parse to nothing is not known to read
+      // nothing: it is never "already exposed" by its reads (its computation may
+      // still match). Only a constant reads nothing.
+      if (!item.rawColumn && !item.reads?.length && !item.constant) refs.reads = unresolved(name ?? "")
+      // A column read as is keeps the records of the column it reads. A computed
+      // one gets one record: its expression, lowercased outside literals, with
+      // each column read that a source explains replaced by that column's
+      // records, so neither the qualifier (`email`, `l.email`, `leads.email`) nor
+      // what a CTE, subquery or alias is called counts, while which column sits
+      // in which argument does (`coalesce(m.email, r.email)` reversed).
+      let records: string[]
+      if (item.rawColumn) records = recordsOf(item.rawQualifier, item.rawColumn)
+      else {
+        const expr = splitAlias(item.text).expr
+        // `exact` is `text` with literal contents kept: the same offsets.
+        const aligned = item.exact.length === item.text.length
+        let text = aligned ? item.exact.slice(0, expr.length) : item.text.slice(0, expr.length)
+        // Each column read that a source explains becomes the digests of its
+        // records, and its slots follow in reading order. Inside a row clause
+        // (`over (partition by c.id)`), which does not choose the value, only
+        // a qualifier naming one of the select's sources is dropped.
+        // A read no source explains keeps its text, with the bodies of the
+        // CTEs and nested queries whose select list hides its columns: what
+        // they compute is then unknown, so any change to them counts.
+        const unexplained = (qualifier: string | undefined) => {
+          const named = qualifier ? sourceNamed(srcs, qualifier) : undefined
+          const from = (named ? [named] : srcs).filter((src) => derived.includes(src) && opaqueColumns(src.name))
+          return from.map((src) => bodyDigest(src.name)).sort().join(READ_DIGEST_SEPARATOR)
+        }
+        const replaced = (read: { qualifier?: string; column: string; start: number; end: number }, slotted: boolean) => {
+          let upstream = recordsOf(read.qualifier, read.column).sort()
+          // A qualifier that names no source may be a column holding the
+          // field (`s.e` on a struct `s`): then the read is of that column.
+          const field = !upstream.length && read.qualifier && !sourceNamed(srcs, read.qualifier) ? recordsOf(undefined, read.qualifier).sort() : []
+          if (field.length) upstream = field
+          if (!upstream.length) {
+            const bodies = slotted ? unexplained(read.qualifier) : ""
+            const to = bodies ? `${text.slice(read.start, read.end)}${READ_MARK}?${bodies}${READ_MARK}` : text.slice(read.start, read.end)
+            return { start: read.start, end: read.end, to, slots: [] as string[], via: [] as string[] }
+          }
+          const digests = upstream.map(lineageDigest).join(READ_DIGEST_SEPARATOR)
+          // A struct field keeps its name.
+          const via = upstream.flatMap(lineageVia)
+          const fieldName = field.length ? `.${read.column}` : ""
+          return {
+            start: read.start,
+            end: read.end,
+            to: `${READ_MARK}${digests}${READ_MARK}${fieldName}`,
+            slots: slotted ? upstream.flatMap(lineageSlots) : [],
+            via,
+          }
+        }
+        // Each column read becomes the digests of its records, and its slots
+        // follow in reading order. A column inside a row clause
+        // (`over (partition by c.id)`) is replaced the same way, without a
+        // slot: which source it comes from counts, how it is qualified does not.
+        const valueEdits = columnReadSpans(expr).map((read) => replaced(read, true))
+        // A row-clause column decides which rows meet. A CTE or nested query
+        // on its way is marked when it has rows of its own: it filters, joins
+        // or groups, or the value itself is not read through it (it is a
+        // joined source). `lineageCovered` then tells a new one apart.
+        const valueScopes = new Set(valueEdits.flatMap((e) => e.via).map((entry) => viaEntry(entry).name))
+        const ownRows = (entry: string) => {
+          const { name } = viaEntry(entry)
+          return shapesRows(name) || !valueScopes.has(name) ? viaOf(name, true) : entry
+        }
+        const clauseEdits = rowClauseReads(expr)
+          .map((read) => replaced(read, false))
+          .map((e) => ({ ...e, via: e.via.map(ownRows) }))
+        const edits = [...valueEdits, ...clauseEdits].sort((a, b) => a.start - b.start)
+        for (const edit of [...edits].reverse()) text = `${text.slice(0, edit.start)}${edit.to}${text.slice(edit.end)}`
+        // Where the offsets differ, the edits ran on the masked text: its
+        // literals are added back as written.
+        if (!aligned) text += (item.exact.match(/'(?:[^']|'')*'/g) ?? []).join(READ_DIGEST_SEPARATOR)
+        records = [lineageRecord(lowerOutsideLiterals(text), refs.reads, edits.flatMap((e) => e.slots), edits.flatMap((e) => e.via))]
+      }
+      // A column read as is that no source explains: as for a computed read.
+      if (!records.length) {
+        const named = item.rawQualifier ? sourceNamed(srcs, item.rawQualifier) : undefined
+        const bodies = (named ? [named] : srcs)
+          .filter((src) => derived.includes(src) && opaqueColumns(src.name))
+          .map((src) => bodyDigest(src.name))
+          .sort()
+        records = [lineageRecord(bodies.length ? `${READ_MARK}?${bodies.join(READ_DIGEST_SEPARATOR)}${READ_MARK}` : "", refs.reads)]
+      }
+      if (!name) {
+        for (const r of records) unmapped.add(r)
+        continue
+      }
+      names.add(name)
+      addTo(lineage, name, records)
+      addTo(raw, name, refs.raw)
+      addTo(reads, name, refs.reads)
     }
     for (const [n, cols] of raw) if (!cols.size) raw.delete(n)
-    const body = [scopeItems.map((i) => signatureText(i, scope)).join(","), ...[...readBodies].sort()].join("\u0003")
-    const result = { raw, names, signatures, reads, stars, body }
+    const result = { raw, names, lineage, reads, unmapped, stars, layout }
     memo.set(scope, result)
     return result
   }
-  const { raw, names, signatures, reads, stars } = resolve(ROOT_SCOPE, new Set())
+  const { raw, names, lineage, reads, unmapped, stars, layout } = resolve(ROOT_SCOPE, new Set())
   // The raw refs a `*` passes `col` through as. Unlike an unqualified column
   // read over several sources (one combined ref: it comes from exactly one of
   // them), a `*` passes every source's columns through, so each source is
@@ -1269,7 +1976,12 @@ export function finalOutputs(sql: string): FinalOutputs {
     union(stars.map((st) => starRefs(ROOT_SCOPE, st.branch, st.qualifier, column, new Set())))
   const prefixes = new Set<string>()
   for (const list of sources.values()) for (const src of list) if (!byScope.has(src.name)) prefixes.add(splitTable(src.name).prefix)
-  return { raw, names, signatures, reads, passthrough: stars.length > 0, starRaw, prefixes }
+  const bodies = new Map([...scopeBody.keys()].map((scope) => [scope, bodyDigest(scope)]))
+  for (const scope of scopeBody.keys()) bodyDigest(scope)
+  const rootText = textOf(rootBody.replace(/;\s*$/, ""))
+  const rootBranches = new Set((byScope.get(ROOT_SCOPE) ?? []).map((i) => i.branch)).size
+  const unionStar = rootBranches > 1 && stars.some((st) => st.branch > 0 || !layout)
+  return { raw, names, lineage, reads, unmapped, passthrough: stars.length > 0, starRaw, prefixes, bodies, bodyTexts, rootText, unionStar, unionBranches: rootBranches, unfollowed: unmodelled || misread || unknownSources.size > 0 }
 }
 
 /** A Jinja statement tag that emits no text of its own: control flow and `set`. */
@@ -1344,6 +2056,45 @@ function namesRow(expr: string, name: string): boolean {
   const e = expr.replace(TYPED_LITERAL, (literal) => " ".repeat(literal.length))
   return columnUses(e, name).some(
     (use) => !use.qualifier && !use.path && !NOT_A_ROW_BEFORE.test(e.slice(0, use.at)) && !/^["\x60]?[\w$]+["\x60]?'/.test(e.slice(use.at)),
+  )
+}
+
+/** Calls that output columns the SQL never names: a struct or array expanded
+ *  (`unnest(payload)`, `untuple(t)`, `inline(arr)`), a name or position
+ *  resolved at run time (`identifier($col)`, `$2`). */
+const UNNAMED_COLUMNS = /(?<![\w$."`])(?:unnest|untuple|inline(?:_outer)?|identifier)\s*\(|(?<![\w$])\$\d+/i
+
+/** A source whose columns go by names the SQL gives them there: an alias with
+ *  a column list after a Jinja relation (`{{ ref('c') }} as t(id, e)`), a
+ *  `pivot` / `unpivot`, or a `columns(…)` selector anywhere. */
+const RENAMING_SOURCE =
+  /\}\}\s+(?:as\s+)?(?!(?:using|on|where|group|order|limit|union|join|left|right|inner|full|cross|natural|lateral|qualify|having|window|tablesample|sample)\b)[A-Za-z_]\w*\s*\(|(?<![\w$."`])(?:un)?pivot\b|(?<![\w$."`])columns\s*\(/i
+
+/**
+ * Every output column of the final query is named by a select item the parser
+ * understood: the SQL is modelled and read as written (a final query without a
+ * select list, `table c` or `from c`, is unmodelled), and no item of any
+ * branch of the root scope is Jinja that may stand for columns, a source as a
+ * whole row (`select c`, `to_json(c)`, as `namesRow` reads it), or a call that
+ * outputs unnamed columns (`UNNAMED_COLUMNS`), and no source gives its columns
+ * other names (`RENAMING_SOURCE`). A `*` is left to the caller.
+ */
+export function explicitProjection(sql: string): boolean {
+  const { items, sources, unmodelled, misread, jinjaItems } = parseSelects(sql)
+  if (unmodelled || misread || RENAMING_SOURCE.test(sql)) return false
+  const root = items.filter((i) => i.scope === ROOT_SCOPE)
+  return (
+    root.length > 0 &&
+    root.every((item) => {
+      if (jinjaItems.has(item) || UNNAMED_COLUMNS.test(item.text)) return false
+      // A source's alias, name, and for an unaliased `ref`/`source` its model.
+      const rows = (sources.get(`${ROOT_SCOPE}#${item.branch}`) ?? []).flatMap((src) => {
+        const model = !src.alias && /["']([^"']+)["'][^"']*$/.exec(src.short ?? src.name)?.[1]
+        return [src.alias, src.name, src.short, model || undefined].filter((x): x is string => !!x)
+      })
+      const { expr } = splitAlias(item.text)
+      return !rows.some((row) => namesRow(expr, row))
+    })
   )
 }
 
@@ -1927,7 +2678,7 @@ export function rawReach(sql: string): RawReach {
     masked ??= maskSql(sql)
     if (!lineStarts) {
       lineStarts = [0]
-      for (let i = 0; i < masked.length; i++) if (masked[i] === "\n") lineStarts.push(i + 1)
+      for (let i = 0; i < sql.length; i++) if (sql[i] === "\n") lineStarts.push(i + 1)
     }
     const start = lineStarts[line - 1]
     if (start === undefined) return false
