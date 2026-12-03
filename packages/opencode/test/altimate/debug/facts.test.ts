@@ -419,7 +419,7 @@ describe("runtime health", () => {
     expect(sizeOf(dir, 3)).toEqual({ bytes: 8 })
     // An unreadable folder marks the size partial, and the folders beside it are still counted. Each of p and q
     // holds a locked folder, so whichever is walked first, its locked folder is reached while the other waits.
-    if (process.getuid?.() !== 0) {
+    if (process.platform !== "win32" && process.getuid?.() !== 0) {
       const root = tmp()
       const locked = ["p", "q"].map((d) => {
         fs.mkdirSync(path.join(root, d, "locked"), { recursive: true })
