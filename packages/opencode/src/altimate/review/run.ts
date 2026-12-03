@@ -541,6 +541,8 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
     grepFiles: (pattern, files) => grepFixedInFiles(gitRoot, opts.head, pattern, files),
     // A git object is never a symlink target; the working tree can hold one.
     isSymlink: opts.head ? undefined : (p) => isSymlinkInside(gitRoot, p),
+    // Every changed path (filtered by the orchestrator): the AI's test-gap list and the verifier's test files.
+    prFiles: collected.map((f) => f.path),
     prTitle: opts.prTitle,
     prBody: opts.prBody,
     explainTier: opts.explainTier,

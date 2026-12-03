@@ -26,6 +26,7 @@ import {
   jsonArrays,
   maskForAi,
   mayHoldCredentials,
+  promptPathList,
   streamUsage,
   untilAborted,
 } from "./ai-review"
@@ -66,6 +67,10 @@ export interface AiVerifyEvidence {
   prBody?: string
   /** Head-side line numbers each changed file adds (see `addedLinesByFile`). */
   addedLines: Map<string, Set<number>>
+  /** Test files the PR changes (repo-relative) that are not dbt files of the lane, such as
+   *  `integration_tests/` models or Python tests: readable on the head side when under the
+   *  dbt project and named like a test (`isTestPath`), so a test-coverage claim can be checked. */
+  prTestFiles?: string[]
 }
 
 export type Decision = "keep" | "discard" | "summary"
@@ -424,12 +429,20 @@ export function hunkAround(diff: string | undefined, line?: number): string {
     : text || "(the line is outside the diff)"
 }
 
-/** The user message for one batch: the PR title and each candidate with its hunk. Not the whole file, not the grounding. */
+/** Most PR test paths listed in a verifier message. */
+const PR_TEST_FILES_MAX = 40
+
+/** The user message for one batch: the PR title and each candidate with its hunk. Not the whole file, not the grounding.
+ *  A batch with a test-coverage claim also lists the PR's readable test files (paths only). */
 export function buildVerifyMessage(
   prTitle: string | undefined,
   candidates: Array<{ id: string; finding: Finding; diff?: string; kind?: string }>,
+  testFiles: string[] = [],
 ): string {
-  const parts = [`PR: ${(prTitle ?? "(untitled)").slice(0, 200)}`, "", "Candidates:"]
+  const parts = [`PR: ${(prTitle ?? "(untitled)").slice(0, 200)}`]
+  if (testFiles.length && candidates.some((c) => c.finding.category === "test_coverage"))
+    parts.push("", "Test files this PR changes (paths only; read_file opens their head side):", ...promptPathList(testFiles, PR_TEST_FILES_MAX))
+  parts.push("", "Candidates:")
   for (const { id, finding: f, diff, kind } of candidates) {
     // Parity with the finder (`fileSection`): a supporting file's diff is masked; a model's SQL is sent as is.
     const hunk = hunkAround(MODEL_KINDS.has(kind) ? diff : maskForAi(diff), f.startLine)
@@ -851,6 +864,23 @@ function globRegex(glob: string): RegExp {
   return new RegExp(`^${re}$`)
 }
 
+/** A path named like a test: under a `tests/`, `test/` or `integration_tests/` folder, or `test_*.py`, `*_test.*`, `*.spec.*`. */
+const TEST_PATH = /(^|\/)(tests?|integration_tests)\/|(^|\/)test_[^/]+\.py$|_test\.[A-Za-z0-9]+$|\.spec\.[A-Za-z0-9]+$/i
+export function isTestPath(p: string): boolean {
+  return TEST_PATH.test(p)
+}
+
+/** The PR's test files the verifier may read (head side): inside the dbt project, named like a test, not credential-named. */
+export function readableTestFiles(ev: Pick<AiVerifyEvidence, "prTestFiles" | "projectRoot">): string[] {
+  const root = ev.projectRoot ? ev.projectRoot.replace(/^\.?\/+/, "").replace(/\/+$/, "") + "/" : ""
+  const out = new Set<string>()
+  for (const p of ev.prTestFiles ?? []) {
+    const clean = cleanPath(p)
+    if (clean && (!root || clean.startsWith(root)) && isTestPath(clean.slice(root.length)) && !mayHoldCredentials(clean)) out.add(clean)
+  }
+  return [...out]
+}
+
 /**
  * The one allowlist for the verifier's file tools (`read_file`,
  * `compiled_sql`, `equivalence`, `grain`, `grep_project`, `model_columns`):
@@ -859,6 +889,9 @@ function globRegex(glob: string): RegExp {
  *   directories. Never any other changed file, nothing outside the project;
  * - never a credential-named file (`mayHoldCredentials`), never a symlink in a
  *   working-tree review, never content that holds a private key;
+ * - also readable, head side only: test files the PR changes inside the
+ *   project that are named like tests (`isTestPath`: `tests/`,
+ *   `integration_tests/`, `test_*.py`, `*_test.*`, `*.spec.*`);
  * - the old side only for a dbt model, macro, test, snapshot or yml file, so a
  *   PR that removes a secret from another file cannot hand it to the provider;
  * - project search: tracked `.sql`/`.yml`/`.yaml`/`.md` files under the dbt
@@ -883,6 +916,9 @@ export function verifierPaths(ev: AiVerifyEvidence, graph: Graph = { parents: []
     const clean = cleanPath(p)
     if (clean && under(clean, dbtDirs) && !mayHoldCredentials(clean) && /\.(sql|py|ya?ml|csv)$/i.test(clean)) readable.add(clean)
   }
+  // The PR's other test files: head side only (`oldSideOk` is false for them).
+  const headOnly = new Set(readableTestFiles(ev).filter((p) => !readable.has(p)))
+  for (const p of headOnly) readable.add(p)
   const list = [...readable]
   /** The allowed path a tool argument names (repo- or project-relative), or undefined. */
   const resolve = (p: unknown): string | undefined => {
@@ -892,7 +928,8 @@ export function verifierPaths(ev: AiVerifyEvidence, graph: Graph = { parents: []
     const hits = list.filter((a) => a.endsWith("/" + want))
     return hits.length === 1 ? hits[0] : undefined
   }
-  const oldSideOk = (p: string) => (kindOf.has(p) ? OLD_SIDE_KINDS.has(kindOf.get(p)) : /\.(sql|py|ya?ml)$/i.test(p))
+  const oldSideOk = (p: string) =>
+    !headOnly.has(p) && (kindOf.has(p) ? OLD_SIDE_KINDS.has(kindOf.get(p)) : /\.(sql|py|ya?ml)$/i.test(p))
   const grepOk = (p: string) =>
     !mayHoldCredentials(p) && (GREP_EXT.test(p) ? under(p, dbtDirs) : /\.py$/i.test(p) && under(p, dirs.model))
   return {
@@ -937,7 +974,7 @@ export function verifierTools(
 
   return {
     read_file: {
-      description: "Up to 200 numbered lines of a dbt file under review, its dbt parents or direct children.",
+      description: "Up to 200 numbered lines of a dbt file under review, its dbt parents or direct children, or a PR test (head).",
       input: z.object({
         path: z.string(),
         side,
@@ -1359,6 +1396,7 @@ export async function runAiVerify(
           diff: fileByPath.get(input.findings[i].file)?.diff,
           kind: fileByPath.get(input.findings[i].file)?.kind,
         })),
+        readableTestFiles(ev),
       )
       return { idx, ids, message }
     })

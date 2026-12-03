@@ -540,6 +540,18 @@ export async function yamlParseFindings(
     if (baseErr) return []
   }
   const at = err.line ? ` (line ${err.line}${err.col ? `, column ${err.col}` : ""})` : ""
+  // Some errors land one past the edit (an unterminated quote fails where the scan ends): anchor
+  // on the added line at or before the error line, else on the error line when a hunk shows it
+  // (a deletion-only edit), else on the file. An error with no line goes on the first added line.
+  const rows = [...walkDiffRows(file.diff)]
+  const added = rows.filter((r) => r.kind === "+")
+  const errLine = err.line
+  const anchor =
+    errLine === undefined
+      ? added[0]
+      : (added.find((r) => r.line === errLine) ??
+        [...added].reverse().find((r) => r.line < errLine) ??
+        rows.find((r) => r.kind === " " && r.line === errLine))
   const f = finding(
     file,
     "yaml-parse-error",
@@ -550,7 +562,7 @@ export async function yamlParseFindings(
       ? `A key is defined twice in one mapping${at}. A key indented one level too deep becomes a second entry of the mapping above it; YAML parsers either reject the file or keep only one of the values. Check the indentation of the keys added here.`
       : `The YAML parser stops${at}. ${file.status === "added" ? "dbt fails to read the file." : "The file parsed before this change; dbt fails to read it now."}`,
   )
-  return [err.line ? { ...f, startLine: err.line, endLine: err.line } : f]
+  return [anchor ? { ...f, startLine: anchor.line, endLine: anchor.line } : f]
 }
 
 /** New models named like the public models a `.quickstart/quickstart.yml` lists, but missing from
@@ -629,8 +641,9 @@ const DOC_REF = /\bdoc\s*\(\s*['"](\w+)['"]\s*\)/g
 export type DocLookup = "project" | "package" | "missing" | "unknown"
 
 /** `doc('x')` names this change adds to a yml file that no docs block defines: dbt fails to
- *  parse the project. Only when another `doc()` in the file resolves in the project. A name
- *  that may come from an installed package that could not be searched is listed through
+ *  parse the project. Only when another `doc()` in the file resolves in the project or, when
+ *  the file has no other `doc()`, the project keeps docs blocks of its own (`projectHasDocs`).
+ *  A name that may come from an installed package that could not be searched is listed through
  *  `abstain`, not reported. */
 export async function docRefFindings(
   file: ChangedFile,
@@ -638,6 +651,7 @@ export async function docRefFindings(
   newContent: string | undefined,
   lookup: (name: string) => Promise<DocLookup>,
   abstain?: (reason: string) => void,
+  projectHasDocs?: () => Promise<boolean>,
 ): Promise<Finding[]> {
   if (!newContent || file.status === "deleted") return []
   const before = new Set([...(oldContent ?? "").matchAll(DOC_REF)].map((m) => m[1]))
@@ -656,6 +670,7 @@ export async function docRefFindings(
     .slice(0, 5)
   let resolves = false
   for (const n of others) if ((resolves = (await lookup(n)) === "project")) break
+  if (!others.length && projectHasDocs) resolves = await projectHasDocs()
   if (!resolves) return []
   if (unknown.length)
     abstain?.(
@@ -668,7 +683,7 @@ export async function docRefFindings(
       "warning",
       "sql_correctness",
       `${code(`doc('${name}')`)} has no docs block`,
-      `No ${code(`{% docs ${name} %}`)} block exists in the project's \`.md\` files or its installed packages, while the other \`doc()\` references in this file resolve. dbt fails to parse the project on a \`doc()\` it can't resolve. Add the docs block, or fix the name.`,
+      `No ${code(`{% docs ${name} %}`)} block exists in the project's \`.md\` files or its installed packages, while ${others.length ? "the other \`doc()\` references in this file resolve" : "the project defines its own docs blocks"}. dbt fails to parse the project on a \`doc()\` it can't resolve. Add the docs block, or fix the name.`,
       lines.get(name),
       name,
     ),

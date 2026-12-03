@@ -330,7 +330,9 @@ export async function grepFixedAt(
   // No pathspec would search the whole repository.
   if (!pathspecs.length) return undefined
   const maxHits = opts.maxHits ?? 50
-  const args = ["grep", "-n", "-I", "-F", "--full-name", "-m", String(maxHits), "-e", pattern, ...(ref ? [ref] : []), "--"]
+  // -z: NUL after the path and line number, and paths unquoted (git otherwise
+  // C-quotes non-ASCII names, `"models/caf\303\251/x.yml"`), so callers see canonical paths.
+  const args = ["grep", "-z", "-n", "-I", "-F", "--full-name", "-m", String(maxHits), "-e", pattern, ...(ref ? [ref] : []), "--"]
   args.push(...pathspecs.map((p) => `:(${opts.literal ? "top,literal" : "top"})${p}`))
   let out: string
   let failed = false
@@ -345,7 +347,7 @@ export async function grepFixedAt(
   const hits: Array<{ path: string; line: number; text: string }> = []
   for (const row of out.split("\n")) {
     const rest = ref && row.startsWith(ref + ":") ? row.slice(ref.length + 1) : row
-    const m = /^(.+?):(\d+):(.*)$/.exec(rest)
+    const m = /^([^\0]+)\0(\d+)\0(.*)$/.exec(rest)
     if (!m) continue
     hits.push({ path: m[1], line: Number(m[2]), text: m[3].slice(0, 300) })
     if (hits.length >= maxHits) break

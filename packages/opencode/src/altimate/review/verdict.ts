@@ -311,11 +311,19 @@ export const VerdictEnvelope = z.object({
             cardOmitted: z.boolean().optional(),
             /** Seed data rows not sent. */
             rowsOmitted: z.number().int().nonnegative().optional(),
+            /** Index of the call that carried the file (focused batching only). */
+            batch: z.number().int().nonnegative().optional(),
+            /** The call that carried the file failed: the AI did not review it. */
+            failed: z.boolean().optional(),
           }),
         )
         .optional(),
       /** Sendable files the opt-in coverage quotas kept from the model (the deterministic lanes are unaffected). */
       unsent: z.array(z.string()).optional(),
+      /** Calls that failed (threw, timed out, or answered without a findings list). */
+      failedCalls: z.number().int().nonnegative().optional(),
+      /** Files in the failed calls of a partial failure: not reviewed by the AI. */
+      unreviewed: z.array(z.string()).optional(),
       /** The opt-in dbt-grounded verifier (`ALTIMATE_REVIEW_AI_VERIFY=1`): what it kept and dropped. */
       verifier: z
         .object({

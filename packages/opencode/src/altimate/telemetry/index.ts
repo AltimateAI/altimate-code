@@ -1676,6 +1676,8 @@ export namespace Telemetry {
         ai_cost?: number
         /** Model calls the AI lane made. */
         ai_calls?: number
+        /** Calls of the AI lane that failed (a partial failure when fewer than `ai_calls`). */
+        ai_calls_failed?: number
         /** The AI lane replayed stored generator findings: its tokens, cost and calls are from that earlier run. */
         ai_replayed?: boolean
         /** Opt-in AI verifier outcome: ok | skipped | timeout | error | budget. */

@@ -578,7 +578,11 @@ export function coverageNotes(env: VerdictEnvelope, maxChars = Infinity): string
     notes.push(`Advisory AI review ${what}${env.ai.reason ? `: ${clipReason(env.ai.reason).replace(/\.$/, "")}` : ""}.`)
   } else if (env.ai?.reason) {
     // Some calls answered and some failed: the files in the failed calls were not reviewed by the AI.
-    notes.push(`Advisory AI review partly failed: ${clipReason(env.ai.reason).replace(/\.$/, "")}.`)
+    const lost = env.ai.unreviewed ?? []
+    const files = lost.length
+      ? ` The advisory AI did not review ${lost.length} file(s): ${lost.slice(0, 5).map(codeSpan).join(", ")}${lost.length > 5 ? ` +${lost.length - 5} more` : ""}.`
+      : ""
+    notes.push(`Advisory AI review partly failed: ${clipReason(env.ai.reason).replace(/\.$/, "")}.${files}`)
   }
   // Files over the AI coverage quotas: a note on the AI lane. Only files the
   // deterministic checks reached are said to be checked; the others are in

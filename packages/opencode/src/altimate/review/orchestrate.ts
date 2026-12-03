@@ -19,6 +19,7 @@ import {
   type NotReviewed,
   classifyDbtFile,
   hasOldSide,
+  isExcludedPath,
   looksLikeSourceYml,
   partitionChangedFiles,
   walkDiffLines,
@@ -358,6 +359,9 @@ export interface OrchestrateInput {
   isSymlink?: AiVerifyEvidence["isSymlink"]
   /** Upper bound for the AI lane; past it the review continues without it. Defaults to the lane deadline plus a minute. */
   aiLaneTimeoutMs?: number
+  /** Every file the PR changes (repo-relative), including files outside the dbt project: paths
+   *  for the AI's test-gap list and the verifier's test files; filtered by exclude globs and credential names. */
+  prFiles?: string[]
   /** PR metadata passed to the AI reviewer for intent checking. */
   prTitle?: string
   prBody?: string
@@ -3437,6 +3441,13 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
       )
     return docLookups.get(name)!
   }
+  // The project keeps docs blocks of its own (a `{% docs x %}` in its `.md` files, outside the
+  // installed packages): a file's first `doc()` can then be checked. A failed search stays silent.
+  let docsAny: Promise<boolean> | undefined
+  const projectHasDocs = () =>
+    (docsAny ??= searchFiles("docs ", (p) => /\.md$/i.test(p) && !p.startsWith(installPath))
+      .then((hits) => !!hits?.some((h) => /\{%-?\s*docs\s+\w+\s*-?%\}/.test(h.text)))
+      .catch(() => false))
 
   // schema.yml-level detectors (test removal) — run on changed YAML files
   // regardless of tier, since deleting a guardrail test is always worth flagging.
@@ -3500,7 +3511,7 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
             : detectUnitTestFixtures(file, oldContent, newContent)),
           ...snapshotYmlFindings(file, oldContent, newContent, abstainOn(file)),
           ...detectTestAdequacy({ file, oldContent, newContent, projectYml, layout: input.layout, baseTests, abstain: abstainOn(file) }),
-          ...(lanes.has("dbt_patterns") && input.grepFiles ? await docRefFindings(file, oldContent, newContent, docLookup, abstainOn(file)) : []),
+          ...(lanes.has("dbt_patterns") && input.grepFiles ? await docRefFindings(file, oldContent, newContent, docLookup, abstainOn(file), projectHasDocs) : []),
         ])
       } catch (err) {
         // One malformed schema file degrades that file only.
@@ -3913,6 +3924,11 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     // per-kind quotas in coverage mode); coverage is marked after it answers.
     if (input.aiContextCard && anyManifest) await attachContextCards(aiLaneFiles(aiFiles), input.runner)
     const context = input.aiGraphContext ? await aiGraphContext(aiFiles.map((f) => f.path), input.runner, getContent) : undefined
+    // Paths of the files the PR changes, for the test-gap list and the verifier's test files:
+    // never the user's exclusions or a credential-named file.
+    const prFiles = (input.prFiles ?? input.changedFiles.map((f) => f.path)).filter(
+      (p) => !isExcludedPath(p, input.rubric.exclusions.excludeGlobs) && !mayHoldCredentials(p),
+    )
     // The verifier reads engine SQL first (the same SQL the engine lanes saw), then compiled output.
     const evidence: AiVerifyEvidence | undefined = input.aiVerify
       ? {
@@ -3927,6 +3943,7 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
           projectFiles: input.projectFiles,
           grepFiles: input.grepFiles,
           isSymlink: input.isSymlink,
+          prTestFiles: prFiles,
           readFile: async (p, side) => getContent?.(p, side),
           compiledSql: async (p, side) => {
             const ctx = ctxByPath.get(p)
@@ -3955,6 +3972,7 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
             prTitle: input.prTitle,
             prBody: input.prBody,
             model: input.aiModel,
+            prFiles,
             ...(evidence ? { evidence, shownGrounding } : {}),
           }),
         laneGuard.signal,

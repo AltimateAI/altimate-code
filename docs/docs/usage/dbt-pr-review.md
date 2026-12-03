@@ -312,6 +312,10 @@ What its tools can read:
 - the dbt files the AI lane was given, plus their manifest parents and direct
   children inside the project's dbt directories. No other changed file, and
   nothing outside the dbt project;
+- the head side (never the old side) of test files the PR changes inside the dbt
+  project and named like tests (`tests/`, `test/`, `integration_tests/`,
+  `test_*.py`, `*_test.*`, `*.spec.*`), so a test-coverage finding can be checked;
+  a batch with such a finding lists their paths;
 - the old side only of dbt models, macros, tests, snapshots and yml files;
 - for project search, tracked `.sql`, `.yml`, `.yaml` and `.md` files under the
   dbt directories (`.py` only under model directories). A glob is matched by the
@@ -377,6 +381,47 @@ With coverage, cards or dry run on, the envelope records one entry per file sent
 (`ai.input`): its kind, characters, hunks sent and total, whether anything was
 cut, whether it had a card, and how many seed rows were left out.
 
+### Focused AI batches and the test-gap instruction (opt-in)
+
+| Variable | Default | Effect |
+|----------|---------|--------|
+| `ALTIMATE_REVIEW_AI_FOCUSED=1` | off | Reviews related files together in several smaller calls instead of one call |
+| `ALTIMATE_REVIEW_AI_FOCUS_MIN_FILES` | `7` | Focused: split only when at least this many files are sent |
+| `ALTIMATE_REVIEW_AI_FOCUS_BATCH_FILES` | `5` | Focused: files per call |
+| `ALTIMATE_REVIEW_AI_FOCUS_MAX_BATCHES` | `4` | Focused: most calls |
+| `ALTIMATE_REVIEW_AI_TEST_GAP=1` | off | Asks the model to flag a changed macro, materialization or generic test whose new behaviour no test in the PR runs, and appends the PR's other changed paths to each call |
+
+Focused mode groups the files that are sent (the 20-file cap, or the quotas under
+coverage) by what links them: a macro with its adapter variants and the files
+that dispatch to it, a model with the tests and yml that `ref()` or declare it,
+and otherwise files in one directory. Groups larger than `ALTIMATE_REVIEW_AI_FOCUS_BATCH_FILES`
+are split, and the groups are packed into calls of at most that many files. With
+more groups than `ALTIMATE_REVIEW_AI_FOCUS_MAX_BATCHES` calls allow, they are
+balanced by size into that many calls. Each file is in exactly one call. Only the
+per-call size limit (`ALTIMATE_REVIEW_AI_BATCH_CHARS`, set under coverage) can make
+more calls than the maximum, and never more calls than files. A file larger than
+the per-file limit is cut, not split. Two calls run at a time, and every call, the
+verifier included, stops at the lane deadline (`ALTIMATE_REVIEW_AI_LANE_TIMEOUT_MS`);
+no call starts after it. Each call carries the PR title and description (capped as
+below), the grounding for its own files, and the paths and kinds of up to 40 other
+files in the PR, which it is told not to comment on. Finding ids include the line
+and do not depend on how the files were split.
+
+A call fails when the request fails, times out, or the answer holds no findings
+list (empty, prose, a refusal, cut off). When some calls fail and others answer,
+the lane is still `ok`; the envelope sets `ai.failedCalls` and lists the failed
+calls' files in `ai.unreviewed` (and `failed: true` on their `ai.input` entries),
+and those files stay in "Not reviewed" unless a deterministic check covered them.
+The comment says, for example: *Advisory AI review partly failed: 1 of 4 calls
+failed: the model request failed. See the job log for details. The advisory AI did
+not review 5 file(s): `models/a.sql`, … +1 more.* When every call fails, the lane
+is `error` (or `timeout`). Error text goes to the job log only.
+
+The paths these switches add to a prompt (other files in a focused call, the
+test-gap list of up to 40 changed paths) are file names only: exclude globs and
+credential-named files are left out, and each path is one line with control
+characters removed.
+
 **What is sent to the AI provider:**
 
 | Content | Default | Coverage | Masked |
@@ -388,6 +433,7 @@ cut, whether it had a card, and how many seed rows were left out.
 | Seeds | CSV header, at most three changed rows, row counts | same | yes |
 | Manifest metadata (with cards) | names, types, test names, config fields | same | yes |
 | Unchanged parent files (`ALTIMATE_REVIEW_AI_GRAPH=1`) | up to 8,000 chars each | same | yes, except model SQL |
+| Paths of other changed files (focused, test gap) | up to 40 per call | same | names only |
 
 Masking replaces URL userinfo and credential-shaped values (`password: …`,
 `token=…`, provider-prefixed tokens). It cannot recognise an arbitrary string

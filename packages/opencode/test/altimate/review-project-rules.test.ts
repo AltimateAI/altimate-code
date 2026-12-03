@@ -1160,6 +1160,34 @@ describe("YAML that stops parsing", () => {
     // A syntax parse alone does not make a file reviewed.
     expect(notReviewed(env)).toEqual(expect.arrayContaining([".github/workflows/ci.yml", "selectors.yml"]))
   })
+  test("an unterminated quote fails past the edit: anchors on the added line", async () => {
+    const b = "models:\n  - name: orders\n    columns:\n      - name: total\n        description: Total in USD.\n      - name: ordered_at\n"
+    const h = b.replace("description: Total in USD.", 'description: "Total in USD.')
+    const file: ChangedFile = { path: "models/orders.yml", status: "modified", diff: '@@ -5 +5 @@\n-        description: Total in USD.\n+        description: "Total in USD.\n' }
+    const fs = await check(file, h, b)
+    expect(fs).toHaveLength(1)
+    // The parser stops past the edit; the finding sits on the added line.
+    expect((yamlError(h) as { line?: number }).line).toBeGreaterThan(5)
+    expect(fs[0].startLine).toBe(5)
+  })
+  test("a deletion-only break anchors on the error line the hunk shows", async () => {
+    const b = "models:\n  - name: a\n    columns:\n      - name: id\n"
+    const h = "models:\n  - name: a\n      - name: id\n"
+    const file: ChangedFile = { path: "models/a.yml", status: "modified", diff: "@@ -1,4 +1,3 @@\n models:\n   - name: a\n-    columns:\n       - name: id\n" }
+    const fs = await check(file, h, b)
+    expect(fs).toHaveLength(1)
+    // The parser's error line is a context line of the hunk (no line is added).
+    expect((yamlError(h) as { line?: number }).line).toBeGreaterThan(0)
+    expect(fs[0].startLine).toBe((yamlError(h) as { line?: number }).line!)
+  })
+  test("an error before every added line and outside the hunks stays on the file, not an unrelated added line", async () => {
+    const b = "models:\n  - name: a\n    columns:\n      - name: id\n"
+    const h = "models:\n  - name: a\n      - name: id\n"
+    const file: ChangedFile = { path: "models/a.yml", status: "modified", diff: "@@ -9,0 +9,1 @@\n+# trailing\n" }
+    const fs = await check(file, h, b)
+    expect(fs).toHaveLength(1)
+    expect(fs[0].startLine ?? null).toBeNull()
+  })
   test("a dbt property file that breaks is reported end to end", async () => {
     const env = await prReview([{ path: "models/staging/_staging.yml", head: bad, base, diff: f().diff }])
     expect(ruleIds(env.findings)).toContain("dbt-project-rules:yaml-parse-error")
@@ -1258,6 +1286,28 @@ describe("doc() reference with no docs block", () => {
     expect(reasons).toHaveLength(1)
     expect(reasons[0]).toContain("`email`")
   })
+  describe("a file whose only doc() is the new one", () => {
+    const solo = 'models:\n  - name: orders\n    description: "{{ doc(\'orders_grain\') }}"\n'
+    const added: ChangedFile = { path: "models/orders.yml", status: "added", diff: `@@ -0,0 +1,3 @@\n+${solo.trimEnd().split("\n").join("\n+")}\n` }
+    test("fires when the project keeps its own docs blocks", async () => {
+      const fs = await docRefFindings(added, undefined, solo, async () => "missing", undefined, async () => true)
+      expect(fs.map((x) => x.rule)).toEqual(["dbt-project-rules:doc-block-missing"])
+      expect(fs[0].body).toContain("the project defines its own docs blocks")
+    })
+    test("silent when the project has no docs blocks of its own, or the name may be a package's", async () => {
+      expect(await docRefFindings(added, undefined, solo, async () => "missing", undefined, async () => false)).toHaveLength(0)
+      expect(await docRefFindings(added, undefined, solo, async () => "missing")).toHaveLength(0)
+      // A package that could not be searched still abstains.
+      const reasons: string[] = []
+      expect(await docRefFindings(added, undefined, solo, async () => "unknown", (r) => reasons.push(r), async () => true)).toHaveLength(0)
+      expect(reasons).toHaveLength(1)
+    })
+    test("other doc() names that don't resolve still keep it silent", async () => {
+      const two = solo + '  - name: items\n    description: "{{ doc(\'items_grain\') }}"\n'
+      const both: ChangedFile = { path: "models/orders.yml", status: "modified", diff: `@@ -3,0 +4,2 @@\n+  - name: items\n+    description: "{{ doc('items_grain') }}"\n` }
+      expect(await docRefFindings(both, solo, two, async () => "missing", undefined, async () => true)).toHaveLength(0)
+    })
+  })
   test("end to end: the project's .md files are searched; declared packages that are not in the repository abstain", async () => {
     const searched: string[] = []
     const tree = { "models/docs.md": "{% docs campaign_id %}\nCampaign\n{% enddocs %}\n" }
@@ -1284,6 +1334,32 @@ describe("doc() reference with no docs block", () => {
     })
     expect(ruleIds(inPkg.findings)).not.toContain("dbt-project-rules:doc-block-missing")
     expect((inPkg.scope?.unverified ?? []).filter((u) => u.kind === "abstained")).toEqual([])
+  })
+  describe("end to end: a file whose only doc() is the new one", () => {
+    const solo = 'models:\n  - name: orders\n    description: "{{ doc(\'orders_grain\') }}"\n'
+    const diff = `@@ -0,0 +1,3 @@\n+${solo.trimEnd().split("\n").join("\n+")}\n`
+    const files = [{ path: "models/orders.yml", status: "added" as const, head: solo, diff }]
+    // The project keeps docs blocks of its own, but not `orders_grain`.
+    const own = { "models/docs.md": "{% docs other %}\nOther\n{% enddocs %}\n" }
+    const pkgs = { "packages.yml": "packages:\n  - package: fivetran/hubspot\n    version: 1.0.0\n" }
+    test("no package is declared: fires, and the body says why it is trusted", async () => {
+      const env = await prReview(files, { tree: own, ...fakeRepo(own) })
+      const f = env.findings.find((x) => x.rule === "dbt-project-rules:doc-block-missing")
+      expect(f?.body).toContain("the project defines its own docs blocks")
+      expect(f?.body).not.toContain("other `doc()` references")
+    })
+    test("the project keeps no docs blocks of its own: silent", async () => {
+      const env = await prReview(files, { tree: {}, ...fakeRepo({}) })
+      expect(ruleIds(env.findings)).not.toContain("dbt-project-rules:doc-block-missing")
+    })
+    test("packages declared but not in the repository: silent; a package that defines it: silent", async () => {
+      const declared = { ...own, ...pkgs }
+      const env = await prReview(files, { tree: declared, ...fakeRepo(declared) })
+      expect(ruleIds(env.findings)).not.toContain("dbt-project-rules:doc-block-missing")
+      const installed = { ...declared, "dbt_packages/hubspot/models/docs.md": "{% docs orders_grain %}\nGrain\n{% enddocs %}\n" }
+      const inPkg = await prReview(files, { tree: installed, ...fakeRepo(installed) })
+      expect(ruleIds(inPkg.findings)).not.toContain("dbt-project-rules:doc-block-missing")
+    })
   })
 })
 
@@ -1539,6 +1615,12 @@ describe("SQL text concatenated in Jinja without a space", () => {
   test("a SQL literal ending in a word right at `~`", () => {
     expect(seam("{{ dbt.datediff('changed_at', 'coalesce(lead(changed_at) over (partition by ticket_id' ~ pkg.cols() ~ ' order by changed_at), now()', 'second') }}")).toBe(true)
     expect(seam("{{ 'select id from' ~ relation }}")).toBe(true)
+  })
+  test("double-quoted strings", () => {
+    expect(seam('{% set q = "select " ~ cols ~ "from " ~ rel %}')).toBe(true)
+    expect(seam('{% set q = "select " ~ cols ~ " from " ~ rel %}')).toBe(false)
+    expect(seam('{{ elementary.debug_log("column_snapshot_query - \\n" ~ column_snapshot_query) }}')).toBe(false)
+    expect(seam("{{ log('query: \\n' ~ q) }}")).toBe(false)
   })
   test("twin: the space is inside the string", () => {
     expect(seam("{{ dbt.datediff('changed_at', 'coalesce(lead(changed_at) over (partition by ticket_id ' ~ pkg.cols() ~ ' order by changed_at), now()', 'second') }}")).toBe(false)
