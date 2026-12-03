@@ -321,6 +321,17 @@ describe("the fact queries", () => {
     expect(SNOWFLAKE_QUERY_FACTS_SQL).toContain("COALESCE(q.cloud_credits, 0) / d.cloud_credits")
   })
 
+  test("active periods see every query overlapping them; query counts take only queries ending in the window", () => {
+    // A period from 23:50 to 00:10 across the window's end keeps a query from 23:53 to 00:06 as busy time:
+    // the period query reads queries by start, through a day past the end, with no end-time cut.
+    expect(SNOWFLAKE_PERIOD_FACTS_SQL).toMatch(
+      /FROM SNOWFLAKE\.ACCOUNT_USAGE\.QUERY_HISTORY\s+WHERE START_TIME >= DATEADD\(day, -10, .+?\) AND START_TIME < DATEADD\(day, 1, /,
+    )
+    expect(SNOWFLAKE_PERIOD_FACTS_SQL).not.toMatch(/\bet\s*<|END_TIME\s*</)
+    // The counted queries are the report window's alone.
+    expect(SNOWFLAKE_QUERY_FACTS_SQL).toMatch(/WHERE q\.et >= DATEADD\(day, -7, .+?\) AND q\.et < /)
+  })
+
   test("the windows and filters are the ones the rules are defined on", () => {
     // Seven days plus the hour the first idle window starts early; system warehouse 0 is left out.
     expect(SNOWFLAKE_METERING_FACTS_SQL).toContain("DATEADD(hour, -169,")
