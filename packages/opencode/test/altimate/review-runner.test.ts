@@ -181,7 +181,14 @@ describe("engine handlers that report failure instead of throwing", () => {
     expect(failed).toContain("check")
     expect(failed).toContain("grain")
     // Fixed text; the engine's message goes to the job log.
-    expect(runner.failures!()[0]).toMatchObject({ reason: expect.stringMatching(/^The engine call \w+ failed/), category: "engine_error" })
+    for (const f of runner.failures!())
+      expect(f).toEqual({
+        method: f.method,
+        reason: `The engine call ${f.method} failed${f.method === "dataDiff" ? " (unknown error)" : ""}. See the job log for details.`,
+        count: f.count,
+        category: "engine_error",
+      })
+    expect(runner.failures!().find((f) => f.method === "check")?.reason).toBe("The engine call check failed. See the job log for details.")
   })
 
   test("a SQL parse failure abstains (unknown result) instead of counting as an engine failure", async () => {

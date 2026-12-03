@@ -5,7 +5,7 @@ import { Agent } from "@/agent/agent"
 import { MessageV2 } from "@/session/message-v2"
 import { MessageID, SessionID } from "@/session/schema"
 import { Log } from "@/altimate/util/log"
-import { reportFailure } from "./failure"
+import { logDetail, reportFailure } from "./failure"
 import { Dispatcher } from "../native"
 import { type Finding, type ReviewCategory, type Severity, makeFinding } from "./finding"
 import { readStreamText } from "../llm/stream-text"
@@ -128,15 +128,26 @@ export async function runAiReview(input: AiReviewInput): Promise<AiReviewResult>
     if (!system) return done([], { state: "error", reason: "the core reviewer prompt is unavailable" })
 
     let model: Awaited<ReturnType<typeof Provider.getModel>>
+    let chosen: ReturnType<typeof Provider.parseModel>
     try {
-      const chosen = input.model ? Provider.parseModel(input.model) : await Provider.defaultModel()
+      chosen = input.model ? Provider.parseModel(input.model) : await Provider.defaultModel()
+    } catch (err) {
+      // Nothing configured is a skip, and saying how to fix it is more use than
+      // a log line. Any other failure to pick the model is an error.
+      if (!input.model && err instanceof Error && /^no (providers|models) found$/.test(err.message))
+        return done([], { state: "skipped", reason: NO_DEFAULT_MODEL })
+      return done([], { state: "error", reason: reportFailure("ai_error", { check: "model" }, err).message, model: input.model })
+    }
+    try {
       model = await Provider.getModel(chosen.providerID, chosen.modelID)
     } catch (err) {
-      // An explicitly requested model that cannot be resolved is an error, not
-      // the same as `--no-ai`; only a missing default is a skip, and saying how
-      // to fix it is more use than a log line.
-      if (!input.model) return done([], { state: "skipped", reason: NO_DEFAULT_MODEL })
-      return done([], { state: "error", reason: reportFailure("ai_error", { check: "model" }, err).message, model: input.model })
+      // A model that is configured (explicitly or as the default) but cannot be
+      // resolved is an error, not the same as `--no-ai`.
+      return done([], {
+        state: "error",
+        reason: reportFailure("ai_error", { check: "model" }, err).message,
+        model: input.model ?? `${chosen.providerID}/${chosen.modelID}`,
+      })
     }
     modelLabel = `${model.providerID}/${model.id}`
 
@@ -221,13 +232,13 @@ export async function runAiReview(input: AiReviewInput): Promise<AiReviewResult>
           }),
         )
       } catch (err) {
-        log.warn("skipping malformed ai finding", { error: err })
+        log.warn("skipping malformed ai finding", { error: logDetail(err) })
       }
     }
     log.info("ai review complete", { findings: out.length })
     return done(out, { state: "ok", model: modelLabel })
   } catch (err) {
-    log.error("ai review failed", { error: err })
+    log.error("ai review failed", { error: logDetail(err) })
     if (controller.signal.aborted)
       return done([], { state: "timeout", reason: `no answer within ${Math.round(timeoutMs / 1000)} s`, model: modelLabel })
     return done([], { state: "error", reason: reportFailure("ai_error", { check: "request" }, err).message, model: modelLabel })

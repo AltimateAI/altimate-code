@@ -583,9 +583,13 @@ async function columnBreakageLane(
     const headUnparsed = (runner.abstentions?.() ?? []).some(
       (a) => a.method === "columnLineage" && a.sql?.includes(engineNewSql),
     )
-    if (!headUnparsed) abstain("the column lineage check could not resolve the head's output columns")
-    // With models reading this one, a removed column would break them: say so
-    // as an undecided warning (never blocking) rather than only listing it.
+    // A head the parser could not read is an abstention like any other parse
+    // gap, which does not hold back approval.
+    if (headUnparsed) return []
+    abstain("the column lineage check could not resolve the head's output columns")
+    // The head parsed, but its columns cannot be listed (a `select *` over a
+    // table): with models reading this one, a removed column would break them,
+    // so say so as an undecided warning (never blocking), not only a listing.
     const consumers = await runner.downstreamModels(model)
     if (!consumers.length) return []
     return [
@@ -1421,29 +1425,34 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
         // Jinja model without compiled output is marked unverified instead of
         // producing warnings about its template syntax. The dbt-patterns lane
         // always uses raw (it needs the Jinja).
-        // A blank compiled file is no SQL at all.
-        const engineNewSql =
-          compiledNew !== undefined
-            ? compiledNew.trim()
-              ? compiledNew
+        // A blank compiled file is no SQL at all, on either side.
+        const engineSql = (compiled: string | undefined, raw: string | undefined) =>
+          compiled !== undefined
+            ? compiled.trim()
+              ? compiled
               : undefined
-            : file.kind === "model_sql" && hasJinja(newSql)
+            : file.kind === "model_sql" && hasJinja(raw)
               ? undefined
-              : newSql
-        const engineOldSql = compiledOld ?? (file.kind === "model_sql" && hasJinja(oldSql) ? undefined : oldSql)
-        if (file.status !== "deleted" && newSql && !engineNewSql) {
-          if (input.isDisabledModel?.(file.path)) disabledModels.push(file.path)
-          else
-            unverified.push({
-              path: file.path,
-              // An empty compiled file is a broken compile, not a missing one.
-              reason:
-                compiledNew !== undefined && !compiledNew.trim()
-                  ? "the compiled SQL for the head is empty (re-run dbt compile)"
-                  : "no compiled SQL for the head (run dbt compile)",
-              kind: "not_compiled",
-              side: "head",
-            })
+              : raw
+        const engineNewSql = engineSql(compiledNew, newSql)
+        const engineOldSql = engineSql(compiledOld, oldSql)
+        // A model the manifest marks disabled is listed. dbt does not build it,
+        // so missing compiled SQL is expected and not a gap; every check that
+        // reads its own SQL still runs, since "disabled" comes from the PR's own
+        // manifest and must not let a PR switch off its review.
+        const disabled = file.status !== "deleted" && input.isDisabledModel?.(file.path) === true
+        if (disabled) disabledModels.push(file.path)
+        if (file.status !== "deleted" && newSql && !engineNewSql && !disabled) {
+          unverified.push({
+            path: file.path,
+            // An empty compiled file is a broken compile, not a missing one.
+            reason:
+              compiledNew !== undefined && !compiledNew.trim()
+                ? "the compiled SQL for the head is empty (re-run dbt compile)"
+                : "no compiled SQL for the head (run dbt compile)",
+            kind: "not_compiled",
+            side: "head",
+          })
         } else if (withOld && oldSql && !engineOldSql)
           unverified.push({
             path: file.path,

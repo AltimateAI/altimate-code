@@ -146,7 +146,7 @@ export const ReviewScope = z.object({
   /** Non-model renames with unchanged content, name, role and layer (pure moves): not re-reviewed. */
   movedUnchangedFiles: z.number().int().nonnegative().optional(),
   /** Changed models the manifest marks disabled: dbt does not build them, so
-   *  they are not reviewed and do not hold back approval. */
+   *  missing compiled SQL is not a gap. Their own SQL is still checked. */
   disabledModels: z.array(z.string()).optional(),
   /** Models the engine lanes could not verify, with the reason and its kind:
    *  `failed` (the file's review threw, or a side the diff names could not be
@@ -468,8 +468,13 @@ function maskSecretValues(text: string): string {
 // masks `provided`, not the value); an Oracle `scott/<pw>@db` string and a
 // schemeless `user:<pw>@host`; netrc `password <pw>`, `mysql -p<pw>` and a
 // pgpass line; a YAML block scalar; URL-encoded keys; look-alike characters in
-// a key; double-encoded JSON. It also over-masks: a long absolute file path
-// reads as a blob, and the word after a credential key is taken as its value.
+// a key; double-encoded JSON; a short value after `Bearer,` or `Bearer token,`;
+// a credential key followed by a quoted value with no separator (`password
+// "<value>" rejected`); and the rest of a bare value followed by a quoted or
+// braced one with spaces (the job-log sink in `failure.ts` withholds
+// everything after the first masked value for that reason). It also
+// over-masks: a long absolute file path reads as a blob, and the word after a
+// credential key is taken as its value.
 
 /** An error as one bounded line, for the job log only. No reason, comment,
  *  envelope or telemetry field carries its output: those hold a failure
@@ -530,11 +535,18 @@ export function errorReason(err: unknown, max = 200): string {
  *  common, and blocking every such PR from approval would teach people to
  *  ignore the gate. It is listed as not fully verified instead. A base without
  *  compiled SQL likewise only weakens the base comparison. */
-export function reviewIncomplete(input: Pick<BuildEnvelopeInput, "engineErrors" | "scope">): boolean {
-  if (input.engineErrors?.length) return true
-  return (input.scope?.unverified ?? []).some(
-    (u) => u.kind === "failed" || (u.kind === "not_compiled" && u.side !== "base"),
-  )
+export function reviewIncomplete(
+  input: Pick<BuildEnvelopeInput, "engineErrors" | "scope" | "internalFailure">,
+): boolean {
+  if (input.engineErrors?.length || input.internalFailure) return true
+  return (input.scope?.unverified ?? []).some(holdsBackApproval)
+}
+
+/** One `scope.unverified` entry keeps the run from approving: a file whose
+ *  review failed, or a model without compiled head SQL. Shared by the verdict
+ *  and the comment's banner, so the two cannot disagree. */
+export function holdsBackApproval(u: { kind?: string; side?: string }): boolean {
+  return u.kind === "failed" || (u.kind === "not_compiled" && u.side !== "base")
 }
 
 /** Assemble the verdict envelope (unsigned). Call signEnvelope to sign it. */

@@ -9,7 +9,7 @@ import { createDispatcherRunner, isParseFailure } from "../../src/altimate/revie
 import { Dispatcher } from "../../src/altimate/native"
 import { buildEnvelope, computeIdealVerdict, errorReason, type VerdictEnvelope } from "../../src/altimate/review/verdict"
 import { coverageNotes, renderSummary, verdictHeadline } from "../../src/altimate/review/format"
-import { resolveReviewBase } from "../../src/altimate/review/git"
+import { resolveHeadRef, resolveReviewBase } from "../../src/altimate/review/git"
 import { knownReviewers, TIER_LANES } from "../../src/altimate/review/risk-tier"
 import { tmpdir } from "../fixture/fixture"
 
@@ -61,25 +61,27 @@ const unreadable = (side: "head" | "base") => ({
   category: "file_unreadable" as const,
 })
 
-/** `errorReason` on `build(n)` stays within a wall-clock bound, and doubling
- *  the input does not take ~6 times as long. The bound is generous for a
- *  shared runner (a 13 ms call once took 858 ms in CI); the ratio is what
- *  catches a quadratic scan. Each size is timed twice and the faster run kept,
- *  and the ratio is skipped when the smaller input runs in under 1 ms. */
+/** `errorReason` on `build(n)` stays within a wall-clock bound, and a four
+ *  times larger input takes less than 8 times as long: a linear scan takes
+ *  about 4x, a quadratic one about 16x. The bound is generous for a shared
+ *  runner (a 13 ms call once took 858 ms in CI); the ratio is what catches a
+ *  quadratic scan, and comparing n with n/4 leaves room for timer and GC noise
+ *  that a 2x step does not. Each size is timed three times and the fastest run
+ *  kept; the ratio is skipped when the smaller input runs in under 1 ms. */
 function expectLinearTime(build: (n: number) => string, n: number) {
   const time = (input: string) => {
     let best = Infinity
-    for (let i = 0; i < 2; i++) {
+    for (let i = 0; i < 3; i++) {
       const started = performance.now()
       errorReason(input)
       best = Math.min(best, performance.now() - started)
     }
     return best
   }
-  const half = time(build(Math.max(1, Math.floor(n / 2))))
+  const quarter = time(build(Math.max(1, Math.floor(n / 4))))
   const full = time(build(n))
   expect(full).toBeLessThan(2000)
-  if (half >= 1) expect(full).toBeLessThan(half * 6)
+  if (quarter >= 1) expect(full).toBeLessThan(quarter * 8)
 }
 
 /** Captures the job log (stderr) while `fn` runs. */
@@ -251,6 +253,9 @@ describe("a parse failure is an abstention: listed, not an engine error, approva
     expect(env.scope?.unverified).toEqual([
       { path: "models/m.sql", reason: "the column lineage check could not parse the SQL", kind: "abstained" },
     ])
+    // A parser gap is only listed: no undecided warning, even with a downstream model.
+    expect(env.findings.filter((f) => f.category === "lineage_breakage")).toEqual([])
+    expect(env.idealVerdict).toBe("APPROVE")
     expectAbstained(env, "the column lineage check could not parse the SQL")
   })
 
@@ -611,6 +616,34 @@ describe("the engine-failure note survives a busy comment", () => {
     const lines = summary.split("\n").filter((l) => l.includes("not fully verified"))
     expect(lines.length).toBeGreaterThan(0)
     for (const line of lines) expect(line).toMatch(/`models\/[^`]+\.sql`/)
+  })
+})
+
+describe("internal errors are told apart from engine failures", () => {
+  test("an internal_error entry renders as a review check, not an engine check", () => {
+    const env = buildEnvelope({
+      findings: [],
+      tier: "lite",
+      mode: "gate",
+      engineErrors: [
+        { method: "sibling_consistency", reason: "r", count: 1, category: "internal_error" },
+        { method: "check", reason: "r", count: 2, category: "engine_error" },
+      ],
+    })
+    const md = renderSummary(env)
+    expect(md).toContain("> ℹ️ 1 engine check(s) failed and 1 review check(s) hit an internal error; this verdict is not a clean approval.")
+    expect(md).toContain("Engine checks that failed and did not run: `check` ×2.")
+    expect(md).toContain("Review checks that hit an internal error and did not run: `sibling_consistency` ×1.")
+    const onlyInternal = renderSummary(
+      buildEnvelope({ findings: [], tier: "lite", mode: "gate", engineErrors: [{ method: "topology_equivalence", reason: "r", count: 1, category: "internal_error" }] }),
+    )
+    expect(onlyInternal).not.toContain("engine check")
+  })
+
+  test("an envelope with internalFailure is never APPROVE", () => {
+    const env = buildEnvelope({ findings: [], tier: "lite", mode: "gate", internalFailure: true })
+    expect(env.idealVerdict).toBe("COMMENT")
+    expect(env.verdict).not.toBe("APPROVE")
   })
 })
 
@@ -1065,9 +1098,10 @@ describe("engine error reasons never carry secret text", () => {
       ])
       const env = buildEnvelope({ findings: [], tier: "full", mode: "gate", engineErrors: runner.failures!() })
       expect(renderSummary(env) + JSON.stringify(env)).not.toContain("jane")
-      // The driver's message is in the job log, under the same category and check.
-      expect(log).toContain("altimate review: engine_error check=dataDiff:")
-      expect(log).toContain("jane@example.invalid")
+      // The job log has the category, check and class, never the driver's
+      // message: it can quote warehouse row values.
+      expect(log).toContain("altimate review: engine_error check=dataDiff: query error;")
+      expect(log).not.toContain("jane")
     })
   })
 
@@ -1314,12 +1348,54 @@ describe.skipIf(process.platform === "win32")("network fetches of the target bra
     })
     const running = () =>
       execFileSync("ps", ["-axo", "command"]).toString().split("\n").filter((l) => l.trim() === `sleep ${marker}`).length
-    for (let i = 0; i < 100 && running() === 0; i++) await new Promise((resolve) => setTimeout(resolve, 50))
-    expect(running()).toBe(1)
-    child.kill("SIGINT")
-    await child.exited
-    await new Promise((resolve) => setTimeout(resolve, 200))
-    expect(running()).toBe(0)
+    try {
+      for (let i = 0; i < 100 && running() === 0; i++) await new Promise((resolve) => setTimeout(resolve, 50))
+      expect(running()).toBe(1)
+      child.kill("SIGINT")
+      await child.exited
+      await new Promise((resolve) => setTimeout(resolve, 200))
+      expect(running()).toBe(0)
+    } finally {
+      // A failed assertion must not leave the child or its fetch running.
+      child.kill("SIGKILL")
+      try {
+        execFileSync("pkill", ["-f", `sleep ${marker}`])
+      } catch {
+        // Nothing left to kill.
+      }
+    }
+  }, 20000)
+
+  test("with another SIGINT handler installed, an interrupted fetch still settles", async () => {
+    await using tmp = await tmpdir({ git: true })
+    await using bin = await tmpdir()
+    const realGit = execFileSync("which", ["git"]).toString().trim()
+    const marker = `25.${process.pid % 1000}${Math.floor(Math.random() * 1000)}`
+    writeFileSync(path.join(bin.path, "git"), `#!/bin/sh\nif [ "$1" = fetch ]; then sleep ${marker} & wait; fi\nexec "${realGit}" "$@"\n`)
+    chmodSync(path.join(bin.path, "git"), 0o755)
+    execFileSync("git", ["remote", "add", "origin", "https://example.invalid/repo.git"], { cwd: tmp.path })
+    const running = () =>
+      execFileSync("ps", ["-axo", "command"]).toString().split("\n").filter((l) => l.trim() === `sleep ${marker}`).length
+    // The host's own handler keeps the process alive, so the fetch must settle by itself.
+    const host = () => {}
+    process.on("SIGINT", host)
+    const savedPath = process.env.PATH
+    process.env.PATH = `${bin.path}${path.delimiter}${savedPath}`
+    try {
+      const pending = captureLog(() => resolveHeadRef("origin/feature", tmp.path, 60000).catch((e: Error) => e))
+      for (let i = 0; i < 100 && running() === 0; i++) await new Promise((resolve) => setTimeout(resolve, 50))
+      expect(running()).toBe(1)
+      process.emit("SIGINT", "SIGINT")
+      const { result: err, log } = await pending
+      expect(String((err as Error).message)).toContain("git fetch failed; see the job log for details")
+      expect(log).toContain("git fetch interrupted by SIGINT")
+      await new Promise((resolve) => setTimeout(resolve, 200))
+      expect(running()).toBe(0)
+      expect(process.listenerCount("SIGINT")).toBe(1)
+    } finally {
+      process.env.PATH = savedPath
+      process.removeListener("SIGINT", host)
+    }
   }, 20000)
 
   test("a timeout while deepening the head is reported, not swallowed", async () => {

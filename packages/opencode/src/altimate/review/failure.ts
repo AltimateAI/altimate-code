@@ -7,10 +7,12 @@ import { errorReason, type FailureCategory } from "./verdict"
  * error: an engine, git, file system or model message can quote a connection
  * string, a row value or a token, and no masking pattern catches every shape.
  * They carry a category from this closed set, structured facts that are not
- * free text, and a fixed sentence written here. The error itself goes to the
- * job log (stderr), masked by `errorReason`, on a line that starts with the
- * same category, check and file, so a reader can find it. The categories are
- * `FailureCategory` in `verdict.ts`.
+ * free text, and a fixed sentence written here. (One kind of text is not an
+ * error and is not covered: `tierReasons` can carry the validation message for
+ * a bad `riskTierPathTokens` value in the base branch's config.) The error
+ * itself goes to the job log (stderr) through `logDetail`, on a line that
+ * starts with the same category, check and file, so a reader can find it. The
+ * categories are `FailureCategory` in `verdict.ts`.
  */
 
 /** Facts a failure may carry: names from this code base, a path, known constants. */
@@ -68,6 +70,22 @@ function knownCode(err: unknown): string | undefined {
   return typeof code === "string" && /^E[A-Z0-9_]{2,20}$/.test(code) ? code : undefined
 }
 
+const REDACTED = "[REDACTED]"
+const WITHHELD = " (rest withheld: the message holds a credential)"
+
+/**
+ * An error as text for the job log, which is public in a public repository's
+ * CI. It is masked by `errorReason`, and once a credential is found nothing
+ * after it is printed: the masker can misjudge where a value ends (a bare
+ * value followed by a quoted one with spaces), and the rest of a message that
+ * held a credential is not needed to find the failure.
+ */
+export function logDetail(err: unknown): string {
+  const masked = errorReason(err, 2000)
+  const at = masked.indexOf(REDACTED)
+  return at === -1 ? masked : masked.slice(0, at + REDACTED.length) + WITHHELD
+}
+
 /**
  * Record a failure: write the masked detail to the job log and return what
  * public output may show. `err` is the error, or undefined when there is no
@@ -86,7 +104,13 @@ export function reportFailure(category: FailureCategory, facts: FailureFacts, er
     .join(" ")
     // A path can hold a newline, which would start a forged line in the job log.
     .replace(/[\u0000-\u001f\u007f]/g, "?")
-  const detail = err === undefined ? "no further detail" : errorReason(err, 2000)
+  // A data-diff driver message can quote warehouse row values, which masking
+  // does not recognise: only its class is logged.
+  const detail = all.errorClass
+    ? `${all.errorClass} error; the driver message is not logged because it can quote warehouse row values`
+    : err === undefined
+      ? "no further detail"
+      : logDetail(err)
   process.stderr.write(`altimate review: ${category}${where ? ` ${where}` : ""}: ${detail}\n`)
   return { category, ...all, message: sentence(category, all) }
 }

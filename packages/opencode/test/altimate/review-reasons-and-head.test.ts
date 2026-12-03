@@ -190,6 +190,16 @@ describe("--head is never read as a git option", () => {
     expect(existsSync(marker)).toBe(false)
   })
 
+  test("a revision expression resolves locally, and one beyond the history is reported as missing", async () => {
+    await using tmp = await tmpdir({ git: true })
+    const g = (...a: string[]) => execFileSync("git", a, { cwd: tmp.path }).toString().trim()
+    g("commit", "-q", "--allow-empty", "-m", "second")
+    expect(await resolveHeadRef("HEAD~1", tmp.path)).toBe(g("rev-parse", "HEAD~1"))
+    await expect(resolveHeadRef("HEAD~20", tmp.path)).rejects.toThrow(
+      "--head HEAD~20 is not available locally. Pass a commit the checkout has, or fetch more history.",
+    )
+  })
+
   test("a refspec with a destination or a `+` never reaches `git fetch`, and no ref moves", async () => {
     await using tmp = await tmpdir()
     const g = (cwd: string, ...a: string[]) => execFileSync("git", a, { cwd }).toString().trim()
@@ -457,9 +467,10 @@ describe("the head's compiled SQL is read where dbt wrote it", () => {
     expect(await review({ head, build: { "target/manifest.json": manifest({}, { "model.demo.m": [model("m")] }) } })).toEqual([])
     // Listed, not dropped silently, and it does not hold back approval.
     expect(lastEnv!.scope?.disabledModels).toEqual(["models/m.sql"])
-    expect(renderSummary(lastEnv!)).toContain("1 model(s) disabled in this manifest: not reviewed")
+    expect(renderSummary(lastEnv!)).toContain("1 model(s) disabled in this manifest: dbt does not build them, so no compiled SQL is expected")
     expect(lastEnv!.idealVerdict).not.toBe("REQUEST_CHANGES")
-    expect(lastEnv!.scope?.unverified ?? []).toEqual([])
+    // Its checks still ran: only the base's compile gap (no target-base here) is listed.
+    expect((lastEnv!.scope?.unverified ?? []).filter((u) => !(u.kind === "not_compiled" && u.side === "base"))).toEqual([])
     expect(
       await review({
         head,

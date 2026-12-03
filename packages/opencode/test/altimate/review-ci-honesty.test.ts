@@ -193,7 +193,8 @@ describe("an AI-lane error reaches the comment as fixed text, its message only t
     // Fake credentials built at runtime so secret scanners don't flag the fixture.
     const pass = ["s3cret", "Pass"].join("")
     const marker = ["ai", "marker", String(Date.now())].join("-")
-    const err = new Error(`request to https://alice:${pass}@proxy.example.com/v1 failed (${marker})`)
+    // The marker comes first: nothing after a credential is logged.
+    const err = new Error(`request failed (${marker}) for https://alice:${pass}@proxy.example.com/v1 and more`)
     const logged: string[] = []
     const stderr = spyOn(process.stderr, "write").mockImplementation(((chunk: any) => {
       logged.push(String(chunk))
@@ -217,6 +218,8 @@ describe("an AI-lane error reaches the comment as fixed text, its message only t
     const line = logged.find((l) => l.startsWith("altimate review: ai_error check=request:"))
     expect(line).toContain(marker)
     expect(line).not.toContain(pass)
+    expect(line).toContain("(rest withheld: the message holds a credential)")
+    expect(line).not.toContain("and more")
   })
 })
 

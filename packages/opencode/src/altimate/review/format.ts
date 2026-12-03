@@ -1,5 +1,5 @@
 import { type Finding, type Severity } from "./finding"
-import { reviewIncomplete, type VerdictEnvelope } from "./verdict"
+import { holdsBackApproval, reviewIncomplete, type VerdictEnvelope } from "./verdict"
 
 /**
  * Render a verdict envelope for humans (PR summary markdown) and for the VCS
@@ -365,16 +365,25 @@ export function coverageNotes(env: VerdictEnvelope, maxChars = Infinity): string
   const reasonOf = (text: string) => codeSpan(clipReason(text))
   const undecided = env.findings.filter((f) => f.degraded).length
   if (undecided) notes.push(`${undecided} finding(s) could not be decided by the engine and are marked _unverified_.`)
-  // The banner is outside the budget: a failed engine check must always be visible.
-  // Its details lead the other notes but may be cut.
-  const banner = env.engineErrors?.length
-    ? `> ℹ️ ${env.engineErrors.length} engine check(s) failed; this verdict is not a clean approval.`
+  // The banner is outside the budget: a failed check must always be visible.
+  // Its details lead the other notes but may be cut. Entries are told apart by
+  // category: an engine call that failed, or the review's own code that threw.
+  const failedChecks = env.engineErrors ?? []
+  const internal = failedChecks.filter((e) => e.category === "internal_error")
+  const engine = failedChecks.filter((e) => e.category !== "internal_error")
+  const banner = failedChecks.length
+    ? `> ℹ️ ${[
+        engine.length && `${engine.length} engine check(s) failed`,
+        internal.length && `${internal.length} review check(s) hit an internal error`,
+      ]
+        .filter(Boolean)
+        .join(" and ")}; this verdict is not a clean approval.`
     : undefined
-  if (env.engineErrors?.length) {
-    // Check names and counts only: the error text is in the job log.
-    const list = env.engineErrors.map((e) => `${codeSpan(e.method)} ×${e.count}`).join(", ")
-    notes.push(`Engine checks that failed and did not run: ${list}. See the job log for details.`)
-  }
+  // Check names and counts only: the error text is in the job log.
+  const listOf = (entries: typeof failedChecks) => entries.map((e) => `${codeSpan(e.method)} ×${e.count}`).join(", ")
+  if (engine.length) notes.push(`Engine checks that failed and did not run: ${listOf(engine)}. See the job log for details.`)
+  if (internal.length)
+    notes.push(`Review checks that hit an internal error and did not run: ${listOf(internal)}. See the job log for details.`)
   // One line per set of reasons: a file appears once whatever number of checks
   // gave up on it, and files with the same reasons share the line.
   // A file whose only gap is its compiled base is not called "not fully
@@ -389,7 +398,7 @@ export function coverageNotes(env: VerdictEnvelope, maxChars = Infinity): string
     if (!entry.reasons.includes(u.reason)) entry.reasons.push(u.reason)
     entry.notCompiled ||= u.kind === "not_compiled"
     entry.baseOnly &&= isBaseCompileGap(u)
-    entry.holdsBack ||= u.kind === "failed" || (u.kind === "not_compiled" && u.side !== "base")
+    entry.holdsBack ||= holdsBackApproval(u)
     reasonsByPath.set(u.path, entry)
   }
   const heldBackBy = [...reasonsByPath].filter(([, e]) => e.holdsBack).map(([path]) => path)
@@ -431,7 +440,8 @@ export function coverageNotes(env: VerdictEnvelope, maxChars = Infinity): string
   if (env.scope?.disabledModels?.length) {
     const paths = env.scope.disabledModels
     notes.push(
-      `${paths.length} model(s) disabled in this manifest: not reviewed (dbt does not build them): ` +
+      `${paths.length} model(s) disabled in this manifest: dbt does not build them, so no compiled SQL is expected; ` +
+        "the checks that read the model's own SQL still ran: " +
         `${paths.slice(0, 5).map(codeSpan).join(", ")}${paths.length > 5 ? ` and ${paths.length - 5} more` : ""}.`,
     )
   }

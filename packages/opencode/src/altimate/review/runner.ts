@@ -3,8 +3,7 @@ import { EngineCoerce } from "../native/engine-coerce"
 import { parseManifest } from "../native/dbt/manifest"
 import type { CheckResult, EquivalenceResult, GradeResult, ImpactResult, ReviewRunner } from "./orchestrate"
 import { buildReviewSchemaContext, type SchemaContext } from "./schema-context"
-import { errorReason } from "./verdict"
-import { reportFailure, type FailureFacts } from "./failure"
+import { logDetail, reportFailure, type FailureFacts } from "./failure"
 import { Log } from "@/altimate/util/log"
 
 const log = Log.create({ service: "review", tag: "runner" })
@@ -505,7 +504,7 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
         const d = (res.data ?? {}) as Record<string, any>
         return !!(d.has_window_functions || d.has_subqueries || (typeof d.node_count === "number" && d.node_count >= 12))
       } catch (err) {
-        log.debug("complexity probe failed; tiering treats the model as not complex", { error: errorReason(err) })
+        log.debug("complexity probe failed; tiering treats the model as not complex", { error: logDetail(err) })
         return false
       }
     },

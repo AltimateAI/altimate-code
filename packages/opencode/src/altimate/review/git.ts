@@ -82,6 +82,9 @@ function gitFetch(args: string[], cwd: string, timeoutMs: number): Promise<void>
     const onSignal = (signal: NodeJS.Signals) => {
       killGroup()
       settle()
+      // Settle now: with another handler keeping this process alive, the
+      // caller must not wait on a child that may never report closing.
+      reject(new Error(`git fetch interrupted by ${signal}`))
       if (process.listenerCount(signal) === 0) process.kill(process.pid, signal)
     }
     process.once("exit", onExit)

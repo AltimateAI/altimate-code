@@ -111,7 +111,7 @@ Options:
 | `--base <ref>` | Base git ref. Defaults to the pull request's target branch in CI (GitHub `pull_request.base.ref` or `GITHUB_BASE_REF`, GitLab `CI_MERGE_REQUEST_TARGET_BRANCH_NAME`), else the remote default branch. Always reduced to the merge-base with the head, so commits the base gained after the PR branched are never reviewed. In CI, a shallow checkout is handled when the base comes from the PR's target branch: that branch is fetched and the history deepened until the merge-base is found. If that fails (no `origin`, no access, a fetch that times out), the review stops with an error rather than diffing against another branch. An explicit `--base` is never fetched: in a shallow checkout it needs full history (`fetch-depth: 0`). |
 | `--head <ref>` | Head git ref. Omit to review the working tree. A ref the checkout lacks (a shallow CI clone: the PR head behind GitHub's test merge, or `origin/<branch>`) is fetched from `origin`; when that fails, the review stops with an error naming `--head`. |
 | `--manifest <path>` | Path to the compiled `manifest.json`. When omitted, the reviewer walks up from the current directory to find the nearest `dbt_project.yml` and uses its adjacent `target/manifest.json`; the discovered path is logged to stderr. |
-| `--mode comment\|gate` | `comment` never blocks; `gate` exits non-zero on `REQUEST_CHANGES`. See [exit codes](#exit-codes). |
+| `--mode comment\|gate` | `comment` never fails the job on the verdict; `gate` exits non-zero on `REQUEST_CHANGES`. Either mode exits `3` on an internal exception. See [exit codes](#exit-codes). |
 | `--severity <level>` | Minimum severity to surface: `critical`, `warning`, `suggestion`. |
 | `--post` | Post the verdict to the GitHub PR (uses `GITHUB_TOKEN` + the Actions event). |
 | `--no-ai` | Disable the advisory LLM reviewer lane (no model calls / cost) — deterministic-only. |
@@ -123,9 +123,9 @@ Options:
 
 | Code | When |
 |------|------|
-| `0` | The review completed. In `gate` mode, the verdict is not `REQUEST_CHANGES`. |
-| `2` | `gate` mode and the verdict is `REQUEST_CHANGES`. |
-| `3` | The review hit an internal exception (a check or a file's review threw), in any mode. The verdict and comment are still produced and name the failure; the envelope carries `internalFailure: true`. An engine that reports a failure, a model without compiled SQL, or a side of a changed file that could not be read does not set this: those make the verdict COMMENT and exit `0`. |
+| `0` | The review completed without an internal exception, and in `gate` mode the verdict is not `REQUEST_CHANGES`. An engine fault, a model without compiled SQL, or a side of a changed file that could not be read makes the verdict COMMENT and still exits `0`, in both modes. |
+| `2` | `gate` mode, the verdict is `REQUEST_CHANGES`, and there was no internal exception. |
+| `3` | The review hit an internal exception (a check or a file's review threw), in any mode. It takes precedence over `2`. The verdict and comment are still produced and name the failure; the envelope carries `internalFailure: true`, and the verdict is never APPROVE. |
 | `1` | The review could not run at all (bad arguments, no git repository, an unreadable base). |
 
 > **Full vs lint-only.** With a compiled `manifest.json` present, the reviewer
@@ -473,7 +473,8 @@ rubric:
   errors can quote connection strings, row values or tokens. It names the
   engine check that failed (with a count), or the file whose review failed
   with a fixed sentence for the kind of failure. The message itself is in the
-  job log, masked, on a line that starts with `altimate review:`, the kind,
+  job log, masked, and cut after the first credential it holds (nothing after
+  it is printed), on a line that starts with `altimate review:`, the kind,
   and the check or file (for example `altimate review: engine_error
   check=columnLineage: …`). The envelope records the kind as `category` on
   `engineErrors` entries (`engine_error`, `internal_error`) and on failed files
@@ -490,7 +491,12 @@ rubric:
   (envelope `scope.unverified`, kind `abstained`). Such a model does not hold
   back approval by itself. When the PII check could not analyse the base, a
   PII column the head exposes cannot be told new or pre-existing: it is shown
-  as a warning (never blocking), which makes the verdict COMMENT. A parse failure on an unchanged downstream model that a changed
+  as a warning (never blocking), which makes the verdict COMMENT. Likewise,
+  when the head of a model with downstream models parses but its output
+  columns cannot be listed (a `select *` over a table), whether it removes a
+  column they read cannot be decided: that is a warning (never blocking), so
+  the verdict is COMMENT. A head the parser could not read is only listed and
+  does not hold back approval. A parse failure on an unchanged downstream model that a changed
   model is compared with (column lineage) is charged to the changed file. A
   changed schema YAML file whose base or head version could not be read is
   listed too. A Python model is not listed for
@@ -501,8 +507,12 @@ rubric:
   verified)", and is listed as "compared without compiled base SQL". A changed
   model that the manifest marks disabled (`enabled: false`, or listed only
   under `disabled`) is not built by dbt, so it has no compiled SQL by design:
-  it is not reviewed, does not hold back approval, and is listed as "disabled
-  in this manifest: not reviewed". The exemption applies only when the
+  that is not counted as a gap and does not hold back approval. Every check
+  that reads the model's own SQL still runs (the catalog, dbt patterns, PII,
+  and the engine checks when compiled SQL exists), since "disabled" comes from
+  the PR's own manifest. The model is listed as "disabled in this manifest:
+  dbt does not build them, so no compiled SQL is expected; the checks that
+  read the model's own SQL still ran". The exemption applies only when the
   manifest is newer than the model file; with an older manifest the model
   counts as having no compiled head SQL. A model disabled only in some targets
   (`enabled: "{{ target.name != 'ci' }}"`) is judged by the manifest you pass.
@@ -582,8 +592,8 @@ connection fails (it cannot connect, the query fails, or it times out), or the
 `warehouse:` value names a connection that does not exist, that is
 an engine error: the comment names the `dataDiff` check, and the envelope's
 reason says the class of failure (`connection`, `query`, `timeout` or
-`unknown`). The driver's message, which can quote row values, is written only
-to the job log. The run is not approved until a later run completes the data
+`unknown`). The driver's message, which can quote row values, is not written
+anywhere, not even the job log: the log line carries the class only. The run is not approved until a later run completes the data
 diff without error. Data-diff never blocks on its own; it surfaces a `warning`
 so a human confirms the data impact is intended.
 

@@ -10,8 +10,14 @@ import { makeFinding } from "../../src/altimate/review/finding"
 import { buildEnvelope, signEnvelope, verifyEnvelope } from "../../src/altimate/review/verdict"
 import { renderSummary, findingMarker } from "../../src/altimate/review/format"
 import { postGitHubReview } from "../../src/altimate/review/post-github"
-import { EXIT_INTERNAL_FAILURE, reviewExitCode } from "../../src/cli/cmd/review"
+import { EXIT_INTERNAL_FAILURE, ReviewCommand, reviewExitCode } from "../../src/cli/cmd/review"
+import * as bootstrapModule from "../../src/cli/bootstrap"
+import * as runModule from "../../src/altimate/review/run"
+import * as postModule from "../../src/altimate/review/post-github"
+import * as freeTierModule from "../../src/altimate/free/client"
+import * as consentModule from "../../src/altimate/free/consent"
 import { createDispatcherRunner } from "../../src/altimate/review/runner"
+import { logDetail, reportFailure } from "../../src/altimate/review/failure"
 import { resolveHeadRef } from "../../src/altimate/review/git"
 import { emitReviewRun } from "../../src/altimate/review/telemetry"
 import { Dispatcher } from "../../src/altimate/native"
@@ -235,10 +241,42 @@ describe("no error text reaches the comment, the envelope or telemetry; the job 
       expect(renderSummary(env)).not.toContain(m)
       expect(renderSummary(env, { maxChars: Infinity })).not.toContain(m)
       expect(events).not.toContain(m)
-      expect(events.length).toBeGreaterThan(2)
-      expect(log).toContain(m)
+      expect(JSON.parse(events)).toHaveLength(1)
       expect(log).toMatch(/altimate review: (engine_error|internal_error|ai_error)\b/)
+      // A data-diff driver message can quote row values: not even the job log has it.
+      if (kind === "engine error (data diff)") expect(log).not.toContain(m)
+      else expect(log).toContain(m)
     })
+
+  test("nothing after a credential reaches the job log, whatever the layout", async () => {
+    const tail = ["secret", "tail", Math.random().toString(36).slice(2, 8)].join("-")
+    const first = ["PLACE", "HOLDER", "a1"].join("")
+    const messages = [
+      // A bare value followed by a quoted or braced one with spaces, and the reverse orders.
+      `PWD=${first};TOKEN="left right ${tail}"`,
+      `TOKEN=${first};PWD={left right ${tail}}`,
+      `https://db/?password=${first}&token="left right ${tail}"`,
+      `TOKEN="left right ${first}";PWD=${tail}`,
+      `PWD={left right ${first}};TOKEN=${tail}`,
+      `https://db/?token="left right ${first}"&password=${tail}`,
+      `connect failed: password='left right ${first}' then ${tail}`,
+    ]
+    for (const message of messages) {
+      const { log } = await captured(async () => {
+        reportFailure("engine_error", { check: "check" }, new Error(message))
+      })
+      expect(log).not.toContain(tail)
+      expect(log).not.toContain(first)
+      expect(log).toContain("(rest withheld: the message holds a credential)")
+      expect(logDetail(new Error(message))).not.toContain(tail)
+    }
+    // A message without a credential is logged whole.
+    const plain = `relation "analytics.stg_orders" does not exist (${tail})`
+    const { log } = await captured(async () => {
+      reportFailure("engine_error", { check: "check" }, new Error(plain))
+    })
+    expect(log).toBe(`altimate review: engine_error check=check: ${plain}\n`)
+  })
 
   // The production AI lane, with the provider and model stubbed to fail at each stage.
   describe("the real AI lane", () => {
@@ -276,6 +314,34 @@ describe("no error text reaches the comment, the envelope or telemetry; the job 
         expect(log).toContain(`altimate review: ai_error check=${stage}:`)
         expect(log).toContain(m)
       })
+
+    test("a configured default model that cannot be resolved is an error, not a skip", async () => {
+      for (const failAt of ["default", "getModel"] as const) {
+        const m = marker()
+        const spies = [
+          spyOn(Provider, "defaultModel").mockImplementation((async () => {
+            if (failAt === "default") throw new Error(`config said ${m}`)
+            return { providerID: "p", modelID: "m" }
+          }) as any),
+          spyOn(Provider, "getModel").mockImplementation((async () => {
+            throw new Error(`provider said ${m}`)
+          }) as any),
+          spyOn(Dispatcher, "call").mockImplementation((async () => ({ success: true, data: { prompt: "p" } })) as any),
+        ]
+        try {
+          const { env, log } = await captured(async () => {
+            const res = await runAiReview({ files: files as any, grounding: [] })
+            return buildEnvelope({ findings: [], tier: "full", mode: "gate", ai: res.status })
+          })
+          expect(env.ai).toMatchObject({ state: "error", reason: "no usable model. See the job log for details." })
+          expect(JSON.stringify(env)).not.toContain(m)
+          expect(log).toContain("altimate review: ai_error check=model:")
+          expect(log).toContain(m)
+        } finally {
+          for (const spy of spies) spy.mockRestore()
+        }
+      }
+    })
 
     test("no configured model is a skip with fixed advice, not a logged error", async () => {
       const getModel = spyOn(Provider, "defaultModel").mockImplementation((async () => {
@@ -360,6 +426,39 @@ describe("an internal exception fails the job in every mode", () => {
         expect(env.verdict).toBe("COMMENT")
         expect(reviewExitCode(env)).toBe(EXIT_INTERNAL_FAILURE)
       })
+
+  test("the CLI sets the exit code after the review is posted, not before", async () => {
+    const env = buildEnvelope({
+      findings: [],
+      tier: "lite",
+      mode: "comment",
+      internalFailure: true,
+      scope: { unverified: [{ path: "models/a.sql", reason: "r", kind: "failed", category: "internal_error" }] },
+    })
+    let exitCodeWhenPosting: unknown = "not posted"
+    const spies = [
+      spyOn(bootstrapModule, "bootstrap").mockImplementation((async (_dir: string, cb: () => Promise<unknown>) => cb()) as any),
+      spyOn(freeTierModule, "autoRegisterWithin").mockImplementation((async () => ({ status: "skipped" })) as any),
+      spyOn(consentModule, "printDisclosureOnceForHeadless").mockImplementation((async () => {}) as any),
+      spyOn(runModule, "reviewPullRequest").mockImplementation((async () => env) as any),
+      spyOn(postModule, "resolveGitHubTarget").mockImplementation((async () => ({ owner: "o", repo: "r", prNumber: 1, token: "t" })) as any),
+      spyOn(postModule, "postGitHubReview").mockImplementation((async () => {
+        exitCodeWhenPosting = process.exitCode
+        return { inlineFellBack: false, reviewId: 1 }
+      }) as any),
+      spyOn(process.stdout, "write").mockImplementation((() => true) as any),
+    ]
+    const saved = process.exitCode
+    process.exitCode = undefined
+    try {
+      await (ReviewCommand.handler as any)({ post: true, json: true, cwd: process.cwd() })
+      expect(exitCodeWhenPosting).toBeUndefined()
+      expect(process.exitCode as number | undefined).toBe(EXIT_INTERNAL_FAILURE)
+    } finally {
+      process.exitCode = saved
+      for (const spy of spies) spy.mockRestore()
+    }
+  })
 
   test("a side that could not be read keeps the run from approving but exits 0, as before", async () => {
     for (const mode of ["gate", "comment"] as const)
@@ -545,6 +644,96 @@ describe("an empty compiled file", () => {
       expect(env.idealVerdict).not.toBe("APPROVE")
     }
   })
+})
+
+describe("a blank compiled base", () => {
+  test("counts as no compiled base SQL, like a blank head", async () => {
+    const env = await runReview({
+      changedFiles: [{ path: "models/m.sql", status: "modified" as const, diff: "-select {{ ref('a') }}\n+select 2 from {{ ref('a') }}\n" }],
+      getContent: async (_f, side) => (side === "old" ? "select 1 from {{ ref('a') }}" : "select 2 from {{ ref('a') }}"),
+      getCompiled: async (_f, side) => (side === "old" ? " \n\t" : "select 2 from a"),
+      runner: runner(),
+      config: DEFAULT_REVIEW_CONFIG,
+      rubric: DEFAULT_RUBRIC,
+      mode: "gate",
+    })
+    expect(env.scope?.unverified).toContainEqual(expect.objectContaining({ path: "models/m.sql", kind: "not_compiled", side: "base" }))
+  })
+})
+
+describe("a model the manifest marks disabled", () => {
+  // "Disabled" comes from the manifest compiled from the PR itself, so it only
+  // excuses missing compiled SQL: every check on the model's own SQL still runs.
+  const P = "models/marts/fct_customers.sql"
+  const BASE = "{{ config(materialized='table') }}\nselect customer_id, first_name, lifetime_value from {{ ref('stg_customers') }}\n"
+  const DIS = "{{ config(materialized='table', enabled=false) }}\n"
+  const compile = (sql: string) =>
+    sql.replace(/\{\{-?\s*config\s*\([\s\S]*?\)\s*-?\}\}\n?/g, "").replace(/\{\{\s*ref\(\s*'(\w+)'\s*\)\s*\}\}/g, "analytics.$1")
+  const diff = (a: string, b: string) => [...a.trimEnd().split("\n").map((l) => `-${l}`), ...b.trimEnd().split("\n").map((l) => `+${l}`)].join("\n") + "\n"
+
+  async function review(head: string, compiledHead: boolean, base = BASE) {
+    ;(await import("../../src/altimate/native/altimate-core")).registerAll()
+    ;(await import("../../src/altimate/native/sql/register")).registerAllSql()
+    const dir = mkdtempSync(path.join(os.tmpdir(), "disabled-"))
+    writeFileSync(
+      path.join(dir, "manifest.json"),
+      JSON.stringify({
+        metadata: { adapter_type: "snowflake" },
+        nodes: {
+          "model.demo.fct_customers": { resource_type: "model", name: "fct_customers", original_file_path: P, depends_on: { nodes: [] }, columns: {}, config: { materialized: "table" } },
+        },
+        sources: {},
+      }),
+    )
+    try {
+      return await runReview({
+        changedFiles: [{ path: P, status: "modified" as const, diff: diff(base, head) }],
+        config: { ...DEFAULT_REVIEW_CONFIG, dialect: "snowflake", reviewers: [] },
+        rubric: DEFAULT_RUBRIC,
+        mode: "gate",
+        runner: createDispatcherRunner({ manifestPath: path.join(dir, "manifest.json") }),
+        getContent: async (_f, side) => (side === "old" ? base : head),
+        getCompiled: async (_f, side) => (side === "old" ? compile(base) : compiledHead ? compile(head) : undefined),
+        isDisabledModel: (f) => f === P,
+      })
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+
+  test("a cross join without compiled head SQL is still reported; the model is listed, not unverified", async () => {
+    const env = await review(
+      `${DIS}select c.customer_id, c.first_name, o.amount from {{ ref('stg_customers') }} c cross join {{ ref('stg_orders') }} o\n`,
+      false,
+    )
+    expect(env.findings.some((f) => f.category === "join_risk" && f.severity === "critical")).toBe(true)
+    // As on main for this change.
+    expect(env.verdict).toBe("COMMENT")
+    expect(env.scope?.disabledModels).toEqual([P])
+    expect(env.scope?.unverified ?? []).toEqual([])
+  }, 30000)
+
+  test("added PII columns with compiled head SQL still block in gate mode", async () => {
+    const env = await review(`${DIS}select customer_id, first_name, lifetime_value, ssn, email from {{ ref('stg_customers') }}\n`, true)
+    expect(env.findings.filter((f) => f.category === "pii_exposure" && f.severity === "critical").length).toBeGreaterThan(0)
+    expect(env.verdict).toBe("REQUEST_CHANGES")
+    expect(env.scope?.disabledModels).toEqual([P])
+  }, 30000)
+
+  test("a harmless change approves, with the note saying what ran", async () => {
+    // A view, so no materialization suggestion: the PR only disables the model.
+    const select = "select customer_id, first_name, lifetime_value from {{ ref('stg_customers') }}\n"
+    const env = await review(
+      `{{ config(materialized='view', enabled=false) }}\n${select}`,
+      false,
+      `{{ config(materialized='view') }}\n${select}`,
+    )
+    expect(env.findings).toEqual([])
+    expect(env.verdict).toBe("APPROVE")
+    expect(renderSummary(env)).toContain(
+      "1 model(s) disabled in this manifest: dbt does not build them, so no compiled SQL is expected; the checks that read the model's own SQL still ran: `models/marts/fct_customers.sql`.",
+    )
+  }, 30000)
 })
 
 describe("PII abstention", () => {
