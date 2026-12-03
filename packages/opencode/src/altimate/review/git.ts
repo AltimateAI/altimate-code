@@ -3,6 +3,7 @@ import { promisify } from "node:util"
 import { promises as fs } from "node:fs"
 import path from "node:path"
 import type { ChangedFile } from "./diff-filter"
+import { errorReason } from "./verdict"
 
 /**
  * Git helpers for the review pipeline. Produces the ChangedFile[] for a PR
@@ -21,9 +22,26 @@ async function git(args: string[], cwd: string): Promise<string> {
  *  "target branch not available" error instead of hanging the review. */
 const FETCH_TIMEOUT_MS = 60_000
 
+/** The tail of a fetch's stderr that is kept for its error. */
+const STDERR_TAIL = 4096
+
 /** Message of a fetch that ran out of time; kept in the "not available" error. */
 const FETCH_TIMED_OUT = "git fetch timed out"
 const timedOut = (e: unknown) => e instanceof Error && e.message.startsWith(FETCH_TIMED_OUT)
+
+/** A failed fetch as one line for the "not available locally" error: the
+ *  timeout, or git's `fatal:` line (`fatal: … Permission denied`), else its
+ *  last complete line (the kept stderr is a tail, so its first line can be
+ *  cut), with any credential in a remote URL masked, since CI logs can be public. */
+function fetchFailure(e: unknown): Error {
+  if (timedOut(e)) return e as Error
+  const stderr = String((e as { stderr?: unknown })?.stderr ?? "")
+  const lines = stderr.split("\n").map((l) => l.trim())
+  const complete = (stderr.length >= STDERR_TAIL ? lines.slice(1) : lines).filter(Boolean)
+  const line =
+    complete.find((l) => l.startsWith("fatal:")) ?? complete.at(-1) ?? (e instanceof Error ? e.message : String(e))
+  return new Error(errorReason(line, 200))
+}
 const WINDOWS = process.platform === "win32"
 
 /** A network `git fetch` that never prompts for credentials (a credential
@@ -43,7 +61,7 @@ function gitFetch(args: string[], cwd: string, timeoutMs: number): Promise<void>
       env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
     })
     let stderr = ""
-    child.stderr.on("data", (chunk) => (stderr = (stderr + chunk).slice(-4096)))
+    child.stderr.on("data", (chunk) => (stderr = (stderr + chunk).slice(-STDERR_TAIL)))
     const timer = setTimeout(() => {
       try {
         if (WINDOWS) throw new Error("no process groups")
@@ -256,8 +274,8 @@ async function mergeBase(a: string, b: string, cwd: string): Promise<string | un
  * A default CI checkout is shallow (`actions/checkout` fetches one commit) and
  * lacks the target branch. Fetch the branch, then deepen the history until a
  * merge-base exists, so the review works without `fetch-depth: 0`. Returns
- * true once `found` resolves; false when it never does (no remote, no access).
- * A fetch that timed out throws, so the caller can say why.
+ * true once `found` resolves, false when the history is complete and it still
+ * does not. A fetch that failed throws (`fetchFailure`), so the caller can say why.
  */
 async function fetchTargetHistory(
   branch: string,
@@ -286,8 +304,7 @@ async function fetchTargetHistory(
     const depth = (await shallow()) ? ["--depth=50"] : []
     await gitFetch(["fetch", "--no-tags", ...depth, "origin", `+refs/heads/${branch}:refs/remotes/origin/${branch}`], cwd, timeoutMs)
   } catch (e) {
-    if (timedOut(e)) throw e
-    return false
+    throw fetchFailure(e)
   }
   if (await found()) return true
   for (const depth of [50, 200, 1000]) {
@@ -302,11 +319,13 @@ async function fetchTargetHistory(
       await deepen(["fetch", "--no-tags", `--deepen=${depth}`, "origin", target])
       if (await found()) return true
       // A head the remote does not serve (a local commit, a fork's head) is not
-      // fatal: the target's own deepening may still reach the merge-base.
-      await deepen(["fetch", "--no-tags", `--deepen=${depth}`, "origin", target, headSha]).catch(() => undefined)
+      // fatal: the target's own deepening may still reach the merge-base. A
+      // timeout is: the remote is stalled, and the next deepen would stall too.
+      await deepen(["fetch", "--no-tags", `--deepen=${depth}`, "origin", target, headSha]).catch((e) => {
+        if (timedOut(e)) throw e
+      })
     } catch (e) {
-      if (timedOut(e)) throw e
-      return false
+      throw fetchFailure(e)
     }
     if (await found()) return true
   }
@@ -418,45 +437,36 @@ export async function showAtRef(cwd: string, ref: string, rel: string): Promise<
   }
 }
 
+/** The commit `--head` names. A ref the checkout lacks (a shallow CI clone has
+ *  only the commit it checked out: not the PR head behind GitHub's test merge,
+ *  not `origin/<branch>`) is fetched from `origin`, by SHA or branch, within the
+ *  same time bound as the target branch. When that fails, the error says so,
+ *  rather than blaming the target branch later. */
+export async function resolveHeadRef(ref: string, cwd: string, timeoutMs = FETCH_TIMEOUT_MS): Promise<string> {
+  if (ref.startsWith("-")) throw new Error(`--head ${ref}: a git ref cannot start with "-".`)
+  const local = await resolveCommit(ref, cwd)
+  if (local) return local
+  const remoteRef = ref.replace(/^origin\//, "")
+  let why = ""
+  try {
+    const shallow = (await git(["rev-parse", "--is-shallow-repository"], cwd)).trim() === "true"
+    await gitFetch(["fetch", "--no-tags", ...(shallow ? ["--depth=50"] : []), "origin", remoteRef], cwd, timeoutMs)
+    const fetched = await resolveCommit("FETCH_HEAD", cwd)
+    if (fetched) return fetched
+  } catch (e) {
+    why = ` (${fetchFailure(e).message})`
+  }
+  throw new Error(
+    `--head ${ref} is not available locally${why}. Fetch it (git fetch origin ${remoteRef}) or pass a commit the checkout has.`,
+  )
+}
+
 /** The commit SHA a ref names, or undefined when it does not resolve. */
-export async function resolveCommit(ref: string, cwd: string): Promise<string | undefined> {
+async function resolveCommit(ref: string, cwd: string): Promise<string | undefined> {
   try {
     return (await git(["rev-parse", "--verify", "--quiet", `${ref}^{commit}`], cwd)).trim() || undefined
   } catch {
     return undefined
-  }
-}
-
-/** True when no tracked file differs from HEAD (nothing staged or unstaged),
- *  within `root` (repository-relative; the whole repository when omitted or "").
- *  A git failure counts as "has changes": the caller then claims no commit. */
-export async function workingTreeMatchesHead(cwd: string, root?: string): Promise<boolean> {
-  try {
-    await git(["diff", "--quiet", "HEAD", "--", ...(root ? [`:(top)${root}`] : [])], cwd)
-    return true
-  } catch {
-    return false
-  }
-}
-
-/** Parents of a commit, read from the commit object itself so a shallow
- *  checkout (whose grafts hide them from rev-parse) still reports them. */
-export async function commitParents(sha: string, cwd: string): Promise<string[]> {
-  try {
-    const raw = await git(["cat-file", "-p", sha], cwd)
-    const header = raw.split("\n\n")[0] ?? ""
-    return header
-      .split("\n")
-      .filter((l) => l.startsWith("parent "))
-      .map((l) => l.slice("parent ".length).trim())
-  } catch (err) {
-    // Read as "not a merge": the run then cannot show it reviewed the PR head
-    // through GitHub's test merge, and an earlier block stays. Say why.
-    const reason = (err instanceof Error ? err.message : String(err)).split("\n")[0]
-    process.stderr.write(
-      `⚠️  could not read the parents of ${sha.slice(0, 12)} (${reason}); if it is GitHub's test merge, an earlier blocking review stays.\n`,
-    )
-    return []
   }
 }
 

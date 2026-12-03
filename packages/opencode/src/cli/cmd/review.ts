@@ -199,8 +199,7 @@ export const ReviewCommand = cmd({
                   (r.inlineFellBack ? " (inline comments fell back to summary-only)" : "") +
                   (r.inlineDropped ? ` (${r.inlineDropped} inline comment(s) on files without a known patch dropped)` : "") +
                   (r.inlineSkippedAsPosted ? ` (${r.inlineSkippedAsPosted} inline already on the PR)` : "") +
-                  (r.reviewSkipped ? " (summary updated; no new review needed)" : "") +
-                  (r.dismissedReviews ? ` (dismissed ${r.dismissedReviews} earlier blocking review(s))` : ""),
+                  (r.reviewSkipped ? " (summary updated; no new review needed)" : ""),
               )
             }
           }

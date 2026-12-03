@@ -146,6 +146,32 @@ describe("review_run", () => {
     expect((events[0] as any).degraded).toBe(true)
   })
 
+  test("unverified files are counted by kind, each file once", () => {
+    const events = captureEvents()
+    emitReviewRun({
+      invocation: "cli",
+      durationMs: 1,
+      sessionID: "",
+      envelope: envelope({
+        scope: {
+          unverified: [
+            { path: "models/a.sql", reason: "no compiled SQL for the head", kind: "not_compiled", side: "head" },
+            { path: "models/b.sql", reason: "no compiled SQL for the base", kind: "not_compiled", side: "base" },
+            { path: "models/c.sql", reason: "review failed for this file: x", kind: "failed" },
+            { path: "models/c.sql", reason: "review failed for this file: y", kind: "failed" },
+            { path: "models/d.sql", reason: "the structural diff check could not parse the SQL", kind: "abstained" },
+            { path: "models/d.sql", reason: "the column lineage check could not parse the SQL", kind: "abstained" },
+            { path: "models/a.sql", reason: "the PII check could not analyse this model", kind: "abstained" },
+          ],
+        },
+      }),
+    })
+    const e = events[0] as any
+    expect(e.unverified_models).toBe(2)
+    expect(e.failed_files).toBe(1)
+    expect(e.abstained_models).toBe(2)
+  })
+
   test("the tool path carries its session, the CLI path does not", () => {
     const events = captureEvents()
     emitReviewRun({ invocation: "tool", durationMs: 1, sessionID: "ses_abc", envelope: envelope() })

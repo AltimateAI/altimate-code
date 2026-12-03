@@ -1,0 +1,351 @@
+import { afterEach, describe, expect, spyOn, test } from "bun:test"
+import { writeFileSync, mkdirSync } from "node:fs"
+import { execFileSync } from "node:child_process"
+import path from "node:path"
+import { createDispatcherRunner } from "../../src/altimate/review/runner"
+import { Dispatcher } from "../../src/altimate/native"
+import { buildEnvelope, errorReason, signEnvelope } from "../../src/altimate/review/verdict"
+import { renderSummary } from "../../src/altimate/review/format"
+import { reviewPullRequest } from "../../src/altimate/review/run"
+import { compiledHeadDirs, disabledModelPaths, makeCompiledResolver } from "../../src/altimate/review/compiled"
+import { tmpdir } from "../fixture/fixture"
+
+/**
+ * What a public engine error reason may say (it never quotes credentials),
+ * which commit `--head` reviews: the one it named when the run started, fetched
+ * when the checkout lacks it, and where the head's compiled SQL is read from.
+ */
+
+let spy: ReturnType<typeof spyOn> | undefined
+afterEach(() => {
+  spy?.mockRestore()
+  spy = undefined
+})
+
+describe("engine error reasons carry no credentials", () => {
+  test("a failed data.diff quoting a connection string is masked in the envelope and the comment", async () => {
+    await using tmp = await tmpdir()
+    const manifestPath = path.join(tmp.path, "manifest.json")
+    writeFileSync(manifestPath, JSON.stringify({ metadata: { adapter_type: "duckdb" }, nodes: {}, sources: {} }))
+    const msg =
+      "SQL execution failed: dsn=postgresql://fake-user:fake-pass@db.example:5432/x password=fake-pass Authorization: Bearer fake-token"
+    spy = spyOn(Dispatcher, "call").mockImplementation((async (method: string) =>
+      method === "data.diff" ? { success: false, error: msg } : { success: true, data: {} }) as any)
+    const runner = createDispatcherRunner({ manifestPath })
+    await runner.dataDiff!("select 1 as id", "select 2 as id", ["id"])
+    const env = signEnvelope(
+      buildEnvelope({ findings: [], tier: "full", mode: "gate", engineErrors: runner.failures!() }),
+    )
+    const serialized = JSON.stringify(env)
+    const summary = renderSummary(env)
+    for (const secret of ["fake-pass", "fake-token", "fake-user"]) {
+      expect(serialized).not.toContain(secret)
+      expect(summary).not.toContain(secret)
+    }
+    // The reason is fixed: the method and an error class, never the driver's text.
+    expect(env.engineErrors?.[0]?.method).toBe("dataDiff")
+    expect(env.engineErrors?.[0]?.reason).toBe("data.diff failed (connection error)")
+  })
+
+  test("errorReason masks URL userinfo of any scheme before truncating", () => {
+    const r = errorReason(new Error("connect snowflake://fake-user:fake-pass@acct/db failed"))
+    expect(r).not.toContain("fake-pass")
+    expect(r).toContain("snowflake://[REDACTED]@acct/db")
+    // A cut that lands inside the secret must not leave a recognisable prefix of it.
+    const long = "word ".repeat(30) + "password=not-a-real-secret-" + "y".repeat(100)
+    const cut = errorReason(long, 175)
+    expect(cut.length).toBeLessThanOrEqual(175)
+    expect(cut).not.toContain("not-a-real")
+    expect(cut).toContain("password=[REDACTED]")
+  })
+
+  test("errorReason masks a URL password that holds `@` or `/`, and an ODBC value with an escaped `}`", () => {
+    // Placeholder values: a driver prints the password as given, not percent-encoded.
+    for (const password of ["fake@pass", "fake/pass", "fa@ke/pa@ss"]) {
+      const r = errorReason(new Error(`connect postgresql://fake-user:${password}@host/db failed`))
+      expect({ password, r }).toEqual({ password, r: "connect postgresql://[REDACTED]@host/db failed" })
+    }
+    // In an ODBC braced value `}}` is a literal `}`: the value ends at the single one.
+    expect(errorReason("odbc: PWD={fake}}tail};Server=db")).toBe("odbc: PWD=[REDACTED];Server=db")
+    expect(errorReason("odbc: PWD={fake};Server=db")).toBe("odbc: PWD=[REDACTED];Server=db")
+  })
+  test("only the shell's own PWD/OLDPWD keep a directory value", () => {
+    for (const c of [
+      "Driver={x};Server=h;UID=svc;PWD=/Placeholder9;Database=d",
+      "MYSQL_PWD=~placeholderpw",
+      "private_key_file_pwd=/placeholder",
+    ])
+      expect(errorReason(c)).not.toContain("laceholder")
+    expect(errorReason("Driver={x};Server=h;UID=svc;PWD=/Placeholder9;Database=d")).toBe(
+      "Driver={x};Server=h;UID=svc;PWD=[REDACTED];Database=d",
+    )
+    for (const c of ["PWD=/home/runner/work", "cwd: PWD=/home/runner OLDPWD=/tmp"]) expect(errorReason(c)).toBe(c)
+  })
+})
+
+describe("--head is pinned to the commit it names", () => {
+  async function repo() {
+    const tmp = await tmpdir({ git: true })
+    const dir = tmp.path
+    const g = (...a: string[]) => execFileSync("git", a, { cwd: dir }).toString().trim()
+    const base = g("rev-parse", "--abbrev-ref", "HEAD")
+    writeFileSync(path.join(dir, "dbt_project.yml"), "name: demo\nversion: '1'\nprofile: demo\n")
+    mkdirSync(path.join(dir, "models"))
+    writeFileSync(path.join(dir, "models/m.sql"), "select 1 as id\n")
+    g("add", "-A")
+    g("commit", "-qm", "base")
+    g("checkout", "-q", "-b", "pr")
+    writeFileSync(path.join(dir, "models/m.sql"), "select 2 as id\n")
+    g("add", "-A")
+    g("commit", "-qm", "pr")
+    return { tmp, dir, base }
+  }
+
+  test("--head as a branch that moves mid-run: the reviewed files stay at the commit it named", async () => {
+    const r = await repo()
+    await using _ = r.tmp
+    const g = (...a: string[]) => execFileSync("git", a, { cwd: r.dir }).toString().trim()
+    // A later commit on another branch, which `pr` is moved to once the run is under way.
+    g("checkout", "-q", "-b", "later")
+    writeFileSync(path.join(r.dir, "models/added_later.sql"), "select 4 as id\n")
+    g("add", "-A")
+    g("commit", "-qm", "later")
+    const later = g("rev-parse", "HEAD")
+    g("checkout", "-q", "pr")
+    const checked: string[] = []
+    spy = spyOn(Dispatcher, "call").mockImplementation((async (method: string, params: any) => {
+      if (method === "altimate_core.check") checked.push(String(params?.sql))
+      return { success: true, data: {} }
+    }) as any)
+    const saved = { ref: process.env.GITHUB_BASE_REF, event: process.env.GITHUB_EVENT_PATH }
+    process.env.GITHUB_BASE_REF = r.base
+    delete process.env.GITHUB_EVENT_PATH
+    // The base line is printed after the head is resolved and before files are collected.
+    const write = process.stderr.write.bind(process.stderr)
+    const stderr = spyOn(process.stderr, "write").mockImplementation(((chunk: any, ...rest: any[]) => {
+      if (String(chunk).includes("review base:")) g("update-ref", "refs/heads/pr", later)
+      return write(chunk, ...rest)
+    }) as any)
+    try {
+      const env = await reviewPullRequest({ cwd: r.dir, head: "pr", noAi: true })
+      expect(g("rev-parse", "pr")).toBe(later)
+      expect(env.scope?.baseRef).toBe(r.base)
+      expect(checked.some((sql) => sql.includes("select 2 as id"))).toBe(true)
+      expect(checked.some((sql) => sql.includes("select 4 as id"))).toBe(false)
+    } finally {
+      stderr.mockRestore()
+      if (saved.ref === undefined) delete process.env.GITHUB_BASE_REF
+      else process.env.GITHUB_BASE_REF = saved.ref
+      if (saved.event !== undefined) process.env.GITHUB_EVENT_PATH = saved.event
+    }
+  }, 60000)
+
+})
+
+describe("--head that the checkout lacks", () => {
+  // A depth-1 checkout of GitHub's test merge (or of the PR head) has neither the
+  // PR head commit behind the merge nor `origin/<branch>`.
+  async function shallowSetup() {
+    const tmp = await tmpdir()
+    const g = (cwd: string, ...a: string[]) => execFileSync("git", a, { cwd }).toString().trim()
+    const work = path.join(tmp.path, "work")
+    mkdirSync(path.join(work, "models"), { recursive: true })
+    g(work, "init", "-q", "-b", "main")
+    g(work, "config", "user.email", "t@example.invalid")
+    g(work, "config", "user.name", "t")
+    g(work, "config", "commit.gpgsign", "false")
+    writeFileSync(path.join(work, "dbt_project.yml"), "name: demo\nversion: '1'\nprofile: demo\n")
+    writeFileSync(path.join(work, "models/m.sql"), "select 1 as id\n")
+    g(work, "add", "-A")
+    g(work, "commit", "-qm", "base")
+    for (let i = 0; i < 3; i++) {
+      writeFileSync(path.join(work, `models/o${i}.sql`), `select ${i} as id\n`)
+      g(work, "add", "-A")
+      g(work, "commit", "-qm", `main ${i}`)
+    }
+    g(work, "checkout", "-q", "-b", "feature", "HEAD~2")
+    writeFileSync(path.join(work, "models/m.sql"), "select 2 as id\n")
+    g(work, "add", "-A")
+    g(work, "commit", "-qm", "pr")
+    const prHead = g(work, "rev-parse", "HEAD")
+    g(work, "checkout", "-q", "--detach", "main")
+    g(work, "merge", "-q", "--no-ff", "-m", "test merge", prHead)
+    g(work, "update-ref", "refs/pull/1/merge", g(work, "rev-parse", "HEAD"))
+    g(work, "update-ref", "refs/pull/1/head", prHead)
+    const clone = async (ref: string) => {
+      const dir = path.join(tmp.path, `clone-${ref.replace(/\W/g, "-")}`)
+      mkdirSync(dir)
+      g(dir, "init", "-q")
+      g(dir, "remote", "add", "origin", `file://${work}`)
+      g(dir, "fetch", "-q", "--depth=1", "origin", `+${ref}:refs/remotes/pull/x`)
+      g(dir, "checkout", "-q", "--detach", "refs/remotes/pull/x")
+      return dir
+    }
+    return { tmp, prHead, clone }
+  }
+
+  test("is fetched: the PR head behind a test merge by SHA, and `origin/<branch>` by name", async () => {
+    const s = await shallowSetup()
+    await using _ = s.tmp
+    const checked: string[] = []
+    spy = spyOn(Dispatcher, "call").mockImplementation((async (method: string, params: any) => {
+      if (method === "altimate_core.check") checked.push(String(params?.sql))
+      return { success: true, data: {} }
+    }) as any)
+    // The PR head changed `models/m.sql` to this; neither checkout has that commit's parent history.
+    const reviewedHead = () => checked.splice(0).some((sql) => sql.includes("select 2 as id"))
+    const saved = { ref: process.env.GITHUB_BASE_REF, event: process.env.GITHUB_EVENT_PATH }
+    process.env.GITHUB_BASE_REF = "main"
+    delete process.env.GITHUB_EVENT_PATH
+    try {
+      const merge = await s.clone("refs/pull/1/merge")
+      await reviewPullRequest({ cwd: merge, head: s.prHead, noAi: true })
+      expect(reviewedHead()).toBe(true)
+      const headCheckout = await s.clone("refs/pull/1/head")
+      await reviewPullRequest({ cwd: headCheckout, head: "origin/feature", noAi: true })
+      expect(reviewedHead()).toBe(true)
+      // A ref the remote does not have either is named as the problem, not the target branch.
+      await expect(reviewPullRequest({ cwd: headCheckout, head: "origin/no-such-branch", noAi: true })).rejects.toThrow(
+        /--head origin\/no-such-branch is not available locally \(fatal: .*\)/,
+      )
+    } finally {
+      if (saved.ref === undefined) delete process.env.GITHUB_BASE_REF
+      else process.env.GITHUB_BASE_REF = saved.ref
+      if (saved.event !== undefined) process.env.GITHUB_EVENT_PATH = saved.event
+    }
+  }, 60000)
+})
+
+describe("the head's compiled SQL is read where dbt wrote it", () => {
+  const PROJECT = "name: demo\nversion: '1'\nprofile: demo\n"
+  const model = (name: string, extra: Record<string, unknown> = {}) => ({
+    resource_type: "model",
+    name,
+    original_file_path: `models/${name}.sql`,
+    depends_on: { nodes: [] },
+    columns: {},
+    ...extra,
+  })
+  const manifest = (nodes: Record<string, unknown>, disabled?: Record<string, unknown>) =>
+    JSON.stringify({ metadata: { adapter_type: "snowflake" }, nodes, sources: {}, ...(disabled ? { disabled } : {}) })
+
+  /** A PR changing Jinja model `models/m.sql`; `build` files are written after the head commit. */
+  async function review(opts: {
+    project?: string
+    head?: string
+    build: Record<string, string>
+    manifestPath?: string
+  }) {
+    await using tmp = await tmpdir({ git: true })
+    const dir = tmp.path
+    const g = (...a: string[]) => execFileSync("git", a, { cwd: dir }).toString().trim()
+    const base = g("rev-parse", "--abbrev-ref", "HEAD")
+    const put = (rel: string, body: string) => {
+      mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true })
+      writeFileSync(path.join(dir, rel), body)
+    }
+    put("dbt_project.yml", opts.project ?? PROJECT)
+    put(".gitignore", "target/\ntarget-base/\nci_target/\n")
+    put("models/m.sql", "select id from {{ ref('a') }}\n")
+    g("add", "-A")
+    g("commit", "-qm", "base")
+    g("checkout", "-q", "-b", "pr")
+    put("models/m.sql", opts.head ?? "select id\nfrom {{ ref('a') }}\n")
+    g("add", "-A")
+    g("commit", "-qm", "pr")
+    for (const [rel, body] of Object.entries(opts.build)) put(rel, body)
+    spy?.mockRestore()
+    spy = spyOn(Dispatcher, "call").mockImplementation((async () => ({ success: true, data: {} })) as any)
+    const env = await reviewPullRequest({
+      cwd: dir,
+      base,
+      head: "pr",
+      noAi: true,
+      mode: "gate",
+      manifestPath: opts.manifestPath ? path.join(dir, opts.manifestPath) : undefined,
+    })
+    return (env.scope?.unverified ?? []).filter((u) => u.kind === "not_compiled" && u.side === "head")
+  }
+
+  test("a project compiled into a custom target path, found from the manifest or from dbt_project.yml", async () => {
+    const build = {
+      "ci_target/manifest.json": manifest({ "model.demo.m": model("m") }),
+      "ci_target/compiled/demo/models/m.sql": 'select id\nfrom "db"."main"."a"\n',
+    }
+    expect(await review({ project: PROJECT + "target-path: ci_target\n", build, manifestPath: "ci_target/manifest.json" })).toEqual([])
+    // A manifest given from elsewhere: its directory is the target.
+    expect(await review({ build, manifestPath: "ci_target/manifest.json" })).toEqual([])
+    // No compiled SQL anywhere is still a gap.
+    expect(
+      await review({ build: { "ci_target/manifest.json": build["ci_target/manifest.json"] }, manifestPath: "ci_target/manifest.json" }),
+    ).toHaveLength(1)
+  }, 60000)
+
+  test("a model the manifest marks disabled is not an uncompiled head", async () => {
+    const head = "{{ config(enabled=false) }}\nselect id from {{ ref('a') }}\n"
+    // dbt >= 1.0 lists disabled nodes only under `disabled`.
+    expect(await review({ head, build: { "target/manifest.json": manifest({}, { "model.demo.m": [model("m")] }) } })).toEqual([])
+    expect(
+      await review({
+        head,
+        build: { "target/manifest.json": manifest({ "model.demo.m": model("m", { config: { enabled: false } }) }) },
+      }),
+    ).toEqual([])
+    // An enabled model without compiled SQL is still reported.
+    expect(await review({ build: { "target/manifest.json": manifest({ "model.demo.m": model("m") }) } })).toHaveLength(1)
+  }, 60000)
+
+  test("candidate directories: the manifest's, then DBT_TARGET_PATH or target-path, then target", async () => {
+    await using tmp = await tmpdir()
+    writeFileSync(path.join(tmp.path, "dbt_project.yml"), PROJECT + "target-path: built\n")
+    const saved = process.env.DBT_TARGET_PATH
+    delete process.env.DBT_TARGET_PATH
+    try {
+      const rel = (dirs: string[]) => dirs.map((d) => path.relative(tmp.path, d))
+      expect(rel(await compiledHeadDirs(tmp.path, path.join(tmp.path, "ci/manifest.json")))).toEqual([
+        "ci/compiled",
+        "built/compiled",
+        "target/compiled",
+      ])
+      expect(rel(await compiledHeadDirs(tmp.path))).toEqual(["built/compiled", "target/compiled"])
+      process.env.DBT_TARGET_PATH = "env_target"
+      expect(rel(await compiledHeadDirs(tmp.path, "target/manifest.json"))).toEqual(["target/compiled", "env_target/compiled"])
+    } finally {
+      if (saved === undefined) delete process.env.DBT_TARGET_PATH
+      else process.env.DBT_TARGET_PATH = saved
+    }
+    // The first directory holding the file wins; the base side keeps `target-base`.
+    for (const [rel, body] of [
+      ["built/compiled/demo/models/m.sql", "built"],
+      ["target/compiled/demo/models/m.sql", "default"],
+      ["target-base/compiled/demo/models/m.sql", "base"],
+    ]) {
+      mkdirSync(path.dirname(path.join(tmp.path, rel)), { recursive: true })
+      writeFileSync(path.join(tmp.path, rel), body)
+    }
+    const resolve = makeCompiledResolver({
+      cwd: tmp.path,
+      projectName: "demo",
+      headDirs: [path.join(tmp.path, "ci/compiled"), "built/compiled", "target/compiled"],
+    })
+    expect(await resolve("models/m.sql", "new")).toBe("built")
+    expect(await resolve("models/m.sql", "old")).toBe("base")
+  })
+
+  test("disabled model paths: disabled-only nodes and enabled:false, unless another node with that path is enabled", async () => {
+    await using tmp = await tmpdir()
+    const p = path.join(tmp.path, "manifest.json")
+    writeFileSync(
+      p,
+      manifest(
+        {
+          "model.demo.off": model("off", { config: { enabled: false } }),
+          "model.demo.v2": model("v", { config: { enabled: true } }),
+        },
+        { "model.demo.gone": [model("gone")], "model.demo.v1": [model("v")], "seed.demo.s": [{ resource_type: "seed", original_file_path: "seeds/s.csv" }] },
+      ),
+    )
+    expect([...disabledModelPaths(p)].sort()).toEqual(["models/gone.sql", "models/off.sql"])
+    expect(disabledModelPaths(path.join(tmp.path, "missing.json")).size).toBe(0)
+  })
+})

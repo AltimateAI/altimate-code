@@ -48,7 +48,8 @@ it; lower layers fill gaps and add context but never override a proof.
   `warning` with `confidence: unknown`; the reviewer asks for a data-diff rather
   than claiming a refactor is unsafe.
 - **Render-then-analyze.** Engine lanes consume dbt-**compiled** SQL
-  (`target/compiled` HEAD, `target-base/compiled` BASE); the catalog uses the raw
+  (HEAD: next to the manifest, else the target path, else `target/compiled`;
+  BASE: `target-base/compiled`); the catalog uses the raw
   model + diff (it needs the Jinja). Jinja is never re-implemented.
 
 <!-- HUMAN-AUTHORED: End -->

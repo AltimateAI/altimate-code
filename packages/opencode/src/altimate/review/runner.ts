@@ -97,11 +97,12 @@ function lintCategory(rule: string, code: string): string | undefined {
 
 /** Core's own SQL parser errors (altimate-core 0.9): `sql parser error: Expected: …`,
  *  `Parse error at line 1, column 11: …`, `Syntax error: …` / `Syntax error at line …`,
- *  `Failed to parse query …` / `Failed to parse MERGE statement`, `Unsupported statement …`.
+ *  `Failed to parse query …` / `Failed to parse MERGE statement`, `Unsupported statement …`,
+ *  `Tokenization error at line …` (an unterminated string or escape the dialect lacks).
  *  Generic phrases (`expected 2 arguments, got 1`, `JSON Parse error: Unexpected token`)
  *  are engine faults, not abstentions. */
 const PARSE_FAILURE_RE =
-  /\bsql parser error\b|\b(parse|syntax) error at line \d|\bsyntax error:|\bparser error:|\bfailed to parse (query\b|ddl\b|template sql\b|[a-z][a-z _/]* statement\b)|\bunsupported statement\b/i
+  /\bsql parser error\b|\b(parse|syntax) error at line \d|\bsyntax error:|\bparser error:|\bfailed to parse (query\b|ddl\b|template sql\b|[a-z][a-z _/]* statement\b)|\bunsupported statement\b|\btokenization error\b/i
 
 export function isParseFailure(message: string): boolean {
   return PARSE_FAILURE_RE.test(message)
@@ -110,9 +111,18 @@ export function isParseFailure(message: string): boolean {
 /** The engine could not parse the SQL: the check abstains on it. */
 class CoreParseError extends Error {}
 
-/** `data.diff` found no warehouse or driver to run on: the lane skips, as before. */
+/** `data.diff` found no warehouse or driver to run on: the lane skips, as before.
+ *  A driver package that is not installed reports `<label> driver not installed`. */
 const NO_WAREHOUSE_RE =
-  /no default warehouse configured|connection "[^"]*" not found|unsupported database type|no static import available for driver|napi module unavailable|cannot find (module|package)/i
+  /no default warehouse configured|unsupported database type|no static import available for driver|napi module unavailable|cannot find (module|package)|\bdriver not installed\b/i
+const CONNECTION_NOT_FOUND_RE = /connection "[^"]*" not found/i
+
+/** The lane skips when no warehouse is set up. A warehouse the config names but
+ *  that does not exist is a misconfiguration: reporting it as a skip would let a
+ *  typo silently turn the data diff off. */
+function dataDiffSkipped(message: string, warehouse?: string): boolean {
+  return NO_WAREHOUSE_RE.test(message) || (!warehouse && CONNECTION_NOT_FOUND_RE.test(message))
+}
 
 /** A fixed `data.diff` failure reason: driver messages can quote warehouse row
  *  values (`invalid input syntax for type integer: "<a customer's email>"`), and
@@ -469,13 +479,14 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
       return out
     },
 
-    async isComplex(sql: string): Promise<boolean> {
+    async isComplex(sql: string, dialect?: string): Promise<boolean> {
+      // Only a tiering hint: a failure reads as "not complex" and is recorded
+      // nowhere, since no check was skipped and the run must not lose approval.
       try {
-        const res = await callCore("altimate_core.metadata", { sql })
+        const res = await callCore("altimate_core.metadata", { sql, dialect })
         const d = (res.data ?? {}) as Record<string, any>
         return !!(d.has_window_functions || d.has_subqueries || (typeof d.node_count === "number" && d.node_count >= 12))
-      } catch (err) {
-        fail("isComplex", err, [sql])
+      } catch {
         return false
       }
     },
@@ -524,7 +535,7 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
         if (r?.success === false) {
           // No warehouse/driver configured: skip. Any other failure is an engine error.
           const message = String(r.error ?? "")
-          if (!NO_WAREHOUSE_RE.test(message)) fail("dataDiff", dataDiffReason(message))
+          if (!dataDiffSkipped(message, warehouse)) fail("dataDiff", dataDiffReason(message))
           return null
         }
         if (!r) return null
@@ -537,7 +548,7 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
         }
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err)
-        if (!NO_WAREHOUSE_RE.test(message)) fail("dataDiff", dataDiffReason(message))
+        if (!dataDiffSkipped(message, warehouse)) fail("dataDiff", dataDiffReason(message))
         return null
       }
     },
@@ -628,13 +639,14 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
       }
     },
 
-    async detectPii(sql: string): Promise<{ columns: string[]; abstained?: boolean }> {
+    async detectPii(sql: string, dialect?: string): Promise<{ columns: string[]; abstained?: boolean }> {
       // Text-based PII comes from altimate_core.check (schema.detect_pii is
       // warehouse-based and unavailable in CI). Reuses the memoized check.
       // When core could not analyse the SQL (check did not run, or its PII
       // parser reported a parse error) the empty list means "unknown", not
       // "no PII": say so.
-      const result = await runCheck(sql)
+      // The dialect matters: `v:customer.email::string` parses only as Snowflake.
+      const result = await runCheck(sql, dialect)
       return { columns: result.piiColumns ?? [], abstained: !result.ran || result.piiAbstained === true }
     },
 

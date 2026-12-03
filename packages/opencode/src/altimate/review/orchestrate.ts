@@ -16,7 +16,7 @@ import {
   hasOldSide,
   looksLikeSourceYml,
 } from "./diff-filter"
-import { classifyPR, compilePathTokenResolver, TIER_LANES } from "./risk-tier"
+import { classifyPR, compilePathTokenResolver, knownReviewers, TIER_LANES } from "./risk-tier"
 import { type Rubric, exclusionReason, clampSeverity } from "./rubric"
 import { type ReviewConfig } from "./config"
 import {
@@ -176,7 +176,7 @@ export interface ReviewRunner {
     columns: string[],
   ): Promise<Array<{ column: string; classification: string; confidence: number; masking?: string }>>
   /** Structural complexity (window/subquery/large plan) from core `metadata` — a tiering signal. */
-  isComplex?(sql: string): Promise<boolean>
+  isComplex?(sql: string, dialect?: string): Promise<boolean>
   /** Extract a model's grain key (final GROUP BY + dedup PARTITION BY) from its SQL. */
   grain?(sql: string): Promise<{ group_by: string[]; dedup_partition: string[] }>
   /** Declared primary/unique key of a model, from contract or unique test (manifest). */
@@ -219,6 +219,9 @@ export interface OrchestrateInput {
   /** Resolve dbt-COMPILED SQL (rendered) for the engine lanes; undefined when
    *  no compiled artifact exists. The dbt-patterns lane always uses raw. */
   getCompiled?: (file: string, side: "old" | "new") => Promise<string | undefined>
+  /** True for a model the manifest marks disabled: dbt does not compile it, so
+   *  its missing head SQL does not make the run incomplete. */
+  isDisabledModel?: (file: string) => boolean
   generatedAt?: string
   manifestHash?: string
   coreVersion?: string
@@ -563,11 +566,16 @@ async function columnBreakageLane(
 
   // 1. Output columns removed by this change (column-lineage targets, old − new).
   const oldCols = new Set((await runner.columnLineage(engineOldSql, dialect)).map((e) => e.target.toLowerCase()).filter(Boolean))
+  // No base column resolved: nothing can be reported removed. The lane records
+  // no abstention of its own: an unexpandable `select *` base is ordinary, and
+  // listing every such model would be noise. A base the engine could not parse
+  // at all is still listed, by the runner's parse abstention.
   if (!oldCols.size) return []
   const newCols = new Set((await runner.columnLineage(engineNewSql, dialect)).map((e) => e.target.toLowerCase()).filter(Boolean))
-  // An empty head lineage (failed, or a `select *` it cannot resolve) says nothing
-  // about which columns remain: abstain rather than report every base column
-  // removed, and say so, since "no removed column" was not established.
+  // Base columns are known but the head's are not (a failed lineage, or a
+  // `select *` it cannot resolve): their fate is undecided. Abstain rather than
+  // report every base column removed, and say so, since "no removed column" was
+  // not established.
   if (!newCols.size) {
     abstain("the column lineage check could not resolve the head's output columns")
     return []
@@ -1311,7 +1319,6 @@ const ABSTAIN_CHECK_NAME: Record<string, string> = {
   grain: "grain",
   sourceFilters: "source filter",
   equivalence: "equivalence",
-  isComplex: "complexity",
 }
 
 const abstainReason = (method: string) => `the ${ABSTAIN_CHECK_NAME[method] ?? method} check could not parse the SQL`
@@ -1372,14 +1379,15 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
         // always uses raw (it needs the Jinja).
         const engineNewSql = compiledNew ?? (file.kind === "model_sql" && hasJinja(newSql) ? undefined : newSql)
         const engineOldSql = compiledOld ?? (file.kind === "model_sql" && hasJinja(oldSql) ? undefined : oldSql)
-        if (file.status !== "deleted" && newSql && !engineNewSql)
-          unverified.push({
-            path: file.path,
-            reason: "no compiled SQL for the head (run dbt compile)",
-            kind: "not_compiled",
-            side: "head",
-          })
-        else if (withOld && oldSql && !engineOldSql)
+        if (file.status !== "deleted" && newSql && !engineNewSql) {
+          if (!input.isDisabledModel?.(file.path))
+            unverified.push({
+              path: file.path,
+              reason: "no compiled SQL for the head (run dbt compile)",
+              kind: "not_compiled",
+              side: "head",
+            })
+        } else if (withOld && oldSql && !engineOldSql)
           unverified.push({
             path: file.path,
             reason: "no compiled SQL for the base (compile the base into target-base)",
@@ -1394,7 +1402,11 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
         if (piiRes.abstained && file.kind !== "python_model")
           unverified.push({ path: file.path, reason: "the PII check could not analyse this model", kind: "abstained" })
         const pii = piiRes.columns
-        const complex = engineNewSql && input.runner.isComplex ? await input.runner.isComplex(engineNewSql) : false
+        // Python is not SQL: core cannot tell its complexity.
+        const complex =
+          engineNewSql && file.kind !== "python_model" && input.runner.isComplex
+            ? await input.runner.isComplex(engineNewSql, dialect)
+            : false
         ctxByPath.set(file.path, { file, impact, pii, newSql, oldSql, engineNewSql, engineOldSql, complex })
       } catch (err) {
         // One file's failure (unreadable content, an engine crash) degrades that
@@ -1461,7 +1473,8 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
       ]
     : tierResult.reasons
 
-  const lanes = new Set(input.config.reviewers.length ? input.config.reviewers : TIER_LANES[tier])
+  const reviewers = knownReviewers(input.config.reviewers).lanes
+  const lanes = new Set(reviewers.length ? reviewers : TIER_LANES[tier])
 
   const all: Finding[][] = []
   // Files where the diff-scoped PII classifier completed (looked at the change),
@@ -1699,8 +1712,12 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
       // Synchronous detectors run as tasks so a throw is isolated to this file.
       tasks.push(Promise.resolve().then(() => lineageBreakageLane(ctx.file, ctx.impact, input.rubric)))
       tasks.push(
-        columnBreakageLane(ctx, input.runner, getCompiled, dialect, (reason) =>
-          unverified.push({ path: ctx.file.path, reason, kind: "abstained" }),
+        columnBreakageLane(
+          ctx,
+          input.runner,
+          getCompiled,
+          dialect,
+          (reason) => unverified.push({ path: ctx.file.path, reason, kind: "abstained" }),
         ),
       )
     }
@@ -1835,16 +1852,23 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   // Abstentions of calls made outside one file's lanes (pre-compute, the PR-level
   // lanes) belong to the changed model whose SQL could not be parsed.
   const sqlKey = (sql: string | undefined) => sql?.trim().replace(/;\s*$/, "")
-  const pathBySql = new Map<string, string>()
+  // Several changed models can share one SQL text (copies, a rename plus its twin).
+  const pathsBySql = new Map<string, string[]>()
   for (const c of ctxByPath.values()) {
     if (c.file.kind === "python_model") continue
-    for (const sql of [c.engineNewSql, c.engineOldSql]) if (sqlKey(sql)) pathBySql.set(sqlKey(sql)!, c.file.path)
+    for (const sql of [c.engineNewSql, c.engineOldSql]) {
+      const key = sqlKey(sql)
+      if (!key) continue
+      const paths = pathsBySql.get(key) ?? []
+      if (!paths.includes(c.file.path)) paths.push(c.file.path)
+      pathsBySql.set(key, paths)
+    }
   }
   const outsideLanes = new Set<string>()
   for (const [i, a] of (input.runner.abstentions?.() ?? []).entries()) {
     if (inFileLanes.has(i)) continue
-    for (const p of new Set((a.sql ?? []).map((sql) => pathBySql.get(sqlKey(sql) ?? "")))) {
-      if (!p || outsideLanes.has(`${p}|${a.method}`)) continue
+    for (const p of new Set((a.sql ?? []).flatMap((sql) => pathsBySql.get(sqlKey(sql) ?? "") ?? []))) {
+      if (outsideLanes.has(`${p}|${a.method}`)) continue
       outsideLanes.add(`${p}|${a.method}`)
       unverified.push({ path: p, reason: abstainReason(a.method), kind: "abstained" })
     }
@@ -2252,6 +2276,7 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   // carry their own `degraded` flag and are counted separately in the summary.
   const degraded = runDegraded
   const engineErrors = [...(input.runner.failures?.() ?? []), ...laneErrors]
+
   const envelope = buildEnvelope({
     engineErrors: engineErrors.length ? engineErrors : undefined,
     ai: aiStatus,

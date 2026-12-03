@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test"
-import { chmodSync, mkdirSync, writeFileSync } from "node:fs"
+import { chmodSync, writeFileSync } from "node:fs"
 import { execFileSync } from "node:child_process"
 import path from "node:path"
 import { runReview, type ReviewRunner } from "../../src/altimate/review/orchestrate"
@@ -7,24 +7,17 @@ import { DEFAULT_REVIEW_CONFIG } from "../../src/altimate/review/config"
 import { DEFAULT_RUBRIC } from "../../src/altimate/review/rubric"
 import { createDispatcherRunner, isParseFailure } from "../../src/altimate/review/runner"
 import { Dispatcher } from "../../src/altimate/native"
-import { buildEnvelope, errorReason, type VerdictEnvelope } from "../../src/altimate/review/verdict"
+import { buildEnvelope, computeIdealVerdict, errorReason, type VerdictEnvelope } from "../../src/altimate/review/verdict"
 import { coverageNotes, renderSummary } from "../../src/altimate/review/format"
-import {
-  markerCapabilities,
-  postGitHubReview,
-  runCapabilities,
-  runCompleted,
-  type GitHubClient,
-} from "../../src/altimate/review/post-github"
 import { resolveReviewBase } from "../../src/altimate/review/git"
-import { reviewPullRequest } from "../../src/altimate/review/run"
 import { tmpdir } from "../fixture/fixture"
 
 /**
- * A partial run is never a complete one: a check that could not parse, an
- * unreadable model, or a run over part of the PR never clears an earlier block,
- * nor does a run that had less to check with (no manifest, no compiled base, a
- * stale build) than the run that posted the block; reasons never leak secrets.
+ * What a run that could not read, parse or reach something reports: an engine
+ * error or an unreadable file keeps it from approving, a check that could not
+ * parse a model is listed without holding approval back, the comment's notes
+ * stay readable within the budget, reasons never leak secrets, and network
+ * fetches of git history are bounded and say why they failed.
  */
 
 let spy: ReturnType<typeof spyOn> | undefined
@@ -33,64 +26,8 @@ afterEach(() => {
   spy = undefined
 })
 
-const BLOCK = "🛑 Changes requested — 1 critical (full tier)\n\n<!-- altimate-code-review:verdict -->"
-const target = { token: "t", owner: "o", repo: "r", prNumber: 7 }
-/** The standard GitHub Action run: base from the PR event, on the PR head. */
-const ACTION_SCOPE = { headSha: "abc", baseSource: "github_event" as const, baseSha: "mb0" }
-
-function fakeClient(reviews: any[], prBaseSha = "base0", prHead = "abc") {
-  const calls: Record<string, any[]> = { createReview: [], dismissReview: [] }
-  const client: any = {
-    async paginate(fn: any) {
-      return fn === client.rest.pulls.listReviews ? reviews : []
-    },
-    rest: {
-      issues: {
-        listComments() {},
-        async createComment() {
-          return { data: { id: 1 } }
-        },
-        async updateComment() {
-          return { data: { id: 1 } }
-        },
-      },
-      pulls: {
-        listReviewComments() {},
-        listReviews() {},
-        listFiles() {},
-        async get() {
-          return { data: { head: { sha: prHead }, base: { sha: prBaseSha }, merge_commit_sha: null } }
-        },
-        async createReview(a: any) {
-          calls.createReview.push(a)
-          return { data: { id: 99 } }
-        },
-        async dismissReview(a: any) {
-          calls.dismissReview.push(a)
-          return { data: {} }
-        },
-      },
-    },
-  }
-  return { client: client as GitHubClient, calls }
-}
-const blocking = (id: number, body = BLOCK) => ({ id, body, state: "CHANGES_REQUESTED", user: { type: "Bot" } })
-
-/** Dismissed review ids when `env` is posted over one earlier blocking review. */
-async function dismissedAfter(env: VerdictEnvelope, prBaseSha?: string, review = blocking(11)) {
-  const { client, calls } = fakeClient([review], prBaseSha, env.scope?.headSha === undefined ? "abc" : String(env.scope.headSha))
-  await postGitHubReview(env, target, client)
-  return calls.dismissReview.map((c) => c.review_id)
-}
-
-const clean = (scope: Record<string, unknown>, extra: Record<string, unknown> = {}) =>
-  buildEnvelope({ findings: [], tier: "lite", mode: "gate", scope, ...extra })
-
-describe("the standard Action shape still clears its own block", () => {
-  test("a clean, complete run on the PR head with the PR-target base dismisses", async () => {
-    expect(await dismissedAfter(clean(ACTION_SCOPE))).toEqual([11])
-  })
-})
+/** The standard GitHub Action run: base from the PR event. */
+const ACTION_SCOPE = { baseSource: "github_event" as const, baseSha: "mb0" }
 
 function fake(over: Partial<ReviewRunner> = {}): ReviewRunner {
   return {
@@ -158,34 +95,31 @@ async function runWithCore(answer: (method: string, params: any) => any, reviewe
 
 const PARSE = "Syntax error: sql parser error: Expected: an expression, found: , at Line: 1, Column: 10"
 
-describe("a base-only parse failure outside check() is an abstention, not a clean pass", () => {
-  test("structural_diff cannot parse the base while check succeeds: not APPROVE, nothing dismissed", async () => {
+/** An abstention is listed, and is no engine error. */
+function expectAbstained(env: VerdictEnvelope, reason: string) {
+  expect(env.engineErrors).toBeUndefined()
+  expect(env.scope?.unverified).toContainEqual({ path: "models/m.sql", reason, kind: "abstained" })
+  // Approval is held back only by findings, never by the abstention itself.
+  expect(env.idealVerdict).toBe(env.findings.length ? "COMMENT" : "APPROVE")
+}
+
+describe("a parse failure is an abstention: listed, not an engine error, approval not held back", () => {
+  test("structural_diff cannot parse the base while check succeeds: APPROVE, listed", async () => {
     const env = await runWithCore(
       (method) => (method === "altimate_core.structural_diff" ? { success: false, error: PARSE } : undefined),
       ["dbt_patterns"],
     )
-    expect(env.engineErrors).toBeUndefined()
-    expect(env.scope?.unverified).toContainEqual({
-      path: "models/m.sql",
-      reason: "the structural diff check could not parse the SQL",
-      kind: "abstained",
-    })
-    expect(env.idealVerdict).not.toBe("APPROVE")
-    expect(await dismissedAfter(env)).toEqual([])
+    expectAbstained(env, "the structural diff check could not parse the SQL")
+    expect(env.idealVerdict).toBe("APPROVE")
   })
 
-  test("dbt_config_diff cannot parse the base while check succeeds: not APPROVE, nothing dismissed", async () => {
+  test("dbt_config_diff cannot parse the base while check succeeds: APPROVE, listed", async () => {
     const env = await runWithCore(
       (method) => (method === "altimate_core.dbt_config_diff" ? { success: false, error: PARSE } : undefined),
       ["dbt_patterns"],
     )
-    expect(env.scope?.unverified).toContainEqual({
-      path: "models/m.sql",
-      reason: "the dbt config diff check could not parse the SQL",
-      kind: "abstained",
-    })
-    expect(env.idealVerdict).not.toBe("APPROVE")
-    expect(await dismissedAfter(env)).toEqual([])
+    expectAbstained(env, "the dbt config diff check could not parse the SQL")
+    expect(env.idealVerdict).toBe("APPROVE")
   })
 
   test("core's column-lineage parse error (reported in `errors`) on the base is an abstention", async () => {
@@ -195,12 +129,7 @@ describe("a base-only parse failure outside check() is an abstention, not a clea
         ? { success: true, data: { column_lineage: [], errors: ["Parse error: Parse error at line 1, column 11: Unexpected token: Comma"] } }
         : { success: true, data: { column_lineage: [{ source: "t.id", target: "id" }], errors: [] } }
     }, ["sql_quality"])
-    expect(env.scope?.unverified).toContainEqual({
-      path: "models/m.sql",
-      reason: "the column lineage check could not parse the SQL",
-      kind: "abstained",
-    })
-    expect(env.idealVerdict).not.toBe("APPROVE")
+    expectAbstained(env, "the column lineage check could not parse the SQL")
   })
 
   test("errors that only look like parse errors are engine faults", async () => {
@@ -235,17 +164,40 @@ describe("a base-only parse failure outside check() is an abstention, not a clea
       getCompiled: async (f, side) => (f.endsWith("d.sql") ? "select id from m" : side === "old" ? BASE : HEAD),
     })
     expect(env.findings.filter((f) => f.category === "lineage_breakage")).toEqual([])
-    // Nor as "no column removed": the check did not run.
+    // Nor as "no column removed": the check did not run, so it is listed.
     expect(env.scope?.unverified).toEqual([
       { path: "models/m.sql", reason: "the column lineage check could not resolve the head's output columns", kind: "abstained" },
     ])
-    expect(env.idealVerdict).not.toBe("APPROVE")
+    expectAbstained(env, "the column lineage check could not resolve the head's output columns")
+  })
+
+  test("an empty base lineage (a `select *` base) has nothing to report removed: no finding, no abstention", async () => {
+    const env = await runReview({
+      changedFiles: [modified],
+      config: { ...DEFAULT_REVIEW_CONFIG, reviewers: ["lineage_breakage"] },
+      rubric: DEFAULT_RUBRIC,
+      mode: "gate",
+      runner: fake({
+        async columnLineage(sql: string) {
+          if (sql === BASE) return []
+          if (sql === HEAD) return [{ source: "src.id", target: "id" }]
+          return [{ source: "m.id", target: "id" }]
+        },
+        async downstreamModels() {
+          return [{ name: "d", path: "models/d.sql" }]
+        },
+      }),
+      getContent: async (_f, side) => (side === "old" ? BASE : HEAD),
+      getCompiled: async (f, side) => (f.endsWith("d.sql") ? "select id from m" : side === "old" ? BASE : HEAD),
+    })
+    expect(env.findings.filter((f) => f.category === "lineage_breakage")).toEqual([])
+    expect(env.scope?.unverified).toBeUndefined()
+    expect(env.idealVerdict).toBe("APPROVE")
   })
 
   for (const [method, reviewers, label] of [
     ["altimate_core.source_filters", ["semantic_change"], "source filter"],
     ["altimate_core.equivalence", ["semantic_change"], "equivalence"],
-    ["altimate_core.metadata", ["sql_quality"], "complexity"],
     ["altimate_core.dbt_config_lint", ["dbt_patterns"], "dbt config lint"],
     ["altimate_core.check", ["sql_quality"], "SQL"],
   ] as const) {
@@ -256,15 +208,59 @@ describe("a base-only parse failure outside check() is an abstention, not a clea
         if (m === "altimate_core.check" && !params.base_sql && params.sql === HEAD) return undefined
         return { success: false, error: PARSE }
       }, [...reviewers])
-      expect(env.engineErrors).toBeUndefined()
-      expect(env.scope?.unverified).toContainEqual({
-        path: "models/m.sql",
-        reason: `the ${label} check could not parse the SQL`,
-        kind: "abstained",
-      })
-      expect(env.idealVerdict).not.toBe("APPROVE")
+      expectAbstained(env, `the ${label} check could not parse the SQL`)
     })
   }
+})
+
+describe("an abstention outside a file's lanes reaches every model with that SQL", () => {
+  test("two changed models with the same SQL are both marked", async () => {
+    const recorded: Array<{ method: string; sql?: string[] }> = []
+    const env = await runReview({
+      changedFiles: [
+        { path: "models/a.sql", status: "added" as const, diff: "+select 1 as id\n" },
+        { path: "models/b.sql", status: "added" as const, diff: "+select 1 as id\n" },
+      ],
+      config: { ...DEFAULT_REVIEW_CONFIG, reviewers: ["semantic_change"] },
+      rubric: DEFAULT_RUBRIC,
+      mode: "gate",
+      runner: fake({
+        async sourceFilters(sql: string) {
+          recorded.push({ method: "sourceFilters", sql: [sql] })
+          return {}
+        },
+        abstentions: () => recorded,
+      }),
+      getContent: async () => "select 1 as id",
+    })
+    expect(env.scope?.unverified?.map((u) => u.path)).toEqual(["models/a.sql", "models/b.sql"])
+  })
+})
+
+describe("the complexity probe only feeds tiering", () => {
+  test("a metadata failure of any kind records nothing, and the run can approve", async () => {
+    for (const error of [PARSE, "Tokenization error at line 1, column 8: unterminated string", "placeholder engine fault"]) {
+      const env = await runWithCore((m) => (m === "altimate_core.metadata" ? { success: false, error } : undefined), ["sql_quality"])
+      expect(env.engineErrors).toBeUndefined()
+      expect(env.scope?.unverified).toBeUndefined()
+      expect(env.idealVerdict).toBe("APPROVE")
+    }
+  })
+
+  test("it gets the dialect, and is never asked about a Python model", async () => {
+    const seen: Array<{ sql: string; dialect?: string }> = []
+    const isComplex = async (sql: string, dialect?: string) => (seen.push({ sql, dialect }), false)
+    for (const file of [modified, { path: "models/p.py", status: "modified" as const, diff: "-    return 1\n+    return 2\n" }])
+      await runReview({
+        changedFiles: [file],
+        config: { ...DEFAULT_REVIEW_CONFIG, reviewers: ["sql_quality"], dialect: "snowflake" },
+        rubric: DEFAULT_RUBRIC,
+        mode: "gate",
+        runner: fake({ isComplex }),
+        getContent: async (_f, side) => (side === "old" ? BASE : HEAD),
+      })
+    expect(seen).toEqual([{ sql: HEAD, dialect: "snowflake" }])
+  })
 })
 
 describe("a schema file whose content could not be read is not reviewed clean", () => {
@@ -281,7 +277,7 @@ describe("a schema file whose content could not be read is not reviewed clean", 
       scope: ACTION_SCOPE,
     })
 
-  test("the base side resolves to undefined: failed, not APPROVE, nothing dismissed", async () => {
+  test("the base side resolves to undefined: failed, not APPROVE", async () => {
     // The diff fallback cannot see this inline removal; with both sides it is found.
     const read = await run("modified", async (_f, side) => doc(side === "old" ? "[unique]" : "[]"))
     expect(read.findings.map((f) => f.title)).toEqual(["schema.yml: unique test removed from orders.id"])
@@ -291,7 +287,6 @@ describe("a schema file whose content could not be read is not reviewed clean", 
       { path: "models/schema.yml", reason: "review failed for this file: the base version could not be read", kind: "failed" },
     ])
     expect(env.idealVerdict).not.toBe("APPROVE")
-    expect(await dismissedAfter(env)).toEqual([])
   })
 
   test("the head side resolves to undefined: failed; an added file has no base to read", async () => {
@@ -305,179 +300,130 @@ describe("a schema file whose content could not be read is not reviewed clean", 
 })
 
 describe("the engine-failure note survives a busy comment", () => {
-  test("it is kept whole when many unverified groups fill the notes budget", () => {
+  test("the banner is kept whatever the budget; long details and unverified groups may be cut", () => {
     const unverified = Array.from({ length: 8 }, (_, i) => ({
       path: `models/m${i}.sql`,
       reason: `the PII check could not analyse this model, variant ${i}, with a long enough reason`,
       kind: "abstained" as const,
     }))
+    const long = (n: number) => `placeholder engine failure ${n} `.repeat(12)
     const env = buildEnvelope({
       findings: [],
       tier: "lite",
       mode: "gate",
       scope: { unverified },
-      engineErrors: [{ method: "check", reason: "native core not loaded", count: 3 }],
+      engineErrors: [1, 2, 3, 4].map((n) => ({ method: `check${n}`, reason: long(n), count: n })),
     })
-    const notes = coverageNotes(env, 1200)
-    expect(notes.some((n) => n.includes("Some engine checks failed and did not run: check ×3"))).toBe(true)
-    expect(notes.some((n) => /\+\d+ more note/.test(n))).toBe(true)
+    for (const budget of [1200, 300, 0]) {
+      const notes = coverageNotes(env, budget)
+      expect(notes[0]).toBe("> ℹ️ 4 engine check(s) failed; this verdict is not a clean approval.")
+      expect(notes.some((n) => /\+\d+ more note/.test(n))).toBe(true)
+    }
+    // Without a budget the details are there in full.
+    expect(coverageNotes(env).some((n) => n.includes("Engine checks that failed and did not run: check1 ×1"))).toBe(true)
+  })
+
+  test("a note that does not fit is skipped, not the end of the list", () => {
+    const env = buildEnvelope({
+      findings: [],
+      tier: "lite",
+      mode: "gate",
+      scope: { outOfScopeFiles: 3 },
+      engineErrors: [{ method: "check", reason: "placeholder engine failure ".repeat(8), count: 1 }],
+    })
+    const notes = coverageNotes(env, 330)
+    expect(notes.some((n) => n.includes("Engine checks that failed"))).toBe(false)
+    expect(notes.some((n) => n.includes("3 changed file(s) outside the dbt project"))).toBe(true)
+    expect(notes.some((n) => n.includes("+1 more note(s)"))).toBe(true)
+  })
+
+  test("a file several checks gave up on appears once, with every reason", () => {
+    const reasons = ["the PII check could not analyse this model", "the column lineage check could not parse the SQL", "the SQL check could not parse the SQL"]
+    const env = buildEnvelope({
+      findings: [],
+      tier: "lite",
+      mode: "gate",
+      scope: {
+        unverified: [
+          ...reasons.map((reason) => ({ path: "models/events.sql", reason, kind: "abstained" as const })),
+          ...reasons.map((reason) => ({ path: "models/other.sql", reason, kind: "abstained" as const })),
+        ],
+      },
+    })
+    const lines = coverageNotes(env).filter((n) => n.includes("not fully verified"))
+    expect(lines).toHaveLength(1)
+    expect(lines[0]).toContain("2 file(s) not fully verified")
+    for (const r of reasons) expect(lines[0]).toContain(r)
+  })
+
+  test("the compile hint follows the entry kind, not its wording, and is shown once", () => {
+    const failed = { path: "models/b.sql", reason: "review failed for this file: compiled SQL missing", kind: "failed" as const }
+    const notes = (unverified: any[]) => coverageNotes(buildEnvelope({ findings: [], tier: "lite", mode: "gate", scope: { unverified } }))
+    const hint = (n: string[]) => n.filter((l) => l.includes("Run `dbt compile`")).length
+    expect(hint(notes([failed]))).toBe(0)
+    expect(
+      hint(
+        notes([
+          { path: "models/a.sql", reason: "no compiled SQL for the head (run dbt compile)", kind: "not_compiled", side: "head" },
+          { path: "models/c.sql", reason: "no compiled SQL for the base (compile the base into target-base)", kind: "not_compiled", side: "base" },
+          failed,
+        ]),
+      ),
+    ).toBe(1)
+    expect(notes([failed]).find((n) => n.includes("models/b.sql"))).toContain("1 file(s) not fully verified")
+  })
+
+  test("every not-fully-verified line names a file, within the default comment budget", () => {
+    const L = "the column lineage check could not parse the SQL"
+    const P = "the PII check could not analyse this model"
+    const unverified = [
+      { path: "models/staging/stg_orders.sql", reason: "no compiled SQL for the head (run dbt compile)", kind: "not_compiled", side: "head" },
+      { path: "models/marts/fct_orders.sql", reason: L, kind: "abstained" },
+      { path: "models/marts/dim_customers.sql", reason: P, kind: "abstained" },
+      { path: "models/marts/fct_payments.sql", reason: L, kind: "abstained" },
+      { path: "models/marts/fct_payments.sql", reason: P, kind: "abstained" },
+      { path: "models/marts/fct_refunds.sql", reason: "the equivalence check could not parse the SQL", kind: "abstained" },
+      { path: "models/staging/stg_events.sql", reason: "no compiled SQL for the base (compile the base into target-base)", kind: "not_compiled", side: "base" },
+    ] as const
+    const summary = renderSummary(buildEnvelope({ findings: [], tier: "full", mode: "gate", scope: { unverified: [...unverified] } }))
+    const lines = summary.split("\n").filter((l) => l.includes("not fully verified"))
+    expect(lines.length).toBeGreaterThan(0)
+    for (const line of lines) expect(line).toMatch(/`models\/[^`]+\.sql`/)
   })
 })
 
-const critical = {
-  id: "x",
-  severity: "critical",
-  category: "lineage_breakage",
-  title: "m: breaks downstream",
-  body: "x",
-  file: "models/m.sql",
-  confidence: "high",
-  evidence: { tool: "impact_analysis", result: {} },
-} as any
-const BASE_NOT_COMPILED = {
-  path: "models/m.sql",
-  reason: "no compiled SQL for the base (compile the base into target-base)",
-  kind: "not_compiled" as const,
-  side: "base" as const,
-}
-const NO_BASE_SCOPE = { ...ACTION_SCOPE, unverified: [BASE_NOT_COMPILED] }
-
-/** The body `postGitHubReview` writes for a blocking run with `extra`/`scope`. */
-async function blockBody(extra: Record<string, unknown> = {}, scope: Record<string, unknown> = ACTION_SCOPE) {
-  const env = buildEnvelope({ findings: [critical], tier: "full", mode: "gate", scope, ...extra })
-  const { client, calls } = fakeClient([])
-  await postGitHubReview(env, target, client)
-  expect(calls.createReview[0].event).toBe("REQUEST_CHANGES")
-  return calls.createReview[0].body as string
-}
-
-/** Rerun with no manifest while a model changed (a failed `dbt compile`). */
-async function lintOnlyRerun() {
-  return runReview({
-    changedFiles: [modified],
-    config: { ...DEFAULT_REVIEW_CONFIG, reviewers: ["sql_quality"] },
-    rubric: DEFAULT_RUBRIC,
-    mode: "gate",
-    runner: fake({
-      async manifestAvailable() {
-        return false
-      },
-      async impact() {
-        return { hasManifest: false, severity: "UNKNOWN", directCount: 0, transitiveCount: 0, testCount: 0 }
-      },
-    }),
-    getContent: async (_f, side) => (side === "old" ? BASE : HEAD),
-    scope: ACTION_SCOPE,
+describe("what keeps a run from approving", () => {
+  test("an engine error, a failed file or a head without compiled SQL does; an abstention or an uncompiled base does not", () => {
+    const env = (unverified: any[], extra: Record<string, unknown> = {}) =>
+      buildEnvelope({ findings: [], tier: "lite", mode: "gate", scope: { unverified }, ...extra })
+    const entry = (u: Record<string, unknown>) => ({ path: "models/m.sql", reason: "r", ...u })
+    for (const held of [
+      env([entry({ kind: "not_compiled", side: "head" })]),
+      env([entry({ kind: "failed" })]),
+      env([], { engineErrors: [{ method: "check", reason: "placeholder failure", count: 1 }] }),
+    ])
+      expect(held.idealVerdict).toBe("COMMENT")
+    for (const approved of [env([entry({ kind: "abstained" })]), env([entry({ kind: "not_compiled", side: "base" })])])
+      expect(approved.idealVerdict).toBe("APPROVE")
   })
-}
+})
 
-/** Rerun of a modified Jinja model with compiled head SQL but no compiled base. */
-async function noBaseRerun() {
-  const raw = (n: number) => `select ${n} as id from {{ ref('a') }}`
-  return runReview({
-    changedFiles: [{ ...modified, diff: `-${raw(1)}\n+${raw(2)}\n` }],
-    config: { ...DEFAULT_REVIEW_CONFIG, reviewers: ["sql_quality"] },
-    rubric: DEFAULT_RUBRIC,
-    mode: "gate",
-    runner: fake(),
-    getContent: async (_f, side) => (side === "old" ? raw(1) : raw(2)),
-    getCompiled: async (_f, side) => (side === "new" ? "select 2 as id from a" : undefined),
-    scope: ACTION_SCOPE,
-  })
-}
-
-describe("a rerun clears a block only if it could check what the blocking run could", () => {
-  test("blocking run had a manifest, the rerun has none: kept; neither had one: cleared", async () => {
-    const env = await lintOnlyRerun()
-    expect(env.summary.degraded).toBe(true)
-    expect(env.verdict).toBe("APPROVE")
-    expect([...runCapabilities(env)]).toEqual(["base", "fresh"])
-    // The lineage example: push 1 found a lineage break with a manifest; push 2's compile failed.
-    expect(await dismissedAfter(env, undefined, blocking(11, await blockBody()))).toEqual([])
-    // Push 1 was lint-only too: the rerun could check as much.
-    expect(await dismissedAfter(env, undefined, blocking(11, await blockBody({ degraded: true })))).toEqual([11])
-  })
-
-  test("blocking run had the base compiled, the rerun does not: kept; neither did (default Action): cleared", async () => {
-    const env = await noBaseRerun()
-    expect(env.scope?.unverified).toEqual([expect.objectContaining({ path: "models/m.sql", kind: "not_compiled", side: "base" })])
-    expect(env.verdict).toBe("APPROVE")
-    expect([...runCapabilities(env)]).toEqual(["manifest", "fresh"])
-    expect(await dismissedAfter(env, undefined, blocking(11, await blockBody()))).toEqual([])
-    expect(await dismissedAfter(env, undefined, blocking(11, await blockBody({}, NO_BASE_SCOPE)))).toEqual([11])
-  })
-
-  test("blocking run on a fresh manifest, the rerun on a stale one: kept; both stale (a PR deleting a model): cleared", async () => {
-    const env = clean(ACTION_SCOPE, { staleManifest: true })
-    expect(await dismissedAfter(env, undefined, blocking(11, await blockBody()))).toEqual([])
-    expect(await dismissedAfter(env, undefined, blocking(11, await blockBody({ staleManifest: true })))).toEqual([11])
-  })
-
-  test("two earlier blocks with different capabilities: only the one the rerun matches is dismissed", async () => {
-    const env = await lintOnlyRerun()
-    const { client, calls } = fakeClient([blocking(21, await blockBody()), blocking(22, await blockBody({ degraded: true }))])
-    const res = await postGitHubReview(env, target, client)
-    expect(calls.dismissReview.map((c) => c.review_id)).toEqual([22])
-    expect(res.dismissedReviews).toBe(1)
-  })
-
-  test("a marker with the project but no capability field reads as every capability", async () => {
-    // BLOCK carries `<!-- altimate-code-review:verdict -->`, no `caps=`.
-    expect(await dismissedAfter(await lintOnlyRerun())).toEqual([])
-    expect(await dismissedAfter(await noBaseRerun())).toEqual([])
-    expect(await dismissedAfter(clean(ACTION_SCOPE, { staleManifest: true }))).toEqual([])
-    expect(await dismissedAfter(clean(ACTION_SCOPE))).toEqual([11])
-  })
-
-  test("the marker round-trips; a non-blocking review's marker is unchanged", async () => {
-    const full = await blockBody()
-    expect(full).toEndWith("<!-- altimate-code-review:verdict caps=manifest,base,fresh -->")
-    expect([...markerCapabilities(full)]).toEqual(["manifest", "base", "fresh"])
-    const nested = await blockBody({ staleManifest: true }, { ...NO_BASE_SCOPE, projectRoot: "my project" })
-    expect(nested).toEndWith("<!-- altimate-code-review:verdict project=my%20project caps=manifest -->")
-    expect([...markerCapabilities(nested)]).toEqual(["manifest"])
-    // The project scoping still reads it: the same project's clean rerun clears it, another project's does not.
-    const nestedScope = { ...ACTION_SCOPE, projectRoot: "my project" }
-    expect(await dismissedAfter(clean(nestedScope), undefined, blocking(11, nested))).toEqual([11])
-    expect(await dismissedAfter(clean({ ...ACTION_SCOPE, projectRoot: "other" }), undefined, blocking(11, nested))).toEqual([])
-    // A run that had nothing: an empty list, which any completed rerun matches.
-    const none = await blockBody({ degraded: true, staleManifest: true }, NO_BASE_SCOPE)
-    expect(none).toEndWith("<!-- altimate-code-review:verdict caps= -->")
-    expect([...markerCapabilities(none)]).toEqual([])
-    expect(await dismissedAfter(await lintOnlyRerun(), undefined, blocking(11, none))).toEqual([11])
-
-    for (const [scope, marker] of [
-      [ACTION_SCOPE, "<!-- altimate-code-review:verdict -->"],
-      [nestedScope, "<!-- altimate-code-review:verdict project=my%20project -->"],
-    ] as const) {
-      const { client, calls } = fakeClient([])
-      await postGitHubReview(clean(scope, { staleManifest: true }), target, client)
-      expect(calls.createReview[0].event).toBe("COMMENT")
-      expect(calls.createReview[0].body).toEndWith(`\n\n${marker}`)
-    }
-  })
-
-  test("head-side not compiled, a failed file, an abstention or an engine error clears nothing, whatever the capabilities", async () => {
-    const none = blocking(11, await blockBody({ degraded: true, staleManifest: true }, NO_BASE_SCOPE))
-    const unverified = (u: Record<string, unknown>) => clean({ ...ACTION_SCOPE, unverified: [{ path: "models/m.sql", reason: "r", ...u }] })
-    for (const env of [
-      unverified({ kind: "not_compiled", side: "head" }),
-      unverified({ kind: "failed" }),
-      unverified({ kind: "abstained" }),
-      clean(ACTION_SCOPE, { engineErrors: [{ method: "check", reason: "boom", count: 1 }] }),
+describe("a run that did not complete is never summarised as clean", () => {
+  test("no findings reads as clean only when nothing broke", () => {
+    const env = (unverified: any[], extra: Record<string, unknown> = {}) =>
+      buildEnvelope({ findings: [], tier: "lite", mode: "gate", scope: { unverified }, ...extra })
+    const entry = (u: Record<string, unknown>) => ({ path: "models/m.sql", reason: "r", ...u })
+    for (const broken of [
+      env([entry({ kind: "not_compiled", side: "head" })]),
+      env([entry({ kind: "failed" })]),
+      env([], { engineErrors: [{ method: "check", reason: "placeholder failure", count: 1 }] }),
     ]) {
-      expect(runCompleted(env)).toBe(false)
-      expect(await dismissedAfter(env, undefined, none)).toEqual([])
+      const md = renderSummary(broken)
+      expect(md).not.toContain("No issues found")
+      expect(md).toContain("the review did not complete")
     }
-    // Control: the same block, a completed rerun.
-    expect(await dismissedAfter(clean(ACTION_SCOPE), undefined, none)).toEqual([11])
-  })
-
-  test("a blocking verdict softened by --mode comment does not retire a gate block", async () => {
-    const env = buildEnvelope({ findings: [critical], tier: "full", mode: "comment", scope: ACTION_SCOPE })
-    expect(env.verdict).toBe("COMMENT")
-    expect(env.idealVerdict).toBe("REQUEST_CHANGES")
-    expect(await dismissedAfter(env)).toEqual([])
+    for (const clean of [env([]), env([entry({ kind: "abstained" })]), env([entry({ kind: "not_compiled", side: "base" })])])
+      expect(renderSummary(clean)).toContain("No issues found in the changed dbt models.")
   })
 })
 
@@ -494,13 +440,12 @@ describe("a model whose content could not be read is not reviewed clean", () => 
       scope: ACTION_SCOPE,
     })
 
-  test("head resolves to undefined: failed, not APPROVE, nothing dismissed", async () => {
+  test("head resolves to undefined: failed, not APPROVE", async () => {
     const env = await run(modified, async (_f, side) => (side === "old" ? BASE : undefined))
     expect(env.scope?.unverified).toEqual([
       { path: "models/m.sql", reason: "review failed for this file: the head version could not be read", kind: "failed" },
     ])
     expect(env.idealVerdict).not.toBe("APPROVE")
-    expect(await dismissedAfter(env)).toEqual([])
   })
 
   test("base resolves to undefined for a file with an old side: failed", async () => {
@@ -545,6 +490,123 @@ describe("engine error reasons never carry secret text", () => {
     )
   })
 
+  test("cloud key names, `=>` and a PEM block are masked", () => {
+    const S = "PLACEHOLDERzz9"
+    for (const c of [
+      `secretKey=${S}`,
+      `secret_key=${S}`,
+      `accountKey=${S}`,
+      `AccountKey=${S};EndpointSuffix=core.windows.net`,
+      `access_key=${S}`,
+      `aws_secret_access_key = ${S}`,
+      `sas=sv=2020&sig=${S}`,
+      `SharedAccessSignature=${S}`,
+      `credentials=${S}`,
+      `password => ${S}`,
+      `private_key: -----BEGIN PRIVATE KEY-----\n${S}\n-----END PRIVATE KEY-----`,
+      `{"private_key": "-----BEGIN RSA PRIVATE KEY-----\\n${S}\\n-----END RSA PRIVATE KEY-----\\n"}`,
+      `-----BEGIN PRIVATE KEY-----\n${S} (cut off)`,
+    ])
+      expect(errorReason(c)).not.toContain(S)
+  })
+
+  test("counts, directories and engine parse messages are not masked", () => {
+    for (const c of [
+      "max_token=4096",
+      "TOTAL_TOKEN: 5",
+      "PWD=/home/runner/work/repo",
+      "OLDPWD=/home/runner",
+      "Syntax error: unexpected token FROM at line 3",
+      "Unexpected token 'SELECT'",
+      "sql parser error: Expected: ), found: Basic",
+    ])
+      expect(errorReason(c)).toBe(c)
+  })
+
+  test("a huge message is masked in milliseconds", () => {
+    for (const big of ["a-".repeat(50000), "a_".repeat(100000), "token=".repeat(30000), `'password'="${"\\a".repeat(50000)}`]) {
+      const started = performance.now()
+      errorReason(big)
+      expect(performance.now() - started).toBeLessThan(200)
+    }
+    // Masking still precedes the cut for what is kept.
+    expect(errorReason(`${"x ".repeat(40)}password='placeholder two words' tail`)).not.toContain("placeholder")
+  })
+
+  test("a value is cut at `;` or `&` only inside a connection string or URL query", () => {
+    expect(errorReason("Password=pl@ce;holder")).toBe("Password=[REDACTED]")
+    expect(errorReason("Password=pl&ce;holder host=h")).toBe("Password=[REDACTED] host=h")
+    expect(errorReason("Server=h;User Id=u;Password=placeholder;Database=d")).toBe("Server=h;User Id=u;Password=[REDACTED];Database=d")
+    expect(errorReason("jdbc:postgresql://h:5432/db?user=u&password=placeholder&ssl=true")).toBe(
+      "jdbc:postgresql://h:5432/db?user=u&password=[REDACTED]&ssl=true",
+    )
+  })
+
+  test("numbers are exempt only for count keys; npm `_auth`, PGP keys and JWTs are masked", () => {
+    // Built at run time so no secret-shaped literal sits in the source: a header and
+    // payload that decode to placeholders, and a placeholder signature.
+    const part = (text: string) => Buffer.from(text).toString("base64url")
+    const placeholderJwt = [part('{"alg":"none"}'), part('{"sub":"placeholder"}'), part("placeholder-signature")].join(".")
+    expect(errorReason("token=12345678901234567890")).toBe("token=[REDACTED]")
+    expect(errorReason("auth_token=123456")).toBe("auth_token=[REDACTED]")
+    expect(errorReason("max_tokens: 4096 exceeded")).toBe("max_tokens: 4096 exceeded")
+    expect(errorReason(`config: _auth=${Buffer.from("placeholder:placeholder").toString("base64")} rest`)).toBe("config: _auth=[REDACTED] rest")
+    expect(errorReason("-----BEGIN PGP PRIVATE KEY BLOCK-----\nplaceholder\n-----END PGP PRIVATE KEY BLOCK----- after")).toBe("[REDACTED] after")
+    expect(errorReason(`got ${placeholderJwt} back`)).toBe("got [REDACTED] back")
+  })
+
+  test("a parser naming a token keeps its message", () => {
+    for (const c of ["Parse error at line 1, column 11: Unexpected token: FROM", "Unexpected token: 'select' (expected token: identifier)"])
+      expect(errorReason(c)).toBe(c)
+  })
+
+  test("masking runs over the whole message, before the cut, in linear time", () => {
+    // Whitespace collapses, so a credential far into the raw text reaches the kept 200 characters.
+    expect(errorReason(`connect failed:${" ".repeat(20000)}postgres://dbuser:placeholderpw@host/db`)).toBe(
+      "connect failed: postgres://[REDACTED]@host/db",
+    )
+    for (const big of ["a://".repeat(5000), ("a".repeat(39) + "token").repeat(400), `password${" ".repeat(16000)}x`, "-----BEGIN KEY-----".repeat(1000)]) {
+      const started = performance.now()
+      errorReason(big)
+      expect(performance.now() - started).toBeLessThan(50)
+    }
+  })
+
+  test("a credential key with a prefix is masked whole", () => {
+    expect(errorReason("connect failed: db_password='placeholder two words' host=db")).toBe(
+      "connect failed: db_password=[REDACTED] host=db",
+    )
+    expect(errorReason('env: PGPASSWORD="placeholder some phrase" PGHOST=db')).toBe("env: PGPASSWORD=[REDACTED] PGHOST=db")
+    expect(errorReason("snowflake_private_key: 'placeholder abc def', account: acct")).toBe(
+      "snowflake_private_key: [REDACTED], account: acct",
+    )
+  })
+
+  test("Databricks tokens, `Bearer:` and bare `pass`/`pw` keys are masked", () => {
+    const hex = "0123456789abcdef0123456789abcdef"
+    expect(errorReason(`databricks auth failed for dapi${hex}`)).toBe("databricks auth failed for dapi[REDACTED]")
+    expect(errorReason("Bearer: PLACEHOLDERzz9 rejected")).toBe("Bearer: [REDACTED] rejected")
+    expect(errorReason("bearer :PLACEHOLDERzz9")).toBe("bearer :[REDACTED]")
+    expect(errorReason("connect failed: pass=PLACEHOLDERzz9 host=db")).toBe("connect failed: pass=[REDACTED] host=db")
+    expect(errorReason("connect failed: pw=PLACEHOLDERzz9 host=db")).toBe("connect failed: pw=[REDACTED] host=db")
+    expect(errorReason('{"pass": "PLACEHOLDERzz9"}')).toBe('{"pass": [REDACTED]}')
+    // Only whole keys: these are not credentials.
+    for (const c of ["bypass=1", "compass: north", "PWD=/home/runner"]) expect(errorReason(c)).toBe(c)
+  })
+
+  test("a git commit SHA and a parser's `token: expected` survive masking", () => {
+    for (const c of [
+      "merge base 3f2c1a9e0b7d4c5a6f8e9d0c1b2a3f4e5d6c7b8a not found",
+      "commit 3F2C1A9E0B7D4C5A6F8E9D0C1B2A3F4E5D6C7B8A is not an ancestor",
+      "column token: expected string, got int",
+      "column token: found int",
+    ])
+      expect(errorReason(c)).toBe(c)
+    // Other hex lengths are still opaque blobs, and a real token value is masked.
+    expect(errorReason(`digest ${"ab".repeat(16)} and ${"ab".repeat(21)}`)).toBe("digest [REDACTED] and [REDACTED]")
+    expect(errorReason("token: PLACEHOLDERzz9")).toBe("token: [REDACTED]")
+  })
+
   test("a failed data.diff records a fixed reason, never the driver's message", async () => {
     await withManifest(async (manifestPath) => {
       spy = spyOn(Dispatcher, "call").mockImplementation((async (method: string) =>
@@ -560,15 +622,34 @@ describe("engine error reasons never carry secret text", () => {
   })
 
   test("no warehouse or driver configured is a skip, not an engine error", async () => {
-    await withManifest(async (manifestPath) => {
-      spy = spyOn(Dispatcher, "call").mockImplementation((async (method: string) =>
-        method === "data.diff"
-          ? { success: false, error: "SQL execution failed for task t1: Error: No default warehouse configured." }
-          : { success: true, data: {} }) as any)
-      const runner = createDispatcherRunner({ manifestPath })
-      expect(await runner.dataDiff!(BASE, HEAD, ["id"])).toBeNull()
-      expect(runner.failures!()).toEqual([])
-    })
+    for (const error of [
+      "SQL execution failed for task t1: Error: No default warehouse configured.",
+      "SQL execution failed for task t1: Error: Snowflake driver not installed.\nInstall it with the warehouse_install_driver tool",
+    ])
+      await withManifest(async (manifestPath) => {
+        spy?.mockRestore()
+        spy = spyOn(Dispatcher, "call").mockImplementation((async (method: string) =>
+          method === "data.diff" ? { success: false, error } : { success: true, data: {} }) as any)
+        const runner = createDispatcherRunner({ manifestPath })
+        expect(await runner.dataDiff!(BASE, HEAD, ["id"])).toBeNull()
+        expect(runner.failures!()).toEqual([])
+      })
+  })
+
+  test("a connection that is not found is a skip only when no warehouse was named", async () => {
+    const error = 'SQL execution failed for task t1: Error: Connection "prod_typo" not found. Available: ci'
+    for (const [warehouse, failures] of [
+      [undefined, []],
+      ["prod_typo", [{ method: "dataDiff", reason: "data.diff failed (connection error)", count: 1 }]],
+    ] as const)
+      await withManifest(async (manifestPath) => {
+        spy?.mockRestore()
+        spy = spyOn(Dispatcher, "call").mockImplementation((async (method: string) =>
+          method === "data.diff" ? { success: false, error } : { success: true, data: {} }) as any)
+        const runner = createDispatcherRunner({ manifestPath })
+        expect(await runner.dataDiff!(BASE, HEAD, ["id"], warehouse)).toBeNull()
+        expect(runner.failures!()).toEqual(failures as any)
+      })
   })
 
   test("reasons render as code spans, so a quoted mention or comment marker is inert", () => {
@@ -585,75 +666,6 @@ describe("engine error reasons never carry secret text", () => {
   })
 })
 
-describe("a review over part of the PR never clears a block", () => {
-  test("base equal to head, or a later PR commit than the target, dismisses nothing", async () => {
-    expect(await dismissedAfter(clean({ headSha: "abc", baseSource: "flag", baseSha: "abc" }))).toEqual([])
-    expect(await dismissedAfter(clean({ headSha: "abc", baseSource: "flag", baseSha: "pr1" }))).toEqual([])
-    // An explicit base whose merge-base is the PR target's tip covers the whole PR.
-    expect(await dismissedAfter(clean({ headSha: "abc", baseSource: "flag", baseSha: "base0" }), "base0")).toEqual([11])
-  })
-
-  async function repo() {
-    const tmp = await tmpdir({ git: true })
-    const dir = tmp.path
-    const g = (...a: string[]) => execFileSync("git", a, { cwd: dir }).toString().trim()
-    const base = g("rev-parse", "--abbrev-ref", "HEAD")
-    writeFileSync(path.join(dir, "dbt_project.yml"), "name: demo\nversion: '1'\nprofile: demo\n")
-    mkdirSync(path.join(dir, "models"))
-    writeFileSync(path.join(dir, "models/m.sql"), "select 1 as id\n")
-    g("add", "-A")
-    g("commit", "-qm", "base")
-    const baseSha = g("rev-parse", "HEAD")
-    g("checkout", "-q", "-b", "pr")
-    writeFileSync(path.join(dir, "models/m.sql"), "select 2 as id\n")
-    g("add", "-A")
-    g("commit", "-qm", "pr 1")
-    const pr1 = g("rev-parse", "HEAD")
-    writeFileSync(path.join(dir, "models/m.sql"), "select 3 as id\n")
-    g("add", "-A")
-    g("commit", "-qm", "pr 2")
-    return { tmp, dir, base, baseSha, pr1, head: g("rev-parse", "HEAD") }
-  }
-
-  test("through run.ts: --base HEAD and --base <later PR commit> keep the block, the PR target clears it", async () => {
-    const r = await repo()
-    await using _ = r.tmp
-    spy = spyOn(Dispatcher, "call").mockImplementation((async () => ({ success: true, data: {} })) as any)
-    const scopeOf = async (opts: { base?: string }) =>
-      (await reviewPullRequest({ cwd: r.dir, head: "pr", noAi: true, ...opts })).scope ?? {}
-    const prBase = r.baseSha
-
-    expect(await dismissedAfter(clean(await scopeOf({ base: r.head })), prBase)).toEqual([])
-    expect(await dismissedAfter(clean(await scopeOf({ base: r.pr1 })), prBase)).toEqual([])
-    expect(await dismissedAfter(clean(await scopeOf({ base: r.base })), prBase)).toEqual([11])
-
-    // The Action's own shape: no --base, the target branch from the CI environment.
-    const saved = { ref: process.env.GITHUB_BASE_REF, event: process.env.GITHUB_EVENT_PATH }
-    process.env.GITHUB_BASE_REF = r.base
-    delete process.env.GITHUB_EVENT_PATH
-    try {
-      const scope = await scopeOf({})
-      expect(scope.baseSource).toBe("github_env")
-      // Even when the target branch moved on since the PR branched.
-      expect(await dismissedAfter(clean(scope), "target-moved")).toEqual([11])
-    } finally {
-      if (saved.ref === undefined) delete process.env.GITHUB_BASE_REF
-      else process.env.GITHUB_BASE_REF = saved.ref
-      if (saved.event !== undefined) process.env.GITHUB_EVENT_PATH = saved.event
-    }
-  }, 60000)
-})
-
-describe("an unmarked (pre-marker) bot review is never dismissed automatically", () => {
-  const legacy = blocking(81, "🛑 Changes requested — 1 critical (full tier)")
-  test("a repository-root run keeps it", async () => {
-    expect(await dismissedAfter(clean(ACTION_SCOPE), undefined, legacy)).toEqual([])
-  })
-  test("a nested project's run keeps it", async () => {
-    expect(await dismissedAfter(clean({ ...ACTION_SCOPE, projectRoot: "projects/b" }), undefined, legacy)).toEqual([])
-  })
-})
-
 describe("Python models and the SQL PII check", () => {
   const py = "def model(dbt, session):\n    return dbt.ref('a')\n"
   test("core's SQL PII parser abstains on Python source", async () => {
@@ -661,6 +673,40 @@ describe("Python models and the SQL PII check", () => {
     const runner = createDispatcherRunner({ manifestPath: path.join(tmp.path, "missing.json") })
     expect((await runner.detectPii(py, "snowflake")).abstained).toBe(true)
   })
+  // Real engine: re-register its handlers in case another file called `Dispatcher.reset()`.
+  const realCore = async () => {
+    ;(await import("../../src/altimate/native/altimate-core")).registerAll()
+    ;(await import("../../src/altimate/native/sql/register")).registerAllSql()
+  }
+
+  test("the PII check parses in the project's dialect", async () => {
+    await realCore()
+    await using tmp = await tmpdir()
+    const runner = createDispatcherRunner({ manifestPath: path.join(tmp.path, "missing.json") })
+    const res = await runner.detectPii("select v:customer.email::string as email, id from orders", "snowflake")
+    expect(res.abstained).toBe(false)
+  })
+
+  test("a Python model with quotes and line continuations in it records no engine error", async () => {
+    await realCore()
+    await using tmp = await tmpdir()
+    const manifestPath = path.join(tmp.path, "manifest.json")
+    writeFileSync(manifestPath, JSON.stringify({ metadata: { adapter_type: "snowflake" }, nodes: {}, sources: {} }))
+    const before = "# it's the events model\ndef model(dbt, session):\n    return dbt.ref('orders')\n"
+    const after = "# it's the events model\ndef model(dbt, session):\n    # don't touch\n    x = 1 + \\\n        2\n    return dbt.ref('orders')\n"
+    const env = await runReview({
+      changedFiles: [{ path: "models/events.py", status: "modified" as const, diff: "-    return 1\n+    return 2\n" }],
+      config: { ...DEFAULT_REVIEW_CONFIG, dialect: "snowflake" },
+      rubric: DEFAULT_RUBRIC,
+      mode: "gate",
+      runner: createDispatcherRunner({ manifestPath }),
+      getContent: async (_f, side) => (side === "old" ? before : after),
+      scope: ACTION_SCOPE,
+    })
+    expect(env.engineErrors).toBeUndefined()
+    expect(env.scope?.unverified).toBeUndefined()
+  }, 30000)
+
   test("a changed Python model is not marked not-fully-verified for it", async () => {
     const env = await runReview({
       changedFiles: [{ path: "models/p.py", status: "modified" as const, diff: "-    return 1\n+    return dbt.ref('a')\n" }],
@@ -677,6 +723,56 @@ describe("Python models and the SQL PII check", () => {
     expect(env.scope?.unverified).toBeUndefined()
     expect(env.verdict).toBe("APPROVE")
   })
+})
+
+describe("SQL the engine cannot parse does not hold back approval", () => {
+  // Shapes core's parsers reject in one check or another; the model itself is unchanged
+  // but for whitespace, so nothing else can find anything.
+  const SHAPES: Array<[string, string, boolean]> = [
+    ["duckdb", "select id, amount from read_parquet('s3://bucket/orders/*.parquet')", true],
+    ["duckdb", "select id, [x * 2 for x in xs] as xs2 from main.t", true],
+    ["duckdb", "pivot main.sales on month using sum(amount) group by region", true],
+    ["databricks", "select id from cat.sch.t version as of 3", true],
+    ["databricks", "select id, replace(note, '\\'', '') as note from cat.sch.orders", true],
+    ["snowflake", "select id, replace(note, '\\'', '') as note from raw.orders", true],
+    // These two also draw an unrelated core suggestion, so they comment for that alone.
+    ["databricks", "select id, payload:status as status from cat.sch.t", false],
+    ["snowflake", "select id, coalesce(status, '--') as status from raw.orders", false],
+  ]
+  test("each is listed, its check left unverified, and the verdict is what the findings alone give", async () => {
+    ;(await import("../../src/altimate/native/altimate-core")).registerAll()
+    ;(await import("../../src/altimate/native/sql/register")).registerAllSql()
+    await using tmp = await tmpdir()
+    for (const [dialect, sql, approves] of SHAPES) {
+      const manifestPath = path.join(tmp.path, `${dialect}.json`)
+      writeFileSync(
+        manifestPath,
+        JSON.stringify({
+          metadata: { adapter_type: dialect },
+          nodes: { "model.demo.m": { resource_type: "model", name: "m", original_file_path: "models/m.sql", depends_on: { nodes: [] }, columns: {} } },
+          sources: {},
+        }),
+      )
+      const before = `${sql}\n\n`
+      const read = async (_f: string, side: "old" | "new") => (side === "old" ? before : sql)
+      const env = await runReview({
+        changedFiles: [{ path: "models/m.sql", status: "modified" as const, diff: `-${before}\n+${sql}\n` }],
+        config: { ...DEFAULT_REVIEW_CONFIG, dialect },
+        rubric: DEFAULT_RUBRIC,
+        mode: "gate",
+        runner: createDispatcherRunner({ manifestPath }),
+        getContent: read,
+        getCompiled: read,
+        scope: ACTION_SCOPE,
+      })
+      const label = `${dialect}: ${sql}`
+      expect(env.engineErrors, label).toBeUndefined()
+      expect(env.scope?.unverified?.some((u) => u.kind === "abstained"), label).toBe(true)
+      expect(env.scope?.unverified?.every((u) => u.kind === "abstained"), label).toBe(true)
+      expect(env.idealVerdict, label).toBe(computeIdealVerdict(env.findings, DEFAULT_RUBRIC))
+      if (approves) expect(env.idealVerdict, label).toBe("APPROVE")
+    }
+  }, 60000)
 })
 
 describe("network fetches of the target branch are bounded", () => {
@@ -708,4 +804,70 @@ describe("network fetches of the target branch are bounded", () => {
     const left = execFileSync("ps", ["-axo", "command"]).toString().split("\n").filter((l) => l.trim() === "sleep 23")
     expect(left).toEqual([])
   }, 10000)
+
+  test("a timeout while deepening the head is reported, not swallowed", async () => {
+    await using origin = await tmpdir({ git: true })
+    await using clone = await tmpdir()
+    await using bin = await tmpdir()
+    const g = (cwd: string, ...a: string[]) => execFileSync("git", a, { cwd }).toString().trim()
+    const main = g(origin.path, "rev-parse", "--abbrev-ref", "HEAD")
+    g(origin.path, "checkout", "-q", "-b", "pr")
+    for (const n of [1, 2]) {
+      writeFileSync(path.join(origin.path, `f${n}.sql`), `select ${n}\n`)
+      g(origin.path, "add", "-A")
+      g(origin.path, "commit", "-qm", `pr ${n}`)
+    }
+    // A depth-1 clone of the PR head: no merge-base until the head's history is fetched.
+    execFileSync("git", ["clone", "-q", "--depth", "1", "--branch", "pr", `file://${origin.path}`, clone.path])
+    const realGit = execFileSync("which", ["git"]).toString().trim()
+    // Only the head deepen (its last argument is the head's 40-character SHA) stalls.
+    writeFileSync(
+      path.join(bin.path, "git"),
+      `#!/bin/sh\nif [ "$1" = fetch ]; then eval last=\\\${$#}; if [ \${#last} -eq 40 ]; then exec sleep 20; fi; fi\nexec "${realGit}" "$@"\n`,
+    )
+    chmodSync(path.join(bin.path, "git"), 0o755)
+    const savedPath = process.env.PATH
+    process.env.PATH = `${bin.path}${path.delimiter}${savedPath}`
+    try {
+      await expect(
+        resolveReviewBase({ cwd: clone.path, env: { GITHUB_BASE_REF: main }, fetchTimeoutMs: 500 }),
+      ).rejects.toThrow(/not available locally \(git fetch timed out after 0\.5 s\)/)
+    } finally {
+      process.env.PATH = savedPath
+    }
+  }, 20000)
+
+  test("a long fetch error is reported by its fatal line, else its last complete line", async () => {
+    await using tmp = await tmpdir({ git: true })
+    await using bin = await tmpdir()
+    const realGit = execFileSync("which", ["git"]).toString().trim()
+    execFileSync("git", ["remote", "add", "origin", "https://example.invalid/repo.git"], { cwd: tmp.path })
+    const savedPath = process.env.PATH
+    process.env.PATH = `${bin.path}${path.delimiter}${savedPath}`
+    try {
+      for (const [tail, expected] of [
+        ['echo "fatal: placeholder: Permission denied" >&2; echo "hint: check access" >&2', "fatal: placeholder: Permission denied"],
+        ['echo "error: placeholder last complete line" >&2', "error: placeholder last complete line"],
+      ]) {
+        // Over 4 KB of progress first, so the kept tail starts mid-line.
+        writeFileSync(
+          path.join(bin.path, "git"),
+          `#!/bin/sh\nif [ "$1" = fetch ]; then i=0; while [ $i -lt 300 ]; do echo "remote: placeholder progress line $i" >&2; i=$((i+1)); done; ${tail}; exit 128; fi\nexec "${realGit}" "$@"\n`,
+        )
+        chmodSync(path.join(bin.path, "git"), 0o755)
+        const err = await resolveReviewBase({ cwd: tmp.path, env: { GITHUB_BASE_REF: "release" } }).catch((e: Error) => e)
+        expect(String((err as Error).message)).toContain(`not available locally (${expected})`)
+      }
+    } finally {
+      process.env.PATH = savedPath
+    }
+  }, 20000)
+
+  test("a fetch that fails says why (git's fatal line)", async () => {
+    await using tmp = await tmpdir({ git: true })
+    execFileSync("git", ["remote", "add", "origin", path.join(tmp.path, "no-such-remote")], { cwd: tmp.path })
+    await expect(resolveReviewBase({ cwd: tmp.path, env: { GITHUB_BASE_REF: "release" } })).rejects.toThrow(
+      /not available locally \(fatal: .*does not appear to be a git repository\)/,
+    )
+  }, 20000)
 })

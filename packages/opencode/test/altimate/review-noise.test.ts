@@ -529,7 +529,7 @@ describe("summary grouping and budget", () => {
       expect(md.length).toBeLessThanOrEqual(SUMMARY_BUDGET_CHARS)
       expect(md).toContain("No issues found")
       expect(md).toContain("more in verdict envelope)")
-      expect(md).toMatch(/\d+ model\(s\) not fully verified/)
+      expect(md).toMatch(/\d+ file\(s\) not fully verified/)
       // Local output keeps every reason.
       expect(renderSummary(e, { maxChars: Infinity })).toContain(long("tier", 7))
     }

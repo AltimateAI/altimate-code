@@ -1,17 +1,15 @@
-import { describe, test, expect, spyOn } from "bun:test"
+import { describe, test, expect } from "bun:test"
 import { runReview, type ReviewRunner } from "../../src/altimate/review/orchestrate"
 import { DEFAULT_REVIEW_CONFIG } from "../../src/altimate/review/config"
 import { DEFAULT_RUBRIC } from "../../src/altimate/review/rubric"
 import { makeFinding } from "../../src/altimate/review/finding"
 import { buildEnvelope, signEnvelope, verifyEnvelope } from "../../src/altimate/review/verdict"
 import { renderSummary, findingMarker } from "../../src/altimate/review/format"
-import { postGitHubReview, type GitHubClient } from "../../src/altimate/review/post-github"
-import { commitParents } from "../../src/altimate/review/git"
+import { postGitHubReview } from "../../src/altimate/review/post-github"
 
 /**
  * A review must never look clean because something broke: engine failures and
- * PII abstentions are reported, one file's crash degrades only that file, and
- * a blocking review is cleared when a rerun no longer blocks.
+ * PII abstentions are reported, and one file's crash degrades only that file.
  */
 
 function runner(over: Partial<ReviewRunner> = {}): ReviewRunner {
@@ -53,7 +51,8 @@ describe("engine failures are never clean", () => {
     expect(env.findings).toHaveLength(0)
     expect(env.idealVerdict).toBe("COMMENT")
     expect(env.engineErrors).toEqual([{ method: "check", reason: "native core not loaded", count: 2 }])
-    expect(renderSummary(env)).toContain("Some engine checks failed and did not run: check ×2 (`native core not loaded`)")
+    expect(renderSummary(env)).toContain("1 engine check(s) failed; this verdict is not a clean approval.")
+    expect(renderSummary(env)).toContain("Engine checks that failed and did not run: check ×2 (`native core not loaded`)")
   })
 
   test("engine errors are signed", () => {
@@ -114,6 +113,48 @@ describe("one file's failure degrades only that file", () => {
     })
     expect(env.findings.some((f) => f.file === "models/b.sql")).toBe(true)
     expect(env.scope?.unverified?.map((u) => u.path)).toEqual(["models/a.sql"])
+  })
+})
+
+describe("a PR-level lane that throws is an engine error", () => {
+  test("sibling_consistency: reported, not APPROVE", async () => {
+    const env = await runReview({
+      changedFiles: two,
+      config: { ...DEFAULT_REVIEW_CONFIG, reviewers: ["semantic_change"] },
+      rubric: DEFAULT_RUBRIC,
+      mode: "gate",
+      runner: runner({
+        async sourceFilters() {
+          throw new Error("placeholder sibling failure")
+        },
+      }),
+      getContent: async (f) => (f.endsWith("a.sql") ? "select 1 as id" : "select 2 as id"),
+    })
+    expect(env.engineErrors).toEqual([{ method: "sibling_consistency", reason: "placeholder sibling failure", count: 1 }])
+    expect(env.idealVerdict).toBe("COMMENT")
+  })
+
+  test("topology_equivalence: reported, not APPROVE", async () => {
+    const files = [
+      { path: "models/stg_orders_a.sql", status: "deleted" as const, diff: "-select 1 as id\n" },
+      { path: "models/stg_orders_b.sql", status: "deleted" as const, diff: "-select 2 as id\n" },
+      { path: "models/stg_orders.sql", status: "added" as const, diff: "+select 1 as id union all select 2 as id\n" },
+    ]
+    const env = await runReview({
+      changedFiles: files,
+      config: { ...DEFAULT_REVIEW_CONFIG, reviewers: ["semantic_change"] },
+      rubric: DEFAULT_RUBRIC,
+      mode: "gate",
+      runner: runner({
+        async equivalence() {
+          throw new Error("placeholder topology failure")
+        },
+      }),
+      getContent: async (f, side) => (side === "new" && f.endsWith("stg_orders.sql") ? "select 1 as id union all select 2 as id" : "select 1 as id"),
+      getCompiled: async (f, side) => (side === "new" && f.endsWith("stg_orders.sql") ? "select 1 as id union all select 2 as id" : "select 1 as id"),
+    })
+    expect(env.engineErrors).toEqual([{ method: "topology_equivalence", reason: "placeholder topology failure", count: 1 }])
+    expect(env.idealVerdict).not.toBe("APPROVE")
   })
 })
 
@@ -214,23 +255,21 @@ describe("PII abstention", () => {
       { path: "models/a.sql", reason: "the PII check could not analyse this model", kind: "abstained" },
     ])
     expect(renderSummary(env)).toContain("the PII check could not analyse this model")
-    // An abstention is "not checked", so the run cannot APPROVE.
-    expect(env.idealVerdict).toBe("COMMENT")
+    // Listed, but it does not hold back approval.
+    expect(env.idealVerdict).toBe("APPROVE")
   })
 })
 
-describe("posting: dedup, dismissal of a stale block, no repeat reviews", () => {
+describe("posting: dedup and no repeat reviews", () => {
   function fakeClient(state: {
     reviewComments?: Array<{ body: string; user?: { login: string } }>
     reviews?: Array<{ id: number; body: string; state: string; user?: { type: string; login?: string } }>
     /** Author of the upserted summary comment (the token's login). */
     summaryLogin?: string
     files?: Array<{ filename: string; patch?: string }>
-    /** `merge_commit_sha` of the PR (GitHub's test merge). */
-    mergeSha?: string
   }) {
     const summaryData = { id: 1, user: state.summaryLogin ? { login: state.summaryLogin } : undefined }
-    const calls: Record<string, any[]> = { createReview: [], dismissReview: [], createComment: [], updateComment: [] }
+    const calls: Record<string, any[]> = { createReview: [], createComment: [], updateComment: [] }
     const client = {
       async paginate(fn: any) {
         if (fn === client.rest.issues.listComments) return []
@@ -256,27 +295,18 @@ describe("posting: dedup, dismissal of a stale block, no repeat reviews", () => 
           listReviews: () => {},
           listFiles: () => {},
           async get() {
-            return { data: { head: { sha: "abc" }, merge_commit_sha: state.mergeSha ?? null } }
+            return { data: { head: { sha: "abc" } } }
           },
           async createReview(a: any) {
             calls.createReview.push(a)
             return { data: { id: 99 } }
           },
-          async dismissReview(a: any) {
-            calls.dismissReview.push(a)
-            return { data: {} }
-          },
         },
       },
     }
-    return { client: client as unknown as GitHubClient, calls }
+    return { client: client as any, calls }
   }
   const target = { token: "t", owner: "o", repo: "r", prNumber: 7 }
-  const bot = { type: "Bot" }
-  // A review this bot posts carries the project marker; one posted before the
-  // marker existed does not, and no run dismisses it.
-  const LEGACY_BLOCK = "🛑 Changes requested — 1 critical (full tier)"
-  const BLOCK_BODY = `${LEGACY_BLOCK}\n\n<!-- altimate-code-review:verdict -->`
   const engineFinding = (line?: number) =>
     makeFinding({
       severity: "warning",
@@ -289,248 +319,6 @@ describe("posting: dedup, dismissal of a stale block, no repeat reviews", () => 
       evidence: { tool: "altimate_core.check", result: {} },
       ruleKey: "q:select-star",
     })
-
-  test("a clean rerun dismisses the earlier blocking altimate review", async () => {
-    const env = buildEnvelope({ findings: [], tier: "lite", mode: "gate", scope: { headSha: "abc", baseSource: "github_event" } })
-    const { client, calls } = fakeClient({
-      reviews: [
-        { id: 11, body: BLOCK_BODY, state: "CHANGES_REQUESTED", user: bot },
-        { id: 12, body: "LGTM from a human", state: "CHANGES_REQUESTED" },
-      ],
-    })
-    const r = await postGitHubReview(env, target, client)
-    expect(calls.dismissReview.map((c) => c.review_id)).toEqual([11])
-    expect(r.dismissedReviews).toBe(1)
-  })
-
-  test("a human review is never dismissed, even when it copies the bot's body including the marker", async () => {
-    const env = buildEnvelope({ findings: [], tier: "lite", mode: "gate", scope: { headSha: "abc", baseSource: "github_event" } })
-    const marked = "🛑 Changes requested — 1 critical (full tier)\n\n<!-- altimate-code-review:verdict -->"
-    const { client, calls } = fakeClient({
-      reviews: [
-        { id: 21, body: "Changes requested (full tier) until the backfill is fixed", state: "CHANGES_REQUESTED", user: { type: "User" } },
-        { id: 22, body: marked, state: "CHANGES_REQUESTED", user: { type: "User", login: "alice" } },
-        { id: 23, body: marked, state: "CHANGES_REQUESTED", user: bot },
-      ],
-    })
-    await postGitHubReview(env, target, client)
-    expect(calls.dismissReview.map((c) => c.review_id)).toEqual([23])
-  })
-
-  test("with a personal token, the token's own marked reviews are the bot's", async () => {
-    const env = buildEnvelope({ findings: [], tier: "lite", mode: "gate", scope: { headSha: "abc", baseSource: "github_event" } })
-    const marked = "🛑 Changes requested — 1 critical (full tier)\n\n<!-- altimate-code-review:verdict -->"
-    const { client, calls } = fakeClient({
-      reviews: [
-        { id: 24, body: marked, state: "CHANGES_REQUESTED", user: { type: "User", login: "ci-user" } },
-        { id: 25, body: marked, state: "CHANGES_REQUESTED", user: { type: "User", login: "alice" } },
-      ],
-    })
-    ;(client.rest as any).users = { getAuthenticated: async () => ({ data: { login: "ci-user" } }) }
-    await postGitHubReview(env, target, client)
-    expect(calls.dismissReview.map((c) => c.review_id)).toEqual([24])
-  })
-
-  test("a rerun where the engine or a file failed does not clear the block", async () => {
-    const blocking = [{ id: 11, body: BLOCK_BODY, state: "CHANGES_REQUESTED", user: bot }]
-    const crashed = buildEnvelope({
-      findings: [],
-      tier: "full",
-      mode: "gate",
-      engineErrors: [{ method: "check", reason: "native core not loaded", count: 3 }],
-    })
-    const a = fakeClient({ reviews: blocking })
-    await postGitHubReview(crashed, target, a.client)
-    expect(a.calls.dismissReview).toHaveLength(0)
-
-    const fileFailed = buildEnvelope({
-      findings: [],
-      tier: "full",
-      mode: "gate",
-      scope: { headSha: "abc", baseSource: "github_event", unverified: [{ path: "models/m.sql", reason: "review failed for this file: boom", kind: "failed" }] },
-    })
-    const b = fakeClient({ reviews: blocking })
-    await postGitHubReview(fileFailed, target, b.client)
-    expect(b.calls.dismissReview).toHaveLength(0)
-  })
-
-  test("a rerun where the PII check abstained does not clear an earlier PII block", async () => {
-    const blocking = [{ id: 11, body: BLOCK_BODY, state: "CHANGES_REQUESTED", user: bot }]
-    const abstained = buildEnvelope({
-      findings: [],
-      tier: "full",
-      mode: "gate",
-      scope: { unverified: [{ path: "models/m.sql", reason: "the PII check could not analyse this model", kind: "abstained" }] },
-    })
-    expect(abstained.idealVerdict).toBe("COMMENT")
-    const { client, calls } = fakeClient({ reviews: blocking })
-    await postGitHubReview(abstained, target, client)
-    expect(calls.dismissReview).toHaveLength(0)
-  })
-
-  test("a run on an older push never clears the block", async () => {
-    const env = buildEnvelope({ findings: [], tier: "lite", mode: "gate", scope: { headSha: "old", baseSource: "github_event" } })
-    const { client, calls } = fakeClient({
-      reviews: [{ id: 11, body: BLOCK_BODY, state: "CHANGES_REQUESTED", user: bot }],
-    })
-    await postGitHubReview(env, target, client)
-    expect(calls.dismissReview).toHaveLength(0)
-    const current = buildEnvelope({ findings: [], tier: "lite", mode: "gate", scope: { headSha: "abc", baseSource: "github_event" } })
-    const b = fakeClient({
-      reviews: [{ id: 11, body: BLOCK_BODY, state: "CHANGES_REQUESTED", user: bot }],
-    })
-    await postGitHubReview(current, target, b.client)
-    expect(b.calls.dismissReview.map((c) => c.review_id)).toEqual([11])
-  })
-
-  test("in a monorepo one project's clean run never dismisses another project's block", async () => {
-    const env = buildEnvelope({
-      findings: [engineFinding(3)],
-      tier: "lite",
-      mode: "gate",
-      scope: { projectRoot: "projects/a", headSha: "abc", baseSource: "github_event" },
-    })
-    const { client, calls } = fakeClient({
-      reviews: [
-        {
-          id: 31,
-          body: "🛑 Changes requested — 1 critical (full tier)\n\n<!-- altimate-code-review:verdict project=projects/b -->",
-          state: "CHANGES_REQUESTED",
-          user: bot,
-        },
-        {
-          id: 32,
-          body: "🛑 Changes requested — 1 critical (full tier)\n\n<!-- altimate-code-review:verdict project=projects/a -->",
-          state: "CHANGES_REQUESTED",
-          user: bot,
-        },
-      ],
-    })
-    await postGitHubReview(env, target, client)
-    expect(calls.dismissReview.map((c) => c.review_id)).toEqual([32])
-    expect(calls.createReview[0].body).toContain("<!-- altimate-code-review:verdict project=projects/a -->")
-  })
-
-  test("a merge-commit checkout of the PR head (pull_request event) clears the block", async () => {
-    const blocking = [{ id: 11, body: BLOCK_BODY, state: "CHANGES_REQUESTED", user: bot }]
-    const merge = buildEnvelope({
-      findings: [],
-      tier: "lite",
-      mode: "gate",
-      scope: { headSha: "merge1", headParents: ["base1", "abc"], baseSource: "github_event" },
-    })
-    const a = fakeClient({ reviews: blocking, mergeSha: "merge1" })
-    await postGitHubReview(merge, target, a.client)
-    expect(a.calls.dismissReview.map((c) => c.review_id)).toEqual([11])
-
-    // A merge commit built from an older push of the PR keeps the block.
-    const stale = buildEnvelope({
-      findings: [],
-      tier: "lite",
-      mode: "gate",
-      scope: { headSha: "merge0", headParents: ["base1", "old"] },
-    })
-    const b = fakeClient({ reviews: blocking, mergeSha: "merge1" })
-    await postGitHubReview(stale, target, b.client)
-    expect(b.calls.dismissReview).toHaveLength(0)
-  })
-
-  test("an unknown reviewed commit or PR head keeps the block (fails closed)", async () => {
-    const blocking = [{ id: 11, body: BLOCK_BODY, state: "CHANGES_REQUESTED", user: bot }]
-    const noHead = buildEnvelope({ findings: [], tier: "lite", mode: "gate" })
-    const a = fakeClient({ reviews: blocking })
-    await postGitHubReview(noHead, target, a.client)
-    expect(a.calls.dismissReview).toHaveLength(0)
-
-    const env = buildEnvelope({ findings: [], tier: "lite", mode: "gate", scope: { headSha: "abc", baseSource: "github_event" } })
-    const b = fakeClient({ reviews: blocking })
-    ;(b.client.rest.pulls as any).get = async () => {
-      throw Object.assign(new Error("Not Found"), { status: 404 })
-    }
-    await postGitHubReview(env, target, b.client)
-    expect(b.calls.dismissReview).toHaveLength(0)
-  })
-
-  test("a rerun without compiled head SQL for a blocked model does not clear the block", async () => {
-    const blocking = [{ id: 11, body: BLOCK_BODY, state: "CHANGES_REQUESTED", user: bot }]
-    const notCompiled = buildEnvelope({
-      findings: [],
-      tier: "full",
-      mode: "gate",
-      scope: {
-        headSha: "abc",
-        unverified: [{ path: "models/m.sql", reason: "no compiled SQL for the head (run dbt compile)", kind: "not_compiled", side: "head" }],
-      },
-    })
-    expect(notCompiled.idealVerdict).toBe("COMMENT")
-    const { client, calls } = fakeClient({ reviews: blocking })
-    await postGitHubReview(notCompiled, target, client)
-    expect(calls.dismissReview).toHaveLength(0)
-  })
-
-  test("a pre-marker bot review is not cleared by a project below the root; a project with spaces round-trips", async () => {
-    const legacy = buildEnvelope({ findings: [], tier: "lite", mode: "gate", scope: { projectRoot: "projects/a", headSha: "abc", baseSource: "github_event" } })
-    const a = fakeClient({
-      reviews: [{ id: 41, body: LEGACY_BLOCK, state: "CHANGES_REQUESTED", user: bot }],
-    })
-    await postGitHubReview(legacy, target, a.client)
-    // It may belong to any project: only a whole-repository (root) run clears it.
-    expect(a.calls.dismissReview).toHaveLength(0)
-
-    const spaced = buildEnvelope({
-      findings: [engineFinding(3)],
-      tier: "lite",
-      mode: "gate",
-      scope: { projectRoot: "my project", headSha: "abc", baseSource: "github_event" },
-    })
-    const first = fakeClient({ reviews: [] })
-    await postGitHubReview(spaced, target, first.client)
-    const body = first.calls.createReview[0].body as string
-    expect(body).toContain("project=my%20project")
-    const b = fakeClient({ reviews: [{ id: 42, body: body.replace("Reviewed with comments", "Changes requested"), state: "CHANGES_REQUESTED", user: bot }] })
-    await postGitHubReview(spaced, target, b.client)
-    expect(b.calls.dismissReview.map((c) => c.review_id)).toEqual([42])
-  })
-
-  test("the block is dismissed only after the replacement review is posted", async () => {
-    const env = buildEnvelope({ findings: [engineFinding(3)], tier: "lite", mode: "gate" })
-    const { client, calls } = fakeClient({
-      reviews: [{ id: 11, body: BLOCK_BODY, state: "CHANGES_REQUESTED", user: bot }],
-    })
-    const order: string[] = []
-    ;(client.rest.pulls as any).createReview = async () => {
-      order.push("create")
-      throw Object.assign(new Error("Server Error"), { status: 502 })
-    }
-    ;(client.rest.pulls as any).dismissReview = async () => {
-      order.push("dismiss")
-      return { data: {} }
-    }
-    const r = await postGitHubReview(env, target, client)
-    expect(r.postError).toContain("502")
-    expect(order).toEqual(["create", "create"])
-    expect(calls.dismissReview).toHaveLength(0)
-  })
-
-  test("a still-blocking rerun does not dismiss and posts REQUEST_CHANGES", async () => {
-    const blocking = makeFinding({
-      severity: "critical",
-      category: "lineage_breakage",
-      title: "m: breaks downstream",
-      body: "x",
-      file: "models/m.sql",
-      evidence: { tool: "impact_analysis", result: {} },
-    })
-    const env = buildEnvelope({ findings: [blocking], tier: "full", mode: "gate" })
-    const { client, calls } = fakeClient({
-      reviews: [{ id: 11, body: BLOCK_BODY, state: "CHANGES_REQUESTED", user: bot }],
-    })
-    await postGitHubReview(env, target, client)
-    expect(calls.dismissReview).toHaveLength(0)
-    expect(calls.createReview[0].event).toBe("REQUEST_CHANGES")
-    // A blocking review also records what its run could check.
-    expect(calls.createReview[0].body).toContain("<!-- altimate-code-review:verdict caps=manifest,base,fresh -->")
-  })
 
   test("findings already on the PR are not re-posted, and with nothing new no review is added", async () => {
     const f = engineFinding(3)
@@ -554,56 +342,5 @@ describe("posting: dedup, dismissal of a stale block, no repeat reviews", () => 
     expect(r.reviewSkipped).toBe(true)
     expect(calls.createReview).toHaveLength(0)
     expect(calls.createComment.length + calls.updateComment.length).toBe(1)
-  })
-})
-
-describe("merge-commit checkout", () => {
-  test("commitParents reports a merge commit's parents even in a depth-1 clone", async () => {
-    const exec = (await import("node:util")).promisify((await import("node:child_process")).execFile)
-    const fsp = (await import("node:fs")).promises
-    const os = await import("node:os")
-    const pth = await import("node:path")
-    const g = (cwd: string, ...a: string[]) => exec("git", a, { cwd }).then((r) => r.stdout.trim())
-    const origin = await fsp.realpath(await fsp.mkdtemp(pth.join(os.tmpdir(), "merge-origin-")))
-    const clone = await fsp.realpath(await fsp.mkdtemp(pth.join(os.tmpdir(), "merge-clone-")))
-    try {
-      await g(origin, "init", "-q", "-b", "main")
-      await g(origin, "config", "user.email", "t@t")
-      await g(origin, "config", "user.name", "t")
-      await g(origin, "config", "commit.gpgsign", "false")
-      const commit = async (file: string, msg: string) => {
-        await fsp.writeFile(pth.join(origin, file), `${msg}\n`)
-        await g(origin, "add", "-A")
-        await g(origin, "commit", "-qm", msg)
-      }
-      await commit("seed.sql", "seed")
-      await g(origin, "checkout", "-q", "-b", "pr")
-      await commit("pr.sql", "pr")
-      const prHead = await g(origin, "rev-parse", "HEAD")
-      await g(origin, "checkout", "-q", "main")
-      await commit("main.sql", "main")
-      const baseTip = await g(origin, "rev-parse", "HEAD")
-      await g(origin, "merge", "-q", "--no-ff", "-m", "merge pr", "pr")
-      const merge = await g(origin, "rev-parse", "HEAD")
-      expect(await commitParents(merge, origin)).toEqual([baseTip, prHead])
-      expect(await commitParents(prHead, origin)).toHaveLength(1)
-
-      await exec("git", ["clone", "-q", "--depth", "1", "--branch", "main", `file://${origin}`, clone])
-      expect(await commitParents(merge, clone)).toEqual([baseTip, prHead])
-    } finally {
-      await Promise.all([origin, clone].map((d) => fsp.rm(d, { recursive: true, force: true })))
-    }
-  }, 30_000)
-
-  test("a commit whose parents cannot be read reads as no parents, with a warning", async () => {
-    const os = await import("node:os")
-    const written: string[] = []
-    const stderr = spyOn(process.stderr, "write").mockImplementation(((s: string) => written.push(String(s)) > 0) as any)
-    try {
-      expect(await commitParents("0".repeat(40), os.tmpdir())).toEqual([])
-    } finally {
-      stderr.mockRestore()
-    }
-    expect(written.join("")).toContain("could not read the parents of 000000000000")
   })
 })

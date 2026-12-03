@@ -2,7 +2,6 @@ import z from "zod"
 import { createHmac, createHash } from "node:crypto"
 import { Finding, type Severity, catalogRuleId, findingOrigin, normalizeRuleId } from "./finding"
 import { Rubric, DEFAULT_RUBRIC, blockingCategories } from "./rubric"
-import { redactSecrets } from "@/installation"
 
 /**
  * The verdict contract — the signed, replayable artifact that is altimate's
@@ -133,11 +132,6 @@ export const ReviewScope = z.object({
   outOfScopeFiles: z.number().int().nonnegative().optional(),
   /** Non-model renames with unchanged content, name, role and layer (pure moves): not re-reviewed. */
   movedUnchangedFiles: z.number().int().nonnegative().optional(),
-  /** Head commit the review ran on; a run on an older push never clears a block. */
-  headSha: z.string().optional(),
-  /** Parents of the head commit when it is a merge commit (a `pull_request`
-   *  checkout of `refs/pull/N/merge`): the PR head is one of them. */
-  headParents: z.array(z.string()).optional(),
   /** Models the engine lanes could not verify, with the reason and its kind:
    *  `failed` (the file's review threw, or a side the diff names could not be
    *  read), `abstained` (a check could not analyse
@@ -282,26 +276,79 @@ function summarize(findings: Finding[], degraded: boolean): VerdictEnvelope["sum
   return { critical: tally.critical, warning: tally.warning, suggestion: tally.suggestion, degraded }
 }
 
-/** A credential-named key (`password`, ODBC `PWD`, `passphrase`, `private_key`, …)
- *  and its whole value: a quoted value with spaces and escaped quotes (to the end
- *  of the text when the quote is unterminated), an ODBC `{…}` value (a `}` in
- *  it is written `}}`), or a bare
- *  value up to a separator. `redactSecrets` (shared with the upgrade logs) stops
- *  a value at the first space, so `password='a b'` would keep `b'`. */
+/** A credential-named key (`password`, ODBC `PWD`, `passphrase`, `private_key`,
+ *  `AccountKey`, `credentials`, npm `_auth`, …), also with a short prefix
+ *  (`db_password`, `PGPASSWORD`, `aws_secret_access_key`), or a whole-word SAS
+ *  `sig`, `pass` or `pw` (`bypass=1` is not a key), a `:`, `=` or `=>`
+ *  separator, and its whole value: a quoted value with spaces and escaped
+ *  quotes (to the end of the text when the quote is unterminated), an ODBC
+ *  `{…}` value (a `}` in it is written `}}`), or a bare value up to whitespace,
+ *  a comma or a quote; where it ends inside a connection string is decided by
+ *  context (`credentialEnd`). Quantifiers are bounded so the pattern stays
+ *  linear on any input. */
 const SECRET_VALUE_RE =
-  /(["']?)\b(pwd|passw(?:or)?d|passphrase|private[-_]?key|client[-_]?secret|secret|api[-_]?key|(?:auth|access)[-_]?token|token)\1(\s*[:=]\s*)("(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.|'')*(?:'|$)|\{(?:[^}]|\}\})*(?:\}|$)|[^\s;,&"'}]+)/gi
+  /(["']?)\b((?:[\w-]{0,40}?(?:pwd|passw(?:or)?d|passphrase|private[-_]?key|(?:secret|account|access)[-_]?key|client[-_]?secret|secret|api[-_]?key|(?:auth|access)[-_]?token|token|credentials|sharedaccesssignature|_auth))|sig|pass|pw)\1(\s{0,16}(?:=>|[:=])\s{0,16})("(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.|'')*(?:'|$)|\{(?:[^}]|\}\})*(?:\}|$)|[^\s,"'}]+)/gi
+
+/** A PEM or PGP private key, to its END line or to the end of the text. */
+const PEM_KEY_RE = /-----BEGIN [A-Z0-9 ]{0,40}KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]{0,40}KEY(?: BLOCK)?-----|$)/g
+
+/** A three-part JSON Web Token. */
+const JWT_RE = /\beyJ[\w-]{2,}\.[\w-]{2,}\.[\w-]{2,}/g
+
+/** Not a credential although the key names one: a count (`max_token=4096`,
+ *  `TOTAL_TOKEN: 5`), the shell's working directory (`PWD=/home/runner` or
+ *  `OLDPWD=…` as a variable of its own, at the start or after whitespace: an
+ *  ODBC `;PWD=/…`, `MYSQL_PWD=~…` or `key_file_pwd=/…` is a password), or a
+ *  parser naming a token (`Unexpected token: FROM`, `expected token: identifier`,
+ *  `column token: expected string`). */
+function notASecret(key: string, value: string, before: string): boolean {
+  if (/^(?:max|total)[-_]?tokens?$/i.test(key) && /^\d+$/.test(value)) return true
+  if (/^(?:OLD)?PWD$/.test(key) && /^[/~]/.test(value) && (before === "" || /\s$/.test(before))) return true
+  if (!/^token$/i.test(key)) return false
+  return /\b(?:un)?expected\s+$/i.test(before) || /^(?:(?:un)?expected|found|got)$/i.test(value)
+}
+
+/** Where a bare value ends: at the next `;` in an ODBC/JDBC `k=v;k=v` string,
+ *  at the next `&` in a URL query, else at whitespace (a free-text
+ *  `Password=pl@ce;holder` is one value). */
+function credentialEnd(value: string, before: string): number {
+  const stop = /;\s{0,16}$/.test(before) ? ";" : /[?&]$/.test(before) ? "&" : undefined
+  const at = stop && !/^["'{]/.test(value) ? value.indexOf(stop) : -1
+  return at === -1 ? value.length : at
+}
 
 /** An error as one bounded line, for envelope reasons and the PR comment.
  *  Reasons are public (envelope, PR comment) and a driver error can quote a
  *  connection string, so credentials are masked before the cut: truncating
- *  first could split a secret past the pattern that recognises it. */
+ *  first could split a secret past the pattern that recognises it.
+ *
+ *  `redactSecrets` (the upgrade logs' masker) is not used: it masks the word
+ *  after `token`, which turns an engine's `unexpected token FROM` into noise,
+ *  and stops a value at the first space (`password='a b'` would keep `b'`).
+ *  Its credential shapes that apply here are below. */
 export function errorReason(err: unknown, max = 200): string {
-  const message = (err instanceof Error ? err.message : String(err)).replace(SECRET_VALUE_RE, "$1$2$1$3[REDACTED]")
-  return redactSecrets(message)
-    // userinfo in a URL of any scheme (`postgresql://user:pass@host`); redactSecrets covers only http(s).
-    // A driver prints the password as given, so it may hold `@` or `/`: everything
-    // up to the last `@` of the URL is masked (a path with `@` loses its start too).
-    .replace(/\b([a-z][a-z0-9+.-]*:\/\/)\S*@/gi, "$1[REDACTED]@")
+  return (err instanceof Error ? err.message : String(err))
+    .replace(PEM_KEY_RE, "[REDACTED]")
+    .replace(SECRET_VALUE_RE, (whole, q: string, key: string, sep: string, value: string, offset: number, text: string) => {
+      const before = text.slice(Math.max(0, offset - 32), offset)
+      if (notASecret(key, value, before)) return whole
+      const end = credentialEnd(value, before)
+      return `${q}${key}${q}${sep}[REDACTED]${value.slice(end)}`
+    })
+    .replace(/((?:proxy-)?authorization\s{0,16}[:=]\s{0,16})(["']?)\S+.*$/gim, "$1$2[REDACTED]")
+    .replace(/\b(bearer(?:\s{0,16}:\s{0,16}|\s{1,16})|basic\s{1,16})\S+/gi, "$1[REDACTED]")
+    // userinfo in a URL of any scheme (`postgresql://user:pass@host`). A driver
+    // prints the password as given, so it may hold `@` or `/`: everything up to
+    // the last `@` of the URL is masked (a path with `@` loses its start too).
+    .replace(/\b([a-z][a-z0-9+.-]{0,30}:\/\/)\S{0,256}@/gi, "$1[REDACTED]@")
+    .replace(JWT_RE, "[REDACTED]")
+    // provider-prefixed tokens, which are not key=value shaped
+    .replace(/\b(gh[pousr]_|github_pat_|glpat-|npm_|sk-|xox[baprs]-)[A-Za-z0-9_-]{8,}/g, "$1[REDACTED]")
+    .replace(/\b(dapi)[0-9a-f]{32}/gi, "$1[REDACTED]")
+    // long opaque blobs: hex digests and base64-ish secrets. Exactly 40 hex
+    // characters is a git commit SHA, which reasons quote and which is public.
+    .replace(/\b(?![0-9a-f]{40}\b)[0-9a-f]{32,}\b/gi, "[REDACTED]")
+    .replace(/\b(?![0-9a-f]{40}\b)[A-Za-z0-9+/]{40,}={0,2}\b/gi, "[REDACTED]")
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, max)
@@ -310,25 +357,27 @@ export function errorReason(err: unknown, max = 200): string {
 /** Prefix of the `scope.unverified` reason for a file whose review threw. */
 export const FAILED_FILE_REASON = "review failed for this file"
 
-/** True when some check did not run: an engine call failed, a file's review
- *  threw or its content could not be read, a check abstained on a model, or a
- *  model had no compiled head SQL (its engine and PII checks were skipped).
- *  Missing findings then mean "not checked", so the run cannot APPROVE. A base
- *  without compiled SQL only weakens the base comparison: the head was checked
- *  (clearing an earlier block also compares it; see post-github `runCapabilities`). */
+/** True when the run itself broke: an engine call failed, a file's review
+ *  threw or its content could not be read, or a model had no compiled head SQL
+ *  (its engine and PII checks were skipped). Missing findings then mean "not
+ *  checked", so the run cannot APPROVE. A check that could not parse a model
+ *  (`abstained`) is not a broken run: SQL the engine does not support is
+ *  common, and blocking every such PR from approval would teach people to
+ *  ignore the gate. It is listed as not fully verified instead. A base without
+ *  compiled SQL likewise only weakens the base comparison. */
 export function reviewIncomplete(input: Pick<BuildEnvelopeInput, "engineErrors" | "scope">): boolean {
   if (input.engineErrors?.length) return true
   return (input.scope?.unverified ?? []).some(
-    (u) => u.kind === "failed" || u.kind === "abstained" || (u.kind === "not_compiled" && u.side !== "base"),
+    (u) => u.kind === "failed" || (u.kind === "not_compiled" && u.side !== "base"),
   )
 }
 
 /** Assemble the verdict envelope (unsigned). Call signEnvelope to sign it. */
 export function buildEnvelope(input: BuildEnvelopeInput): VerdictEnvelope {
   const rubric = input.rubric ?? DEFAULT_RUBRIC
-  // An engine failure, a file whose review failed, a check that abstained, or
-  // a model without compiled head SQL means some checks did not run: "no
-  // findings" is then unknown, not clean, so the verdict cannot be APPROVE.
+  // An engine failure, a file whose review failed, or a model without compiled
+  // head SQL means the run broke: "no findings" is then unknown, not clean, so
+  // the verdict cannot be APPROVE.
   const computed = computeIdealVerdict(input.findings, rubric)
   const ideal = computed === "APPROVE" && reviewIncomplete(input) ? "COMMENT" : computed
   const verdict = applyMode(ideal, input.mode)

@@ -10,17 +10,16 @@ import {
   type ResolvedBase,
   gitRepoRoot,
   manifestHash,
-  resolveCommit,
-  commitParents,
+  resolveHeadRef,
   showAtRef,
-  workingTreeMatchesHead,
 } from "./git"
-import { makeCompiledResolver, dbtProjectName, dbtProjectLayout } from "./compiled"
+import { makeCompiledResolver, dbtProjectName, dbtProjectLayout, compiledHeadDirs, disabledModelPaths } from "./compiled"
 import { scopeToProject } from "./diff-filter"
 import { buildCatalogSchemaContext } from "./schema-context"
 import { createDispatcherRunner } from "./runner"
 import { runReview } from "./orchestrate"
 import { runAiReview } from "./ai-review"
+import { knownReviewers, TIER_LANES } from "./risk-tier"
 import type { ReviewMode, VerdictEnvelope } from "./verdict"
 import type { ChangedFile } from "./diff-filter"
 
@@ -238,10 +237,10 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
   // branched from, so commits the target gained since never leak in as changes.
   const needGit = !opts.changedFiles || !opts.getContent
   // `--head` is resolved to a commit once and every later read uses that SHA:
-  // a branch that advances mid-run must not leave the signed `headSha`
-  // describing content that was not reviewed. An unresolvable ref is passed on
-  // as given so the base resolution reports it as before.
-  const head = needGit && opts.head ? ((await resolveCommit(opts.head, opts.cwd)) ?? opts.head) : opts.head
+  // a branch that advances mid-run must not mix two commits' content into one
+  // review. A ref the checkout lacks (a shallow CI clone) is fetched; one that
+  // cannot be is reported as such.
+  const head = needGit && opts.head ? await resolveHeadRef(opts.head, opts.cwd) : opts.head
   const resolved: ResolvedBase | undefined = needGit
     ? await resolveReviewBase({ cwd: opts.cwd, base: opts.base, head })
     : undefined
@@ -266,6 +265,13 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
     throw new Error("--force-tier is disabled by `allowForceTier: false` in the base branch's .altimate/review.yml")
   }
   if (opts.manifestPath) config.manifestPath = opts.manifestPath
+  const reviewers = knownReviewers(config.reviewers)
+  if (reviewers.unknown.length) {
+    process.stderr.write(
+      `⚠️  unknown reviewers ignored: ${reviewers.unknown.join(", ")} (known: ${TIER_LANES.full.join(", ")}).\n`,
+    )
+    config.reviewers = reviewers.lanes
+  }
   // `--mode` / `--severity` come from the PR-editable workflow. Against a base
   // policy they may only tighten it: they cannot turn `gate` into `comment`
   // or hide severities the base policy surfaces.
@@ -326,18 +332,6 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
   // nothing is scoped out and conventional directory names classify files.
   const projectRootRel = await repoRelative(gitRoot, dbtRoot, project !== undefined || dbtRoot !== opts.cwd)
   const layout = projectRootRel !== undefined ? await dbtProjectLayout(dbtRoot, projectRootRel) : undefined
-
-  // Without `--head` the working tree is reviewed. With uncommitted edits to
-  // tracked files that is no commit at all, so none is recorded: the poster
-  // must not clear a block on the strength of edits that were never pushed.
-  // Only the dbt project is reviewed, so only edits inside it count.
-  const reviewsCommit =
-    head !== undefined || (resolved !== undefined && (await workingTreeMatchesHead(opts.cwd, projectRootRel)))
-  const headSha = resolved && reviewsCommit ? await resolveCommit(head ?? "HEAD", opts.cwd) : undefined
-  // A `pull_request` checkout is the synthetic merge commit; record its parents
-  // so the poster can tell it reviewed the PR head (one of them).
-  const parents = headSha ? await commitParents(headSha, opts.cwd) : []
-  const headParents = parents.length > 1 ? parents : undefined
 
   if (resolved && resolved.source !== "flag") {
     process.stderr.write(`ℹ️  review base: ${resolved.ref} (${resolved.source}), merge-base ${resolved.sha.slice(0, 12)}\n`)
@@ -418,7 +412,17 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
   const pathPrefix = path.relative(gitRootReal, dbtRootReal)
   const getCompiled = opts.getContent
     ? undefined
-    : makeCompiledResolver({ cwd: dbtRootReal, projectName, pathPrefix })
+    : makeCompiledResolver({
+        cwd: dbtRootReal,
+        projectName,
+        pathPrefix,
+        headDirs: await compiledHeadDirs(dbtRootReal, manifestAbs),
+      })
+  // Manifest paths are dbt-root relative; changed-file paths are repo relative.
+  const disabled = disabledModelPaths(manifestAbs)
+  const modelPrefix = pathPrefix ? pathPrefix.replace(/\\/g, "/") + "/" : ""
+  const isDisabledModel = (file: string) =>
+    disabled.has(modelPrefix && file.startsWith(modelPrefix) ? file.slice(modelPrefix.length) : file)
 
   let aiDisabledReason: string | undefined
   if (opts.noAi) aiDisabledReason = "disabled by --no-ai"
@@ -432,6 +436,7 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
     runner,
     getContent,
     getCompiled,
+    isDisabledModel,
     generatedAt: new Date().toISOString(),
     manifestHash: mhash,
     modelVersion: opts.modelVersion,
@@ -456,8 +461,6 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
     scope: {
       baseRef: resolved?.ref ?? opts.base,
       baseSha: resolved?.sha,
-      headSha,
-      headParents,
       baseSource: resolved?.source,
       projectRoot: projectRootRel,
       outOfScopeFiles: scoped.outOfScope || undefined,
