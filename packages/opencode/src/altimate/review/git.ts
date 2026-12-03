@@ -313,6 +313,80 @@ export async function grepMatchesAt(cwd: string, ref: string | undefined, patter
   }
 }
 
+/**
+ * Fixed-string matches of `pattern` in tracked text files at `ref` (the working
+ * tree when omitted) under the repo-root-relative `pathspecs`, at most
+ * `maxHits`, bounded by a timeout. Never throws: no match returns `[]`; a git
+ * failure or a timeout returns what was found, or undefined when that is nothing,
+ * so a failed search never reads as "no matches".
+ */
+export async function grepFixedAt(
+  gitRoot: string,
+  ref: string | undefined,
+  pattern: string,
+  pathspecs: string[],
+  opts: { maxHits?: number; timeoutMs?: number; literal?: boolean } = {},
+): Promise<Array<{ path: string; line: number; text: string }> | undefined> {
+  // No pathspec would search the whole repository.
+  if (!pathspecs.length) return undefined
+  const maxHits = opts.maxHits ?? 50
+  const args = ["grep", "-n", "-I", "-F", "--full-name", "-m", String(maxHits), "-e", pattern, ...(ref ? [ref] : []), "--"]
+  args.push(...pathspecs.map((p) => `:(${opts.literal ? "top,literal" : "top"})${p}`))
+  let out: string
+  let failed = false
+  try {
+    out = (await exec("git", args, { cwd: gitRoot, timeout: opts.timeoutMs ?? 5_000, maxBuffer: 4 * 1024 * 1024 })).stdout
+  } catch (e) {
+    // git grep exits 1 when nothing matches; anything else (timeout, bad ref) is a failed search.
+    const err = e as { stdout?: string; code?: number | string }
+    out = err.stdout ?? ""
+    failed = err.code !== 1
+  }
+  const hits: Array<{ path: string; line: number; text: string }> = []
+  for (const row of out.split("\n")) {
+    const rest = ref && row.startsWith(ref + ":") ? row.slice(ref.length + 1) : row
+    const m = /^(.+?):(\d+):(.*)$/.exec(rest)
+    if (!m) continue
+    hits.push({ path: m[1], line: Number(m[2]), text: m[3].slice(0, 300) })
+    if (hits.length >= maxHits) break
+  }
+  return failed && !hits.length ? undefined : hits
+}
+
+/**
+ * `grepFixedAt` over exactly these repo-relative files (literal pathspecs, in
+ * chunks so a large project stays under the argument limit), at most
+ * `maxHits` in all. Undefined when a chunk failed and nothing was found.
+ */
+export async function grepFixedInFiles(
+  gitRoot: string,
+  ref: string | undefined,
+  pattern: string,
+  files: string[],
+  opts: { maxHits?: number; timeoutMs?: number } = {},
+): Promise<Array<{ path: string; line: number; text: string }> | undefined> {
+  const maxHits = opts.maxHits ?? 50
+  const hits: Array<{ path: string; line: number; text: string }> = []
+  let failed = false
+  for (let i = 0; i < files.length && hits.length < maxHits; i += 400) {
+    const chunk = await grepFixedAt(gitRoot, ref, pattern, files.slice(i, i + 400), { ...opts, maxHits, literal: true })
+    if (!chunk) failed = true
+    else hits.push(...chunk.slice(0, maxHits - hits.length))
+  }
+  return failed && !hits.length ? undefined : hits
+}
+
+/** Whether a repo-relative path is a symlink or resolves through one (working tree). */
+export async function isSymlinkInside(root: string, rel: string): Promise<boolean> {
+  try {
+    const rootReal = await fs.realpath(root)
+    return (await fs.realpath(path.join(root, rel))) !== path.join(rootReal, rel)
+  } catch {
+    // A path that cannot be resolved is not read either way.
+    return false
+  }
+}
+
 /** Where the review's base came from, recorded on the verdict envelope. */
 export type BaseSource =
   | "flag" // --base

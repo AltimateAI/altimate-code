@@ -1,0 +1,1026 @@
+// The AI verifier's boundaries: what its file tools may read, what model text
+// may carry into the PR comment, and how a failing, hanging or garbage answer
+// is reported. No network: every model call is a stub.
+import { describe, test, expect, spyOn, afterEach, mock } from "bun:test"
+import { mkdirSync, symlinkSync, writeFileSync } from "fs"
+import { execFileSync } from "child_process"
+import path from "path"
+import { tmpdir } from "../fixture/fixture"
+import {
+  type AiVerifyEvidence,
+  type VerifierLlm,
+  type VerifierStep,
+  type VerifierStepRequest,
+  applyTriage,
+  buildVerifyMessage,
+  DEFAULT_TRIAGE_KNOBS,
+  extractFeatures,
+  inertEvidence,
+  parseVerifierOutput,
+  runAiVerify,
+  verifierTools,
+} from "../../src/altimate/review/ai-verify"
+import { type AiReviewFile, runAiReview } from "../../src/altimate/review/ai-review"
+import { makeFinding, type Finding } from "../../src/altimate/review/finding"
+import { aiVerifierNote, inlineComments, renderSummary } from "../../src/altimate/review/format"
+import { buildEnvelope } from "../../src/altimate/review/verdict"
+import { runReview, type ReviewRunner } from "../../src/altimate/review/orchestrate"
+import { DEFAULT_REVIEW_CONFIG } from "../../src/altimate/review/config"
+import { DEFAULT_RUBRIC } from "../../src/altimate/review/rubric"
+import {
+  grepFixedInFiles,
+  isSymlinkInside,
+  listFilesAt,
+  listWorkingTreeFiles,
+  makeContentResolver,
+} from "../../src/altimate/review/git"
+import { emitReviewRun } from "../../src/altimate/review/telemetry"
+import { Telemetry } from "../../src/altimate/telemetry"
+import { LLM } from "../../src/session/llm"
+import { Provider } from "../../src/provider/provider"
+
+// Secret-shaped values are built at run time.
+const PW = ["not", "a", "real", "pw", "42"].join("_")
+const TOK = ["plc", "hldr", "0000", "abcd", "ef12", "3456", "7890"].join("")
+const FAKE_MODEL = { providerID: "fake", id: "verifier", api: { npm: "x" }, cost: {} } as any
+
+const git = (cwd: string, ...a: string[]) =>
+  execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", "-c", "core.fsmonitor=false", ...a], {
+    cwd,
+    stdio: "pipe",
+  })
+
+afterEach(() => mock.restore())
+
+const runner = (over: Partial<ReviewRunner> = {}): ReviewRunner =>
+  ({
+    async impact() {
+      return { hasManifest: true, severity: "SAFE", directCount: 0, transitiveCount: 0, testCount: 0 }
+    },
+    async grade() {
+      return { grade: "B" }
+    },
+    async check() {
+      return { issues: [], ran: true }
+    },
+    async equivalence() {
+      return { decided: true, equivalent: true }
+    },
+    async detectPii() {
+      return { columns: [] }
+    },
+    ...over,
+  }) as unknown as ReviewRunner
+
+function aiFinding(over: Partial<Parameters<typeof makeFinding>[0]> = {}): Finding {
+  return makeFinding({
+    severity: "warning",
+    category: "sql_correctness",
+    title: "fct: Integer division drops cents",
+    body: "`amount` is truncated.",
+    file: "models/fct.sql",
+    model: "fct",
+    startLine: 2,
+    endLine: 2,
+    confidence: "medium",
+    evidence: { tool: "ai-review", result: { confidence: "medium" } },
+    ...over,
+  })
+}
+
+const verdict = (id: string, o: Record<string, unknown> = {}) => ({
+  id,
+  claim_type: "code_fact",
+  verdict: "confirmed",
+  value: "actionable",
+  requires_assumed_input: false,
+  evidence: "line 2 divides by 100",
+  tools_used: ["read_file"],
+  ...o,
+})
+const answer = (text: string): VerifierStep => ({ text, finishReason: "stop", toolCalls: [], messages: [] })
+
+/** A model that calls `calls` in its first step, then answers `final`; records every request. */
+function scripted(calls: Array<[string, unknown]>, final = JSON.stringify([verdict("c1")])) {
+  const requests: VerifierStepRequest[] = []
+  const llm: VerifierLlm = async (req) => {
+    requests.push(req)
+    if (requests.length === 1 && calls.length) {
+      const toolCalls = calls.map(([toolName, input], k) => ({ toolCallId: `t${k}`, toolName, input }))
+      return {
+        text: "",
+        finishReason: "tool-calls",
+        toolCalls,
+        messages: [{ role: "assistant", content: toolCalls.map((c) => ({ type: "tool-call" as const, ...c })) }],
+      }
+    }
+    return answer(final)
+  }
+  return { llm, requests }
+}
+const toolResults = (req: VerifierStepRequest): string[] =>
+  req.messages.flatMap((m: any) => (m.role === "tool" ? m.content.map((p: any) => p.output.value) : []))
+/** Everything the model was sent after the tool round. */
+const sentAfterTools = (requests: VerifierStepRequest[]) => JSON.stringify(requests.slice(1).map((r) => r.messages))
+
+describe("verifier file tools: one allowlist for read_file and grep_project", () => {
+  test("a changed profiles.yml the AI lane excludes is unreachable; nothing of it reaches the model", async () => {
+    const content: Record<string, string> = {
+      "models/fct.sql": "select order_id,\n  amount_cents / 100 as amount\nfrom {{ ref('stg_orders') }}",
+      "profiles.yml": `p:\n  outputs:\n    prod:\n      type: snowflake\n      password: ${PW}\n`,
+    }
+    let laneFiles: string[] = []
+    let requests: VerifierStepRequest[] = []
+    await runReview({
+      changedFiles: [
+        {
+          path: "models/fct.sql",
+          status: "modified",
+          diff: "@@ -1,2 +1,3 @@\n select order_id,\n+  amount_cents / 100 as amount\n from {{ ref('stg_orders') }}",
+        },
+        {
+          path: "profiles.yml",
+          status: "modified",
+          diff: `@@ -4,1 +4,2 @@\n       type: snowflake\n+      password: ${PW}`,
+        },
+      ],
+      config: { ...DEFAULT_REVIEW_CONFIG },
+      rubric: DEFAULT_RUBRIC,
+      mode: "comment",
+      runner: runner(),
+      forceTier: "full",
+      aiVerify: true,
+      getContent: async (p: string) => content[p],
+      generatedAt: "2026-12-04T00:00:00Z",
+      aiReview: async (input) => {
+        laneFiles = input.files.map((f) => f.path)
+        const s = scripted([
+          ["read_file", { path: "profiles.yml" }],
+          ["read_file", { path: "profiles.yml", side: "old" }],
+          ["compiled_sql", { path: "profiles.yml" }],
+        ])
+        requests = s.requests
+        const r = await runAiVerify(
+          { findings: [aiFinding()], grounding: [], evidence: input.evidence!, model: FAKE_MODEL },
+          { llm: s.llm, env: {} },
+        )
+        return { findings: r.findings, status: { state: "ok", verifier: r.status } }
+      },
+    })
+    expect(laneFiles).toEqual(["models/fct.sql"])
+    for (const r of toolResults(requests[1])) expect(r).toStartWith("not available")
+    expect(sentAfterTools(requests)).not.toContain(PW)
+  })
+
+  test("a changed file outside the dbt project is unreachable on both sides (a PR removing a secret)", async () => {
+    await using tmp = await tmpdir()
+    const root = tmp.path
+    git(root, "init", "-q")
+    for (const d of ["models", "deploy", "airflow"]) mkdirSync(path.join(root, d))
+    writeFileSync(path.join(root, "models", "a.sql"), "select 1 as id\n")
+    writeFileSync(
+      path.join(root, "deploy", "docker-compose.yml"),
+      `services:\n  pg:\n    environment:\n      POSTGRES_PASSWORD: ${PW}\n`,
+    )
+    writeFileSync(path.join(root, "airflow", "load.py"), `conn = connect(user="etl", password="${PW}")\n`)
+    git(root, "add", ".")
+    git(root, "commit", "-qm", "base")
+    writeFileSync(path.join(root, "models", "a.sql"), "select 1 as id, 2 as b\n")
+    writeFileSync(
+      path.join(root, "deploy", "docker-compose.yml"),
+      "services:\n  pg:\n    environment:\n      POSTGRES_PASSWORD: ${PG_PW}\n",
+    )
+    writeFileSync(path.join(root, "airflow", "load.py"), 'conn = connect(user="etl", password=os.environ["PW"])\n')
+    git(root, "commit", "-qam", "head")
+    let ev: AiVerifyEvidence | undefined
+    await runReview({
+      changedFiles: [
+        { path: "models/a.sql", status: "modified", diff: "@@ -1 +1 @@\n-select 1 as id\n+select 1 as id, 2 as b\n" },
+        {
+          path: "deploy/docker-compose.yml",
+          status: "modified",
+          diff: `@@ -4 +4 @@\n-      POSTGRES_PASSWORD: ${PW}\n+      POSTGRES_PASSWORD: \${PG_PW}\n`,
+        },
+        {
+          path: "airflow/load.py",
+          status: "modified",
+          diff: `@@ -1 +1 @@\n-conn = connect(user="etl", password="${PW}")\n+x\n`,
+        },
+      ],
+      config: { ...DEFAULT_REVIEW_CONFIG },
+      rubric: DEFAULT_RUBRIC,
+      mode: "comment",
+      runner: runner(),
+      forceTier: "full",
+      aiVerify: true,
+      getContent: makeContentResolver({ base: "HEAD~1", head: "HEAD", cwd: root, renames: new Map(), gitRoot: root }),
+      generatedAt: "2026-12-04T00:00:00Z",
+      aiReview: async (input) => ((ev = input.evidence), { findings: [], status: { state: "ok" } }),
+    })
+    const tools = verifierTools(ev!)
+    for (const p of ["deploy/docker-compose.yml", "airflow/load.py"])
+      for (const side of ["old", "new"]) {
+        const out = await tools.read_file.run({ path: p, side })
+        expect(out).toStartWith("not available")
+        expect(out).not.toContain(PW)
+      }
+    // The model the lane reviewed reads on both sides.
+    expect(await tools.read_file.run({ path: "models/a.sql", side: "old" })).toBe("1: select 1 as id\n2: ")
+  })
+
+  test("the old side is readable for dbt models, macros, tests and yml only", async () => {
+    const files: AiReviewFile[] = [
+      { path: "models/fct.sql", status: "modified", model: "fct", kind: "model_sql" },
+      { path: "packages.yml", status: "modified", model: "packages", kind: "project_config" },
+      { path: "seeds/codes.csv", status: "modified", model: "codes", kind: "seed" },
+      { path: "macros/cents.sql", status: "modified", model: "cents", kind: "macro" },
+    ]
+    const tools = verifierTools({
+      files,
+      runner: {} as any,
+      addedLines: new Map(),
+      readFile: async (p) => `old ${p}`,
+      compiledSql: async () => undefined,
+    })
+    expect(await tools.read_file.run({ path: "models/fct.sql", side: "old" })).toBe("1: old models/fct.sql")
+    expect(await tools.read_file.run({ path: "macros/cents.sql", side: "old" })).toBe("1: old macros/cents.sql")
+    for (const p of ["packages.yml", "seeds/codes.csv"])
+      expect(await tools.read_file.run({ path: p, side: "old" })).toStartWith("not available: the old side is readable")
+  })
+
+  test("credential-named files, key content, `..`, absolute paths and symlinks are refused; results are masked", async () => {
+    await using tmp = await tmpdir()
+    const root = tmp.path
+    git(root, "init", "-q")
+    mkdirSync(path.join(root, "models"))
+    writeFileSync(path.join(root, "profiles.yml"), `p:\n  password: ${PW}\n`)
+    writeFileSync(path.join(root, "models", "fct.sql"), "select 1 as id\n")
+    writeFileSync(path.join(root, "models", "schema.yml"), `models:\n  - name: fct\n    meta:\n      password: ${PW}\n`)
+    writeFileSync(path.join(root, "models", ".env.ci"), `WAREHOUSE_TOKEN=${TOK}\n`)
+    writeFileSync(path.join(root, "models", "secrets.yml"), `token: ${TOK}\n`)
+    writeFileSync(path.join(root, "models", "key.sql"), "-- -----BEGIN RSA PRIVATE KEY-----\nselect 1\n")
+    symlinkSync("../profiles.yml", path.join(root, "models", "link.yml"))
+    git(root, "add", ".")
+    git(root, "commit", "-qm", "base")
+    const files: AiReviewFile[] = [
+      "models/fct.sql",
+      "models/schema.yml",
+      "models/.env.ci",
+      "models/secrets.yml",
+      "models/key.sql",
+      "models/link.yml",
+    ].map((p) => ({
+      path: p,
+      status: "modified",
+      model: path.basename(p),
+      kind: p.endsWith(".sql") ? "model_sql" : "schema_yml",
+    }))
+    const read = makeContentResolver({ base: "HEAD", cwd: root, gitRoot: root })
+    const ev: AiVerifyEvidence = {
+      files,
+      runner: {} as any,
+      addedLines: new Map(),
+      readFile: read,
+      compiledSql: async () => undefined,
+      projectFiles: () => listWorkingTreeFiles(root),
+      grepFiles: (pattern, list) => grepFixedInFiles(root, undefined, pattern, list),
+      isSymlink: (p) => isSymlinkInside(root, p),
+    }
+    const tools = verifierTools(ev)
+    for (const p of [
+      "models/.env.ci",
+      "models/secrets.yml",
+      "models/link.yml",
+      "../profiles.yml",
+      "/etc/passwd",
+      "models/../profiles.yml",
+    ])
+      expect(await tools.read_file.run({ path: p })).toStartWith("not available")
+    expect(await tools.read_file.run({ path: "models/key.sql" })).toBe(
+      "not available: models/key.sql holds a key and is not readable",
+    )
+    // A dbt yml the lane saw is readable, its credential-shaped values masked.
+    const yml = await viaLoop(ev, "read_file", { path: "models/schema.yml" })
+    expect(yml).toContain("password: [REDACTED]")
+    expect(yml).not.toContain(PW)
+    for (const [pattern, glob] of [
+      [PW, undefined],
+      [PW, "**"],
+      [TOK, "models/*"],
+      ["password", "profiles.yml"],
+      ["password", "../*"],
+    ] as Array<[string, string | undefined]>) {
+      const out = await viaLoop(ev, "grep_project", { pattern, ...(glob ? { glob } : {}) })
+      expect(out).not.toContain(TOK)
+      expect(out).not.toContain(PW)
+      expect(out).not.toContain(".env")
+      expect(out).not.toContain("link.yml")
+    }
+  })
+
+  test("grep_project: a glob never crosses into other directories; packages.yml, profiles.yml and .env stay out", async () => {
+    await using tmp = await tmpdir()
+    const repo = tmp.path
+    git(repo, "init", "-q")
+    mkdirSync(path.join(repo, "models"))
+    mkdirSync(path.join(repo, "scripts"))
+    writeFileSync(path.join(repo, "models", "fct.sql"), "select amount from {{ ref('stg') }}\n")
+    writeFileSync(path.join(repo, "profiles.yml"), `p:\n  outputs:\n    prod:\n      password: ${PW}\n`)
+    writeFileSync(
+      path.join(repo, "packages.yml"),
+      `packages:\n  - git: "https://${TOK}@github.com/acme/private-pkg.git"\n`,
+    )
+    writeFileSync(path.join(repo, ".env.ci"), `WAREHOUSE_TOKEN=${TOK}\n`)
+    writeFileSync(path.join(repo, "scripts", "load.sql"), `select '${TOK}' as amount\n`)
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "x")
+    const tools = verifierTools({
+      files: [{ path: "models/fct.sql", status: "modified", model: "fct" }],
+      runner: {} as any,
+      addedLines: new Map(),
+      readFile: async () => undefined,
+      compiledSql: async () => undefined,
+      projectFiles: () => listFilesAt(repo, "HEAD"),
+      grepFiles: (pattern, files) => grepFixedInFiles(repo, "HEAD", pattern, files),
+    })
+    expect(await tools.grep_project.run({ pattern: "amount" })).toBe(
+      "models/fct.sql:1: select amount from {{ ref('stg') }}",
+    )
+    expect(await tools.grep_project.run({ pattern: "amount", glob: "models/*.sql" })).toContain("models/fct.sql:1")
+    for (const [pattern, glob] of [
+      ["password", "profiles.yml"],
+      ["https://", "*"],
+      ["TOKEN", "*"],
+      ["amount", "*"],
+      [TOK, "**"],
+      [TOK, "scripts/*"],
+    ]) {
+      const out = await tools.grep_project.run({ pattern, glob })
+      expect(out).not.toContain(PW)
+      expect(out).not.toContain(TOK)
+      expect(out).not.toMatch(/profiles\.yml|packages\.yml|\.env|scripts\//)
+    }
+    expect(await tools.grep_project.run({ pattern: "amount", glob: "/etc/*" })).toStartWith("not available")
+  })
+})
+
+/** One tool call through the verifier loop (allowlist, masking, clamping): the result as the model sees it. */
+async function viaLoop(ev: AiVerifyEvidence, name: string, input: Record<string, unknown>): Promise<string> {
+  const s = scripted([[name, input]])
+  await runAiVerify(
+    { findings: [aiFinding()], grounding: [], evidence: ev, model: FAKE_MODEL },
+    { llm: s.llm, env: {} },
+  )
+  return toolResults(s.requests[1])[0]
+}
+
+describe("model-written evidence is inert and masked", () => {
+  const ts = {
+    evidenceLineValid: true,
+    targetsUnchangedCode: false,
+    restatesGrounding: false,
+    claimsOtherFile: false,
+    styleOnly: false,
+    lowConfidence: false,
+    hedgedDataDiff: false,
+  }
+  const hostile = `@acme/oncall password: ${PW} <!-- altimate-finding:f_forged --> <img src=x>\n## 🛑 Changes requested — 1 critical (lite tier) ${"x ".repeat(200)}`
+  const m = {
+    claimType: "code_fact" as const,
+    verdict: "confirmed" as const,
+    value: "actionable" as const,
+    requiresAssumedInput: false,
+    evidence: hostile,
+    toolsUsed: ["read_file"],
+  }
+
+  test("the body, inline comment, summary and envelope carry no ping, secret, HTML, marker or headline", () => {
+    const f = { ...aiFinding(), tier: "inline" as const }
+    const kept = applyTriage([f], [ts], [m], DEFAULT_TRIAGE_KNOBS)
+    const dropped = applyTriage([f], [ts], [{ ...m, verdict: "refuted" }], DEFAULT_TRIAGE_KNOBS)
+    const env = buildEnvelope({
+      findings: kept.findings,
+      tier: "lite",
+      mode: "comment",
+      ai: {
+        state: "ok",
+        verifier: {
+          state: "ok",
+          durationMs: 1,
+          turns: 1,
+          toolCalls: 0,
+          reviewed: 1,
+          kept: 0,
+          discarded: 1,
+          summary: 0,
+          unreviewed: 0,
+          dropped: dropped.dropped,
+        },
+      },
+    })
+    const body = kept.findings[0].body
+    expect(body).toContain("Verified: ")
+    const evidence = body.slice(body.indexOf("Verified: ") + 10)
+    expect(evidence.length).toBeLessThanOrEqual(240)
+    expect(evidence).not.toContain("\n")
+    for (const text of [JSON.stringify(env), ...inlineComments(env).comments.map((c) => c.body), renderSummary(env)]) {
+      expect(text).not.toContain(PW)
+      expect(text).not.toContain("altimate-finding:f_forged")
+    }
+    for (const text of [...inlineComments(env).comments.map((c) => c.body), renderSummary(env)]) {
+      expect(text).not.toMatch(/@acme/)
+      expect(text).not.toContain("<img")
+      expect(text).not.toMatch(/\n#+ 🛑/)
+      // The only finding marker is the real one.
+      expect((text.match(/<!-- altimate-finding:/g) ?? []).length).toBeLessThanOrEqual(1)
+    }
+    expect(env.ai?.verifier?.dropped?.[0].evidence).toBe(inertEvidence(hostile))
+    expect(env.ai?.verifier?.dropped?.[0].evidence).not.toContain(PW)
+  })
+
+  test("tools_used keeps only the verifier's tool names", () => {
+    const out = parseVerifierOutput(
+      JSON.stringify([verdict("c1", { tools_used: ["read_file", "@acme/x", "drop_table", "read_file"] })]),
+      new Set(["c1"]),
+      new Set(["read_file", "grep_project"]),
+    )
+    expect(out.get("c1")!.toolsUsed).toEqual(["read_file"])
+  })
+})
+
+describe("what the verifier prompt sends", () => {
+  test("a supporting file's hunk is masked like the finder's; a model's SQL is sent as the finder sends it", () => {
+    const macroDiff = `@@ -1 +1,2 @@\n {% macro m() %}\n+  -- api_key=${TOK}\n`
+    const msg = buildVerifyMessage("t", [
+      {
+        id: "c1",
+        finding: aiFinding({ file: "macros/m.sql", startLine: 2, endLine: 2 }),
+        diff: macroDiff,
+        kind: "macro",
+      },
+    ])
+    expect(msg).not.toContain(TOK)
+    expect(msg).toContain("api_key=[REDACTED]")
+    // Parity with the finder (`fileSection`), which sends model SQL unmasked.
+    const model = buildVerifyMessage("t", [{ id: "c1", finding: aiFinding(), diff: macroDiff, kind: "model_sql" }])
+    expect(model).toContain(TOK)
+  })
+
+  test("every tool result is masked before it goes back to the model", async () => {
+    const s = scripted([
+      ["read_file", { path: "models/fct.sql" }],
+      ["pr_description", {}],
+    ])
+    await runAiVerify(
+      {
+        findings: [aiFinding()],
+        grounding: [],
+        evidence: {
+          files: [{ path: "models/fct.sql", status: "modified", model: "fct" }],
+          runner: {} as any,
+          addedLines: new Map(),
+          prTitle: `t password: ${PW}`,
+          readFile: async () => `select 1\n-- token: ${TOK}\n`,
+          compiledSql: async () => undefined,
+        },
+        model: FAKE_MODEL,
+      },
+      { llm: s.llm, env: {} },
+    )
+    const results = toolResults(s.requests[1])
+    expect(results[0]).toContain("token: [REDACTED]")
+    expect(sentAfterTools(s.requests)).not.toContain(TOK)
+    expect(results[1]).not.toContain(PW)
+  })
+})
+
+describe("duplicate_of_engine: only against what the reader sees", () => {
+  const FILE: AiReviewFile = {
+    path: "models/fct.sql",
+    status: "modified",
+    model: "fct",
+    diff: "@@ -10,2 +10,3 @@\n select order_id,\n+  coalesce(amount_cents, 0) / 100 as amount,\n from x\n",
+  }
+  const eng = (
+    title: string,
+    category: Finding["category"] = "sql_correctness",
+    over: Partial<Parameters<typeof makeFinding>[0]> = {},
+  ) =>
+    makeFinding({
+      severity: "warning",
+      category,
+      title,
+      body: "",
+      file: "models/fct.sql",
+      model: "fct",
+      startLine: 11,
+      endLine: 11,
+      evidence: { tool: "altimate_core.check", result: {} },
+      ...over,
+    })
+  const ai = (title: string, category: Finding["category"] = "sql_correctness", body = "x") =>
+    aiFinding({ title, category, body, startLine: 11, endLine: 11 })
+  const pairs: Array<[Finding, Finding]> = [
+    [
+      eng("fct: Column `status` removed", "lineage_breakage"),
+      ai(
+        "fct: CASE no longer emits 'returned' for `status`",
+        "lineage_breakage",
+        "Downstream filters on status = 'returned' now match nothing.",
+      ),
+    ],
+    [
+      eng("fct: Join on `customer_id` may fan out rows", "join_risk"),
+      ai(
+        "fct: Left join on `customer_id` turned into inner join",
+        "join_risk",
+        "The WHERE on the right table drops unmatched customers.",
+      ),
+    ],
+    [
+      eng("fct: Possible NULL in `amount`"),
+      ai("fct: `amount` divided by 100 twice", "sql_correctness", "Cents are converted twice."),
+    ],
+    [eng("fct: Column `amount` removed", "lineage_breakage"), ai("fct: Column `amount` renamed", "lineage_breakage")],
+  ]
+
+  test("a confirmed AI finding about a different defect is never discarded as a duplicate (four distinct pairs)", async () => {
+    for (const [g, f] of pairs) {
+      const ts = extractFeatures(f, FILE, [g], { parents: [], downstream: [] }, new Set([11]))
+      expect(ts.restatesGrounding).toBe(false)
+      const r = await runAiVerify(
+        {
+          findings: [f],
+          grounding: [g],
+          evidence: {
+            files: [FILE],
+            runner: {} as any,
+            addedLines: new Map([["models/fct.sql", new Set([11])]]),
+            readFile: async () => undefined,
+            compiledSql: async () => undefined,
+          },
+          model: FAKE_MODEL,
+        },
+        { llm: async () => answer(JSON.stringify([verdict("c1")])), env: {} },
+      )
+      expect(r.findings).toHaveLength(1)
+      expect(r.status.discarded).toBe(0)
+    }
+  })
+
+  test("the same defect on the same line is a duplicate; the same column with other wording moves to the summary", async () => {
+    const g = eng("fct: Integer division drops cents in `amount`")
+    const same = extractFeatures(
+      ai("fct: Integer division drops cents"),
+      FILE,
+      [g],
+      { parents: [], downstream: [] },
+      new Set([11]),
+    )
+    expect(same.restatesGrounding).toBe(true)
+    const r = await runAiVerify(
+      {
+        findings: [ai("fct: `amount` may overflow", "sql_correctness", "`amount` can exceed the type.")],
+        grounding: [g],
+        evidence: {
+          files: [FILE],
+          runner: {} as any,
+          addedLines: new Map([["models/fct.sql", new Set([11])]]),
+          readFile: async () => undefined,
+          compiledSql: async () => undefined,
+        },
+        model: FAKE_MODEL,
+      },
+      { llm: async () => answer(JSON.stringify([verdict("c1")])), env: {} },
+    )
+    expect(r.findings).toHaveLength(1)
+    expect(r.findings[0].tier).toBe("summary")
+    expect(r.status.decisions?.[0].rule).toBe("possible_duplicate")
+  })
+
+  test("an engine note below the severity threshold does not make the AI catch a duplicate", async () => {
+    const DIFF = "@@ -10,2 +10,3 @@\n select order_id,\n+  coalesce(amount_cents, 0) / 100 as amount,\n from x\n"
+    const env = await runReview({
+      changedFiles: [{ path: "models/fct.sql", status: "modified", diff: DIFF }],
+      config: { ...DEFAULT_REVIEW_CONFIG, severityThreshold: "warning" },
+      rubric: DEFAULT_RUBRIC,
+      mode: "comment",
+      runner: runner({
+        async lexicalScan() {
+          return [{ rule: "reserved_alias", message: "Alias `amount` shadows a reserved function name" }]
+        },
+      } as Partial<ReviewRunner>),
+      forceTier: "full",
+      getContent: async () => "select order_id,\n  coalesce(amount_cents, 0) / 100 as amount\nfrom x",
+      generatedAt: "2026-12-04T00:00:00Z",
+      aiVerify: true,
+      aiReview: async (input) => {
+        const g = input.grounding[0]
+        const f = ai(
+          "fct: `amount` is divided by 100 twice",
+          g?.category ?? "sql_quality",
+          "amount_cents is already dollars upstream; `amount` is 100x too small.",
+        )
+        const v = await runAiVerify(
+          {
+            findings: [f],
+            grounding: input.shownGrounding ?? input.grounding,
+            evidence: input.evidence!,
+            model: FAKE_MODEL,
+          },
+          { llm: async () => answer(JSON.stringify([verdict("c1")])), env: {} },
+        )
+        return { findings: v.findings, status: { state: "ok", verifier: v.status } }
+      },
+    })
+    const caught = env.findings.find((f) => f.title.includes("divided by 100 twice"))
+    expect(caught).toBeDefined()
+    // Verified and kept as is: the hidden engine note is not even a possible duplicate.
+    expect(caught!.tier).not.toBe("summary")
+    expect(env.ai?.verifier?.decisions?.[0].rule).toBe("verified")
+    expect(env.ai?.verifier?.dropped ?? []).toEqual([])
+  })
+})
+
+describe("the comment says what the verifier did", () => {
+  test("one note line with counts, including a fail-closed timeout that discarded findings", () => {
+    const v = (o: Record<string, unknown>) => ({
+      ai: {
+        state: "ok" as const,
+        verifier: {
+          state: "ok" as const,
+          durationMs: 1,
+          turns: 1,
+          toolCalls: 0,
+          reviewed: 0,
+          kept: 0,
+          discarded: 0,
+          summary: 0,
+          unreviewed: 0,
+          ...o,
+        },
+      },
+    })
+    expect(aiVerifierNote(v({ state: "timeout", discarded: 2, unreviewed: 2 }))).toBe(
+      "Advisory AI verifier timed out: 2 AI finding(s) discarded, 0 moved to the summary, 2 not reviewed.",
+    )
+    expect(aiVerifierNote(v({ discarded: 1, summary: 2, reviewed: 3 }))).toBe(
+      "Advisory AI verifier checked the AI findings: 1 AI finding(s) discarded, 2 moved to the summary, 0 not reviewed.",
+    )
+    expect(aiVerifierNote(v({ state: "skipped", reason: "no AI findings to verify" }))).toBeUndefined()
+    const env = buildEnvelope({
+      findings: [],
+      tier: "lite",
+      mode: "comment",
+      ...v({ state: "timeout", discarded: 2, unreviewed: 2 }),
+    })
+    expect(renderSummary(env)).toContain("Advisory AI verifier timed out: 2 AI finding(s) discarded")
+  })
+})
+
+describe("parser", () => {
+  test("a preamble holding `[]` does not hide the verdicts", () => {
+    const text = "tools_used: [] so far.\n" + JSON.stringify([verdict("c1", { verdict: "refuted" }), verdict("c2")])
+    const out = parseVerifierOutput(text, new Set(["c1", "c2"]))
+    expect([...out.keys()]).toEqual(["c1", "c2"])
+    expect(out.get("c1")!.verdict).toBe("refuted")
+  })
+})
+
+describe("a provider that ignores the abort signal cannot hang the lane", () => {
+  const never = () => new Promise<never>(() => {})
+
+  test("verifier: a step that never settles returns at the timeout; no batch starts after it", async () => {
+    let calls = 0
+    const llm: VerifierLlm = () => {
+      calls++
+      return never()
+    }
+    const findings = Array.from({ length: 17 }, (_, i) => aiFinding({ title: `fct: claim ${i}`, ruleKey: `k${i}` }))
+    const started = Date.now()
+    const r = await runAiVerify(
+      {
+        findings,
+        grounding: [],
+        evidence: {
+          files: [],
+          runner: {} as any,
+          addedLines: new Map(),
+          readFile: async () => undefined,
+          compiledSql: async () => undefined,
+        },
+        model: FAKE_MODEL,
+      },
+      { llm, env: {}, timeoutMs: 50 },
+    )
+    expect(Date.now() - started).toBeLessThan(2_000)
+    expect(r.status.state).toBe("timeout")
+    expect(r.findings).toHaveLength(17)
+    // Three batches; the first two started together, the third never.
+    expect(calls).toBe(2)
+  })
+
+  test("finder and verifier: runAiReview returns within the lane deadline, the files not reviewed", async () => {
+    const prev = process.env.ALTIMATE_REVIEW_AI_VERIFY
+    process.env.ALTIMATE_REVIEW_AI_VERIFY = "1"
+    try {
+      spyOn(Provider, "defaultModel").mockResolvedValue({ providerID: "fake", modelID: "m" } as any)
+      spyOn(Provider, "getModel").mockResolvedValue(FAKE_MODEL)
+      // The request never answers, or it answers and its stream never ends.
+      const hung = {
+        fullStream: (async function* () {
+          await never()
+        })(),
+        text: never(),
+        totalUsage: never(),
+        providerMetadata: never(),
+      }
+      for (const stream of [() => never(), async () => hung as any]) {
+        spyOn(LLM, "stream").mockImplementation(stream as any)
+        const started = Date.now()
+        const res = await runAiReview(
+          {
+            files: [{ path: "models/a.sql", status: "modified", model: "a", diff: "@@ -1 +1 @@\n+select 1\n" }],
+            grounding: [],
+          },
+          { laneTimeoutMs: 80, callTimeoutMs: 60_000 },
+        )
+        expect(Date.now() - started).toBeLessThan(2_000)
+        expect(res.status.state).toBe("timeout")
+        expect(res.status.reason).toBe("the AI review ran out of time; the remaining files were not reviewed")
+        expect(res.reviewedPaths ?? []).toEqual([])
+      }
+    } finally {
+      if (prev === undefined) delete process.env.ALTIMATE_REVIEW_AI_VERIFY
+      else process.env.ALTIMATE_REVIEW_AI_VERIFY = prev
+    }
+  })
+
+  test("orchestrator: an AI lane that never returns is cut at its deadline and the run continues", async () => {
+    const started = Date.now()
+    const env = await runReview({
+      changedFiles: [
+        { path: "models/a.sql", status: "modified", diff: "@@ -1 +1 @@\n-select 1 as id\n+select 2 as id\n" },
+      ],
+      config: { ...DEFAULT_REVIEW_CONFIG },
+      rubric: DEFAULT_RUBRIC,
+      mode: "gate",
+      runner: runner(),
+      forceTier: "full",
+      getContent: async (_p, side) => (side === "old" ? "select 1 as id" : "select 2 as id"),
+      generatedAt: "2026-12-04T00:00:00Z",
+      aiLaneTimeoutMs: 50,
+      aiReview: () => never(),
+    })
+    expect(Date.now() - started).toBeLessThan(5_000)
+    expect(env.ai).toMatchObject({
+      state: "timeout",
+      reason: "the AI review ran out of time; the remaining files were not reviewed",
+    })
+    expect(env.engineErrors).toBeUndefined()
+  })
+})
+
+describe("a malformed answer is an error, never a clean result", () => {
+  test("finder: a prose or refusal answer fails the call and its files stay not reviewed", async () => {
+    spyOn(Provider, "defaultModel").mockResolvedValue({ providerID: "fake", modelID: "m" } as any)
+    spyOn(Provider, "getModel").mockResolvedValue(FAKE_MODEL)
+    spyOn(process.stderr, "write").mockImplementation(() => true)
+    for (const text of ["Sorry, I cannot help with that {", "I reviewed the files and they look fine."]) {
+      spyOn(LLM, "stream").mockImplementation(
+        async () =>
+          ({
+            fullStream: (async function* () {})(),
+            text: Promise.resolve(text),
+            totalUsage: Promise.resolve(undefined),
+            providerMetadata: Promise.resolve(undefined),
+          }) as any,
+      )
+      const res = await runAiReview({
+        files: [{ path: "models/a.sql", status: "modified", model: "a", diff: "@@ -1 +1 @@\n+select 1\n" }],
+        grounding: [],
+      })
+      expect(res.status.state).toBe("error")
+      expect(res.reviewedPaths ?? []).toEqual([])
+    }
+  })
+
+  test("verifier: prose, refusal and truncated JSON are errors; findings stay unreviewed", async () => {
+    spyOn(process.stderr, "write").mockImplementation(() => true)
+    for (const text of ["I can't help with that.", '[{"id":"c1","verdict":"refu', ""]) {
+      const r = await runAiVerify(
+        {
+          findings: [aiFinding()],
+          grounding: [],
+          evidence: {
+            files: [],
+            runner: {} as any,
+            addedLines: new Map(),
+            readFile: async () => undefined,
+            compiledSql: async () => undefined,
+          },
+          model: FAKE_MODEL,
+        },
+        { llm: async () => answer(text), env: {} },
+      )
+      expect(r.status).toMatchObject({ state: "error", unreviewed: 1, reviewed: 0 })
+    }
+  })
+})
+
+describe("verifier engine-call failures are advisory", () => {
+  test("they never land in engineErrors or change the verdict; the verifier counts them", async () => {
+    const failures = new Map<string, number>()
+    const base = runner({
+      failures: () =>
+        [...failures].map(([method, count]) => ({ method, reason: "fixed", count, category: "engine_error" as const })),
+      async columnReach() {
+        failures.set("columnReach", (failures.get("columnReach") ?? 0) + 1)
+        return undefined
+      },
+    } as Partial<ReviewRunner>)
+    const common = {
+      changedFiles: [
+        { path: "models/a.sql", status: "modified" as const, diff: "@@ -1 +1 @@\n-select 1 as id\n+select 2 as id\n" },
+      ],
+      config: { ...DEFAULT_REVIEW_CONFIG },
+      rubric: DEFAULT_RUBRIC,
+      mode: "gate" as const,
+      forceTier: "full" as const,
+      getContent: async (_p: string, side: "old" | "new") => (side === "old" ? "select 1 as id" : "select 2 as id"),
+      generatedAt: "2026-12-04T00:00:00Z",
+      aiVerify: true,
+    }
+    const env = await runReview({
+      ...common,
+      runner: base,
+      aiReview: async (input) => {
+        const s = scripted([["column_reach", { model: "a", column: "id" }]])
+        const v = await runAiVerify(
+          {
+            findings: [aiFinding({ file: "models/a.sql" })],
+            grounding: [],
+            evidence: input.evidence!,
+            model: FAKE_MODEL,
+          },
+          { llm: s.llm, env: {} },
+        )
+        return { findings: v.findings, status: { state: "ok", verifier: v.status } }
+      },
+    })
+    failures.clear()
+    // The same AI finding with no failing engine call.
+    const off = await runReview({
+      ...common,
+      runner: base,
+      aiReview: async () => ({ findings: [aiFinding({ file: "models/a.sql" })], status: { state: "ok" } }),
+    })
+    expect(env.engineErrors).toBeUndefined()
+    expect(env.verdict).toBe(off.verdict)
+    expect(env.ai?.verifier?.toolErrors).toBe(1)
+  })
+})
+
+describe("planted marker: a failure's text reaches only the job log", () => {
+  const MARK = "PLANTED-MARKER-" + "7f3a9c"
+
+  async function runWith(aiReview: Parameters<typeof runReview>[0]["aiReview"]) {
+    const env = await runReview({
+      changedFiles: [
+        {
+          path: "models/fct.sql",
+          status: "modified",
+          diff: "@@ -1 +1,2 @@\n select order_id,\n+  amount_cents / 100 as amount\n",
+        },
+      ],
+      config: { ...DEFAULT_REVIEW_CONFIG },
+      rubric: DEFAULT_RUBRIC,
+      mode: "comment",
+      runner: runner(),
+      forceTier: "full",
+      getContent: async () => "select order_id,\n  amount_cents / 100 as amount\n",
+      generatedAt: "2026-12-04T00:00:00Z",
+      aiVerify: true,
+      aiReview,
+    })
+    return env
+  }
+
+  function publicOutputs(env: Awaited<ReturnType<typeof runWith>>, track: ReturnType<typeof spyOn>) {
+    emitReviewRun({ invocation: "cli", durationMs: 1, sessionID: "", envelope: env })
+    return [
+      renderSummary(env),
+      renderSummary(env, { terminal: true, maxChars: Infinity, inline: false, allowSilent: false }),
+      ...inlineComments(env).comments.map((c) => c.body),
+      JSON.stringify(env),
+      JSON.stringify(track.mock.calls),
+    ]
+  }
+
+  const verifierRun = (deps: Parameters<typeof runAiVerify>[1], evOver: Partial<AiVerifyEvidence> = {}) =>
+    (async (input) => {
+      const v = await runAiVerify(
+        {
+          findings: [aiFinding({ startLine: 2, endLine: 2, tier: "inline" })],
+          grounding: [],
+          evidence: { ...input.evidence!, ...evOver },
+          model: FAKE_MODEL,
+        },
+        deps,
+      )
+      return { findings: v.findings, status: { state: "ok", verifier: v.status } }
+    }) as Parameters<typeof runReview>[0]["aiReview"]
+
+  const kinds: Array<[string, () => Parameters<typeof runReview>[0]["aiReview"]]> = [
+    [
+      "verifier model error",
+      () =>
+        verifierRun({
+          llm: async () => {
+            throw new Error(`provider said ${MARK}`)
+          },
+          env: {},
+        }),
+    ],
+    [
+      "tool error",
+      () =>
+        verifierRun(
+          {
+            llm: scripted(
+              [["compiled_sql", { path: "models/fct.sql" }]],
+              JSON.stringify([verdict("c1", { evidence: "the tool said nothing" })]),
+            ).llm,
+            env: {},
+          },
+          {
+            compiledSql: async () => {
+              throw new Error(`compile dir ${MARK}`)
+            },
+          },
+        ),
+    ],
+    [
+      "timeout",
+      () =>
+        verifierRun({
+          llm: (req) =>
+            new Promise((_, rej) => req.abort.addEventListener("abort", () => rej(new Error(`aborted ${MARK}`)))),
+          env: {},
+          timeoutMs: 30,
+        }),
+    ],
+  ]
+
+  for (const [name, make] of kinds)
+    test(name, async () => {
+      const stderr = spyOn(process.stderr, "write").mockImplementation(() => true)
+      const track = spyOn(Telemetry, "track").mockImplementation(() => {})
+      const env = await runWith(make())
+      for (const text of publicOutputs(env, track)) expect(text).not.toContain(MARK)
+      const log = stderr.mock.calls.map((c) => String(c[0])).join("")
+      if (name !== "timeout") expect(log).toContain(MARK)
+    })
+
+  test("replay error and replay file content", async () => {
+    const stderr = spyOn(process.stderr, "write").mockImplementation(() => true)
+    const track = spyOn(Telemetry, "track").mockImplementation(() => {})
+    await using tmp = await tmpdir()
+    const prev = process.env.ALTIMATE_REVIEW_AI_REPLAY
+    try {
+      // A missing file whose name carries the marker, a file that is not JSON, and a valid one with free text.
+      const bad = path.join(tmp.path, `${MARK}.json`)
+      const notJson = path.join(tmp.path, "x.json")
+      writeFileSync(notJson, `{ ${MARK}`)
+      const stored = path.join(tmp.path, "stored.json")
+      writeFileSync(
+        stored,
+        JSON.stringify({
+          findings: [],
+          ai: {
+            state: "error",
+            reason: `provider said ${MARK}`,
+            model: `x\`${MARK} <img>`,
+            verifier: {
+              dropped: [
+                { id: "f_1", file: "models/fct.sql", title: "t", body: "b", category: MARK, severity: "warning" },
+              ],
+            },
+          },
+        }),
+      )
+      for (const p of [bad, notJson, stored]) {
+        process.env.ALTIMATE_REVIEW_AI_REPLAY = p
+        const env = await runWith((input) => runAiReview(input))
+        for (const text of publicOutputs(env, track)) expect(text).not.toContain(MARK)
+        expect(env.ai?.state).toBe("error")
+      }
+      const log = stderr.mock.calls.map((c) => String(c[0])).join("")
+      expect(log).toContain("check=replay")
+      expect(log).toContain(MARK)
+    } finally {
+      if (prev === undefined) delete process.env.ALTIMATE_REVIEW_AI_REPLAY
+      else process.env.ALTIMATE_REVIEW_AI_REPLAY = prev
+    }
+  })
+})

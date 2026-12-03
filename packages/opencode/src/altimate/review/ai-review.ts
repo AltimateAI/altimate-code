@@ -11,6 +11,8 @@ import { type Finding, type ReviewCategory, type Severity, makeFinding, ruleId }
 import { readStreamText } from "../llm/stream-text"
 import { stripUrlUserinfo } from "./format"
 import { redactSecrets } from "@/installation"
+import { type AiVerifyEvidence, type VerifierStatus, type VerifyDeps, aiVerifyEnabled, runAiVerify } from "./ai-verify"
+import { aiReplayPath, runAiReplay } from "./ai-replay"
 
 const log = Log.create({ service: "ai-review" })
 
@@ -142,6 +144,12 @@ export interface AiReviewInput {
   prBody?: string
   /** Explicit `provider/model`; omit to use the configured default model. */
   model?: string
+  /** What the verifier may read; it runs only when this is set and `ALTIMATE_REVIEW_AI_VERIFY=1`. */
+  evidence?: AiVerifyEvidence
+  /** The engine findings the reader will see (after the severity threshold and
+   *  the posting policy, without pre-existing ones): what the verifier treats
+   *  as already reported. Defaults to `grounding`. */
+  shownGrounding?: Finding[]
 }
 
 /** What happened in the advisory lane, reported on the envelope and in the comment. */
@@ -159,6 +167,13 @@ export interface AiLaneStatus {
   cost?: number
   /** Model calls made (one per batch). */
   calls?: number
+  /** The dbt-grounded verifier's outcome, when it ran (opt-in). */
+  verifier?: VerifierStatus
+  /** The generator's findings came from an earlier envelope (`ALTIMATE_REVIEW_AI_REPLAY`);
+   *  tokens, cost and calls are that run's, so only `verifier` was spent now. */
+  replayed?: boolean
+  /** The replayed envelope did not list every generator finding. */
+  replayIncomplete?: boolean
 }
 /** Token counts as `Session.getUsage` reports them: `input` excludes cached
  *  tokens, `inputTotal` includes them. */
@@ -188,6 +203,90 @@ export function aiTimeoutMs(promptChars: number): number {
  *  to the AI provider: URL userinfo removed and credential-shaped values masked. */
 export function maskForAi(text: string | undefined): string | undefined {
   return text === undefined ? undefined : redactSecrets(stripUrlUserinfo(text))
+}
+
+/** File names that can hold credentials, in any directory: connection
+ *  profiles, env files, keys and netrc-style files. Matched case-insensitively. */
+const CREDENTIAL_FILE =
+  /(^|\/)(profiles\.ya?ml|\.env[^/]*|[^/]*\.pem|[^/]*\.key|id_rsa[^/]*|credentials[^/]*|secrets[^/]*|\.netrc|\.pgpass)$/i
+
+/** Whether a file's name says it can hold credentials; its content never goes to the AI provider. */
+export function mayHoldCredentials(path: string): boolean {
+  return CREDENTIAL_FILE.test(path.replace(/\\/g, "/"))
+}
+
+/** Whether a file's content holds a private key or a service-account key. */
+export function holdsCredentials(text: string | undefined): boolean {
+  if (!text) return false
+  return /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/.test(text) || (/"type"\s*:\s*"service_account"/.test(text) && /"private_key"/.test(text))
+}
+
+/** Settle with `work`, or reject as soon as `signal` aborts. The work itself
+ *  is not cancelled: a provider that ignores the abort signal cannot hang the caller. */
+export function untilAborted<T>(work: Promise<T> | (() => Promise<T>), signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(signal.reason ?? new Error("aborted"))
+  const p = typeof work === "function" ? work() : work
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? new Error("aborted"))
+    signal.addEventListener("abort", onAbort, { once: true })
+    p.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort))
+  })
+}
+
+/** Every balanced `[...]` in `text` that parses as a JSON array, in order;
+ *  brackets inside JSON strings are skipped. `<think>` blocks and code fences are removed first. */
+export function jsonArrays(text: string): unknown[][] {
+  const cleaned = text.replace(/<think>[\s\S]*?<\/think>/gi, "").replace(/```[a-z]*\n?/gi, "")
+  const out: unknown[][] = []
+  for (let start = cleaned.indexOf("["); start >= 0; start = cleaned.indexOf("[", start + 1)) {
+    let depth = 0
+    let inString = false
+    for (let i = start; i < cleaned.length; i++) {
+      const c = cleaned[i]
+      if (inString) {
+        if (c === "\\") i++
+        else if (c === '"') inString = false
+        continue
+      }
+      if (c === '"') inString = true
+      else if (c === "[") depth++
+      else if (c === "]" && --depth === 0) {
+        try {
+          const v = JSON.parse(cleaned.slice(start, i + 1))
+          if (Array.isArray(v)) {
+            out.push(v)
+            // Arrays nested in this one are part of it.
+            start = i
+          }
+        } catch {
+          // not JSON: try the next "["
+        }
+        break
+      }
+    }
+  }
+  return out
+}
+
+/** Upper bound for the whole AI lane (finder and verifier), in milliseconds. */
+export const AI_LANE_TIMEOUT_MS = 900_000
+
+/** The lane deadline: `ALTIMATE_REVIEW_AI_LANE_TIMEOUT_MS`, else 15 minutes. */
+export function aiLaneTimeoutMs(env: Record<string, string | undefined> = process.env): number {
+  const n = Number(env.ALTIMATE_REVIEW_AI_LANE_TIMEOUT_MS)
+  return env.ALTIMATE_REVIEW_AI_LANE_TIMEOUT_MS && Number.isFinite(n) && n > 0 ? n : AI_LANE_TIMEOUT_MS
+}
+
+/** Why work the lane deadline cut off was not reviewed (fixed text). */
+export const LANE_DEADLINE_REASON = "the AI review ran out of time; the remaining files were not reviewed"
+
+/** Test seams for `runAiReview`: timeouts and the verifier's dependencies. */
+export interface AiReviewDeps {
+  /** Overrides the lane deadline. */
+  laneTimeoutMs?: number
+  /** Overrides each finder call's timeout. */
+  callTimeoutMs?: number
+  verify?: VerifyDeps
 }
 
 /**
@@ -255,7 +354,21 @@ export function buildUserMessage(input: AiReviewInput, maxFileChars = MAX_DIFF_C
  * unavailable — but never fails silently either: the status reaches the
  * envelope and the PR comment.
  */
-export async function runAiReview(input: AiReviewInput): Promise<AiReviewResult> {
+export async function runAiReview(input: AiReviewInput, deps: AiReviewDeps = {}): Promise<AiReviewResult> {
+  // One deadline for the whole lane: a provider that never answers cannot hold the review.
+  const lane = new AbortController()
+  const laneTimer = setTimeout(() => lane.abort(), deps.laneTimeoutMs ?? aiLaneTimeoutMs())
+  try {
+    return await runAiLane(input, deps, lane.signal)
+  } finally {
+    clearTimeout(laneTimer)
+  }
+}
+
+async function runAiLane(input: AiReviewInput, deps: AiReviewDeps, laneSignal: AbortSignal): Promise<AiReviewResult> {
+  const verifyDeps: VerifyDeps = { ...deps.verify, abort: laneSignal }
+  const replay = aiReplayPath()
+  if (replay) return runAiReplay(input, replay, verifyDeps)
   const startedAt = Date.now()
   const done = (findings: Finding[], status: Omit<AiLaneStatus, "durationMs">): AiReviewResult => ({
     findings,
@@ -301,9 +414,16 @@ export async function runAiReview(input: AiReviewInput): Promise<AiReviewResult>
     const results: BatchResult[] = []
     for (let i = 0; i < batches.length; i += BATCH_CONCURRENCY) {
       const slice = batches.slice(i, i + BATCH_CONCURRENCY)
-      results.push(...(await Promise.all(slice.map((b) => reviewBatch(input, b, budget, system, model)))))
+      // Past the lane deadline no new call starts; those files stay not reviewed.
+      if (laneSignal.aborted) {
+        results.push(...slice.map((): BatchResult => ({ findings: [], state: "timeout", reason: LANE_DEADLINE_REASON })))
+        continue
+      }
+      results.push(
+        ...(await Promise.all(slice.map((b) => reviewBatch(input, b, budget, system, model, laneSignal, deps.callTimeoutMs)))),
+      )
     }
-    const findings = results.flatMap((r) => r.findings)
+    let findings = results.flatMap((r) => r.findings)
     const failed = results.filter((r) => r.state !== "ok")
     log.info("ai review complete", { findings: findings.length, batches: batches.length, failed: failed.length })
     // The lane is ok when any call answered; a partial failure is reported, not hidden.
@@ -312,7 +432,20 @@ export async function runAiReview(input: AiReviewInput): Promise<AiReviewResult>
       return done([], { state: failed[0].state, reason: failed[0].reason, model: modelLabel, ...spent })
     const reason = failed.length ? `${failed.length} of ${results.length} calls failed: ${failed[0].reason}` : undefined
     const reviewedPaths = batches.flatMap((b, i) => (results[i].state === "ok" ? b.map((f) => f.path) : []))
-    return { ...done(findings, { state: "ok", model: modelLabel, ...(reason ? { reason } : {}), ...spent }), reviewedPaths }
+    // Opt-in: try to refute each finding with dbt evidence. Never throws.
+    let verifier: VerifierStatus | undefined
+    if (input.evidence && aiVerifyEnabled()) {
+      const v = await runAiVerify(
+        { findings, grounding: input.shownGrounding ?? input.grounding, evidence: input.evidence, model },
+        verifyDeps,
+      )
+      findings = v.findings
+      verifier = v.status
+    }
+    return {
+      ...done(findings, { state: "ok", model: modelLabel, ...(reason ? { reason } : {}), ...spent, ...(verifier ? { verifier } : {}) }),
+      reviewedPaths,
+    }
   } catch (err) {
     return done([], { state: "error", reason: reportFailure("ai_error", { check: "request" }, err).message, model: modelLabel })
   }
@@ -393,12 +526,20 @@ async function reviewBatch(
   budget: AiInputBudget,
   system: string,
   model: Awaited<ReturnType<typeof Provider.getModel>>,
+  laneSignal?: AbortSignal,
+  callTimeoutMs?: number,
 ): Promise<BatchResult> {
   const message = buildUserMessage({ ...input, files }, budget.maxFileChars)
   const controller = new AbortController()
-  const timeoutMs = aiTimeoutMs(message.length)
+  const timeoutMs = callTimeoutMs ?? aiTimeoutMs(message.length)
   const timeout = setTimeout(() => controller.abort(), timeoutMs)
-  const timedOut = (): BatchResult => ({ findings: [], state: "timeout", reason: `no answer within ${Math.round(timeoutMs / 1000)} s` })
+  const onLaneAbort = () => controller.abort()
+  laneSignal?.addEventListener("abort", onLaneAbort, { once: true })
+  if (laneSignal?.aborted) controller.abort()
+  const timedOut = (): BatchResult =>
+    laneSignal?.aborted
+      ? { findings: [], state: "timeout", reason: LANE_DEADLINE_REASON }
+      : { findings: [], state: "timeout", reason: `no answer within ${Math.round(timeoutMs / 1000)} s` }
   let usage: BatchUsage | undefined
   try {
     const agent: Agent.Info = {
@@ -418,21 +559,26 @@ async function reviewBatch(
       agent: agent.name,
       model: { providerID: model.providerID, modelID: model.id },
     }
-    const stream = await LLM.stream({
-      agent,
-      user,
-      system: [system],
-      small: false,
-      tools: {},
-      model,
-      abort: controller.signal,
-      sessionID: user.sessionID,
-      retries: 1,
-      messages: [{ role: "user", content: message }],
-    })
-    const text = await readStreamText(stream)
+    // Every wait races the abort signal: a provider that ignores it cannot hang the lane.
+    const stream = await untilAborted(
+      () =>
+        LLM.stream({
+          agent,
+          user,
+          system: [system],
+          small: false,
+          tools: {},
+          model,
+          abort: controller.signal,
+          sessionID: user.sessionID,
+          retries: 1,
+          messages: [{ role: "user", content: message }],
+        }),
+      controller.signal,
+    )
+    const text = await untilAborted(readStreamText(stream), controller.signal)
     if (controller.signal.aborted) return timedOut()
-    usage = await streamUsage(stream, model)
+    usage = await untilAborted(streamUsage(stream, model), controller.signal).catch(() => undefined)
     if (!text) return { findings: [], state: "error", reason: "the model returned no text", usage }
 
     // Parse + clamp in core (the prompt-injection-resistant, advisory-only
@@ -452,6 +598,15 @@ async function reviewBatch(
         usage,
       }
     const parsed = parsedRaw as any[]
+    // A prose, refusal or truncated answer holds no JSON array: an error for
+    // this call (its files stay not reviewed), never "ok, no findings".
+    if (!parsed.length && !jsonArrays(text).length)
+      return {
+        findings: [],
+        state: "error",
+        reason: reportFailure("ai_error", { check: "answer" }, "the answer holds no JSON array").message,
+        usage,
+      }
     const byFile = new Map(files.map((f) => [f.path, f]))
 
     const out: Finding[] = []
@@ -492,5 +647,6 @@ async function reviewBatch(
     return { findings: [], state: "error", reason: reportFailure("ai_error", { check: "request" }, err).message, usage }
   } finally {
     clearTimeout(timeout)
+    laneSignal?.removeEventListener("abort", onLaneAbort)
   }
 }

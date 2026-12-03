@@ -66,6 +66,10 @@ const AI_STAGE: Record<string, string> = {
   model: "no usable model",
   answer: "the model's answer could not be parsed",
   request: "the model request failed",
+  verifier: "the AI verifier's model call failed",
+  verifier_answer: "the AI verifier's answer could not be parsed",
+  verifier_tool: "an AI verifier tool failed",
+  replay: "the stored AI review could not be replayed",
 }
 
 /** A Node-style error code, when the error carries a known constant. */

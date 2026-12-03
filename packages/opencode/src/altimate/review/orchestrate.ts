@@ -70,8 +70,12 @@ import {
   type AiReviewInput,
   type AiReviewResult,
   aiInputBudget,
+  aiLaneTimeoutMs,
+  LANE_DEADLINE_REASON,
   maskForAi,
+  mayHoldCredentials,
   selectAiFiles,
+  untilAborted,
 } from "./ai-review"
 import { ruleTier } from "./rule-tiers"
 import { hasInternalFailure, reportFailure } from "./failure"
@@ -90,10 +94,10 @@ import { capabilityFor } from "./adapter-capabilities"
 
 /** Where an unusable `consumerColumnLists` entry is reported. */
 const REVIEW_POLICY_PATH = ".altimate/review.yml"
+import type { AiVerifyEvidence } from "./ai-verify"
+import type { ColumnReach } from "../native/dbt/column-reach"
 
 const AI_SUPPORTING_KINDS = new Set(["macro", "test", "snapshot", "schema_yml", "source_yml", "seed", "project_config"])
-// Connection profiles hold warehouse credentials: never send their diff or content to the AI lane.
-const AI_CREDENTIAL_FILE = /(^|\/)profiles\.ya?ml$/i
 
 /**
  * The deterministic review recipe.
@@ -214,6 +218,8 @@ export interface ReviewRunner {
   lexicalScan?(addedLines: string[]): Promise<Array<{ rule: string; severity?: string; message: string; line?: string }>>
   /** Direct downstream models (name + file path) of a model, from the manifest DAG. */
   downstreamModels?(model: string): Promise<Array<{ name: string; path: string }>>
+  /** Downstream models and exposures that read one column of a model (manifest + compiled SQL). */
+  columnReach?(model: string, column: string, dialect?: string): Promise<ColumnReach | undefined>
   /**
    * Direct dbt parents of the nodes defined in these files (project-relative
    * paths): models, seeds and snapshots by file, sources with their declared
@@ -319,6 +325,16 @@ export interface OrchestrateInput {
   aiModel?: string
   /** Send the changed files' unchanged dbt parents to the AI lane as context. */
   aiGraphContext?: boolean
+  /** Give the AI lane what the dbt-grounded verifier reads (`ALTIMATE_REVIEW_AI_VERIFY=1`). */
+  aiVerify?: boolean
+  /** Tracked files at head (repo-relative), for the verifier's project search. */
+  projectFiles?: AiVerifyEvidence["projectFiles"]
+  /** Fixed-string search of given files at head, for the verifier. */
+  grepFiles?: AiVerifyEvidence["grepFiles"]
+  /** Working-tree reviews: whether a path is a symlink (the verifier never reads one). */
+  isSymlink?: AiVerifyEvidence["isSymlink"]
+  /** Upper bound for the AI lane; past it the review continues without it. Defaults to the lane deadline plus a minute. */
+  aiLaneTimeoutMs?: number
   /** PR metadata passed to the AI reviewer for intent checking. */
   prTitle?: string
   prBody?: string
@@ -1701,6 +1717,28 @@ function changesMergeGrain(message: string, newSql: string, oldSql: string | und
  * signature. Manifest paths are project-relative; changed paths may carry a
  * prefix (review run from the repo root), which is reapplied to the parents.
  */
+type RunnerFailure = ReturnType<NonNullable<ReviewRunner["failures"]>>[number]
+
+/** Engine failures recorded so far, by method. */
+function engineFailureCounts(runner: ReviewRunner): Map<string, number> {
+  return new Map((runner.failures?.() ?? []).map((f) => [f.method, f.count]))
+}
+
+/** Failures recorded between two snapshots, by method. */
+function engineFailureDelta(before: Map<string, number>, after: Map<string, number>): Map<string, number> {
+  const out = new Map<string, number>()
+  for (const [method, n] of after) if (n > (before.get(method) ?? 0)) out.set(method, n - (before.get(method) ?? 0))
+  return out
+}
+
+/** Engine failures without those the advisory AI lane caused. */
+function withoutAiFailures(all: RunnerFailure[], ai: Map<string, number>): RunnerFailure[] {
+  return all.flatMap((f) => {
+    const count = f.count - (ai.get(f.method) ?? 0)
+    return count > 0 ? [{ ...f, count }] : []
+  })
+}
+
 async function aiGraphContext(
   paths: string[],
   runner: ReviewRunner,
@@ -3630,6 +3668,7 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   // never change what blocks. Skipped when no aiReview fn is injected (tests /
   // headless-without-model) — the review degrades to deterministic-only.
   let aiStatus: AiLaneStatus | undefined
+  let aiEngineFailures = new Map<string, number>()
   if (!lanes.has("ai_review")) {
     aiStatus = { state: "skipped", reason: `not part of the ${tier} tier` }
   } else if (!input.aiReview) {
@@ -3647,7 +3686,8 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     // Seeds go as a diff only: the full CSV is data, not logic. Their text is masked
     // (URL userinfo, credential-shaped values) before it leaves for the provider.
     const supporting = reviewable.filter(
-      (f) => AI_SUPPORTING_KINDS.has(f.kind) && f.status !== "deleted" && !AI_CREDENTIAL_FILE.test(f.path),
+      // A file whose name says it can hold credentials (connection profiles, env files, keys) is never sent.
+      (f) => AI_SUPPORTING_KINDS.has(f.kind) && f.status !== "deleted" && !mayHoldCredentials(f.path),
     )
     const contents = await Promise.all(
       supporting.map((f) => (f.kind === "seed" ? undefined : getContent?.(f.path, "new")?.catch(() => undefined))),
@@ -3655,16 +3695,58 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     supporting.forEach((f, i) =>
       aiFiles.push({ path: f.path, status: f.status, model: modelNameFromPath(f.path), kind: f.kind, diff: maskForAi(f.diff), sql: maskForAi(contents[i]) }),
     )
+    // Engine calls the AI lane makes (context cards, verifier tools) are
+    // advisory: a failure there is the lane's, never an engine error of the
+    // review, so it cannot make the run unapprovable. Counted here and taken
+    // out of `engineErrors` below.
+    const failuresBefore = engineFailureCounts(input.runner)
     const context = input.aiGraphContext ? await aiGraphContext(aiFiles.map((f) => f.path), input.runner, getContent) : undefined
+    // The verifier reads engine SQL first (the same SQL the engine lanes saw), then compiled output.
+    const evidence: AiVerifyEvidence | undefined = input.aiVerify
+      ? {
+          dialect,
+          files: aiFiles,
+          projectRoot: input.layout?.root,
+          dirs: input.layout?.dirs,
+          runner: input.runner,
+          addedLines: addedLinesByFile(input.changedFiles),
+          prTitle: input.prTitle,
+          prBody: input.prBody,
+          projectFiles: input.projectFiles,
+          grepFiles: input.grepFiles,
+          isSymlink: input.isSymlink,
+          readFile: async (p, side) => getContent?.(p, side),
+          compiledSql: async (p, side) => {
+            const ctx = ctxByPath.get(p)
+            const engine = side === "new" ? ctx?.engineNewSql : ctx?.engineOldSql
+            return engine ?? (await getCompiled?.(ctx?.file.oldPath && side === "old" ? ctx.file.oldPath : p, side))
+          },
+        }
+      : undefined
+    // What the reader will see of the engine's findings: the verifier treats
+    // only these as already reported.
+    const grounding = cleanFindings(merged)
+    const shownGrounding = grounding.filter(
+      (f) => SEVERITY_ORDER[f.severity] >= SEVERITY_ORDER[input.config.severityThreshold] && !f.preExisting,
+    )
+    // A lane that never returns (a provider that ignores its abort signal)
+    // cannot hold the review: past the deadline the run continues without it.
+    const laneGuard = new AbortController()
+    const laneTimer = setTimeout(() => laneGuard.abort(), input.aiLaneTimeoutMs ?? aiLaneTimeoutMs() + 60_000)
     try {
-      const res = await input.aiReview({
-        files: aiFiles,
-        context,
-        grounding: cleanFindings(merged),
-        prTitle: input.prTitle,
-        prBody: input.prBody,
-        model: input.aiModel,
-      })
+      const res = await untilAborted(
+        () =>
+          input.aiReview!({
+            files: aiFiles,
+            context,
+            grounding,
+            prTitle: input.prTitle,
+            prBody: input.prBody,
+            model: input.aiModel,
+            ...(evidence ? { evidence, shownGrounding } : {}),
+          }),
+        laneGuard.signal,
+      )
       const aiFindings = Array.isArray(res) ? res : res.findings
       aiStatus = Array.isArray(res) ? { state: "ok" } : res.status
       // Coverage only for files the AI actually reviewed: within the lane's file
@@ -3675,8 +3757,15 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
       for (const f of aiFindings) merged.push(f.severity === "critical" ? { ...f, severity: "warning" } : f)
     } catch (err) {
       // A failed AI lane must never fail the review — but it must say so.
-      aiStatus = { state: "error", reason: reportFailure("ai_error", { check: "request" }, err).message }
+      aiStatus = laneGuard.signal.aborted
+        ? { state: "timeout", reason: LANE_DEADLINE_REASON }
+        : { state: "error", reason: reportFailure("ai_error", { check: "request" }, err).message }
+    } finally {
+      clearTimeout(laneTimer)
     }
+    aiEngineFailures = engineFailureDelta(failuresBefore, engineFailureCounts(input.runner))
+    const lost = [...aiEngineFailures.values()].reduce((n, c) => n + c, 0)
+    if (lost && aiStatus?.verifier) aiStatus = { ...aiStatus, verifier: { ...aiStatus.verifier, toolErrors: (aiStatus.verifier.toolErrors ?? 0) + lost } }
   }
 
   // Flatten, drop excluded, dedupe, threshold-filter.
@@ -3709,7 +3798,12 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   // undecidable finding does not make the whole run lint-only; those findings
   // carry their own `degraded` flag and are counted separately in the summary.
   const degraded = runDegraded
-  const engineErrors = [...(input.runner.failures?.() ?? []), ...laneErrors, ...listErrors, ...validationErrors]
+  const engineErrors = [
+    ...withoutAiFailures(input.runner.failures?.() ?? [], aiEngineFailures),
+    ...laneErrors,
+    ...listErrors,
+    ...validationErrors,
+  ]
 
   // An exception in the review's own code (a lane, a file's pre-compute) is a
   // fault in the review itself, unlike an engine reporting failure, a missing

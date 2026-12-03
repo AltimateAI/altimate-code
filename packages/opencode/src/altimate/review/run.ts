@@ -13,6 +13,8 @@ import {
   listFilesAt,
   listWorkingTreeFiles,
   grepMatchesAt,
+  grepFixedInFiles,
+  isSymlinkInside,
   manifestHash,
   resolveHeadRef,
   showAtRef,
@@ -27,6 +29,7 @@ import { ADAPTERS } from "./dbt-patterns"
 import { runAiReview } from "./ai-review"
 import { knownReviewers, TIER_LANES } from "./risk-tier"
 import { droppedLists, loadConsumerLists } from "./consumer-lists"
+import { aiVerifyEnabled } from "./ai-verify"
 import type { ReviewMode, VerdictEnvelope } from "./verdict"
 import type { ChangedFile } from "./diff-filter"
 
@@ -530,6 +533,13 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
     aiDisabledReason,
     aiModel: opts.aiModel,
     aiGraphContext: process.env.ALTIMATE_REVIEW_AI_GRAPH === "1",
+    aiVerify: aiVerifyEnabled(),
+    // The verifier's project search: the files are listed here and filtered by
+    // its allowlist (`verifierPaths`), then searched by literal path.
+    projectFiles: () => (opts.head ? listFilesAt(gitRoot, opts.head) : listWorkingTreeFiles(gitRoot)),
+    grepFiles: (pattern, files) => grepFixedInFiles(gitRoot, opts.head, pattern, files),
+    // A git object is never a symlink target; the working tree can hold one.
+    isSymlink: opts.head ? undefined : (p) => isSymlinkInside(gitRoot, p),
     prTitle: opts.prTitle,
     prBody: opts.prBody,
     explainTier: opts.explainTier,

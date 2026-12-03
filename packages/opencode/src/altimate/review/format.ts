@@ -1,4 +1,4 @@
-import { type Confidence, type Finding, type Severity, CODE_SPAN, SEVERITY_ORDER, blankNames } from "./finding"
+import { type Confidence, type Finding, type Severity, CODE_SPAN, SEVERITY_ORDER, blankNames, verifierDemoted } from "./finding"
 import {
   type PostingPolicy,
   type VerdictEnvelope,
@@ -181,7 +181,7 @@ function renderSummaryWith(env: VerdictEnvelope, opts: RenderOptions): string {
       (env.signature ? ` · signed \`${env.signature.slice(0, 18)}…\`` : "") +
       (env.manifestHash ? ` · manifest \`${env.manifestHash.slice(0, 10)}\`` : "") +
       (env.scope?.baseRef ? ` · base \`${env.scope.baseRef}\`` : "") +
-      (env.ai?.state === "ok" && env.ai.model ? ` · AI \`${env.ai.model}\`` : "") +
+      (env.ai?.state === "ok" && env.ai.model ? ` · AI ${codeSpan(env.ai.model)}` : "") +
       (env.ai?.tokens ? ` · tokens ${(env.ai.tokens.inputTotal + env.ai.tokens.output).toLocaleString("en-US")}` : "") +
       "</sub>",
   )
@@ -580,6 +580,8 @@ export function coverageNotes(env: VerdictEnvelope, maxChars = Infinity): string
     // Some calls answered and some failed: the files in the failed calls were not reviewed by the AI.
     notes.push(`Advisory AI review partly failed: ${clipReason(env.ai.reason).replace(/\.$/, "")}.`)
   }
+  const verifierNote = aiVerifierNote(env)
+  if (verifierNote) notes.push(verifierNote)
   // Findings `rules:` turned off: counted per rule. Those that count toward
   // the verdict lead in a banner outside the budget, so a reader always sees
   // what decided a verdict the comment does not list.
@@ -663,6 +665,28 @@ export interface InlineComment {
   start_line?: number
   start_side?: "RIGHT"
   body: string
+}
+
+/**
+ * What the opt-in AI verifier did, from `ai.verifier`: its state and counts,
+ * fixed wording only. Silent when it had nothing to verify. A fail-closed
+ * timeout that discards findings is visible here.
+ */
+export function aiVerifierNote(env: Pick<VerdictEnvelope, "ai">): string | undefined {
+  const v = env.ai?.verifier
+  if (!v || (v.state === "skipped" && !v.unreviewed)) return undefined
+  const what = {
+    ok: "checked the AI findings",
+    budget: "stopped early at its budget",
+    timeout: "timed out",
+    error: "failed",
+    skipped: "was skipped",
+  }[v.state]
+  const n = (k: number | undefined) => k ?? 0
+  return (
+    `Advisory AI verifier ${what}: ${n(v.discarded)} AI finding(s) discarded, ` +
+    `${n(v.summary)} moved to the summary, ${n(v.unreviewed)} not reviewed.`
+  )
 }
 
 /** Rendered length cap for a finding body; the envelope keeps the full text. */
@@ -889,7 +913,8 @@ export function postingPolicy(env: VerdictEnvelope): PostingPolicy {
 const CONFIDENCE_ORDER: Record<Confidence, number> = { high: 3, medium: 2, low: 1, unknown: 0 }
 
 /** Whether a finding may be posted as an inline comment: an inline-tier rule
- *  (AI findings default to inline in `ruleTier`), not pre-existing, at or above
+ *  (AI findings default to inline in `ruleTier`) that the AI verifier did not
+ *  move to the summary, not pre-existing, at or above
  *  the severity floor, on a line GitHub accepts. With `commentable` (every file
  *  the PR lists, mapped to its head-side commentable lines, see
  *  `commentableLines`), only lines inside the PR's diff hunks qualify: GitHub
@@ -902,7 +927,9 @@ export function inlineEligible(
   posting: PostingPolicy,
   commentable?: Map<string, Set<number> | undefined>,
 ): boolean {
-  if (f.tier !== "inline") return false
+  // The verifier's demotion wins over any tier, including a config rule that
+  // re-tiers AI findings to `inline` after the AI lane ran.
+  if (verifierDemoted(f) || f.tier !== "inline") return false
   if (f.preExisting || typeof f.startLine !== "number") return false
   if (commentable) {
     if (!commentable.has(f.file)) return false

@@ -298,6 +298,45 @@ posted earlier and adds a new one on every run, and if the PR already has a
 inline comments, so they are posted again. Set `ALTIMATE_REVIEW_BOT_LOGIN` whenever
 the review posts with an App token.
 
+### AI verifier (opt-in)
+
+The AI verifier is a second model pass over the advisory lane's own findings. It
+tries to refute each one with dbt evidence: compiled SQL, the manifest DAG,
+column lineage and a project search. A fixed triage table then keeps a finding,
+moves it to the summary, or discards it. It never adds findings, never raises a
+severity and never sees or changes the engine's findings, so **it never changes
+the verdict**. It is off unless `ALTIMATE_REVIEW_AI_VERIFY=1`.
+
+What its tools can read:
+
+- the dbt files the AI lane was given, plus their manifest parents and direct
+  children inside the project's dbt directories. No other changed file, and
+  nothing outside the dbt project;
+- the old side only of dbt models, macros, tests, snapshots and yml files;
+- for project search, tracked `.sql`, `.yml`, `.yaml` and `.md` files under the
+  dbt directories (`.py` only under model directories). A glob is matched by the
+  tool and never reaches another directory;
+- never a credential-named file (`profiles.yml`, `.env*`, `*.pem`, `*.key`,
+  `id_rsa*`, `credentials*`, `secrets*`, `.netrc`, `.pgpass`, in any directory),
+  never a file holding a private key, and never a symlink in a working-tree review.
+
+Every tool result is masked before it is sent: URL userinfo and credential-shaped
+values (`password: …`, `token=…`) are replaced. The diff hunks in its prompt are
+masked for supporting files (macros, yml, tests), as the finder masks them;
+model SQL is sent as the finder sends it. The evidence text the model writes is
+masked, cut to one line of at most 240 characters and escaped before it reaches
+a finding body, the comment or the envelope.
+
+If the verifier fails, times out or runs out of budget, the findings it did not
+review stay as they were (fail-open). With `ALTIMATE_REVIEW_AI_VERIFY_FAIL=closed`
+they are discarded instead. An answer with no parseable verdicts is an error,
+never a clean result. The whole AI lane (finder and verifier) has one deadline,
+`ALTIMATE_REVIEW_AI_LANE_TIMEOUT_MS` (default 15 minutes). Past it the remaining
+files are listed as not reviewed and the review continues. The PR comment carries
+one line on what the verifier did, for example *Advisory AI verifier timed out: 2
+AI finding(s) discarded, 0 moved to the summary, 2 not reviewed.* Error details
+go to the job log only.
+
 ## Configuration — `.altimate/review.yml`
 
 Per-repo configuration, the analogue of an `AGENTS.md`. Tune the rubric, choose
