@@ -67,7 +67,8 @@ function gitFetch(args: string[], cwd: string, timeoutMs: number): Promise<void>
       detached: !WINDOWS,
       windowsHide: true,
       stdio: ["ignore", "ignore", "pipe"],
-      env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+      // C locale: the deepen retry matches git's English "shallow file has changed".
+      env: { ...process.env, GIT_TERMINAL_PROMPT: "0", LC_ALL: "C" },
     })
     const killGroup = () => {
       try {

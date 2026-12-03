@@ -125,7 +125,7 @@ Options:
 |------|------|
 | `0` | The review completed without an internal exception, and in `gate` mode the verdict is not `REQUEST_CHANGES`. An engine fault, a model without compiled SQL, or a side of a changed file that could not be read makes the verdict COMMENT and still exits `0`, in both modes. |
 | `2` | `gate` mode, the verdict is `REQUEST_CHANGES`, and there was no internal exception. |
-| `3` | The review hit an internal exception (a check or a file's review threw), in any mode. It takes precedence over `2`. The verdict and comment are still produced and name the failure; the envelope carries `internalFailure: true`, and the verdict is never APPROVE. |
+| `3` | The review hit an internal exception (a check or a file's review threw), in any mode. It takes precedence over `2`. The verdict and comment are still produced and name the failure; the envelope carries `internalFailure: true`, and the verdict is never APPROVE. It means a bug in the review, not a finding: report it with the job log. |
 | `1` | The review could not run at all (bad arguments, no git repository, an unreadable base). |
 
 > **Full vs lint-only.** With a compiled `manifest.json` present, the reviewer
