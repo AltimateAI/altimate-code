@@ -24,7 +24,7 @@ afterEach(() => {
 })
 
 describe("engine error reasons carry no credentials", () => {
-  test("a failed data.diff quoting a connection string is masked in the envelope and the comment", async () => {
+  test("a failed data.diff quoting a connection string reaches neither the envelope nor the comment", async () => {
     await using tmp = await tmpdir()
     const manifestPath = path.join(tmp.path, "manifest.json")
     writeFileSync(manifestPath, JSON.stringify({ metadata: { adapter_type: "duckdb" }, nodes: {}, sources: {} }))
@@ -44,11 +44,15 @@ describe("engine error reasons carry no credentials", () => {
       expect(summary).not.toContain(secret)
     }
     // The reason is fixed: the method and an error class, never the driver's text.
-    expect(env.engineErrors?.[0]?.method).toBe("dataDiff")
-    expect(env.engineErrors?.[0]?.reason).toBe("data.diff failed (connection error)")
+    expect(env.engineErrors?.[0]).toEqual({
+      method: "dataDiff",
+      reason: "The engine call dataDiff failed (connection error). See the job log for details.",
+      count: 1,
+      category: "engine_error",
+    })
   })
 
-  test("an engine failure quoting a connection string with several credential fields is masked end to end", async () => {
+  test("an engine failure quoting a connection string is fixed text end to end, masked in the job log", async () => {
     await using tmp = await tmpdir()
     const manifestPath = path.join(tmp.path, "manifest.json")
     writeFileSync(manifestPath, JSON.stringify({ metadata: { adapter_type: "duckdb" }, nodes: {}, sources: {} }))
@@ -56,7 +60,16 @@ describe("engine error reasons carry no credentials", () => {
     const msg = `connect failed: DSN=example;PWD=${secrets[0]};TOKEN=${secrets[1]};Server=example via https://example.test?password=${secrets[0]}&token=${secrets[2]}`
     spy = spyOn(Dispatcher, "call").mockImplementation((async () => ({ success: false, error: msg })) as any)
     const runner = createDispatcherRunner({ manifestPath })
-    await runner.check("select 1 as id", "duckdb")
+    const logged: string[] = []
+    const stderr = spyOn(process.stderr, "write").mockImplementation(((chunk: any) => {
+      logged.push(String(chunk))
+      return true
+    }) as any)
+    try {
+      await runner.check("select 1 as id", "duckdb")
+    } finally {
+      stderr.mockRestore()
+    }
     const env = signEnvelope(buildEnvelope({ findings: [], tier: "full", mode: "gate", engineErrors: runner.failures!() }))
     const serialized = JSON.stringify(env)
     const summary = renderSummary(env)
@@ -64,8 +77,12 @@ describe("engine error reasons carry no credentials", () => {
       expect(serialized).not.toContain(secret)
       expect(summary).not.toContain(secret)
     }
-    expect(env.engineErrors?.[0]?.reason).toContain("DSN=example;PWD=[REDACTED]")
+    expect(env.engineErrors?.[0]?.reason).toBe("The engine call check failed. See the job log for details.")
     expect(env.idealVerdict).toBe("COMMENT")
+    // The job log has the message, masked.
+    const line = logged.find((l) => l.startsWith("altimate review: engine_error check=check:"))!
+    expect(line).toContain("DSN=example;PWD=[REDACTED]")
+    for (const secret of secrets) expect(line).not.toContain(secret)
   })
 
   test("errorReason masks URL userinfo of any scheme before truncating", () => {
@@ -172,9 +189,53 @@ describe("--head is never read as a git option", () => {
       await expect(resolveHeadRef(ref, tmp.path)).rejects.toThrow('a git ref cannot start with "-"')
     expect(existsSync(marker)).toBe(false)
   })
+
+  test("a refspec with a destination or a `+` never reaches `git fetch`, and no ref moves", async () => {
+    await using tmp = await tmpdir()
+    const g = (cwd: string, ...a: string[]) => execFileSync("git", a, { cwd }).toString().trim()
+    const up = path.join(tmp.path, "up")
+    const work = path.join(tmp.path, "work")
+    mkdirSync(up)
+    g(up, "init", "-q", "-b", "main")
+    g(up, "config", "user.email", "t@example.invalid")
+    g(up, "config", "user.name", "t")
+    g(up, "commit", "-q", "--allow-empty", "-m", "base")
+    execFileSync("git", ["clone", "-q", up, work])
+    g(work, "config", "user.email", "t@example.invalid")
+    g(work, "config", "user.name", "t")
+    g(work, "branch", "release")
+    g(work, "checkout", "-q", "release")
+    g(work, "commit", "-q", "--allow-empty", "-m", "local only")
+    g(work, "checkout", "-q", "main")
+    // A branch only the remote has, so a fetch would be attempted.
+    g(up, "checkout", "-q", "-b", "feature")
+    g(up, "commit", "-q", "--allow-empty", "-m", "feature")
+    const refs = () => g(work, "for-each-ref", "--format=%(refname) %(objectname)")
+    const before = refs()
+    for (const ref of [
+      "refs/heads/feature:refs/remotes/origin/main",
+      "+refs/heads/feature:refs/heads/release",
+      "+feature",
+      "origin/feature:refs/heads/x",
+    ])
+      await expect(resolveHeadRef(ref, work)).rejects.toThrow('a git ref cannot start with "+" or contain ":"')
+    await expect(resolveReviewBase({ cwd: work, base: "main:refs/heads/x" })).rejects.toThrow('contain ":"')
+    // The agent tool reaches the same path through `reviewPullRequest`.
+    await expect(reviewPullRequest({ cwd: work, head: "refs/heads/feature:refs/heads/release", noAi: true })).rejects.toThrow(
+      'contain ":"',
+    )
+    // A CI target branch built into a refspec is checked the same way: nothing is fetched into a named ref.
+    await expect(resolveReviewBase({ cwd: work, env: { GITHUB_BASE_REF: "feature:refs/heads/release" } })).rejects.toThrow()
+    expect(refs()).toBe(before)
+    // A well-formed ref the checkout lacks is still fetched, into FETCH_HEAD only.
+    const fetched = await resolveHeadRef("origin/feature", work)
+    expect(fetched).toBe(g(up, "rev-parse", "feature"))
+    expect(g(work, "rev-parse", "release")).toBe(before.split("\n").find((l) => l.startsWith("refs/heads/release "))!.split(" ")[1])
+  }, 30000)
 })
 
-describe("git fetch argv", () => {
+// The fake `git` is a POSIX shell script.
+describe.skipIf(process.platform === "win32")("git fetch argv", () => {
   test("no fetch passes `--end-of-options` (git before 2.24 rejects it)", async () => {
     await using tmp = await tmpdir({ git: true })
     const bin = path.join(tmp.path, "bin")
@@ -267,7 +328,7 @@ describe("--head that the checkout lacks", () => {
       expect(reviewedHead()).toBe(true)
       // A ref the remote does not have either is named as the problem, not the target branch.
       await expect(reviewPullRequest({ cwd: headCheckout, head: "origin/no-such-branch", noAi: true })).rejects.toThrow(
-        /--head origin\/no-such-branch is not available locally \(fatal: .*\)/,
+        /--head origin\/no-such-branch is not available locally \(git fetch failed with exit code \d+; see the job log for details\)/,
       )
     } finally {
       if (saved.ref === undefined) delete process.env.GITHUB_BASE_REF
@@ -290,6 +351,7 @@ describe("the head's compiled SQL is read where dbt wrote it", () => {
   const manifest = (nodes: Record<string, unknown>, disabled?: Record<string, unknown>) =>
     JSON.stringify({ metadata: { adapter_type: "snowflake" }, nodes, sources: {}, ...(disabled ? { disabled } : {}) })
 
+  let lastEnv: Awaited<ReturnType<typeof reviewPullRequest>> | undefined
   /** A PR changing Jinja model `models/m.sql`; `build` files are written after the head commit. */
   async function review(opts: {
     project?: string
@@ -306,6 +368,10 @@ describe("the head's compiled SQL is read where dbt wrote it", () => {
     file?: string
     /** Delete the model from the working tree after the head commit. */
     removedFromWorkTree?: boolean
+    /** Check out the base before the build, so `--head` is not the checked-out commit. */
+    checkOutBase?: boolean
+    /** Set `core.autocrlf=true` before anything is committed. */
+    autocrlf?: boolean
   }) {
     await using tmp = await tmpdir({ git: true })
     const dir = tmp.path
@@ -315,6 +381,7 @@ describe("the head's compiled SQL is read where dbt wrote it", () => {
       mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true })
       writeFileSync(path.join(dir, rel), body)
     }
+    if (opts.autocrlf) g("config", "core.autocrlf", "true")
     put("dbt_project.yml", opts.project ?? PROJECT)
     put(".gitignore", "target/\ntarget-base/\nci_target/\n")
     const file = opts.file ?? "models/m.sql"
@@ -329,6 +396,7 @@ describe("the head's compiled SQL is read where dbt wrote it", () => {
     } else put(file, opts.head ?? "select id\nfrom {{ ref('a') }}\n")
     g("add", "-A")
     g("commit", "-qm", "pr")
+    if (opts.checkOutBase) g("checkout", "-q", base)
     for (const [rel, body] of Object.entries(opts.build)) put(rel, body)
     if (opts.removedFromWorkTree) unlinkSync(path.join(dir, modelPath))
     if (opts.editedAfterBuild) {
@@ -345,6 +413,7 @@ describe("the head's compiled SQL is read where dbt wrote it", () => {
       mode: "gate",
       manifestPath: opts.manifestPath ? path.join(dir, opts.manifestPath) : undefined,
     })
+    lastEnv = env
     return (env.scope?.unverified ?? []).filter((u) => u.kind === "not_compiled" && u.side === "head")
   }
 
@@ -362,10 +431,35 @@ describe("the head's compiled SQL is read where dbt wrote it", () => {
     ).toHaveLength(1)
   }, 60000)
 
+  test("with `--head` elsewhere, a model whose working-tree file differs from the head's has stale compiled SQL", async () => {
+    const build = {
+      "target/manifest.json": manifest({ "model.demo.m": model("m") }),
+      "target/compiled/demo/models/m.sql": 'select id\nfrom "db"."main"."a"\n',
+    }
+    // The working tree holds the base version: its compiled SQL is not the head's.
+    expect(await review({ build, checkOutBase: true })).toHaveLength(1)
+    // The same file in the working tree as at the head: the compiled SQL is used.
+    expect(await review({ build: { ...build, "models/m.sql": "select id\nfrom {{ ref('a') }}\n" }, checkOutBase: true })).toEqual([])
+    expect(await review({ build })).toEqual([])
+    // With `core.autocrlf`, a CRLF working-tree file is the same content as the LF blob.
+    expect(
+      await review({
+        build: { ...build, "models/m.sql": "select id\r\nfrom {{ ref('a') }}\r\n" },
+        checkOutBase: true,
+        autocrlf: true,
+      }),
+    ).toEqual([])
+  }, 60000)
+
   test("a model the manifest marks disabled is not an uncompiled head", async () => {
     const head = "{{ config(enabled=false) }}\nselect id from {{ ref('a') }}\n"
     // dbt >= 1.0 lists disabled nodes only under `disabled`.
     expect(await review({ head, build: { "target/manifest.json": manifest({}, { "model.demo.m": [model("m")] }) } })).toEqual([])
+    // Listed, not dropped silently, and it does not hold back approval.
+    expect(lastEnv!.scope?.disabledModels).toEqual(["models/m.sql"])
+    expect(renderSummary(lastEnv!)).toContain("1 model(s) disabled in this manifest: not reviewed")
+    expect(lastEnv!.idealVerdict).not.toBe("REQUEST_CHANGES")
+    expect(lastEnv!.scope?.unverified ?? []).toEqual([])
     expect(
       await review({
         head,

@@ -23,9 +23,8 @@ import {
   type ReviewMode,
   type ReviewScope,
   type VerdictEnvelope,
-  FAILED_FILE_REASON,
+  type FailureCategory,
   buildEnvelope,
-  errorReason,
   signEnvelope,
 } from "./verdict"
 import { detectModelPatterns, detectSchemaYmlPatterns, splitDiff } from "./dbt-patterns"
@@ -48,7 +47,8 @@ import {
   selectItems,
   selectSources,
 } from "./rule-catalog"
-import { type AiLaneStatus, type AiReviewInput, type AiReviewResult, safeReason } from "./ai-review"
+import { type AiLaneStatus, type AiReviewInput, type AiReviewResult } from "./ai-review"
+import { reportFailure } from "./failure"
 
 /**
  * The deterministic review recipe.
@@ -157,7 +157,7 @@ export interface ReviewRunner {
   /** `abstained`: the PII pass could not analyse the SQL, so `columns` is unknown. */
   detectPii(sql: string, dialect: string): Promise<{ columns: string[]; abstained?: boolean }>
   /** Engine calls that threw during this review (method, first reason, count). */
-  failures?(): Array<{ method: string; reason: string; count: number }>
+  failures?(): Array<{ method: string; reason: string; count: number; category?: FailureCategory }>
   /** Checks that could not parse their input, in call order (method per call, and
    *  the SQL it was asked about when the call is not made inside one file's lanes). */
   abstentions?(): Array<{ method: string; sql?: string[] }>
@@ -251,7 +251,7 @@ export interface OrchestrateInput {
   /** The dbt project's directories from dbt_project.yml (custom model-paths). */
   layout?: DbtProjectLayout
   /** What the review covered: base resolution and files left out of scope. */
-  scope?: Omit<ReviewScope, "unverified">
+  scope?: Omit<ReviewScope, "unverified" | "disabledModels">
   /** Drop the regex catalog's cross-engine portability findings (single known engine). */
   suppressPortability?: boolean
   /** Which review policy was applied (see config.ts loadReviewPolicy). */
@@ -584,7 +584,27 @@ async function columnBreakageLane(
       (a) => a.method === "columnLineage" && a.sql?.includes(engineNewSql),
     )
     if (!headUnparsed) abstain("the column lineage check could not resolve the head's output columns")
-    return []
+    // With models reading this one, a removed column would break them: say so
+    // as an undecided warning (never blocking) rather than only listing it.
+    const consumers = await runner.downstreamModels(model)
+    if (!consumers.length) return []
+    return [
+      makeFinding({
+        severity: "warning",
+        category: "lineage_breakage",
+        title: `${model}: could not check its downstream models for removed columns`,
+        body:
+          `The head's output columns could not be resolved, so whether this change removes a column that ` +
+          `${consumers.map((c) => `\`${c.name}\``).join(", ")} still read${consumers.length === 1 ? "s" : ""} could not be decided. ` +
+          `Confirm the model still outputs: ${[...oldCols].map((c) => `\`${c}\``).join(", ")}.`,
+        file: file.path,
+        model,
+        // `unknown`: an undecided result never counts toward the warning pattern.
+        confidence: "unknown",
+        evidence: { tool: "altimate_core.column_lineage", result: { baseColumns: [...oldCols], downstream: consumers.map((c) => c.name) } },
+        ruleKey: `lineage_breakage:column-undecided`,
+      }),
+    ]
   }
   const removed = [...oldCols].filter((c) => !newCols.has(c))
   if (!removed.length) return []
@@ -1352,23 +1372,30 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   const modelFiles = reviewable.filter((f) => f.kind === "model_sql" || f.kind === "python_model")
   const ctxByPath = new Map<string, ModelContext>()
   const unverified: NonNullable<ReviewScope["unverified"]> = []
+  const disabledModels: string[] = []
   let anyManifest = false
   if (input.runner.manifestAvailable) {
     anyManifest = await input.runner.manifestAvailable().catch(() => false)
   }
   // PR-level lanes (across files) that threw: reported with the engine errors.
-  const laneErrors: Array<{ method: string; reason: string; count: number }> = []
+  const laneErrors: Array<{ method: string; reason: string; count: number; category: FailureCategory }> = []
   const prLevel = (method: string, lane: Promise<Finding[]>) =>
     lane.catch((err) => {
-      laneErrors.push({ method, reason: errorReason(err, 200), count: 1 })
+      laneErrors.push({ method, reason: reportFailure("internal_error", { check: method }, err).message, count: 1, category: "internal_error" })
       return [] as Finding[]
     })
-  const failedFile = (file: { path: string }, err: unknown) =>
+  // A file's review threw (`err`), or a side of it could not be read (`side`).
+  const failedFile = (file: { path: string }, err: unknown, side?: "head" | "base") => {
+    const failure = side
+      ? reportFailure("file_unreadable", { path: file.path, side })
+      : reportFailure("internal_error", { path: file.path }, err)
     unverified.push({
       path: file.path,
-      reason: `${FAILED_FILE_REASON}: ${errorReason(err, 160)}`,
+      reason: failure.message,
       kind: "failed",
+      category: failure.category,
     })
+  }
   await Promise.all(
     modelFiles.map(async (file) => {
       try {
@@ -1385,8 +1412,8 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
         // The content resolvers return undefined on a git or filesystem error. A
         // side the diff says exists but that could not be read was not reviewed.
         if (getContent) {
-          if (file.status !== "deleted" && newSql === undefined) failedFile(file, "the head version could not be read")
-          if (withOld && oldSql === undefined) failedFile(file, "the base version could not be read")
+          if (file.status !== "deleted" && newSql === undefined) failedFile(file, undefined, "head")
+          if (withOld && oldSql === undefined) failedFile(file, undefined, "base")
         }
         // Engine lanes need dbt-compiled SQL. Raw SQL is used only when it holds
         // no Jinja: the AST engine reads `{{ config() }}` as an injection attempt
@@ -1394,13 +1421,26 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
         // Jinja model without compiled output is marked unverified instead of
         // producing warnings about its template syntax. The dbt-patterns lane
         // always uses raw (it needs the Jinja).
-        const engineNewSql = compiledNew ?? (file.kind === "model_sql" && hasJinja(newSql) ? undefined : newSql)
+        // A blank compiled file is no SQL at all.
+        const engineNewSql =
+          compiledNew !== undefined
+            ? compiledNew.trim()
+              ? compiledNew
+              : undefined
+            : file.kind === "model_sql" && hasJinja(newSql)
+              ? undefined
+              : newSql
         const engineOldSql = compiledOld ?? (file.kind === "model_sql" && hasJinja(oldSql) ? undefined : oldSql)
         if (file.status !== "deleted" && newSql && !engineNewSql) {
-          if (!input.isDisabledModel?.(file.path))
+          if (input.isDisabledModel?.(file.path)) disabledModels.push(file.path)
+          else
             unverified.push({
               path: file.path,
-              reason: "no compiled SQL for the head (run dbt compile)",
+              // An empty compiled file is a broken compile, not a missing one.
+              reason:
+                compiledNew !== undefined && !compiledNew.trim()
+                  ? "the compiled SQL for the head is empty (re-run dbt compile)"
+                  : "no compiled SQL for the head (run dbt compile)",
               kind: "not_compiled",
               side: "head",
             })
@@ -1927,8 +1967,8 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
           // The diff fallback misses inline removals (`tests: [unique]` → `tests: []`),
           // so a side that could not be read leaves the file not fully reviewed.
           if (getContent) {
-            if (file.status !== "added" && oldContent === undefined) failedFile(file, "the base version could not be read")
-            if (file.status !== "deleted" && newContent === undefined) failedFile(file, "the head version could not be read")
+            if (file.status !== "added" && oldContent === undefined) failedFile(file, undefined, "base")
+            if (file.status !== "deleted" && newContent === undefined) failedFile(file, undefined, "head")
           }
           return detectSchemaYmlPatterns(file, input.rubric, { oldContent, newContent })
         } catch (err) {
@@ -2274,7 +2314,7 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
       for (const f of aiFindings) merged.push(f.severity === "critical" ? { ...f, severity: "warning" } : f)
     } catch (err) {
       // A failed AI lane must never fail the review — but it must say so.
-      aiStatus = { state: "error", reason: safeReason(err) }
+      aiStatus = { state: "error", reason: reportFailure("ai_error", { check: "request" }, err).message }
     }
   }
 
@@ -2296,8 +2336,14 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   const degraded = runDegraded
   const engineErrors = [...(input.runner.failures?.() ?? []), ...laneErrors]
 
+  // An exception in the review's own code (a lane, a file's pre-compute) is a
+  // fault in the review itself, unlike an engine reporting failure, a missing
+  // compile or a side that could not be read.
+  const internalFailure = laneErrors.length > 0 || unverified.some((u) => u.category === "internal_error")
+
   const envelope = buildEnvelope({
     engineErrors: engineErrors.length ? engineErrors : undefined,
+    internalFailure,
     ai: aiStatus,
     policy: input.policy,
     findings,
@@ -2310,8 +2356,12 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     generatedAt: input.generatedAt,
     degraded,
     scope:
-      input.scope || unverified.length
-        ? { ...input.scope, unverified: unverified.length ? unverified.sort((a, b) => a.path.localeCompare(b.path)) : undefined }
+      input.scope || unverified.length || disabledModels.length
+        ? {
+            ...input.scope,
+            disabledModels: disabledModels.length ? disabledModels.sort() : undefined,
+            unverified: unverified.length ? unverified.sort((a, b) => a.path.localeCompare(b.path)) : undefined,
+          }
         : undefined,
     // Include tierReasons whenever `--explain-tier` / `--force-tier` is set,
     // when a riskTierPathTokens config error was caught above, OR when the

@@ -115,6 +115,19 @@ export const EngineVersions = z.object({
 })
 export type EngineVersions = z.infer<typeof EngineVersions>
 
+/** The kind of a failure, as public output shows it (see `failure.ts`):
+ *  an engine call failed; the review's own code threw; a side of a changed file
+ *  could not be read; `git fetch` failed or ran out of time; the AI lane failed. */
+export const FailureCategory = z.enum([
+  "engine_error",
+  "internal_error",
+  "file_unreadable",
+  "git_fetch_failed",
+  "git_fetch_timeout",
+  "ai_error",
+])
+export type FailureCategory = z.infer<typeof FailureCategory>
+
 /** What the review looked at: the resolved base, and files it deliberately
  *  did not review. Signed with the rest of the envelope so a verdict computed
  *  against the wrong base, or with models left unverified, is auditable. */
@@ -132,6 +145,9 @@ export const ReviewScope = z.object({
   outOfScopeFiles: z.number().int().nonnegative().optional(),
   /** Non-model renames with unchanged content, name, role and layer (pure moves): not re-reviewed. */
   movedUnchangedFiles: z.number().int().nonnegative().optional(),
+  /** Changed models the manifest marks disabled: dbt does not build them, so
+   *  they are not reviewed and do not hold back approval. */
+  disabledModels: z.array(z.string()).optional(),
   /** Models the engine lanes could not verify, with the reason and its kind:
    *  `failed` (the file's review threw, or a side the diff names could not be
    *  read), `abstained` (a check could not analyse
@@ -143,6 +159,8 @@ export const ReviewScope = z.object({
         path: z.string(),
         reason: z.string(),
         kind: z.enum(["failed", "abstained", "not_compiled"]).optional(),
+        /** For a `failed` entry: the failure category. */
+        category: FailureCategory.optional(),
         side: z.enum(["head", "base"]).optional(),
       }),
     )
@@ -186,8 +204,19 @@ export const VerdictEnvelope = z.object({
   /** Engine calls that failed during the review. Their checks did not run, so
    *  the verdict is never a clean APPROVE when this is present. */
   engineErrors: z
-    .array(z.object({ method: z.string(), reason: z.string(), count: z.number().int().positive() }))
+    .array(
+      z.object({
+        method: z.string(),
+        reason: z.string(),
+        count: z.number().int().positive(),
+        category: FailureCategory.optional(),
+      }),
+    )
     .optional(),
+  /** True when the review itself hit an internal exception (a file whose
+   *  review failed, a lane that threw). The CLI then exits non-zero in every
+   *  mode, as an uncaught exception did before these were caught and reported. */
+  internalFailure: z.literal(true).optional(),
   /** The review policy applied: from the base branch, the working tree, or
    *  defaults; its hash; and settings the PR changes but that were not applied. */
   policy: z
@@ -268,6 +297,7 @@ export interface BuildEnvelopeInput {
   ai?: VerdictEnvelope["ai"]
   policy?: VerdictEnvelope["policy"]
   engineErrors?: VerdictEnvelope["engineErrors"]
+  internalFailure?: boolean
 }
 
 function summarize(findings: Finding[], degraded: boolean): VerdictEnvelope["summary"] {
@@ -428,8 +458,22 @@ function maskSecretValues(text: string): string {
   })
 }
 
-/** An error as one bounded line, for envelope reasons and the PR comment.
- *  Reasons are public (envelope, PR comment) and a driver error can quote a
+// Known limits of `errorReason` (not masked): more than 16 spaces or tabs
+// between a key, its separator and its value, or after `Bearer`; a quoted
+// `"Authorization"` key; `Cookie:`/`Set-Cookie:` values; a key with a suffix
+// after the credential word (`SNOWFLAKE_PASSWORD_DEV`) and singular
+// `credential`; AWS `AKIA…`/`ASIA…` key ids and `X-Amz-Credential=`; Google
+// `AIza…` and Stripe `sk_live_…` keys; a value after `Bearer`/`Basic` and listed
+// words that is not credential-shaped (`Bearer token provided is invalid: <v>`
+// masks `provided`, not the value); an Oracle `scott/<pw>@db` string and a
+// schemeless `user:<pw>@host`; netrc `password <pw>`, `mysql -p<pw>` and a
+// pgpass line; a YAML block scalar; URL-encoded keys; look-alike characters in
+// a key; double-encoded JSON. It also over-masks: a long absolute file path
+// reads as a blob, and the word after a credential key is taken as its value.
+
+/** An error as one bounded line, for the job log only. No reason, comment,
+ *  envelope or telemetry field carries its output: those hold a failure
+ *  category and fixed text (`failure.ts`). A driver error can quote a
  *  connection string, so credentials are masked before the cut: truncating
  *  first could split a secret past the pattern that recognises it.
  *
@@ -478,9 +522,6 @@ export function errorReason(err: unknown, max = 200): string {
     .slice(0, max)
 }
 
-/** Prefix of the `scope.unverified` reason for a file whose review threw. */
-export const FAILED_FILE_REASON = "review failed for this file"
-
 /** True when the run itself broke: an engine call failed, a file's review
  *  threw or its content could not be read, or a model had no compiled head SQL
  *  (its engine and PII checks were skipped). Missing findings then mean "not
@@ -524,6 +565,7 @@ export function buildEnvelope(input: BuildEnvelopeInput): VerdictEnvelope {
     ai: input.ai,
     policy: input.policy,
     engineErrors: input.engineErrors,
+    internalFailure: input.internalFailure ? true : undefined,
     generatedAt: input.generatedAt,
   })
 }

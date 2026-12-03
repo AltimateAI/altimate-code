@@ -1,4 +1,4 @@
-import { describe, test, expect } from "bun:test"
+import { describe, test, expect, spyOn } from "bun:test"
 import { promises as fs } from "node:fs"
 import path from "node:path"
 import { tmpdir } from "node:os"
@@ -6,7 +6,7 @@ import { runReview, type ReviewRunner } from "../../src/altimate/review/orchestr
 import { DEFAULT_REVIEW_CONFIG } from "../../src/altimate/review/config"
 import { DEFAULT_RUBRIC } from "../../src/altimate/review/rubric"
 import { makeFinding } from "../../src/altimate/review/finding"
-import { aiTimeoutMs, safeReason } from "../../src/altimate/review/ai-review"
+import { aiTimeoutMs } from "../../src/altimate/review/ai-review"
 import { coverageNotes, renderSummary } from "../../src/altimate/review/format"
 import { prContextFromEnv } from "../../src/altimate/review/run"
 import { verifyEnvelope } from "../../src/altimate/review/verdict"
@@ -105,18 +105,8 @@ describe("advisory AI lane status", () => {
         throw new Error("provider exploded")
       },
     })
-    expect(env.ai).toEqual({ state: "error", reason: "provider exploded" })
-  })
-
-  test("a throwing lane's reason is masked and kept on one line", async () => {
-    const env = await review({
-      aiReview: async () => {
-        throw new Error("upstream failed\nAuthorization: Bearer abcdefghijklmnop123456\nretry later")
-      },
-    })
-    expect(env.ai?.state).toBe("error")
-    expect(env.ai?.reason).not.toContain("abcdefghijklmnop123456")
-    expect(env.ai?.reason).not.toContain("\n")
+    // Fixed text: the provider's message is in the job log only.
+    expect(env.ai).toEqual({ state: "error", reason: "the model request failed. See the job log for details." })
   })
 
   test("a successful lane is ok, its model goes in the footer, and the model selector is passed through", async () => {
@@ -198,27 +188,35 @@ describe("PR title and description reach the intent check", () => {
   })
 })
 
-describe("safeReason: AI-lane errors reach a public PR comment with credentials masked", () => {
-  test("Basic auth, URL userinfo, key=value and bearer values are masked", () => {
+describe("an AI-lane error reaches the comment as fixed text, its message only the job log", () => {
+  test("credentials in the provider's error are in neither the envelope nor the comment", async () => {
     // Fake credentials built at runtime so secret scanners don't flag the fixture.
     const pass = ["s3cret", "Pass"].join("")
-    const basic = Buffer.from(`alice:${pass}`).toString("base64")
-    const err = new Error(
-      `request to https://alice:${pass}@proxy.example.com/v1 failed\n` +
-        `Authorization: Basic ${basic}\n` +
-        "api_key=abcd1234efgh and Bearer eyJhbGciOiJIUzI1NiJ9.payload",
-    )
-    const out = safeReason(err)
-    expect(out).not.toContain(pass)
-    expect(out).not.toContain(basic.replace(/=+$/, ""))
-    expect(out).not.toContain("abcd1234efgh")
-    expect(out).not.toContain("eyJhbGciOiJIUzI1NiJ9")
-    expect(out).toContain("proxy.example.com")
-    expect(out).not.toContain("\n")
-  })
-
-  test("an ordinary error message survives intact", () => {
-    expect(safeReason(new Error("model not found: openai/gpt-x"))).toBe("model not found: openai/gpt-x")
+    const marker = ["ai", "marker", String(Date.now())].join("-")
+    const err = new Error(`request to https://alice:${pass}@proxy.example.com/v1 failed (${marker})`)
+    const logged: string[] = []
+    const stderr = spyOn(process.stderr, "write").mockImplementation(((chunk: any) => {
+      logged.push(String(chunk))
+      return true
+    }) as any)
+    let env
+    try {
+      env = await review({
+        aiReview: async () => {
+          throw err
+        },
+      })
+    } finally {
+      stderr.mockRestore()
+    }
+    expect(env.ai).toEqual({ state: "error", reason: "the model request failed. See the job log for details." })
+    const published = JSON.stringify(env) + renderSummary(env)
+    expect(published).not.toContain(marker)
+    expect(published).not.toContain(pass)
+    // The job log carries the detail, masked.
+    const line = logged.find((l) => l.startsWith("altimate review: ai_error check=request:"))
+    expect(line).toContain(marker)
+    expect(line).not.toContain(pass)
   })
 })
 

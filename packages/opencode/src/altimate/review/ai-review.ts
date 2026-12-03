@@ -5,7 +5,7 @@ import { Agent } from "@/agent/agent"
 import { MessageV2 } from "@/session/message-v2"
 import { MessageID, SessionID } from "@/session/schema"
 import { Log } from "@/altimate/util/log"
-import { redactSecrets } from "@/installation"
+import { reportFailure } from "./failure"
 import { Dispatcher } from "../native"
 import { type Finding, type ReviewCategory, type Severity, makeFinding } from "./finding"
 import { readStreamText } from "../llm/stream-text"
@@ -52,23 +52,12 @@ export interface AiReviewResult {
   status: AiLaneStatus
 }
 
+/** Why the lane skipped when no model is configured. */
+export const NO_DEFAULT_MODEL = "no AI provider or model is configured; configure one, or pass --no-ai to turn the AI review off"
+
 /** Timeout scaled to the prompt: 60 s plus 1 s per 2,000 characters, capped at 5 minutes. */
 export function aiTimeoutMs(promptChars: number): number {
   return Math.min(AI_TIMEOUT_MAX_MS, AI_TIMEOUT_BASE_MS + Math.ceil(promptChars / 2_000) * 1_000)
-}
-
-/** Error text safe to show in a PR comment: one line, bounded, with
- *  credentials masked (authorization headers, `Basic`/`Bearer` values,
- *  `key=value` secrets, `user:pass@` URL userinfo, provider-prefixed tokens).
- *  Redaction runs before whitespace is collapsed so a header match stops at
- *  its own line. */
-export function safeReason(err: unknown): string {
-  const raw = err instanceof Error ? err.message : String(err)
-  return redactSecrets(raw)
-    .replace(/\s+/g, " ")
-    .replace(/(bearer\s+)[^\s]+/gi, "$1***")
-    .replace(/\b(sk|pk|key|token)[-_][A-Za-z0-9_-]{8,}/gi, "***")
-    .slice(0, 200)
 }
 
 /**
@@ -144,12 +133,10 @@ export async function runAiReview(input: AiReviewInput): Promise<AiReviewResult>
       model = await Provider.getModel(chosen.providerID, chosen.modelID)
     } catch (err) {
       // An explicitly requested model that cannot be resolved is an error, not
-      // the same as `--no-ai`; only a missing default is a skip.
-      return done([], {
-        state: input.model ? "error" : "skipped",
-        reason: `no usable model: ${safeReason(err)}`,
-        model: input.model,
-      })
+      // the same as `--no-ai`; only a missing default is a skip, and saying how
+      // to fix it is more use than a log line.
+      if (!input.model) return done([], { state: "skipped", reason: NO_DEFAULT_MODEL })
+      return done([], { state: "error", reason: reportFailure("ai_error", { check: "model" }, err).message, model: input.model })
     }
     modelLabel = `${model.providerID}/${model.id}`
 
@@ -200,7 +187,7 @@ export async function runAiReview(input: AiReviewInput): Promise<AiReviewResult>
     if (parseRes.success === false || !Array.isArray(parsedRaw))
       return done([], {
         state: "error",
-        reason: `could not parse the model's answer: ${safeReason(parseRes.error ?? "no findings list")}`,
+        reason: reportFailure("ai_error", { check: "answer" }, parseRes.error ?? "no findings list").message,
         model: modelLabel,
       })
     const parsed = parsedRaw as any[]
@@ -243,7 +230,7 @@ export async function runAiReview(input: AiReviewInput): Promise<AiReviewResult>
     log.error("ai review failed", { error: err })
     if (controller.signal.aborted)
       return done([], { state: "timeout", reason: `no answer within ${Math.round(timeoutMs / 1000)} s`, model: modelLabel })
-    return done([], { state: "error", reason: safeReason(err), model: modelLabel })
+    return done([], { state: "error", reason: reportFailure("ai_error", { check: "request" }, err).message, model: modelLabel })
   } finally {
     clearTimeout(timeout)
   }

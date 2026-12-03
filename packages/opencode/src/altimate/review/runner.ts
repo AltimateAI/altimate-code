@@ -4,6 +4,7 @@ import { parseManifest } from "../native/dbt/manifest"
 import type { CheckResult, EquivalenceResult, GradeResult, ImpactResult, ReviewRunner } from "./orchestrate"
 import { buildReviewSchemaContext, type SchemaContext } from "./schema-context"
 import { errorReason } from "./verdict"
+import { reportFailure, type FailureFacts } from "./failure"
 import { Log } from "@/altimate/util/log"
 
 const log = Log.create({ service: "review", tag: "runner" })
@@ -115,9 +116,11 @@ export function isParseFailure(message: string): boolean {
 class CoreParseError extends Error {}
 
 /** `data.diff` found no warehouse or driver to run on: the lane skips, as before.
- *  A driver package that is not installed reports `<label> driver not installed`. */
+ *  A driver package that is not installed reports `<label> driver not installed`,
+ *  or a missing module named after a warehouse driver; any other missing module
+ *  is a fault, not a skip. */
 const NO_WAREHOUSE_RE =
-  /no default warehouse configured|unsupported database type|no static import available for driver|napi module unavailable|cannot find (module|package)|\bdriver not installed\b/i
+  /no default warehouse configured|unsupported database type|no static import available for driver|napi module unavailable|cannot find (?:module|package) ['"]?(?:@altimateai\/drivers\b|pg['"]|snowflake-sdk\b|@google-cloud\/bigquery\b|@databricks\/sql\b|mysql2\b|mssql\b|oracledb\b|duckdb\b|mongodb\b|@clickhouse\/client\b|trino-client\b)|\bdriver not installed\b/i
 const CONNECTION_NOT_FOUND_RE = /connection "[^"]*" not found/i
 
 /** The lane skips when no warehouse is set up. A warehouse the config names but
@@ -127,18 +130,17 @@ function dataDiffSkipped(message: string, warehouse?: string): boolean {
   return NO_WAREHOUSE_RE.test(message) || (!warehouse && CONNECTION_NOT_FOUND_RE.test(message))
 }
 
-/** A fixed `data.diff` failure reason: driver messages can quote warehouse row
- *  values (`invalid input syntax for type integer: "<a customer's email>"`), and
- *  reasons are public, so only the error class is kept. */
-function dataDiffReason(message: string): string {
-  const kind = /timed? ?out|timeout|etimedout/i.test(message)
+/** The class of a `data.diff` failure, a public fact: driver messages can quote
+ *  warehouse row values (`invalid input syntax for type integer: "<a customer's
+ *  email>"`), so only the class is shown and the message goes to the job log. */
+function dataDiffClass(message: string): "timeout" | "connection" | "query" | "unknown" {
+  return /timed? ?out|timeout|etimedout/i.test(message)
     ? "timeout"
     : /connect|econnrefused|enotfound|authenticat|login|password|ssl|tls|socket|network|host/i.test(message)
       ? "connection"
       : /sql|syntax|query|column|relation|table|does not exist|invalid input|execution/i.test(message)
         ? "query"
         : "unknown"
-  return `data.diff failed (${kind} error)`
 }
 
 export interface DispatcherRunnerOptions {
@@ -158,7 +160,7 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
   // recorded while a file's lanes ran to that file, and the others (calls made
   // before or across the files' lanes) by the SQL they were asked about.
   const abstentions: Array<{ method: string; sql?: string[] }> = []
-  function fail(method: string, err: unknown, sql?: string[]) {
+  function fail(method: string, err: unknown, sql?: string[], facts: FailureFacts = {}) {
     // The engine could not parse this SQL (dialect syntax it does not support):
     // the check abstains on that model, it did not fail. Each method still
     // returns its "unknown" result (`check` reports ran:false, so PII abstains).
@@ -166,7 +168,8 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
       abstentions.push({ method, sql })
       return
     }
-    const reason = errorReason(err)
+    // Public output gets the category and check; the error text goes to the job log.
+    const reason = reportFailure("engine_error", { check: method, ...facts }, err).message
     const prev = failures.get(method)
     failures.set(method, { reason: prev?.reason ?? reason, count: (prev?.count ?? 0) + 1 })
   }
@@ -180,6 +183,10 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
       const message = res.error || `${method} failed`
       throw isParseFailure(message) ? new CoreParseError(message) : new Error(message)
     }
+    // A result whose data is present but not an object cannot be read as a
+    // clean answer: every field would read as absent.
+    if (res?.data != null && (typeof res.data !== "object" || Array.isArray(res.data)))
+      throw new Error(`${method} returned malformed data`)
     return res
   }
   let manifestPromise: Promise<CachedManifest> | undefined
@@ -547,7 +554,8 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
         if (r?.success === false) {
           // No warehouse/driver configured: skip. Any other failure is an engine error.
           const message = String(r.error ?? "")
-          if (!dataDiffSkipped(message, warehouse)) fail("dataDiff", dataDiffReason(message))
+          if (!dataDiffSkipped(message, warehouse))
+            fail("dataDiff", new Error(message), undefined, { errorClass: dataDiffClass(message) })
           return null
         }
         if (!r) return null
@@ -560,7 +568,7 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
         }
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err)
-        if (!dataDiffSkipped(message, warehouse)) fail("dataDiff", dataDiffReason(message))
+        if (!dataDiffSkipped(message, warehouse)) fail("dataDiff", err, undefined, { errorClass: dataDiffClass(message) })
         return null
       }
     },
@@ -664,7 +672,7 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
     },
 
     failures() {
-      return [...failures].map(([method, f]) => ({ method, reason: f.reason, count: f.count }))
+      return [...failures].map(([method, f]) => ({ method, reason: f.reason, count: f.count, category: "engine_error" as const }))
     },
 
     abstentions() {

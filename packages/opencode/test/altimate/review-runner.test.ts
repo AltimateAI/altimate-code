@@ -180,7 +180,8 @@ describe("engine handlers that report failure instead of throwing", () => {
     expect(failed).toContain("dataDiff")
     expect(failed).toContain("check")
     expect(failed).toContain("grain")
-    expect(runner.failures!()[0].reason).toBe("Error: native core not loaded")
+    // Fixed text; the engine's message goes to the job log.
+    expect(runner.failures!()[0]).toMatchObject({ reason: expect.stringMatching(/^The engine call \w+ failed/), category: "engine_error" })
   })
 
   test("a SQL parse failure abstains (unknown result) instead of counting as an engine failure", async () => {

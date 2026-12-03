@@ -9,7 +9,7 @@
 // exports that variable is attributed automatically; one that does not reports `cli`.
 import { Telemetry } from "../telemetry"
 import { ReviewCategory, type Finding } from "./finding"
-import type { VerdictEnvelope } from "./verdict"
+import { reviewIncomplete, type VerdictEnvelope } from "./verdict"
 import type { PostResult } from "./post-github"
 
 export type ReviewInvocation = "cli" | "tool"
@@ -120,6 +120,7 @@ export function emitReviewRun(input: {
       unverified_models: distinctPaths(env, "not_compiled"),
       failed_files: distinctPaths(env, "failed"),
       abstained_models: distinctPaths(env, "abstained"),
+      incomplete: reviewIncomplete(env),
       ai_state: env.ai?.state,
       ai_duration_ms: env.ai?.durationMs,
       base_source: env.scope?.baseSource,

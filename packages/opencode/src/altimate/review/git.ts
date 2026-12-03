@@ -3,7 +3,7 @@ import { promisify } from "node:util"
 import { promises as fs } from "node:fs"
 import path from "node:path"
 import type { ChangedFile } from "./diff-filter"
-import { errorReason } from "./verdict"
+import { reportFailure } from "./failure"
 
 /**
  * Git helpers for the review pipeline. Produces the ChangedFile[] for a PR
@@ -29,18 +29,24 @@ const STDERR_TAIL = 4096
 const FETCH_TIMED_OUT = "git fetch timed out"
 const timedOut = (e: unknown) => e instanceof Error && e.message.startsWith(FETCH_TIMED_OUT)
 
-/** A failed fetch as one line for the "not available locally" error: the
- *  timeout, or git's `fatal:` line (`fatal: … Permission denied`), else its
- *  last complete line (the kept stderr is a tail, so its first line can be
- *  cut), with any credential in a remote URL masked, since CI logs can be public. */
+/** A failed fetch for the "not available locally" error: a category and its
+ *  fixed text (`git fetch timed out after N s`, `git fetch failed (exit code
+ *  N)`). The detail goes to the job log: git's `fatal:` line (`fatal: …
+ *  Permission denied`), else its last complete line (the kept stderr is a
+ *  tail, so its first line can be cut). */
 function fetchFailure(e: unknown): Error {
-  if (timedOut(e)) return e as Error
+  if (timedOut(e)) {
+    const seconds = Number(/after ([\d.]+) s/.exec((e as Error).message)?.[1])
+    return new Error(reportFailure("git_fetch_timeout", Number.isFinite(seconds) ? { seconds } : {}).message)
+  }
   const stderr = String((e as { stderr?: unknown })?.stderr ?? "")
   const lines = stderr.split("\n").map((l) => l.trim())
   const complete = (stderr.length >= STDERR_TAIL ? lines.slice(1) : lines).filter(Boolean)
   const line =
     complete.find((l) => l.startsWith("fatal:")) ?? complete.at(-1) ?? (e instanceof Error ? e.message : String(e))
-  return new Error(errorReason(line, 200))
+  const exitCode = (e as { exitCode?: unknown })?.exitCode
+  const code = typeof exitCode === "number" ? String(exitCode) : undefined
+  return new Error(reportFailure("git_fetch_failed", code ? { code } : {}, line).message)
 }
 const WINDOWS = process.platform === "win32"
 
@@ -60,25 +66,51 @@ function gitFetch(args: string[], cwd: string, timeoutMs: number): Promise<void>
       stdio: ["ignore", "ignore", "pipe"],
       env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
     })
-    let stderr = ""
-    child.stderr.on("data", (chunk) => (stderr = (stderr + chunk).slice(-STDERR_TAIL)))
-    const timer = setTimeout(() => {
+    const killGroup = () => {
       try {
         if (WINDOWS) throw new Error("no process groups")
         process.kill(-child.pid!, "SIGKILL")
       } catch {
         child.kill("SIGKILL")
       }
+    }
+    // The fetch runs in its own process group, which a Ctrl-C to this process
+    // does not reach: kill it when this process exits or is told to stop. A
+    // signal is then re-raised when no other handler is left, so this process
+    // still ends as it would have.
+    const onExit = () => killGroup()
+    const onSignal = (signal: NodeJS.Signals) => {
+      killGroup()
+      settle()
+      if (process.listenerCount(signal) === 0) process.kill(process.pid, signal)
+    }
+    process.once("exit", onExit)
+    process.once("SIGINT", onSignal)
+    process.once("SIGTERM", onSignal)
+    let settled = false
+    function settle() {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      process.removeListener("exit", onExit)
+      process.removeListener("SIGINT", onSignal)
+      process.removeListener("SIGTERM", onSignal)
+    }
+    let stderr = ""
+    child.stderr.on("data", (chunk) => (stderr = (stderr + chunk).slice(-STDERR_TAIL)))
+    const timer = setTimeout(() => {
+      killGroup()
+      settle()
       reject(new Error(`${FETCH_TIMED_OUT} after ${timeoutMs / 1000} s`))
     }, timeoutMs)
     child.on("error", (err) => {
-      clearTimeout(timer)
+      settle()
       reject(err)
     })
     child.on("close", (code) => {
-      clearTimeout(timer)
+      settle()
       if (code === 0) resolve()
-      else reject(Object.assign(new Error(`git ${args.join(" ")} failed: ${stderr.trim()}`), { stderr }))
+      else reject(Object.assign(new Error(`git ${args.join(" ")} failed: ${stderr.trim()}`), { stderr, exitCode: code }))
     })
   })
 }
@@ -284,7 +316,8 @@ async function fetchTargetHistory(
   found: () => Promise<unknown>,
   timeoutMs = FETCH_TIMEOUT_MS,
 ): Promise<boolean> {
-  if (branch.startsWith("-")) return false
+  // The branch comes from the CI environment and is built into a refspec.
+  if (/^[-+]|:/.test(branch) || !(await validRefName(`refs/heads/${branch}`, cwd))) return false
   const shallow = async () => (await git(["rev-parse", "--is-shallow-repository"], cwd)).trim() === "true"
   // A fetch right after another one that rewrote `.git/shallow` can stop with
   // "shallow file has changed since we read it" (git cannot tell the two
@@ -365,8 +398,7 @@ async function ciTargetBranch(env: NodeJS.ProcessEnv): Promise<{ branch: string;
  */
 export async function resolveReviewBase(opts: ResolveBaseOptions): Promise<ResolvedBase> {
   // `merge-base` takes these as bare argv entries, where a leading `-` would be read as a git option.
-  for (const [flag, ref] of [["--base", opts.base], ["--head", opts.head]] as const)
-    if (ref?.startsWith("-")) throw new Error(`${flag} ${ref}: a git ref cannot start with "-".`)
+  for (const [flag, ref] of [["--base", opts.base], ["--head", opts.head]] as const) if (ref) assertRefArgument(flag, ref)
   const head = opts.head ?? "HEAD"
   const env = opts.env ?? process.env
 
@@ -447,18 +479,23 @@ export async function showAtRef(cwd: string, ref: string, rel: string): Promise<
  *  same time bound as the target branch. When that fails, the error says so,
  *  rather than blaming the target branch later. */
 export async function resolveHeadRef(ref: string, cwd: string, timeoutMs = FETCH_TIMEOUT_MS): Promise<string> {
-  if (ref.startsWith("-")) throw new Error(`--head ${ref}: a git ref cannot start with "-".`)
+  assertRefArgument("--head", ref)
   const local = await resolveCommit(ref, cwd)
   if (local) return local
   const remoteRef = ref.replace(/^origin\//, "")
-  // Checked again after the prefix is stripped: `origin/--upload-pack=…` would
-  // otherwise reach `git fetch` as an option.
-  if (remoteRef.startsWith("-")) throw new Error(`--head ${ref}: a git ref cannot start with "-".`)
+  // Checked again after the prefix is stripped (`origin/--upload-pack=…`), and
+  // as a ref name before it reaches `git fetch`.
+  assertRefArgument("--head", remoteRef)
+  // A revision expression (`HEAD~1` beyond the shallow history) is not a
+  // name `origin` can serve: it is reported as missing, without a fetch.
+  if (!(await validRefName(remoteRef, cwd)))
+    throw new Error(`--head ${ref} is not available locally. Pass a commit the checkout has, or fetch more history.`)
   let why = ""
   try {
     const shallow = (await git(["rev-parse", "--is-shallow-repository"], cwd)).trim() === "true"
+    // `<ref>:` stores the fetched commit nowhere but FETCH_HEAD.
     await gitFetch(
-      ["fetch", "--no-tags", ...(shallow ? ["--depth=50"] : []), "origin", remoteRef],
+      ["fetch", "--no-tags", ...(shallow ? ["--depth=50"] : []), "origin", `${remoteRef}:`],
       cwd,
       timeoutMs,
     )
@@ -470,6 +507,51 @@ export async function resolveHeadRef(ref: string, cwd: string, timeoutMs = FETCH
   throw new Error(
     `--head ${ref} is not available locally${why}. Fetch it (git fetch origin ${remoteRef}) or pass a commit the checkout has.`,
   )
+}
+
+/** True when the working-tree file has the same content as `file` at
+ *  `commit`. Blob ids are compared, so git's clean filters apply (with
+ *  `core.autocrlf` or an eol attribute, CRLF bytes in the working tree still
+ *  match the LF blob). When git cannot hash the file, the bytes are compared
+ *  with CRLF normalised. */
+export async function workingTreeMatchesCommit(gitRoot: string, commit: string, file: string): Promise<boolean> {
+  try {
+    const [onDisk, atCommit] = await Promise.all([
+      git(["hash-object", `--path=${file}`, path.join(gitRoot, file)], gitRoot),
+      git(["rev-parse", "--verify", "--quiet", `${commit}:${file}`], gitRoot),
+    ])
+    return onDisk.trim() !== "" && onDisk.trim() === atCommit.trim()
+  } catch {
+    try {
+      const [onDisk, atCommit] = await Promise.all([
+        fs.readFile(path.join(gitRoot, file), "utf8"),
+        git(["show", `${commit}:${file}`], gitRoot),
+      ])
+      const lf = (t: string) => t.replace(/\r\n/g, "\n")
+      return lf(onDisk) === lf(atCommit)
+    } catch {
+      return false
+    }
+  }
+}
+
+/** Reject a ref argument git would read as something else: an option (`-x`),
+ *  a forced refspec (`+a`), or a refspec with a destination (`a:refs/heads/b`),
+ *  which `git fetch` would use to move or rewrite local refs. */
+export function assertRefArgument(flag: string, ref: string): void {
+  if (ref.startsWith("-")) throw new Error(`${flag} ${ref}: a git ref cannot start with "-".`)
+  if (ref.startsWith("+") || ref.includes(":"))
+    throw new Error(`${flag} ${ref}: a git ref cannot start with "+" or contain ":".`)
+}
+
+/** True when `name` is a well-formed ref name (`git check-ref-format`). */
+async function validRefName(name: string, cwd: string): Promise<boolean> {
+  try {
+    await git(["check-ref-format", "--allow-onelevel", name], cwd)
+    return true
+  } catch {
+    return false
+  }
 }
 
 /** The commit SHA a ref names, or undefined when it does not resolve. */

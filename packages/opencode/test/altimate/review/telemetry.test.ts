@@ -172,6 +172,21 @@ describe("review_run", () => {
     expect(e.abstained_models).toBe(2)
   })
 
+  test("`incomplete` says whether the run was held back from approval", () => {
+    const events = captureEvents()
+    const scope = (unverified: any[]) => ({ unverified })
+    for (const env of [
+      envelope({ scope: scope([{ path: "models/a.sql", reason: "r", kind: "not_compiled", side: "head" }]) }),
+      envelope({ scope: scope([{ path: "models/a.sql", reason: "r", kind: "failed" }]) }),
+      envelope({ engineErrors: [{ method: "check", reason: "r", count: 1 }] }),
+      envelope({ scope: scope([{ path: "models/a.sql", reason: "r", kind: "not_compiled", side: "base" }]) }),
+      envelope({ scope: scope([{ path: "models/a.sql", reason: "r", kind: "abstained" }]) }),
+      envelope(),
+    ])
+      emitReviewRun({ invocation: "cli", durationMs: 1, sessionID: "", envelope: env as any })
+    expect(events.map((e: any) => e.incomplete)).toEqual([true, true, true, false, false, false])
+  })
+
   test("the tool path carries its session, the CLI path does not", () => {
     const events = captureEvents()
     emitReviewRun({ invocation: "tool", durationMs: 1, sessionID: "ses_abc", envelope: envelope() })

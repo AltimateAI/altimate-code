@@ -12,6 +12,7 @@ import {
   manifestHash,
   resolveHeadRef,
   showAtRef,
+  workingTreeMatchesCommit,
 } from "./git"
 import { makeCompiledResolver, dbtProjectName, dbtProjectLayout, compiledHeadDirs, disabledModelPaths, projectCompiledDir } from "./compiled"
 import { scopeToProject } from "./diff-filter"
@@ -435,7 +436,7 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
     /* keep original values on realpath failure */
   }
   const pathPrefix = path.relative(gitRootReal, dbtRootReal)
-  const getCompiled = opts.getContent
+  const compiledResolver = opts.getContent
     ? undefined
     : makeCompiledResolver({
         cwd: dbtRootReal,
@@ -444,6 +445,18 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
         headDirs: await compiledHeadDirs(dbtRootReal, manifestAbs),
         projectDir: await projectCompiledDir(dbtRootReal),
       })
+  // dbt compiled the working tree. When `--head` names another commit, a model
+  // whose working-tree file differs from that commit's version has compiled SQL
+  // of the wrong version: it is not used, so the model reads as having no
+  // compiled head SQL instead of being analysed against another commit's SQL.
+  const checkedOut = head ? await resolveHeadRef("HEAD", opts.cwd).catch(() => undefined) : undefined
+  const getCompiled =
+    compiledResolver && head && head !== checkedOut
+      ? async (file: string, side: "old" | "new") => {
+          if (side === "new" && !(await workingTreeMatchesCommit(gitRoot, head, file))) return undefined
+          return compiledResolver(file, side)
+        }
+      : compiledResolver
   // Manifest paths are dbt-root relative; changed-file paths are repo relative.
   // A manifest older than the file may predate the PR enabling the model, so
   // only a current manifest exempts it.

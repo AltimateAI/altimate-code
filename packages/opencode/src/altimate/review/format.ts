@@ -27,7 +27,9 @@ export function verdictHeadline(env: VerdictEnvelope): string {
   const counts =
     [critical && `${critical} critical`, warning && `${warning} warning`, suggestion && `${suggestion} suggestion`]
       .filter(Boolean)
-      .join(", ") || "no findings"
+      .join(", ") ||
+    // Without findings, a run that broke would otherwise read as merely quiet.
+    (reviewIncomplete(env) ? "no findings, the review did not complete" : "no findings")
   // tierClassified is optional in the schema — guard against externally-built
   // envelopes that mark tierForced without threading the original classification.
   const tierLabel = env.tierForced
@@ -369,29 +371,42 @@ export function coverageNotes(env: VerdictEnvelope, maxChars = Infinity): string
     ? `> ℹ️ ${env.engineErrors.length} engine check(s) failed; this verdict is not a clean approval.`
     : undefined
   if (env.engineErrors?.length) {
-    const list = env.engineErrors.map((e) => `${e.method} ×${e.count} (${reasonOf(e.reason)})`).join("; ")
-    notes.push(`Engine checks that failed and did not run: ${list}.`)
+    // Check names and counts only: the error text is in the job log.
+    const list = env.engineErrors.map((e) => `${codeSpan(e.method)} ×${e.count}`).join(", ")
+    notes.push(`Engine checks that failed and did not run: ${list}. See the job log for details.`)
   }
   // One line per set of reasons: a file appears once whatever number of checks
   // gave up on it, and files with the same reasons share the line.
   // A file whose only gap is its compiled base is not called "not fully
   // verified", matching the headline count (`unverifiedFiles`).
-  const reasonsByPath = new Map<string, { reasons: string[]; notCompiled: boolean; baseOnly: boolean }>()
+  // Files that keep the run from approving (a failed review, no compiled head
+  // SQL) lead the list and are named in a banner outside the budget, so the
+  // reason for a non-approval is never the note that gets cut.
+  type PathEntry = { reasons: string[]; notCompiled: boolean; baseOnly: boolean; holdsBack: boolean }
+  const reasonsByPath = new Map<string, PathEntry>()
   for (const u of env.scope?.unverified ?? []) {
-    const entry = reasonsByPath.get(u.path) ?? { reasons: [], notCompiled: false, baseOnly: true }
+    const entry = reasonsByPath.get(u.path) ?? { reasons: [], notCompiled: false, baseOnly: true, holdsBack: false }
     if (!entry.reasons.includes(u.reason)) entry.reasons.push(u.reason)
     entry.notCompiled ||= u.kind === "not_compiled"
     entry.baseOnly &&= isBaseCompileGap(u)
+    entry.holdsBack ||= u.kind === "failed" || (u.kind === "not_compiled" && u.side !== "base")
     reasonsByPath.set(u.path, entry)
   }
-  const byReason = new Map<string, { reasons: string[]; paths: string[]; notCompiled: boolean; baseOnly: boolean }>()
-  for (const [path, { reasons, notCompiled, baseOnly }] of reasonsByPath) {
-    const key = `${baseOnly}\n${reasons.join("\n")}`
-    const group = byReason.get(key) ?? { reasons, paths: [], notCompiled, baseOnly }
+  const heldBackBy = [...reasonsByPath].filter(([, e]) => e.holdsBack).map(([path]) => path)
+  const incompleteBanner = heldBackBy.length
+    ? `> ℹ️ ${heldBackBy.length} file(s) failed review or have no compiled head SQL; this verdict is not a clean approval: ` +
+      `${heldBackBy.slice(0, 3).map(codeSpan).join(", ")}${heldBackBy.length > 3 ? ` and ${heldBackBy.length - 3} more` : ""}.`
+    : undefined
+  type Group = { reasons: string[]; paths: string[]; notCompiled: boolean; baseOnly: boolean; holdsBack: boolean }
+  const byReason = new Map<string, Group>()
+  for (const [path, { reasons, notCompiled, baseOnly, holdsBack }] of reasonsByPath) {
+    const key = `${baseOnly}\n${holdsBack}\n${reasons.join("\n")}`
+    const group = byReason.get(key) ?? { reasons, paths: [], notCompiled, baseOnly, holdsBack }
     group.paths.push(path)
     byReason.set(key, group)
   }
-  for (const { reasons, paths, baseOnly } of byReason.values()) {
+  const groups = [...byReason.values()].sort((a, b) => Number(b.holdsBack) - Number(a.holdsBack))
+  for (const { reasons, paths, baseOnly } of groups) {
     const what = baseOnly ? "compared without compiled base SQL" : "not fully verified"
     const label = `${paths.length} file(s) ${what} — ${reasons.map(reasonOf).join("; ")}`
     // Whole paths only: at most 5, within an even share of the notes budget,
@@ -413,6 +428,13 @@ export function coverageNotes(env: VerdictEnvelope, maxChars = Infinity): string
           ? " A PII column whose newness it leaves undecided is shown as a warning."
           : ""),
     )
+  if (env.scope?.disabledModels?.length) {
+    const paths = env.scope.disabledModels
+    notes.push(
+      `${paths.length} model(s) disabled in this manifest: not reviewed (dbt does not build them): ` +
+        `${paths.slice(0, 5).map(codeSpan).join(", ")}${paths.length > 5 ? ` and ${paths.length - 5} more` : ""}.`,
+    )
+  }
   if (env.scope?.outOfScopeFiles)
     notes.push(`${env.scope.outOfScopeFiles} changed file(s) outside the dbt project were not reviewed.`)
   if (env.scope?.movedUnchangedFiles)
@@ -428,12 +450,14 @@ export function coverageNotes(env: VerdictEnvelope, maxChars = Infinity): string
   }
   if (env.ai && env.ai.state !== "ok") {
     const what = { skipped: "skipped", timeout: "timed out", error: "failed" }[env.ai.state]
-    notes.push(`Advisory AI review ${what}${env.ai.reason ? `: ${clipReason(env.ai.reason)}` : ""}.`)
+    // The reason is fixed text (`failure.ts`), never the model's or provider's message.
+    notes.push(`Advisory AI review ${what}${env.ai.reason ? `: ${clipReason(env.ai.reason).replace(/\.$/, "")}` : ""}.`)
   }
   // Whole notes within the budget; one that does not fit is skipped, not the
   // end of the list, so a long note cannot push out every later one. The
   // skipped ones are counted.
-  const budgetLeft = maxChars - 80 - (banner ? banner.length + 1 : 0)
+  const banners = [banner, incompleteBanner].filter((b): b is string => !!b)
+  const budgetLeft = maxChars - 80 - banners.reduce((n, b) => n + b.length + 1, 0)
   const lines: string[] = []
   let used = 0
   for (const note of notes) {
@@ -444,7 +468,7 @@ export function coverageNotes(env: VerdictEnvelope, maxChars = Infinity): string
     used = next
   }
   if (lines.length < notes.length) lines.push(`> ℹ️ +${notes.length - lines.length} more note(s) in the verdict envelope.`)
-  if (banner) lines.unshift(banner)
+  lines.unshift(...banners)
   return lines.length ? [...lines, ""] : []
 }
 

@@ -1662,6 +1662,9 @@ export namespace Telemetry {
         failed_files?: number
         /** Distinct models on which a check could not parse the SQL. */
         abstained_models?: number
+        /** The run was held back from approval because it did not complete (an engine
+         *  error, a failed file, or a model without compiled head SQL). */
+        incomplete?: boolean
         /** Advisory AI lane outcome: ok | skipped | timeout | error. */
         ai_state?: string
         ai_duration_ms?: number

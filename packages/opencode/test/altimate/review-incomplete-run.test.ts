@@ -52,6 +52,53 @@ function fake(over: Partial<ReviewRunner> = {}): ReviewRunner {
 }
 
 const modified = { path: "models/m.sql", status: "modified" as const, diff: "-select 1 as id\n+select 2 as id\n" }
+/** The fixed public text of an engine failure (`failure.ts`); the error itself is in the job log. */
+const engineFailed = (check: string, errorClass?: string) =>
+  `The engine call ${check} failed${errorClass ? ` (${errorClass} error)` : ""}. See the job log for details.`
+const unreadable = (side: "head" | "base") => ({
+  reason: `The ${side} version of this file could not be read. See the job log for details.`,
+  kind: "failed" as const,
+  category: "file_unreadable" as const,
+})
+
+/** `errorReason` on `build(n)` stays within a wall-clock bound, and doubling
+ *  the input does not take ~6 times as long. The bound is generous for a
+ *  shared runner (a 13 ms call once took 858 ms in CI); the ratio is what
+ *  catches a quadratic scan. Each size is timed twice and the faster run kept,
+ *  and the ratio is skipped when the smaller input runs in under 1 ms. */
+function expectLinearTime(build: (n: number) => string, n: number) {
+  const time = (input: string) => {
+    let best = Infinity
+    for (let i = 0; i < 2; i++) {
+      const started = performance.now()
+      errorReason(input)
+      best = Math.min(best, performance.now() - started)
+    }
+    return best
+  }
+  const half = time(build(Math.max(1, Math.floor(n / 2))))
+  const full = time(build(n))
+  expect(full).toBeLessThan(2000)
+  if (half >= 1) expect(full).toBeLessThan(half * 6)
+}
+
+/** Captures the job log (stderr) while `fn` runs. */
+async function captureLog<T>(fn: () => Promise<T>): Promise<{ result: T; log: string }> {
+  const lines: string[] = []
+  const stderr = spyOn(process.stderr, "write").mockImplementation(((chunk: any) => {
+    lines.push(String(chunk))
+    return true
+  }) as any)
+  try {
+    return { result: await fn(), log: lines.join("") }
+  } finally {
+    stderr.mockRestore()
+  }
+}
+
+/** A PEM armour line, built at run time so no key-shaped literal sits in the source. */
+const armour = (edge: string, label: string) => `${"-".repeat(5)}${edge} ${label}${"-".repeat(5)}`
+
 const BASE = "select 1 as id"
 const HEAD = "select 2 as id"
 
@@ -141,7 +188,9 @@ describe("a parse failure is an abstention: listed, not an engine error, approva
         method === "altimate_core.structural_diff" ? { success: false, error: "expected 2 arguments, got 1" } : undefined,
       ["dbt_patterns"],
     )
-    expect(env.engineErrors).toEqual([{ method: "structuralDiff", reason: "expected 2 arguments, got 1", count: 1 }])
+    expect(env.engineErrors).toEqual([
+      { method: "structuralDiff", reason: engineFailed("structuralDiff"), count: 1, category: "engine_error" },
+    ])
     expect(env.idealVerdict).not.toBe("APPROVE")
   })
 
@@ -164,7 +213,10 @@ describe("a parse failure is an abstention: listed, not an engine error, approva
       getContent: async (_f, side) => (side === "old" ? BASE : HEAD),
       getCompiled: async (f, side) => (f.endsWith("d.sql") ? "select id from m" : side === "old" ? BASE : HEAD),
     })
-    expect(env.findings.filter((f) => f.category === "lineage_breakage")).toEqual([])
+    // With a downstream model, a possible break is an undecided warning, never a block.
+    expect(env.findings.filter((f) => f.category === "lineage_breakage").map((f) => [f.severity, f.confidence])).toEqual([
+      ["warning", "unknown"],
+    ])
     // Nor as "no column removed": the check did not run, so it is listed.
     expect(env.scope?.unverified).toEqual([
       { path: "models/m.sql", reason: "the column lineage check could not resolve the head's output columns", kind: "abstained" },
@@ -200,6 +252,27 @@ describe("a parse failure is an abstention: listed, not an engine error, approva
       { path: "models/m.sql", reason: "the column lineage check could not parse the SQL", kind: "abstained" },
     ])
     expectAbstained(env, "the column lineage check could not parse the SQL")
+  })
+
+  test("an unresolved head without downstream models is only listed", async () => {
+    const env = await runReview({
+      changedFiles: [modified],
+      config: { ...DEFAULT_REVIEW_CONFIG, reviewers: ["lineage_breakage"] },
+      rubric: DEFAULT_RUBRIC,
+      mode: "gate",
+      runner: fake({
+        async columnLineage(sql: string) {
+          return sql === BASE ? [{ source: "src.id", target: "id" }] : []
+        },
+        async downstreamModels() {
+          return []
+        },
+      }),
+      getContent: async (_f, side) => (side === "old" ? BASE : HEAD),
+      getCompiled: async (_f, side) => (side === "old" ? BASE : HEAD),
+    })
+    expect(env.findings.filter((f) => f.category === "lineage_breakage")).toEqual([])
+    expectAbstained(env, "the column lineage check could not resolve the head's output columns")
   })
 
   test("an empty base lineage (a `select *` base) has nothing to report removed: no finding, no abstention", async () => {
@@ -255,9 +328,7 @@ describe("core's PII `parse_error` is an abstention only when it is a parser mes
 
   test("any other exception: also an engine error, the run is not approved, the rest of the check stands", async () => {
     const env = await runWithCore(piiError("PII pass panicked: index out of bounds"), ["sql_quality"])
-    expect(env.engineErrors).toEqual([
-      expect.objectContaining({ method: "check", reason: "PII pass panicked: index out of bounds" }),
-    ])
+    expect(env.engineErrors).toEqual([expect.objectContaining({ method: "check", reason: engineFailed("check"), category: "engine_error" })])
     // The PII columns are unknown either way, so the model is listed too.
     expect(env.scope?.unverified).toContainEqual({
       path: "models/m.sql",
@@ -307,7 +378,7 @@ describe("core's PII `parse_error` is an abstention only when it is a parser mes
         scope: ACTION_SCOPE,
       })
     })
-    expect(env.engineErrors).toEqual([expect.objectContaining({ method: "check", reason: "PII pass panicked: index out of bounds" })])
+    expect(env.engineErrors).toEqual([expect.objectContaining({ method: "check", reason: engineFailed("check"), category: "engine_error" })])
     const pii = env.findings.filter((f) => f.category === "pii_exposure")
     expect(pii.map((f) => [f.severity, f.confidence])).toEqual([["warning", "unknown"]])
     expect(env.findings.some((f) => f.severity === "critical")).toBe(false)
@@ -385,17 +456,13 @@ describe("a schema file whose content could not be read is not reviewed clean", 
     expect(read.findings.map((f) => f.title)).toEqual(["schema.yml: unique test removed from orders.id"])
 
     const env = await run("modified", async (_f, side) => (side === "old" ? undefined : doc("[]")))
-    expect(env.scope?.unverified).toEqual([
-      { path: "models/schema.yml", reason: "review failed for this file: the base version could not be read", kind: "failed" },
-    ])
+    expect(env.scope?.unverified).toEqual([{ path: "models/schema.yml", ...unreadable("base") }])
     expect(env.idealVerdict).not.toBe("APPROVE")
   })
 
   test("the head side resolves to undefined: failed; an added file has no base to read", async () => {
     const env = await run("modified", async (_f, side) => (side === "old" ? doc("[unique]") : undefined))
-    expect(env.scope?.unverified).toEqual([
-      { path: "models/schema.yml", reason: "review failed for this file: the head version could not be read", kind: "failed" },
-    ])
+    expect(env.scope?.unverified).toEqual([{ path: "models/schema.yml", ...unreadable("head") }])
     const added = await run("added", async (_f, side) => (side === "new" ? doc("[unique]") : undefined))
     expect(added.scope?.unverified).toBeUndefined()
   })
@@ -422,7 +489,7 @@ describe("the engine-failure note survives a busy comment", () => {
       expect(notes.some((n) => /\+\d+ more note/.test(n))).toBe(true)
     }
     // Without a budget the details are there in full.
-    expect(coverageNotes(env).some((n) => n.includes("Engine checks that failed and did not run: check1 ×1"))).toBe(true)
+    expect(coverageNotes(env).some((n) => n.includes("Engine checks that failed and did not run: `check1` ×1"))).toBe(true)
   })
 
   test("a note that does not fit is skipped, not the end of the list", () => {
@@ -431,7 +498,8 @@ describe("the engine-failure note survives a busy comment", () => {
       tier: "lite",
       mode: "gate",
       scope: { outOfScopeFiles: 3 },
-      engineErrors: [{ method: "check", reason: "placeholder engine failure ".repeat(8), count: 1 }],
+      // Reasons are not shown; many long check names make the note too long.
+      engineErrors: Array.from({ length: 8 }, (_, i) => ({ method: `placeholder_check_with_a_long_name_${i}`, reason: "r", count: 1 })),
     })
     const notes = coverageNotes(env, 330)
     expect(notes.some((n) => n.includes("Engine checks that failed"))).toBe(false)
@@ -458,6 +526,56 @@ describe("the engine-failure note survives a busy comment", () => {
     for (const r of reasons) expect(lines[0]).toContain(r)
   })
 
+  test("the files that hold back approval are named whatever the budget, ahead of abstentions", () => {
+    const long = (i: number) => `models/marts/finance/revenue_recognition/subscriptions/v2/int_revenue_schedule_component_${i}.sql`
+    const abst = (p: string, reason: string) => ({ path: p, reason, kind: "abstained" as const })
+    // Many abstention groups and base gaps, and one head without compiled SQL that sorts last.
+    const unverified = [
+      ...Array.from({ length: 6 }, (_, i) => abst(long(i), "the PII check could not analyse this model")),
+      ...Array.from({ length: 6 }, (_, i) => abst(long(10 + i), "the column lineage check could not resolve the head's output columns")),
+      abst(long(20), "the PII check could not analyse this model"),
+      abst(long(20), "the SQL check could not parse the SQL"),
+      abst(long(21), "the structural diff check could not parse the SQL"),
+      ...Array.from({ length: 5 }, (_, i) => ({
+        path: long(30 + i),
+        reason: "no compiled SQL for the base (compile the base into target-base)",
+        kind: "not_compiled" as const,
+        side: "base" as const,
+      })),
+      { path: long(99), reason: "no compiled SQL for the head (run dbt compile)", kind: "not_compiled" as const, side: "head" as const },
+    ]
+    const headGap = buildEnvelope({ findings: [], tier: "full", mode: "gate", scope: { unverified } })
+    const md = renderSummary(headGap)
+    expect(md).toContain(`1 file(s) failed review or have no compiled head SQL; this verdict is not a clean approval: \`${long(99)}\``)
+    // The group itself leads the notes.
+    expect(md.split("\n").find((l) => l.includes("not fully verified"))).toContain(long(99))
+    // Eight abstention groups and one failed file whose path sorts after them.
+    const methods = ["column-lineage", "equivalence", "source-filter", "PII", "grain"]
+    const combos = [[0], [1], [2], [3], [0, 1], [0, 2], [1, 2], [0, 1, 2, 3]]
+    const many = combos.flatMap((c, i) =>
+      c.map((k) => abst(`models/marts/finance/revenue/fct_revenue_recognition_schedule_${i}.sql`, `the ${methods[k]} check could not parse the SQL`)),
+    )
+    many.push({
+      path: "models/marts/core/dim_customers.sql",
+      reason: "review failed for this file: ENOENT: no such file or directory",
+      kind: "failed",
+    } as any)
+    const failed = renderSummary(buildEnvelope({ findings: [], tier: "full", mode: "gate", scope: { unverified: many } }))
+    expect(failed).toContain("1 file(s) failed review or have no compiled head SQL; this verdict is not a clean approval: `models/marts/core/dim_customers.sql`")
+    expect(failed.split("\n").find((l) => l.includes("not fully verified"))).toContain("dim_customers.sql")
+  })
+
+  test("an incomplete run without findings says so in its headline", () => {
+    const env = buildEnvelope({
+      findings: [],
+      tier: "lite",
+      mode: "gate",
+      scope: { unverified: [{ path: "models/m.sql", reason: "r", kind: "failed" }] },
+    })
+    expect(verdictHeadline(env)).toBe("💬 Reviewed with comments — no findings, the review did not complete (lite tier)")
+    expect(verdictHeadline(buildEnvelope({ findings: [], tier: "lite", mode: "gate" }))).toBe("✅ Approved — no findings (lite tier)")
+  })
+
   test("the compile hint follows the entry kind, not its wording, and is shown once", () => {
     const failed = { path: "models/b.sql", reason: "review failed for this file: compiled SQL missing", kind: "failed" as const }
     const notes = (unverified: any[]) => coverageNotes(buildEnvelope({ findings: [], tier: "lite", mode: "gate", scope: { unverified } }))
@@ -472,7 +590,9 @@ describe("the engine-failure note survives a busy comment", () => {
         ]),
       ),
     ).toBe(1)
-    expect(notes([failed]).find((n) => n.includes("models/b.sql"))).toContain("1 file(s) not fully verified")
+    expect(notes([failed]).find((n) => n.includes("models/b.sql") && !n.includes("not a clean approval"))).toContain(
+      "1 file(s) not fully verified",
+    )
   })
 
   test("every not-fully-verified line names a file, within the default comment budget", () => {
@@ -608,17 +728,13 @@ describe("a model whose content could not be read is not reviewed clean", () => 
 
   test("head resolves to undefined: failed, not APPROVE", async () => {
     const env = await run(modified, async (_f, side) => (side === "old" ? BASE : undefined))
-    expect(env.scope?.unverified).toEqual([
-      { path: "models/m.sql", reason: "review failed for this file: the head version could not be read", kind: "failed" },
-    ])
+    expect(env.scope?.unverified).toEqual([{ path: "models/m.sql", ...unreadable("head") }])
     expect(env.idealVerdict).not.toBe("APPROVE")
   })
 
   test("base resolves to undefined for a file with an old side: failed", async () => {
     const env = await run(modified, async (_f, side) => (side === "new" ? HEAD : undefined))
-    expect(env.scope?.unverified).toEqual([
-      { path: "models/m.sql", reason: "review failed for this file: the base version could not be read", kind: "failed" },
-    ])
+    expect(env.scope?.unverified).toEqual([{ path: "models/m.sql", ...unreadable("base") }])
     expect(env.idealVerdict).not.toBe("APPROVE")
   })
 
@@ -669,9 +785,9 @@ describe("engine error reasons never carry secret text", () => {
       `SharedAccessSignature=${S}`,
       `credentials=${S}`,
       `password => ${S}`,
-      `private_key: -----BEGIN PRIVATE KEY-----\n${S}\n-----END PRIVATE KEY-----`,
-      `{"private_key": "-----BEGIN RSA PRIVATE KEY-----\\n${S}\\n-----END RSA PRIVATE KEY-----\\n"}`,
-      `-----BEGIN PRIVATE KEY-----\n${S} (cut off)`,
+      `private_key: ${armour("BEGIN", "PRIVATE KEY")}\n${S}\n${armour("END", "PRIVATE KEY")}`,
+      `{"private_key": "${armour("BEGIN", "RSA PRIVATE KEY")}\\n${S}\\n${armour("END", "RSA PRIVATE KEY")}\\n"}`,
+      `${armour("BEGIN", "PRIVATE KEY")}\n${S} (cut off)`,
     ])
       expect(errorReason(c)).not.toContain(S)
   })
@@ -690,12 +806,10 @@ describe("engine error reasons never carry secret text", () => {
   })
 
   test("a huge message is masked in milliseconds", () => {
-    for (const big of ["a-".repeat(50000), "a_".repeat(100000), "token=".repeat(30000), `'password'="${"\\a".repeat(50000)}`]) {
-      const started = performance.now()
-      errorReason(big)
-      // Wall clock on a shared runner: the bound only has to catch a non-linear scan.
-      expect(performance.now() - started).toBeLessThan(2000)
-    }
+    expectLinearTime((n) => "a-".repeat(n), 50000)
+    expectLinearTime((n) => "a_".repeat(n), 100000)
+    expectLinearTime((n) => "token=".repeat(n), 30000)
+    expectLinearTime((n) => `'password'="${"\\a".repeat(n)}`, 50000)
     // Masking still precedes the cut for what is kept.
     expect(errorReason(`${"x ".repeat(40)}password='placeholder two words' tail`)).not.toContain("placeholder")
   })
@@ -780,11 +894,8 @@ describe("engine error reasons never carry secret text", () => {
     }
     // Exemptions without anything behind them still hold.
     for (const c of ["max_tokens=4096", "PWD=/home/runner", "Unexpected token: FROM; check syntax"]) expect(errorReason(c)).toBe(c)
-    // Linear: a generous bound, far above the few milliseconds it takes.
-    const started = performance.now()
-    errorReason(`PWD=${a};`.repeat(50000) + "x;".repeat(50000))
-    errorReason("pwd= " + "a: ".repeat(300000))
-    expect(performance.now() - started).toBeLessThan(2000)
+    expectLinearTime((n) => `PWD=${a};`.repeat(n) + "x;".repeat(n), 50000)
+    expectLinearTime((n) => "pwd= " + "a: ".repeat(n), 300000)
   })
 
   test("numbers are exempt only for count keys; npm `_auth`, PGP keys and JWTs are masked", () => {
@@ -796,7 +907,9 @@ describe("engine error reasons never carry secret text", () => {
     expect(errorReason("auth_token=123456")).toBe("auth_token=[REDACTED]")
     expect(errorReason("max_tokens: 4096 exceeded")).toBe("max_tokens: 4096 exceeded")
     expect(errorReason(`config: _auth=${Buffer.from("placeholder:placeholder").toString("base64")} rest`)).toBe("config: _auth=[REDACTED] rest")
-    expect(errorReason("-----BEGIN PGP PRIVATE KEY BLOCK-----\nplaceholder\n-----END PGP PRIVATE KEY BLOCK----- after")).toBe("[REDACTED] after")
+    expect(
+      errorReason(`${armour("BEGIN", "PGP PRIVATE KEY BLOCK")}\nplaceholder\n${armour("END", "PGP PRIVATE KEY BLOCK")} after`),
+    ).toBe("[REDACTED] after")
     expect(errorReason(`got ${placeholderJwt} back`)).toBe("got [REDACTED] back")
   })
 
@@ -810,11 +923,10 @@ describe("engine error reasons never carry secret text", () => {
     expect(errorReason(`connect failed:${" ".repeat(20000)}postgres://dbuser:placeholderpw@host/db`)).toBe(
       "connect failed: postgres://[REDACTED]@host/db",
     )
-    for (const big of ["a://".repeat(5000), ("a".repeat(39) + "token").repeat(400), `password${" ".repeat(16000)}x`, "-----BEGIN KEY-----".repeat(1000)]) {
-      const started = performance.now()
-      errorReason(big)
-      expect(performance.now() - started).toBeLessThan(50)
-    }
+    expectLinearTime((n) => "a://".repeat(n), 5000)
+    expectLinearTime((n) => ("a".repeat(39) + "token").repeat(n), 400)
+    expectLinearTime((n) => `password${" ".repeat(n)}x`, 16000)
+    expectLinearTime((n) => armour("BEGIN", "KEY").repeat(n), 1000)
   })
 
   test("a credential key with a prefix is masked whole", () => {
@@ -859,10 +971,7 @@ describe("engine error reasons never carry secret text", () => {
     // A URL the bounded pass handled, or one without userinfo, is unchanged by the second pass.
     expect(errorReason("postgres://u:pw@db.example/x")).toBe("postgres://[REDACTED]@db.example/x")
     expect(errorReason("see https://docs.example/a/b")).toBe("see https://docs.example/a/b")
-    const big = `x://${"a".repeat(500000)}@${"b".repeat(500000)} ${"y://".repeat(20000)}`
-    const started = performance.now()
-    errorReason(big)
-    expect(performance.now() - started).toBeLessThan(200)
+    expectLinearTime((n) => `x://${"a".repeat(n)}@${"b".repeat(n)} ${"y://".repeat(n / 25)}`, 500000)
   })
 
   test("`Basic`/`Bearer` mask any value that is not a diagnostic word", () => {
@@ -950,9 +1059,15 @@ describe("engine error reasons never carry secret text", () => {
           : { success: true, data: {} }) as any)
       const runner = createDispatcherRunner({ manifestPath })
       expect(await runner.dataDiff!(BASE, HEAD, ["id"])).toBeNull()
-      expect(runner.failures!()).toEqual([{ method: "dataDiff", reason: "data.diff failed (query error)", count: 1 }])
-      const summary = renderSummary(buildEnvelope({ findings: [], tier: "full", mode: "gate", engineErrors: runner.failures!() }))
-      expect(summary).not.toContain("jane")
+      const { log } = await captureLog(async () => runner.dataDiff!(BASE, HEAD, ["id"]))
+      expect(runner.failures!()).toEqual([
+        { method: "dataDiff", reason: engineFailed("dataDiff", "query"), count: 2, category: "engine_error" },
+      ])
+      const env = buildEnvelope({ findings: [], tier: "full", mode: "gate", engineErrors: runner.failures!() })
+      expect(renderSummary(env) + JSON.stringify(env)).not.toContain("jane")
+      // The driver's message is in the job log, under the same category and check.
+      expect(log).toContain("altimate review: engine_error check=dataDiff:")
+      expect(log).toContain("jane@example.invalid")
     })
   })
 
@@ -960,6 +1075,8 @@ describe("engine error reasons never carry secret text", () => {
     for (const error of [
       "SQL execution failed for task t1: Error: No default warehouse configured.",
       "SQL execution failed for task t1: Error: Snowflake driver not installed.\nInstall it with the warehouse_install_driver tool",
+      "Cannot find module 'snowflake-sdk' from '/app/drivers/snowflake.js'",
+      "Cannot find package '@altimateai/drivers/postgres' imported from /app/registry.js",
     ])
       await withManifest(async (manifestPath) => {
         spy?.mockRestore()
@@ -971,11 +1088,41 @@ describe("engine error reasons never carry secret text", () => {
       })
   })
 
+  test("a missing module that is not a warehouse driver is an engine error, not a skip", async () => {
+    await withManifest(async (manifestPath) => {
+      spy?.mockRestore()
+      spy = spyOn(Dispatcher, "call").mockImplementation((async (method: string) =>
+        method === "data.diff" ? { success: false, error: "Cannot find module './diff-helpers' from '/app/data/diff.js'" } : { success: true, data: {} }) as any)
+      const runner = createDispatcherRunner({ manifestPath })
+      expect(await runner.dataDiff!(BASE, HEAD, ["id"])).toBeNull()
+      expect(runner.failures!().map((f) => f.method)).toEqual(["dataDiff"])
+    })
+  })
+
+  test("an engine answer with non-object data is an engine error, not a clean result", async () => {
+    const env = await runWithCore(
+      (method) => (method.startsWith("altimate_core.") ? { success: true, data: "garbage" } : undefined),
+      ["sql_quality"],
+    )
+    expect(env.engineErrors?.some((e) => e.method === "check" && e.reason === engineFailed("check"))).toBe(true)
+    expect(env.idealVerdict).not.toBe("APPROVE")
+  })
+
+  test("the AI lane's reason is shown as the fixed text the lane recorded", () => {
+    const env = buildEnvelope({
+      findings: [],
+      tier: "lite",
+      mode: "gate",
+      ai: { state: "error", reason: "the model request failed. See the job log for details." },
+    })
+    expect(renderSummary(env)).toContain("Advisory AI review failed: the model request failed. See the job log for details.")
+  })
+
   test("a connection that is not found is a skip only when no warehouse was named", async () => {
     const error = 'SQL execution failed for task t1: Error: Connection "prod_typo" not found. Available: ci'
     for (const [warehouse, failures] of [
       [undefined, []],
-      ["prod_typo", [{ method: "dataDiff", reason: "data.diff failed (connection error)", count: 1 }]],
+      ["prod_typo", [{ method: "dataDiff", reason: engineFailed("dataDiff", "connection"), count: 1, category: "engine_error" }]],
     ] as const)
       await withManifest(async (manifestPath) => {
         spy?.mockRestore()
@@ -996,7 +1143,9 @@ describe("engine error reasons never carry secret text", () => {
       scope: { unverified: [{ path: "models/m.sql", reason: "boom `@octocat`", kind: "failed" }] },
     })
     const summary = renderSummary(env)
-    expect(summary).toContain("check ×1 (`failed near @octocat <!-- x`)")
+    // An engine error shows its check and count only; a reason is a code span.
+    expect(summary).toContain("Engine checks that failed and did not run: `check` ×1. See the job log for details.")
+    expect(summary).not.toContain("failed near")
     expect(summary).toContain("not fully verified — `` boom `@octocat` ``")
   })
 })
@@ -1110,16 +1259,19 @@ describe("SQL the engine cannot parse does not hold back approval", () => {
   }, 60000)
 })
 
-describe("network fetches of the target branch are bounded", () => {
+// The fake `git` is a POSIX shell script.
+describe.skipIf(process.platform === "win32")("network fetches of the target branch are bounded", () => {
   test("a fetch that hangs times out and falls through to 'not available'", async () => {
     await using tmp = await tmpdir({ git: true })
     await using bin = await tmpdir()
     const realGit = execFileSync("which", ["git"]).toString().trim()
+    // A duration no other process on the host uses, so the scan below finds only this test's sleep.
+    const marker = `23.${process.pid % 1000}${Math.floor(Math.random() * 1000)}`
     // A `git` whose network fetch never returns; everything else is real git.
     writeFileSync(
       path.join(bin.path, "git"),
       // The fetch leaves a child of its own, as git's remote helper does.
-      `#!/bin/sh\nif [ "$1" = fetch ]; then sleep 23 & wait; fi\nexec "${realGit}" "$@"\n`,
+      `#!/bin/sh\nif [ "$1" = fetch ]; then sleep ${marker} & wait; fi\nexec "${realGit}" "$@"\n`,
     )
     chmodSync(path.join(bin.path, "git"), 0o755)
     execFileSync("git", ["remote", "add", "origin", "https://example.invalid/repo.git"], { cwd: tmp.path })
@@ -1136,9 +1288,39 @@ describe("network fetches of the target branch are bounded", () => {
     expect(Date.now() - started).toBeLessThan(5000)
     // The whole fetch was killed, its child included.
     await new Promise((resolve) => setTimeout(resolve, 200))
-    const left = execFileSync("ps", ["-axo", "command"]).toString().split("\n").filter((l) => l.trim() === "sleep 23")
+    const left = execFileSync("ps", ["-axo", "command"]).toString().split("\n").filter((l) => l.trim() === `sleep ${marker}`)
     expect(left).toEqual([])
   }, 10000)
+
+  test("a Ctrl-C while fetching leaves no fetch running", async () => {
+    await using tmp = await tmpdir({ git: true })
+    await using bin = await tmpdir()
+    const realGit = execFileSync("which", ["git"]).toString().trim()
+    const marker = `24.${process.pid % 1000}${Math.floor(Math.random() * 1000)}`
+    writeFileSync(path.join(bin.path, "git"), `#!/bin/sh\nif [ "$1" = fetch ]; then sleep ${marker} & wait; fi\nexec "${realGit}" "$@"\n`)
+    chmodSync(path.join(bin.path, "git"), 0o755)
+    execFileSync("git", ["remote", "add", "origin", "https://example.invalid/repo.git"], { cwd: tmp.path })
+    const script = path.join(bin.path, "fetch.ts")
+    const gitModule = path.join(import.meta.dir, "../../src/altimate/review/git.ts")
+    writeFileSync(
+      script,
+      `const { resolveHeadRef } = await import(${JSON.stringify(gitModule)})\n` +
+        `await resolveHeadRef("origin/feature", ${JSON.stringify(tmp.path)}, 60000).catch(() => {})\n`,
+    )
+    const child = Bun.spawn([process.execPath, script], {
+      env: { ...process.env, PATH: `${bin.path}${path.delimiter}${process.env.PATH}` },
+      stdout: "ignore",
+      stderr: "ignore",
+    })
+    const running = () =>
+      execFileSync("ps", ["-axo", "command"]).toString().split("\n").filter((l) => l.trim() === `sleep ${marker}`).length
+    for (let i = 0; i < 100 && running() === 0; i++) await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(running()).toBe(1)
+    child.kill("SIGINT")
+    await child.exited
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    expect(running()).toBe(0)
+  }, 20000)
 
   test("a timeout while deepening the head is reported, not swallowed", async () => {
     await using origin = await tmpdir({ git: true })
@@ -1172,7 +1354,7 @@ describe("network fetches of the target branch are bounded", () => {
     }
   }, 20000)
 
-  test("a long fetch error is reported by its fatal line, else its last complete line", async () => {
+  test("a long fetch error is logged by its fatal line, else its last complete line", async () => {
     await using tmp = await tmpdir({ git: true })
     await using bin = await tmpdir()
     const realGit = execFileSync("which", ["git"]).toString().trim()
@@ -1190,19 +1372,27 @@ describe("network fetches of the target branch are bounded", () => {
           `#!/bin/sh\nif [ "$1" = fetch ]; then i=0; while [ $i -lt 300 ]; do echo "remote: placeholder progress line $i" >&2; i=$((i+1)); done; ${tail}; exit 128; fi\nexec "${realGit}" "$@"\n`,
         )
         chmodSync(path.join(bin.path, "git"), 0o755)
-        const err = await resolveReviewBase({ cwd: tmp.path, env: { GITHUB_BASE_REF: "release" } }).catch((e: Error) => e)
-        expect(String((err as Error).message)).toContain(`not available locally (${expected})`)
+        const { result: err, log } = await captureLog(() =>
+          resolveReviewBase({ cwd: tmp.path, env: { GITHUB_BASE_REF: "release" } }).catch((e: Error) => e),
+        )
+        // The error says what failed; git's line is in the job log.
+        expect(String((err as Error).message)).toContain(
+          "not available locally (git fetch failed with exit code 128; see the job log for details)",
+        )
+        expect(log).toContain(`altimate review: git_fetch_failed code=128: ${expected}`)
       }
     } finally {
       process.env.PATH = savedPath
     }
   }, 20000)
 
-  test("a fetch that fails says why (git's fatal line)", async () => {
+  test("a fetch that fails says what failed, and the job log says why (git's fatal line)", async () => {
     await using tmp = await tmpdir({ git: true })
     execFileSync("git", ["remote", "add", "origin", path.join(tmp.path, "no-such-remote")], { cwd: tmp.path })
-    await expect(resolveReviewBase({ cwd: tmp.path, env: { GITHUB_BASE_REF: "release" } })).rejects.toThrow(
-      /not available locally \(fatal: .*does not appear to be a git repository\)/,
+    const { result: err, log } = await captureLog(() =>
+      resolveReviewBase({ cwd: tmp.path, env: { GITHUB_BASE_REF: "release" } }).catch((e: Error) => e),
     )
+    expect(String((err as Error).message)).toMatch(/not available locally \(git fetch failed with exit code \d+; see the job log for details\)/)
+    expect(log).toMatch(/altimate review: git_fetch_failed code=\d+: fatal: .*does not appear to be a git repository/)
   }, 20000)
 })
