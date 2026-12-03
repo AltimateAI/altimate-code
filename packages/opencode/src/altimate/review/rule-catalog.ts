@@ -3,6 +3,7 @@ import { type ChangedFile, fileKind } from "./diff-filter"
 import { type Rubric, clampSeverity, exclusionReason } from "./rubric"
 import path from "node:path"
 import { createHash } from "node:crypto"
+import { capabilityFor, type AdapterCapability } from "./adapter-capabilities"
 
 /**
  * Declarative rule catalog for dbt/SQL PR review.
@@ -58,12 +59,27 @@ export interface Rule {
    *  `evidence.result.columns` / `items` so the orchestrator can reconcile each
    *  column (and its `AS` alias) with the base. */
   capturesColumns?: RegExp
+  /**
+   * Engine-dependent rule: fires as written where this capability is true for
+   * the project's adapter; where it is false, fires with `portabilityBody`
+   * instead, tagged as portability (dropped for single-engine projects, kept
+   * for packages).
+   */
+  dialectGate?: keyof Omit<AdapterCapability, "sources">
+  portabilityBody?: string
+  /** Match `added` outside quoted strings only (e.g. `'2024/01/15'` is not a division). */
+  ignoreStrings?: boolean
   example: RuleExample
   counter?: RuleExample
 }
 
 function modelName(p: string): string {
   return path.basename(p).replace(/\.(sql|py)$/i, "")
+}
+
+/** Replace quoted string contents so text inside literals can't match. */
+function stripStrings(s: string): string {
+  return s.replace(/'(?:[^']|'')*'/g, "''").replace(/"(?:[^"\\]|\\.)*"/g, '""')
 }
 
 function stripComments(s: string): string {
@@ -107,7 +123,7 @@ export function ruleMatches(rule: Rule, input: RuleInput): boolean {
   let relevant = false
   if (rule.added) {
     const hit = input.added.some((l) => {
-      const s = stripComments(l)
+      const s = rule.ignoreStrings ? stripStrings(stripComments(l)) : stripComments(l)
       return rule.added!.test(s) && !(rule.unless && rule.unless.test(s))
     })
     if (!hit) return false
@@ -1062,9 +1078,21 @@ export interface FinalOutputs {
    *  `ParsedSelects.unmodelled`, `misread` and `unknownSources`): its outputs
    *  may be incomplete. */
   unfollowed: boolean
+  /** The final projection's output names in column order, with a `*` (plain,
+   *  qualified, or with `exclude` / `except` / `replace` / `rename`) expanded
+   *  over CTEs and subqueries whose columns are all known; `undefined` for an
+   *  unnamed column. The whole list is `undefined` when it cannot be told: a
+   *  `*` over a table, a `ref()` or an unknown layout, or a query the parser
+   *  does not model. A source it cannot name (`(values …) m(id, label)`) does
+   *  not matter when the projection names its columns. */
+  columns?: Array<string | undefined>
 }
 
-interface ScopeOutputs extends Omit<FinalOutputs, "passthrough" | "starRaw" | "prefixes" | "bodies" | "bodyTexts" | "rootText" | "unfollowed" | "unionStar" | "unionBranches"> {
+interface ScopeOutputs
+  extends Omit<
+    FinalOutputs,
+    "passthrough" | "starRaw" | "prefixes" | "bodies" | "bodyTexts" | "rootText" | "unfollowed" | "unionStar" | "unionBranches" | "columns"
+  > {
   /** `*` items, whose columns pass through unnamed (`select * from customers`). */
   stars: Array<{ branch: number; qualifier?: string }>
   /** The output names in column order (`undefined` for an unnamed one), when
@@ -1981,7 +2009,57 @@ export function finalOutputs(sql: string): FinalOutputs {
   const rootText = textOf(rootBody.replace(/;\s*$/, ""))
   const rootBranches = new Set((byScope.get(ROOT_SCOPE) ?? []).map((i) => i.branch)).size
   const unionStar = rootBranches > 1 && stars.some((st) => st.branch > 0 || !layout)
-  return { raw, names, lineage, reads, unmapped, passthrough: stars.length > 0, starRaw, prefixes, bodies, bodyTexts, rootText, unionStar, unionBranches: rootBranches, unfollowed: unmodelled || misread || unknownSources.size > 0 }
+  // The root's columns in order, from an allow-list of shapes: a scope whose
+  // `*` is expanded, or that is a UNION, must have the plain shape `plainShape`
+  // accepts, and each `*` must span only CTEs or subqueries whose own columns
+  // are known the same way. A modified `*` applies its exclusions and renames.
+  // Anything else is unknown, and stays unknown through every scope that
+  // expands it.
+  const strictMemo = new Map<string, Array<string | undefined> | undefined>()
+  const strictLayout = (scope: string, seen: Set<string>): Array<string | undefined> | undefined => {
+    if (strictMemo.has(scope)) return strictMemo.get(scope)
+    strictMemo.set(scope, undefined) // a scope that reads itself has no known layout
+    const result = strictLayoutOf(scope, seen)
+    strictMemo.set(scope, result)
+    return result
+  }
+  const strictLayoutOf = (scope: string, seen: Set<string>): Array<string | undefined> | undefined => {
+    const all = byScope.get(scope) ?? []
+    const items = all.filter((i) => i.branch === 0).sort((a, b) => a.position - b.position)
+    if (!items.length) return undefined
+    const body = scope === ROOT_SCOPE ? rootBody : scopeBody.get(scope)
+    const expands = all.some((i) => STAR_PREFIX.test(i.text))
+    if ((expands || all.some((i) => i.branch > 0)) && (body === undefined || !plainShape(body))) return undefined
+    const key = `${scope}#0`
+    const inner = new Set([...seen, scope])
+    const out: Array<string | undefined> = []
+    for (const item of items) {
+      if (!STAR_PREFIX.test(item.text)) {
+        if (UNNAMED_COLUMNS.test(item.text)) return undefined
+        out.push(item.name)
+        continue
+      }
+      const star = starItem(item.text)
+      if (!star || star.opaque || merged.has(key)) return undefined
+      const q = star.qualifier
+      // An unqualified `*` spans every source, so one the parser cannot name
+      // (`(values …) m(id, label)`) makes its columns unknown.
+      if (!q && unknownSources.has(key)) return undefined
+      const srcs = (sources.get(key) ?? []).filter((src) => !q || src.alias === q || src.name === q)
+      const parts = srcs.map((src) => (isDerived(src, scope, seen) ? strictLayout(src.name, inner) : undefined))
+      if (!srcs.length || parts.some((part) => !part)) return undefined
+      for (const column of parts.flatMap((part) => part!)) {
+        if (column === undefined) return undefined
+        out.push(...star.outputs(column))
+      }
+    }
+    // Two outputs under one name: engines rename or reject them.
+    const named = out.filter((c): c is string => !!c).map((c) => c.toLowerCase())
+    if (new Set(named).size !== named.length) return undefined
+    return out
+  }
+  const rootColumns = () => (unmodelled || misread ? undefined : strictLayout(ROOT_SCOPE, new Set()))
+  return { raw, names, lineage, reads, unmapped, passthrough: stars.length > 0, starRaw, prefixes, bodies, bodyTexts, rootText, unionStar, unionBranches: rootBranches, unfollowed: unmodelled || misread || unknownSources.size > 0, columns: rootColumns() }
 }
 
 /** A Jinja statement tag that emits no text of its own: control flow and `set`. */
@@ -2109,11 +2187,136 @@ interface StarItem {
   /** The names `column` leaves the star under: none when it is excluded or
    *  replaced by an expression, its new name when renamed. */
   carries: (column: string) => string[]
+  /** The output column `column` becomes, raw or not: none when excluded, its
+   *  new name when renamed (a `replace` keeps the slot and the name). */
+  outputs: (column: string) => string[]
 }
 
 const STAR_ONLY_CALL = new RegExp(String.raw`(?<![\w$."\x60])([A-Za-z_][\w$]*)\s*\(\s*(?:${SEGMENT}\s*\.\s*)*\*\s*\)`, "g")
 const STAR_HEAD = new RegExp(String.raw`^((?:${SEGMENT}\s*\.\s*)*)\*`)
 const SEGMENT_ONLY = new RegExp(String.raw`^${SEGMENT}$`)
+
+/** Words that are never a source's alias: join and clause keywords, and the
+ *  FROM-item modifiers whose columns `plainShape` does not follow. */
+const PLAIN_NOT_ALIAS = new Set(
+  ("select from where group order by limit qualify having window offset fetch into for union intersect except minus " +
+    "join inner left right full outer cross natural lateral on using as pivot unpivot match_recognize tablesample " +
+    "sample at before changes asof positional semi anti view with ordinality values table unnest connect start").split(" "),
+)
+const CLAUSE_WORDS = new Set("where group order limit qualify having window offset fetch into for union intersect except minus".split(" "))
+const JOIN_LEAD = new Set("join inner left right full cross natural lateral asof positional semi anti".split(" "))
+
+/**
+ * Whether a select's text (a CTE or subquery body, or the final query) has a
+ * shape whose output columns the parser follows: `select [distinct] … from`
+ * plain sources (names or parenthesised subqueries, with an optional alias
+ * and no column list) joined by `,` or `[inner|left|right|full [outer]|cross]
+ * join … on …|using (…)`, then only `where`, `group by`, `qualify`,
+ * `order by`, `limit`, and branches joined by `union [all]`. Anything else
+ * (`pivot`, `unpivot`, `match_recognize`, `lateral`, table functions,
+ * `tablesample`, `at`/`changes`, `natural`/`asof`/`positional` joins,
+ * `union by name`, `intersect`, `except`, `minus`, `having`, `window`, `into`,
+ * …) is not followed.
+ */
+function plainShape(body: string): boolean {
+  let text = body.replace(/'(?:[^']|'')*'/g, "''").replace(/;\s*$/, "")
+  // Each parenthesised group (a subquery, a call's arguments) becomes `()`.
+  let flat = ""
+  for (let i = 0, depth = 0; i < text.length; i++) {
+    const c = text[i]
+    if (c === "(") {
+      if (depth++ === 0) flat += " () "
+    } else if (c === ")") depth = Math.max(0, depth - 1)
+    else if (depth === 0) flat += c
+  }
+  text = flat
+  const tokens = [...text.matchAll(/"(?:[^"]|"")*"|`[^`]*`|\[[^\]]*\]|[A-Za-z_][\w$]*|\(\)|''|\d+(?:\.\d+)?|[^\s\w]/g)].map((m) => m[0])
+  const word = (t: string | undefined) => (t && /^[A-Za-z_]/.test(t) ? t.toLowerCase() : undefined)
+  const isName = (t: string | undefined) => !!t && (/^["`[]/.test(t) || (!!word(t) && !PLAIN_NOT_ALIAS.has(word(t)!)))
+  let i = 0
+  const at = (k = 0) => word(tokens[i + k])
+  const end = () => i >= tokens.length
+  // `[inner|left|right|full [outer]|cross] join`; any other join word fails.
+  const join = (): boolean | undefined => {
+    const w = at()
+    if (w === "join") return (i += 1), true
+    if (w === "inner" || w === "cross") return at(1) === "join" ? ((i += 2), true) : false
+    if (w === "left" || w === "right" || w === "full") {
+      if (at(1) === "join") return (i += 2), true
+      if (at(1) === "outer" && at(2) === "join") return (i += 3), true
+      return false
+    }
+    return JOIN_LEAD.has(w ?? "") ? false : undefined
+  }
+  const source = (): boolean => {
+    if (tokens[i] === "()") i++
+    else if (isName(tokens[i])) {
+      i++
+      while (tokens[i] === "." && isName(tokens[i + 1])) i += 2
+    } else return false
+    if (at() === "as") {
+      if (!isName(tokens[i + 1])) return false
+      i += 2
+    } else if (isName(tokens[i])) i++
+    // A column list after the alias, or a call (a table function), renames or
+    // computes columns.
+    return tokens[i] !== "()" && tokens[i] !== "."
+  }
+  const branch = (): boolean => {
+    if (at() !== "select") return false
+    i++
+    if (at() === "distinct") i++
+    while (!end() && at() !== "from") {
+      if (CLAUSE_WORDS.has(at() ?? "")) return tail()
+      i++
+    }
+    if (end()) return true
+    i++ // from
+    if (!source()) return false
+    for (;;) {
+      if (end()) return true
+      if (tokens[i] === ",") {
+        i++
+        if (!source()) return false
+        continue
+      }
+      const j = join()
+      if (j === false) return false
+      if (j === true) {
+        if (!source()) return false
+        if (at() === "using") {
+          if (tokens[i + 1] !== "()") return false
+          i += 2
+        } else if (at() === "on") {
+          i++
+          while (!end() && tokens[i] !== "," && !CLAUSE_WORDS.has(at() ?? "") && !(JOIN_LEAD.has(at() ?? "") && tokens[i + 1] !== "()")) i++
+        }
+        continue
+      }
+      return tail()
+    }
+  }
+  // `where`, `group by`, `qualify`, `order by`, `limit`, in any order, then
+  // the end or `union [all]` and another branch.
+  const tail = (): boolean => {
+    for (;;) {
+      if (end()) return true
+      const w = at()
+      if (w === "union") {
+        i++
+        if (at() === "all") i++
+        return branch()
+      }
+      if (w === "group" || w === "order") {
+        if (at(1) !== "by") return false
+        i += 2
+      } else if (w === "where" || w === "qualify" || w === "limit") i++
+      else return false
+      while (!end() && !CLAUSE_WORDS.has(at() ?? "")) i++
+    }
+  }
+  return branch()
+}
 
 function starItem(text: string): StarItem | undefined {
   const head = STAR_HEAD.exec(text)
@@ -2121,7 +2324,7 @@ function starItem(text: string): StarItem | undefined {
     // A positional column (`$2`), a column pattern (`columns('ss.')`) or a name
     // resolved at run time (`identifier('ssn')`, `identifier($col)`) names nothing.
     if (/(?<![\w$])\$\d+/.test(text) || /(?<![\w$.])(?:columns|identifier)\s*\(/i.test(text))
-      return { opaque: true, carries: (c) => [c] }
+      return { opaque: true, carries: (c) => [c], outputs: (c) => [c] }
     // A `*` inside the item that is not a multiplication (an operand on both
     // sides): `object_construct(*)`, `struct(t.*)`, `as struct *`. `count(*)`
     // reads no column, and neither does a count or a masking call over the
@@ -2132,7 +2335,7 @@ function starItem(text: string): StarItem | undefined {
       const prev = /(\S)\s*$/.exec(t.slice(0, i))?.[1]
       const next = /^\s*(\S)/.exec(t.slice(i + 1))?.[1]
       const product = !!prev && /[\w$)"'\x60\]]/.test(prev) && !!next && /[\w$("'\x60.+-]/.test(next)
-      if (!product) return { opaque: true, carries: (c) => [c] }
+      if (!product) return { opaque: true, carries: (c) => [c], outputs: (c) => [c] }
     }
     return undefined
   }
@@ -2145,7 +2348,7 @@ function starItem(text: string): StarItem | undefined {
   let rest = text.slice(head[0].length)
   while (rest.trim()) {
     const m = /^\s*(exclude|except|replace|rename)\b\s*/i.exec(rest)
-    if (!m) return { qualifier, opaque: true, carries: (c) => [c] }
+    if (!m) return { qualifier, opaque: true, carries: (c) => [c], outputs: (c) => [c] }
     rest = rest.slice(m[0].length)
     let list: string
     if (rest.startsWith("(")) {
@@ -2155,7 +2358,7 @@ function starItem(text: string): StarItem | undefined {
     } else {
       // One bare entry: `exclude ssn`, `rename a as b`.
       const bare = new RegExp(String.raw`^${SEGMENT}(?:\s+as\s+${SEGMENT})?`, "i").exec(rest)
-      if (!bare) return { qualifier, opaque: true, carries: (c) => [c] }
+      if (!bare) return { qualifier, opaque: true, carries: (c) => [c], outputs: (c) => [c] }
       list = bare[0]
       rest = rest.slice(bare[0].length)
     }
@@ -2163,14 +2366,14 @@ function starItem(text: string): StarItem | undefined {
     for (const entry of topLevelItems(list)) {
       if (!entry.trim()) continue
       if (kind === "exclude" || kind === "except") {
-        if (!SEGMENT_ONLY.test(entry.trim())) return { qualifier, opaque: true, carries: (c) => [c] }
+        if (!SEGMENT_ONLY.test(entry.trim())) return { qualifier, opaque: true, carries: (c) => [c], outputs: (c) => [c] }
         dropped.add(unquote(entry.trim()))
         continue
       }
       // `expr as name`: a raw column under `name`, or an expression that masks it.
       const item = describeItem(entry)
       const { alias } = splitAlias(item.text)
-      if (!alias) return { qualifier, opaque: true, carries: (c) => [c] }
+      if (!alias) return { qualifier, opaque: true, carries: (c) => [c], outputs: (c) => [c] }
       steps.push({ kind: kind as "replace" | "rename", from: item.rawColumn, expr: unmaskedExpr(item.text), to: unquote(alias) })
     }
   }
@@ -2188,7 +2391,9 @@ function starItem(text: string): StarItem | undefined {
     const renamed = (name: string) => steps.find((step) => step.kind === "rename" && step.from === name)?.to ?? name
     return [...new Set([...names].map(renamed))]
   }
-  return { qualifier, carries }
+  const outputs = (column: string) =>
+    dropped.has(column) ? [] : [steps.find((step) => step.kind === "rename" && step.from === column)?.to ?? column]
+  return { qualifier, carries, outputs }
 }
 
 const wordIn = (text: string | undefined, word: string, dotted = true) =>
@@ -2726,6 +2931,22 @@ function capturedColumns(rule: Rule, added: string[]): SelectItemColumn[] {
   return out
 }
 
+/** The project's engine, for engine-dependent rules. Omitted = unknown. */
+export interface CatalogContext {
+  dialect: string
+  /** False when the dialect is a default guess, not read from config or the manifest. */
+  dialectKnown: boolean
+}
+
+/** The body an engine-dependent rule reports for this project, or null to stay silent. */
+function gatedBody(rule: Rule, ctx: CatalogContext | undefined): string | null {
+  if (!rule.dialectGate || !ctx?.dialectKnown) return rule.body
+  const cap = capabilityFor(ctx.dialect)
+  if (!cap) return rule.body
+  if (cap[rule.dialectGate]) return rule.body
+  return rule.portabilityBody?.replace("{dialect}", ctx.dialect) ?? null
+}
+
 /** Evaluate the catalog against a changed file. */
 export function evaluateCatalog(
   file: ChangedFile,
@@ -2733,30 +2954,40 @@ export function evaluateCatalog(
   added: string[],
   removed: string[],
   rubric: Rubric,
+  ctx?: CatalogContext,
 ): Finding[] {
   const input: RuleInput = { file, newSql, added, removed }
   const model = modelName(file.path)
   const matched: { rule: Rule; finding: Finding }[] = []
   for (const rule of CATALOG) {
     if (!ruleMatches(rule, input)) continue
+    const body = gatedBody(rule, ctx)
+    if (body === null) continue
     const f = makeFinding({
       severity: clampSeverity(rule.category, rule.severity, "high"),
       category: rule.category,
       title: `${model}: ${rule.title}`,
-      body: rule.body,
+      body,
       file: file.path,
       model,
       confidence: "high",
       evidence: {
         tool: "rule-catalog",
-        result: rule.portability
-          ? { rule: rule.id, portability: true, worksOn: rule.portability.worksOn }
-          : rule.capturesColumns
-            ? (() => {
-                const items = capturedColumns(rule, added)
-                return { rule: rule.id, columns: [...new Set(items.map((i) => i.column))], items }
-              })()
-            : { rule: rule.id },
+        result:
+          rule.portability || body !== rule.body
+            ? {
+                rule: rule.id,
+                portability: true,
+                // A dialect-gated body is the portability advice for the
+                // project's own engine, where the construct works as written.
+                worksOn: rule.portability?.worksOn ?? (body !== rule.body && ctx ? [ctx.dialect.toLowerCase()] : undefined),
+              }
+            : rule.capturesColumns
+              ? (() => {
+                  const items = capturedColumns(rule, added)
+                  return { rule: rule.id, columns: [...new Set(items.map((i) => i.column))], items }
+                })()
+              : { rule: rule.id },
       },
       ruleKey: `${rule.category}:${rule.id}`,
     })
@@ -2802,7 +3033,21 @@ const r = (
   severity: Severity,
   title: string,
   body: string,
-  match: Pick<Rule, "added" | "removed" | "newSql" | "absentNewSql" | "unless" | "kind" | "pathGlob" | "portability" | "capturesColumns">,
+  match: Pick<
+    Rule,
+      | "added"
+      | "removed"
+      | "newSql"
+      | "absentNewSql"
+      | "unless"
+      | "kind"
+      | "pathGlob"
+      | "portability"
+      | "capturesColumns"
+      | "dialectGate"
+      | "portabilityBody"
+      | "ignoreStrings"
+  >,
   example: RuleExample,
   counter?: RuleExample,
 ): Rule => ({ id, category, severity, title, body, ...match, example, counter })
@@ -4475,10 +4720,21 @@ const MISC: Rule[] = [
     "sql_correctness",
     "suggestion",
     "integer division truncates",
-    "`5 / 2` does integer division (=2) on many warehouses; cast a side to numeric for a real ratio.",
-    { added: /(?<![\d.])\d+\s*\/\s*\d+(?![\d.])/ },
-    { add: "select 7 / 2 as r" },
-    { add: "select 7.0 / 2 as r" },
+    "`7 / 2` returns 3, not 3.5, on Postgres, Redshift, Trino/Athena and SQL Server (`count(…) / count(…)` too): " +
+      "integer division drops the fraction. Cast one side to numeric for a real ratio.",
+    {
+      // A count ratio already made numeric (`100.0 * count(…) / …`, a trailing
+      // `::float` cast on the divisor) does not truncate.
+      added:
+        /(?<![\w.])\d[\d_]*\s*\/\s*\d[\d_]*(?![\d.])|(?<!\d*\.\d*\s*\*\s*)\bcount\s*\([^()]*\)\s*\/\s*(?:nullif\s*\(\s*count\s*\([^()]*\)\s*,[^()]*\)|count\s*\([^()]*\))(?!\s*::)/i,
+      dialectGate: "integerDivisionTruncates",
+      ignoreStrings: true,
+      portabilityBody:
+        "Not portable: `int / int` (including `count(…) / count(…)`) returns a decimal on {dialect} but truncates on " +
+        "Postgres, Redshift, Trino/Athena and SQL Server. In a package that supports several adapters, cast one side to numeric.",
+    },
+    { add: "select count(*) / count(distinct user_id) as r" },
+    { add: "select count(*) * 1.0 / count(distinct user_id) as r" },
   ),
   r(
     "mod-by-zero",

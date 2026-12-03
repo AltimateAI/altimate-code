@@ -1,4 +1,5 @@
 import path from "node:path"
+import YAML from "yaml"
 import {
   type Finding,
   type ReviewCategory,
@@ -47,8 +48,14 @@ import {
   selectItems,
   selectSources,
 } from "./rule-catalog"
+import { listLabel, listMirrorsModel, type ConsumerColumnList, type ConsumerListLoad } from "./consumer-lists"
+import { detectUnitTestFixtures } from "./unit-tests"
 import { type AiLaneStatus, type AiReviewInput, type AiReviewResult } from "./ai-review"
 import { hasInternalFailure, reportFailure } from "./failure"
+import { codeSpan } from "./format"
+
+/** Where an unusable `consumerColumnLists` entry is reported. */
+const REVIEW_POLICY_PATH = ".altimate/review.yml"
 
 /**
  * The deterministic review recipe.
@@ -169,6 +176,18 @@ export interface ReviewRunner {
   lexicalScan?(addedLines: string[]): Promise<Array<{ rule: string; severity?: string; message: string; line?: string }>>
   /** Direct downstream models (name + file path) of a model, from the manifest DAG. */
   downstreamModels?(model: string): Promise<Array<{ name: string; path: string }>>
+  /**
+   * Consumers of a model that dbt refs don't show: exposures that depend on it,
+   * and whether it has an enforced contract (with the declared columns).
+   * Undefined when the model is not in the manifest.
+   */
+  modelConsumers?(
+    model: string,
+    /** The model's repository-relative file, to find a versioned model (`fct_orders_v2.sql`). */
+    file?: string,
+  ): Promise<
+    { exposures: Array<{ name: string; type?: string }>; contractEnforced: boolean; contractColumns: string[] } | undefined
+  >
   /** Column-lineage edges for a query: source `"table"."col"` → target output column. */
   columnLineage?(sql: string, dialect: string): Promise<Array<{ source: string; target: string }>>
   /** Classify a set of column names as PII (Email/SSN/…) with confidence + masking. */
@@ -254,6 +273,11 @@ export interface OrchestrateInput {
   scope?: Omit<ReviewScope, "unverified" | "disabledModels">
   /** Drop the regex catalog's cross-engine portability findings (single known engine). */
   suppressPortability?: boolean
+  /** The dialect came from config or the manifest, not the default guess. */
+  dialectKnown?: boolean
+  /** Opt-in explicit column lists outside dbt, with the lookups that failed
+   *  and the unusable patterns (see consumer-lists.ts). */
+  consumerLists?: ConsumerListLoad
   /** Which review policy was applied (see config.ts loadReviewPolicy). */
   policy?: VerdictEnvelope["policy"]
 }
@@ -648,6 +672,213 @@ async function columnBreakageLane(
       ruleKey: `lineage_breakage:column-removed`,
     }),
   ]
+}
+
+/** A query's output columns from column lineage (lowercased); empty when unknown or `*`. */
+/**
+ * The model's output column names, read from its final projection (the
+ * select-list parser), with a `*` over CTEs or subqueries whose columns are
+ * known expanded (the usual `select * from final`). Undefined when the list is
+ * not complete: a `*` over a table, a `ref()` or an unknown layout, an unnamed
+ * computed item, or SQL the parser does not model. Column lineage is not used
+ * for names: the engine leaves out outputs with no source column (`count(*)`,
+ * literals) and columns of tables it has no schema for.
+ */
+function outputColumns(sql: string): Set<string> | undefined {
+  const columns = finalOutputs(sql).columns
+  if (!columns?.length || columns.some((c) => !c)) return undefined
+  return new Set(columns.map((c) => c!.toLowerCase()))
+}
+
+/** Output columns added and removed by the change; `unknown` when either side's
+ *  column list is not complete, so nothing can be said about removals. */
+function columnDelta(ctx: ModelContext): { added: string[]; removed: string[]; unknown: boolean } {
+  const none = { added: [], removed: [], unknown: false }
+  const unknown = { added: [], removed: [], unknown: true }
+  const { file, engineNewSql, engineOldSql } = ctx
+  if (!engineNewSql || file.status === "deleted") return none
+  const current = outputColumns(engineNewSql)
+  if (!current) return unknown
+  if (!hasOldSide(file)) return { added: [...current], removed: [], unknown: false }
+  if (!engineOldSql) return unknown
+  const before = outputColumns(engineOldSql)
+  if (!before) return unknown
+  return {
+    added: [...current].filter((c) => !before.has(c)),
+    removed: [...before].filter((c) => !current.has(c)),
+    unknown: false,
+  }
+}
+
+/** Names from the repository or the manifest, as code spans that a backtick,
+ *  `@` or line break inside cannot break out of. */
+const inlineCode = (x: string) => codeSpan(x.replace(/\s+/g, " "))
+const ticks = (xs: string[]) => xs.map(inlineCode).join(", ")
+
+/** Column names (lowercased) the given schema yml texts declare for `model`:
+ *  the `models:` entry with that name (all its versions), or a versioned
+ *  model's file name (`orders_v2` → `orders`, version 2). Unparsable files
+ *  declare nothing. */
+export function ymlModelColumns(texts: string[], model: string): Set<string> {
+  const out = new Set<string>()
+  const target = model.toLowerCase()
+  const names = (cols: unknown) => {
+    if (Array.isArray(cols))
+      for (const c of cols) if (c && typeof c === "object" && "name" in c) out.add(String((c as any).name).toLowerCase())
+  }
+  for (const text of texts) {
+    let doc: any
+    try {
+      doc = YAML.parse(text)
+    } catch {
+      continue
+    }
+    for (const m of Array.isArray(doc?.models) ? doc.models : []) {
+      const name = String(m?.name ?? "").toLowerCase()
+      if (!name) continue
+      const versions: any[] = Array.isArray(m.versions) ? m.versions : []
+      if (name === target) {
+        names(m.columns)
+        for (const v of versions) names(v?.columns)
+        continue
+      }
+      const v = versions.find((v) => `${name}_v${String(v?.v ?? "").toLowerCase()}` === target)
+      if (v) {
+        names(m.columns)
+        names(v.columns)
+      }
+    }
+  }
+  return out
+}
+
+/**
+ * Consumers dbt refs don't show. A column removed or renamed on a model that
+ * feeds exposures (dashboards, apps, ML) or has an enforced contract breaks
+ * readers outside the DAG; the finding names them. And a new column missing
+ * from an enforced contract fails `dbt build` — reported only when the project
+ * opts in (`checkContractColumns`); `dbt build` already enforces it.
+ */
+async function consumerContractLane(
+  ctx: ModelContext,
+  runner: ReviewRunner,
+  opts: { checkContractColumns: boolean; changedYmlText: () => Promise<string[]>; abstain: (reason: string) => void },
+): Promise<Finding[]> {
+  if (!runner.modelConsumers) return []
+  const model = modelNameFromPath(ctx.file.path)
+  const consumers = await runner.modelConsumers(model, ctx.file.path)
+  if (!consumers || (!consumers.exposures.length && !consumers.contractEnforced)) return []
+  const { added, removed, unknown } = columnDelta(ctx)
+  if (unknown) {
+    opts.abstain("the model's output columns could not be listed (a `*`, an unnamed expression or SQL the parser does not follow), so its declared consumers were not checked")
+    return []
+  }
+  const out: Finding[] = []
+
+  if (removed.length) {
+    const who: string[] = []
+    if (consumers.exposures.length)
+      who.push(`exposure(s) ${consumers.exposures.map((e) => `${inlineCode(e.name)}${e.type ? ` (${e.type.replace(/[^\w -]/g, "")})` : ""}`).join(", ")}`)
+    if (consumers.contractEnforced) who.push("an enforced contract, so readers outside dbt rely on its columns")
+    out.push(
+      makeFinding({
+        severity: "warning",
+        category: "lineage_breakage",
+        title: `${model}: removed column(s) on a model with declared consumers`,
+        body:
+          `This change removes ${ticks(removed)}. ${inlineCode(model)} has ${who.join(" and ")}. ` +
+          `Keep the column for a deprecation period, or publish a new model version and migrate the consumers.`,
+        file: ctx.file.path,
+        model,
+        confidence: "high",
+        evidence: {
+          tool: "dbt.manifest",
+          result: { removed, exposures: consumers.exposures.map((e) => e.name), contractEnforced: consumers.contractEnforced },
+        },
+        ruleKey: "lineage_breakage:consumer-column-removed",
+      }),
+    )
+  }
+
+  if (consumers.contractEnforced && opts.checkContractColumns && consumers.contractColumns.length && added.length) {
+    const declared = new Set(consumers.contractColumns)
+    // A column the PR declares for THIS model in a changed yml is declared even
+    // when the manifest predates the PR; another model's columns never count.
+    const inChangedYml = ymlModelColumns(await opts.changedYmlText(), model)
+    const missing = added.filter((c) => !declared.has(c) && !inChangedYml.has(c))
+    if (missing.length)
+      out.push(
+        makeFinding({
+          severity: "warning",
+          category: "contract_violation",
+          title: `${model}: new column(s) missing from the enforced contract`,
+          body:
+            `${ticks(missing)} ${missing.length === 1 ? "is" : "are"} selected but not declared in ${inlineCode(model)}'s contract, ` +
+            `so \`dbt build\` fails the contract check. Declare ${missing.length === 1 ? "it" : "them"} (with \`data_type\`) in the model's yml.`,
+          file: ctx.file.path,
+          model,
+          confidence: "high",
+          evidence: { tool: "contract-check", result: { missing } },
+          ruleKey: "contract_violation:contract-missing-column",
+        }),
+      )
+  }
+  return out
+}
+
+/**
+ * Opt-in consumer column lists (`consumerColumnLists` in review.yml): when the
+ * PR changes a model's columns, every configured list that mirrors the model
+ * must gain the new columns and drop the removed ones. A list whose model
+ * cannot be told, or a model whose columns cannot be listed, is abstained on.
+ */
+function consumerListLane(ctx: ModelContext, lists: ConsumerColumnList[], abstain: (reason: string) => void): Finding[] {
+  if (!lists.length || !hasOldSide(ctx.file)) return []
+  const model = modelNameFromPath(ctx.file.path)
+  const mirrors = lists.filter((l) => listMirrorsModel(l, model, lists) === true)
+  const undecided = lists.filter((l) => listMirrorsModel(l, model, lists) === undefined)
+  if (!mirrors.length && !undecided.length) return []
+  const { added, removed, unknown } = columnDelta(ctx)
+  if (unknown) {
+    abstain("the model's output columns could not be listed (a `*`, an unnamed expression or SQL the parser does not follow), so its consumer column lists were not checked")
+    return []
+  }
+  if (!added.length && !removed.length) return []
+  for (const list of undecided)
+    abstain(
+      `consumerColumnLists: ${list.path}${listLabel(list, lists) ? ` (${listLabel(list, lists)})` : ""} names this model ` +
+        "only away from the list's own lines, so whether the list mirrors it could not be told; set `model` on the entry",
+    )
+  const out: Finding[] = []
+  for (const list of mirrors) {
+    const have = new Set(list.columns)
+    const missing = added.filter((c) => !have.has(c))
+    const stale = removed.filter((c) => have.has(c))
+    if (!missing.length && !stale.length) continue
+    const parts: string[] = []
+    if (missing.length) parts.push(`lacks the new column(s) ${ticks(missing)}`)
+    if (stale.length) parts.push(`still lists the removed column(s) ${ticks(stale)}`)
+    const label = listLabel(list, lists)
+    // The path and identifier are the repository's, not ours: code spans, so a
+    // backtick or `@` in them can neither break the comment nor ping anyone.
+    const named = `${label ? `${inlineCode(label)} in ` : ""}${inlineCode(list.path)}`
+    out.push(
+      makeFinding({
+        severity: "warning",
+        category: "lineage_breakage",
+        title: `${model}: column list ${named} is out of step`,
+        body:
+          `The column list ${named} mirrors ${inlineCode(model)} and ${parts.join(" and ")}. ` +
+          `Readers of that list will drop or fail on these columns; update it in this PR.`,
+        file: ctx.file.path,
+        model,
+        confidence: "high",
+        evidence: { tool: "consumer-column-list", result: { list: list.path, name: list.name, line: list.line, missing, stale } },
+        ruleKey: `lineage_breakage:consumer-list:${list.path}${label ? `:${label}` : ""}`,
+      }),
+    )
+  }
+  return out
 }
 
 /**
@@ -1551,6 +1782,29 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
 
   const reviewers = knownReviewers(input.config.reviewers).lanes
   const lanes = new Set(reviewers.length ? reviewers : TIER_LANES[tier])
+  // The consumer-list check runs with these lanes. A failed list lookup is a
+  // PR-level engine error (the lists it would have found were not checked); an
+  // unusable pattern, and a list the base had that the head no longer yields,
+  // are listed without holding back approval (the policy comes from the base,
+  // so blocking on its pattern would also block the PR that fixes it).
+  // Kept apart from `laneErrors`: a failed read is not a fault in the review's
+  // code, and its category (`file_unreadable`) keeps it from setting
+  // `internalFailure` (`hasInternalFailure`).
+  const listErrors: NonNullable<ConsumerListLoad["errors"]> = []
+  if (input.consumerLists && (lanes.has("lineage_breakage") || lanes.has("contract_violation"))) {
+    listErrors.push(...input.consumerLists.errors)
+    for (const reason of input.consumerLists.invalid)
+      unverified.push({ path: REVIEW_POLICY_PATH, reason: `consumerColumnLists: ${reason}`, kind: "abstained" })
+    for (const d of input.consumerLists.dropped ?? []) unverified.push({ ...d, kind: "abstained" })
+  }
+  // New content of the PR's changed schema files, read once and only if a lane asks.
+  let ymlText: Promise<string[]> | undefined
+  const changedYmlText = () =>
+    (ymlText ??= Promise.all(
+      reviewable
+        .filter((f) => f.kind === "schema_yml" && f.status !== "deleted")
+        .map((f) => (getContent?.(f.path, "new") ?? Promise.resolve(undefined)).then((t) => t ?? "").catch(() => "")),
+    ))
 
   const all: Finding[][] = []
   // Files where the diff-scoped PII classifier completed (looked at the change),
@@ -1797,6 +2051,22 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
         ),
       )
     }
+    if (lanes.has("lineage_breakage") || lanes.has("contract_violation")) {
+      tasks.push(
+        consumerContractLane(ctx, input.runner, {
+          checkContractColumns: input.config.checkContractColumns,
+          changedYmlText,
+          abstain: (reason) => unverified.push({ path: ctx.file.path, reason, kind: "abstained" }),
+        }),
+      )
+      tasks.push(
+        Promise.resolve().then(() =>
+          consumerListLane(ctx, input.consumerLists?.lists ?? [], (reason) =>
+            unverified.push({ path: ctx.file.path, reason, kind: "abstained" }),
+          ),
+        ),
+      )
+    }
     if (lanes.has("test_coverage")) tasks.push(missingGrainTestLane(ctx, input.runner))
     // PII classification always runs (cheap name-pattern check, diff-scoped to
     // newly-introduced columns) — exposing PII is a hard-floor concern that
@@ -1879,7 +2149,11 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     )
     // Deterministic dbt anti-pattern detectors run on RAW SQL + diff (need Jinja).
     if (lanes.has("dbt_patterns")) {
-      tasks.push(Promise.resolve().then(() => detectModelPatterns(ctx.file, ctx.newSql, input.rubric)))
+      tasks.push(
+        Promise.resolve().then(() =>
+          detectModelPatterns(ctx.file, ctx.newSql, input.rubric, { dialect, dialectKnown: !!input.dialectKnown }),
+        ),
+      )
       tasks.push(lexicalLane(ctx.file, input.runner))
     }
     // dbt config/Jinja lint (materialization / incremental / contract) — gate on its
@@ -1995,7 +2269,10 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
             if (file.status !== "added" && oldContent === undefined) failedFile(file, undefined, "base")
             if (file.status !== "deleted" && newContent === undefined) failedFile(file, undefined, "head")
           }
-          return detectSchemaYmlPatterns(file, input.rubric, { oldContent, newContent })
+          return [
+            ...detectSchemaYmlPatterns(file, input.rubric, { oldContent, newContent }),
+            ...detectUnitTestFixtures(file, oldContent, newContent),
+          ]
         } catch (err) {
           // One malformed schema file degrades that file only.
           failedFile(file, err)
@@ -2359,7 +2636,7 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   // undecidable finding does not make the whole run lint-only; those findings
   // carry their own `degraded` flag and are counted separately in the summary.
   const degraded = runDegraded
-  const engineErrors = [...(input.runner.failures?.() ?? []), ...laneErrors]
+  const engineErrors = [...(input.runner.failures?.() ?? []), ...laneErrors, ...listErrors]
 
   // An exception in the review's own code (a lane, a file's pre-compute) is a
   // fault in the review itself, unlike an engine reporting failure, a missing
