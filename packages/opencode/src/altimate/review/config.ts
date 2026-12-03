@@ -110,7 +110,7 @@ export function resolveRubric(cfg: ReviewConfig): Rubric {
   })
 }
 
-const CANDIDATE_FILES = [".altimate/review.yml", ".altimate/review.yaml", ".altimate/review.json"]
+export const CANDIDATE_FILES = [".altimate/review.yml", ".altimate/review.yaml", ".altimate/review.json"]
 
 /** Parse review config from raw text (YAML or JSON). Exposed for testing. */
 export function parseReviewConfig(text: string): ReviewConfig {

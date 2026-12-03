@@ -1,7 +1,7 @@
 import path from "node:path"
 import { readFile, realpath, stat, access } from "node:fs/promises"
 import { Installation } from "../../installation"
-import { loadReviewPolicy, policyHash, resolveRubric } from "./config"
+import { CANDIDATE_FILES, loadReviewPolicy, policyHash, resolveRubric } from "./config"
 import { SEVERITY_ORDER, type Severity } from "./finding"
 import {
   collectChangedFiles,
@@ -249,6 +249,18 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
         : undefined,
   })
   const config = policy.config
+  if (resolved && cwdRel !== undefined && policy.source === "default" && !policy.changedInPr.length) {
+    // A PR branched before the target branch gained its policy is reviewed under the defaults.
+    for (const rel of CANDIDATE_FILES) {
+      const atTip = await showAtRef(opts.cwd, resolved.ref, path.posix.join(cwdRel, rel)).catch(() => undefined)
+      if (atTip === undefined) continue
+      process.stderr.write(
+        `ℹ️  ${resolved.ref} has a ${rel} that the merge-base (${resolved.sha.slice(0, 10)}) lacks, ` +
+          `so the default policy was applied. Rebase onto ${resolved.ref} to be reviewed under its policy.\n`,
+      )
+      break
+    }
+  }
   if (policy.changedInPr.length) {
     process.stderr.write(
       `ℹ️  this PR changes .altimate/review (${policy.changedInPr.join(", ")}); the base branch's policy was applied.\n`,

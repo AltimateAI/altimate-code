@@ -13,7 +13,10 @@ import type { ChangedFile } from "./diff-filter"
 const exec = promisify(execFile)
 
 async function git(args: string[], cwd: string): Promise<string> {
-  const { stdout } = await exec("git", args, { cwd, maxBuffer: 64 * 1024 * 1024 })
+  // Git's messages are matched in English (`showAtRef`), so git runs in the C
+  // locale: a translated "does not exist" would read as a failure.
+  const env = { ...process.env, LC_ALL: "C" }
+  const { stdout } = await exec("git", args, { cwd, env, maxBuffer: 64 * 1024 * 1024 })
   return stdout
 }
 

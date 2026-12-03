@@ -109,7 +109,11 @@ export function renderSummary(env: VerdictEnvelope, opts: RenderOptions = {}): s
   )
 
   if (!env.findings.length) {
-    lines.push("No issues found in the changed dbt models. 🎉", "")
+    // A lint-only run checked less, so its empty result is not an all-clear.
+    lines.push(
+      env.summary.degraded ? "No lint findings in the changed dbt models." : "No issues found in the changed dbt models. 🎉",
+      "",
+    )
     return [...lines, ...tail].join("\n")
   }
 
