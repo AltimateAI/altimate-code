@@ -152,7 +152,7 @@ export async function probe(): Promise<ProbeResult[]> {
   try {
     if (title.model) {
       source = "title agent"
-      asked = `${title.model.providerID}/${title.model.modelID}`
+      asked = modelRef(`${title.model.providerID}/${title.model.modelID}`)
       small = await Provider.getModel(ProviderID.make(title.model.providerID), ModelID.make(title.model.modelID))
     } else {
       const configured = (await Config.get()).small_model

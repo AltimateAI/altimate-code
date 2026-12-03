@@ -447,8 +447,8 @@ export interface RuntimeHealthFacts {
   node?: string
   bun?: string
   native: NativeModuleFact[]
-  /** Sizes in bytes; undefined when the item is missing. */
-  sizes: Array<{ item: string; bytes?: number }>
+  /** Sizes in bytes; undefined when the item is missing. `partial`: the folder walk hit its cap, so this is a lower bound. */
+  sizes: Array<{ item: string; bytes?: number; partial?: true }>
   freeDiskBytes?: number
   /** A newer release the app has already seen (cached by the upgrade check; no network here). */
   updateAvailable?: string
@@ -594,6 +594,13 @@ export function detectProblems(f: Facts): Finding[] {
       detail: "Turn it on (set ALTIMATE_DEBUG=1 before starting Altimate Code), reproduce the problem, then run this command again; the report will then show what each tool was doing.",
     })
   }
+
+  if (f.uncollected?.length)
+    out.push({
+      severity: "warning",
+      title: `Some sections could not be collected: ${f.uncollected.map((u) => `${u.section} (${u.error})`).join(", ")}`,
+      detail: "They are missing from this report, so it cannot show problems in them.",
+    })
 
   out.push(...configFindings(f), ...smallModelFindings(f), ...sessionFindings(f), ...healthFindings(f))
 
@@ -813,7 +820,7 @@ function renderWorkspace(f: Facts, parts: string[]): void {
   if (!w) return
   parts.push(`## Workspace\n`)
   if (!w.linked) return void parts.push("This folder is not linked to an Altimate workspace.\n")
-  parts.push(`Linked${w.method ? ` (${w.method === "adopted" ? "found on the server for this project" : "by the user"})` : ""}${w.linkedAt ? ` on ${w.linkedAt}` : ""}.${w.otherAccount ? " The link was made under a different Altimate account or instance than the one signed in now, so the app does not use it." : ""}\n`)
+  parts.push(`Linked${w.method ? ` (${w.method === "adopted" ? "found on the server for this project" : "by the user"})` : ""}${w.linkedAt ? ` on ${w.linkedAt}` : ""}.${w.otherAccount ? " The link was made under a different Altimate account, instance or API key than the one signed in now, so the app does not use it." : ""}\n`)
   parts.push(`### Workspace sync\n`)
   parts.push(table(["What syncs", "Status", "Items", "Last successful sync", "Error class"], w.sync.map((s) => [s.kind, s.status, s.items === null || s.items === undefined ? "" : String(s.items), s.lastSucceededAt ?? "never", s.errorClass ?? ""])))
 }
@@ -825,7 +832,7 @@ function renderHealth(f: Facts, parts: string[]): void {
   parts.push(`### Native modules\n`)
   parts.push(table(["Module", "Version", "Loads"], h.native.map((m) => [m.name, m.version ?? "", m.loads === "no" ? `NO (${m.error ?? "?"})` : m.loads])))
   parts.push(`### Disk use\n`)
-  parts.push(table(["Item", "Size"], [...h.sizes.map((s) => [s.item, bytes(s.bytes)]), ["Free disk space", bytes(h.freeDiskBytes)]]))
+  parts.push(table(["Item", "Size"], [...h.sizes.map((s) => [s.item, `${s.partial ? "at least " : ""}${bytes(s.bytes)}`]), ["Free disk space", bytes(h.freeDiskBytes)]]))
 }
 
 function renderSessions(f: Facts, parts: string[]): void {
@@ -867,8 +874,6 @@ export function renderReport(f: Facts, findings: Finding[]): string {
   if (!findings.length) parts.push("No problems detected.\n")
   for (const x of findings) parts.push(`- **${icon[x.severity]}: ${x.title}.** ${x.detail}`)
   parts.push("")
-  if (f.uncollected?.length)
-    parts.push(`These sections could not be collected and are missing below: ${f.uncollected.map((u) => `${u.section} (${u.error})`).join(", ")}.\n`)
 
   parts.push(`## Environment\n`)
   parts.push(

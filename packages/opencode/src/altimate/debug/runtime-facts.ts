@@ -63,40 +63,48 @@ export async function nativeModule(
 }
 
 /** Bytes in a file, or in a folder's files (walked without following symlinks below it, up to the cap). The target
- * itself is followed when it is a symlink, so a linked log or database is measured, not the link. */
-export function sizeOf(target: string, cap = SIZE_WALK_CAP): number | undefined {
+ * itself is followed when it is a symlink, so a linked log or database is measured, not the link. `partial` is set
+ * when the cap stopped the walk, so the bytes are a lower bound. Folders are read entry by entry, so a huge one is
+ * not listed in full before the cap applies. */
+export function sizeOf(target: string, cap = SIZE_WALK_CAP): { bytes: number; partial?: true } | undefined {
   let st: fs.Stats
   try {
     st = fs.statSync(target)
   } catch {
     return undefined
   }
-  if (!st.isDirectory()) return st.size
+  if (!st.isDirectory()) return { bytes: st.size }
   let total = 0
   let seen = 0
   const stack = [target]
   while (stack.length && seen < cap) {
     const d = stack.pop()!
-    let entries: fs.Dirent[]
+    let dir: fs.Dir
     try {
-      entries = fs.readdirSync(d, { withFileTypes: true })
+      dir = fs.opendirSync(d)
     } catch {
       continue
     }
-    for (const e of entries) {
-      if (++seen >= cap) break
-      const p = path.join(d, e.name)
-      if (e.isDirectory()) stack.push(p)
-      else if (e.isFile()) {
-        try {
-          total += fs.lstatSync(p).size
-        } catch {
-          // vanished while walking
+    try {
+      for (let e = dir.readSync(); e && seen < cap; e = dir.readSync()) {
+        seen++
+        const p = path.join(d, e.name)
+        if (e.isDirectory()) stack.push(p)
+        else if (e.isFile()) {
+          try {
+            total += fs.lstatSync(p).size
+          } catch {
+            // vanished while walking
+          }
         }
       }
+    } catch {
+      // unreadable part way through; keep what was counted
+    } finally {
+      dir.closeSync()
     }
   }
-  return total
+  return seen >= cap ? { bytes: total, partial: true } : { bytes: total }
 }
 
 function freeDisk(dir: string): number | undefined {
@@ -136,11 +144,11 @@ export async function runtimeFacts(dbPath: string): Promise<RuntimeHealthFacts> 
     bun: process.versions.bun,
     native,
     sizes: [
-      { item: "log file", bytes: sizeOf(path.join(Global.Path.log, "opencode.log")) },
-      { item: "log folder", bytes: sizeOf(Global.Path.log) },
-      { item: "database", bytes: dbPath === ":memory:" ? undefined : sizeOf(dbPath) },
-      { item: "database write-ahead log", bytes: dbPath === ":memory:" ? undefined : sizeOf(`${dbPath}-wal`) },
-      { item: "cache folder", bytes: sizeOf(Global.Path.cache) },
+      { item: "log file", ...sizeOf(path.join(Global.Path.log, "opencode.log")) },
+      { item: "log folder", ...sizeOf(Global.Path.log) },
+      { item: "database", ...(dbPath === ":memory:" ? undefined : sizeOf(dbPath)) },
+      { item: "database write-ahead log", ...(dbPath === ":memory:" ? undefined : sizeOf(`${dbPath}-wal`)) },
+      { item: "cache folder", ...sizeOf(Global.Path.cache) },
     ],
     freeDiskBytes: freeDisk(Global.Path.data),
     updateAvailable: updateAvailable(),

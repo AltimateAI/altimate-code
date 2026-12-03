@@ -454,7 +454,8 @@ describe("renderReport: config, credential, workspace, health and session sectio
     const md = renderReport(f, detectProblems(f))
     expect(md).toContain("| Telemetry machine id | not shown (telemetry is off) |")
     expect(md).not.toContain("1c8b833a-54b8-4918-9f50-08d4982834c1")
-    expect(md).toContain("These sections could not be collected and are missing below: Sessions (SQLiteError).")
+    expect(md).toContain("**WARNING: Some sections could not be collected: Sessions (SQLiteError).**")
+    expect(md).not.toContain("No problems detected")
   })
 
   test("every new section renders, and after the bundle's redaction no home folder, user name or message text is left", () => {

@@ -27,12 +27,15 @@ function setup(opts: {
   smallError?: Error
   agentModel?: { providerID: string; modelID: string }
   chatError?: Error
+  titleModel?: { providerID: string; modelID: string }
+  titleError?: Error
   fail?: (m: Provider.Model) => unknown
 }) {
   spies.push(
     spyOn(Provider, "defaultModel").mockResolvedValue({ providerID: chat.providerID, modelID: chat.id } as never),
     spyOn(Provider, "getModel").mockImplementation(async (providerID, modelID) => {
       if (opts.chatError) throw opts.chatError
+      if (opts.titleError && opts.titleModel && modelID === opts.titleModel.modelID) throw opts.titleError
       return providerID === chat.providerID && modelID === chat.id ? chat : model(providerID, modelID)
     }),
     opts.smallError
@@ -48,7 +51,13 @@ function setup(opts: {
             permission: [],
             ...(opts.agentModel ? { model: opts.agentModel } : {}),
           } as never)
-        : ({ name: "title", mode: "primary", options: {}, permission: [] } as never),
+        : ({
+            name: "title",
+            mode: "primary",
+            options: {},
+            permission: [],
+            ...(opts.titleModel ? { model: opts.titleModel } : {}),
+          } as never),
     ),
     spyOn(Config, "get").mockResolvedValue({ small_model: opts.smallModel } as never),
   )
@@ -124,6 +133,20 @@ describe("debug probe", () => {
       ok: false,
       failedAt: "resolve",
       errorType: "ModelNotFoundError",
+    })
+  })
+
+  test("a title agent model that cannot be resolved is only measured when it is not a model id", async () => {
+    setup({
+      titleModel: { providerID: "openai", modelID: "my secret phrase" },
+      titleError: Object.assign(new Error("model not found"), { name: "ModelNotFoundError" }),
+    })
+    const results = await probe()
+    expect(results[1]).toMatchObject({
+      ok: false,
+      failedAt: "resolve",
+      source: "title agent",
+      model: "<unusual value, 23 characters>",
     })
   })
 

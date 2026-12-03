@@ -13,7 +13,7 @@ import {
   skillDirs,
   summarizePermission,
 } from "../../../src/altimate/debug/config-facts"
-import { credentialFacts } from "../../../src/altimate/debug/credential-facts"
+import { credentialFacts, readCredentialFacts } from "../../../src/altimate/debug/credential-facts"
 import { median, sessionStats } from "../../../src/altimate/debug/session-stats"
 import { nativeModule, sizeOf, versionAbove } from "../../../src/altimate/debug/runtime-facts"
 import { errorKind, errorShape, logSmallModelFailure } from "../../../src/altimate/debug/small-model-log"
@@ -245,6 +245,22 @@ describe("credential facts", () => {
     ])
     expect(JSON.stringify(c)).not.toContain("sk-test-value")
   })
+
+  test("a stored sign-in the app would ignore (an api entry with no key) is not shown as a credential", async () => {
+    const prev = process.env["OPENCODE_AUTH_CONTENT"]
+    process.env["OPENCODE_AUTH_CONTENT"] = JSON.stringify({
+      complete: { type: "api", key: "k" },
+      partial: { type: "api" },
+    })
+    try {
+      const c = await readCredentialFacts([], [])
+      expect(c.providers.find((p) => p.provider === "complete")?.sources).toContain("OPENCODE_AUTH_CONTENT (api)")
+      expect(c.providers.find((p) => p.provider === "partial")).toBeUndefined()
+    } finally {
+      if (prev === undefined) delete process.env["OPENCODE_AUTH_CONTENT"]
+      else process.env["OPENCODE_AUTH_CONTENT"] = prev
+    }
+  })
 })
 
 describe("session statistics", () => {
@@ -387,9 +403,14 @@ describe("runtime health", () => {
     fs.writeFileSync(path.join(dir, "a"), "12345")
     fs.mkdirSync(path.join(dir, "sub"))
     fs.writeFileSync(path.join(dir, "sub", "b"), "123")
-    expect(sizeOf(path.join(dir, "a"))).toBe(5)
-    expect(sizeOf(dir)).toBe(8)
+    expect(sizeOf(path.join(dir, "a"))).toEqual({ bytes: 5 })
+    expect(sizeOf(dir)).toEqual({ bytes: 8 })
+    expect(sizeOf(dir, 2)).toEqual({ bytes: 5, partial: true })
     expect(sizeOf(path.join(dir, "missing"))).toBeUndefined()
+    // A symlinked target is measured, not the link; a symlink below it is not followed.
+    fs.symlinkSync(path.join(dir, "a"), path.join(dir, "link-to-a"))
+    expect(sizeOf(path.join(dir, "link-to-a"))).toEqual({ bytes: 5 })
+    expect(sizeOf(dir)).toEqual({ bytes: 8 })
     const pkg = path.join(dir, "node_modules", "duckdb")
     fs.mkdirSync(path.join(pkg, "lib"), { recursive: true })
     fs.writeFileSync(path.join(pkg, "package.json"), JSON.stringify({ name: "duckdb", version: "1.4.4" }))
