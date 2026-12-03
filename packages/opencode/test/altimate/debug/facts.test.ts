@@ -417,6 +417,22 @@ describe("runtime health", () => {
     expect(sizeOf(dir, 2)).toEqual({ bytes: 5, partial: true })
     // Exactly as many entries as the cap (a, sub, sub/b): the walk finished, so the size is exact.
     expect(sizeOf(dir, 3)).toEqual({ bytes: 8 })
+    // An unreadable folder marks the size partial, and the folders beside it are still counted. Each of p and q
+    // holds a locked folder, so whichever is walked first, its locked folder is reached while the other waits.
+    if (process.getuid?.() !== 0) {
+      const root = tmp()
+      const locked = ["p", "q"].map((d) => {
+        fs.mkdirSync(path.join(root, d, "locked"), { recursive: true })
+        fs.writeFileSync(path.join(root, d, "f"), "12")
+        fs.chmodSync(path.join(root, d, "locked"), 0o000)
+        return path.join(root, d, "locked")
+      })
+      try {
+        expect(sizeOf(root)).toEqual({ bytes: 4, partial: true })
+      } finally {
+        for (const l of locked) fs.chmodSync(l, 0o755)
+      }
+    }
     expect(sizeOf(path.join(dir, "missing"))).toBeUndefined()
     // A symlinked target is measured, not the link; a symlink below it is not followed.
     fs.symlinkSync(path.join(dir, "a"), path.join(dir, "link-to-a"))

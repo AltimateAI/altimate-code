@@ -78,8 +78,9 @@ export function sizeOf(target: string, cap = SIZE_WALK_CAP): { bytes: number; pa
   let total = 0
   let seen = 0
   let partial = false
+  let capped = false
   const stack = [target]
-  while (stack.length && !partial) {
+  while (stack.length && !capped) {
     const d = stack.pop()!
     let dir: fs.Dir
     try {
@@ -91,7 +92,7 @@ export function sizeOf(target: string, cap = SIZE_WALK_CAP): { bytes: number; pa
     try {
       for (let e = dir.readSync(); e; e = dir.readSync()) {
         if (seen >= cap) {
-          partial = true
+          capped = partial = true
           break
         }
         seen++
