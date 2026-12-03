@@ -11,6 +11,20 @@
 export interface AdapterCapability {
   /** `int / int` returns an integer, dropping the fraction (7 / 2 = 3). */
   integerDivisionTruncates: boolean
+  /**
+   * A `table` model with an enforced contract and `on_table_exists='replace'`
+   * is replaced atomically. False = `create or replace` then `insert` as two
+   * statements (readers see an empty table), and `on_table_exists='drop'`
+   * leaves no table during the build. Undefined = not established.
+   */
+  contractTableReplaceAtomic?: boolean
+  /**
+   * What an incremental model with a `unique_key` and no
+   * `incremental_strategy` runs: a strategy that merges or deletes on the key.
+   * Undefined = another default, or not established (dbt-spark shares the
+   * `databricks` dialect but defaults to `append`).
+   */
+  keyedDefaultStrategy?: "merge" | "delete+insert"
   /** Documentation backing the entries above. */
   sources: string[]
 }
@@ -18,15 +32,24 @@ export interface AdapterCapability {
 export const ADAPTER_CAPABILITIES: Record<string, AdapterCapability> = {
   postgres: {
     integerDivisionTruncates: true,
-    sources: ["https://www.postgresql.org/docs/current/functions-math.html"],
+    keyedDefaultStrategy: "delete+insert",
+    sources: ["https://docs.getdbt.com/docs/build/incremental-strategy", "https://www.postgresql.org/docs/current/functions-math.html"],
   },
   redshift: {
     integerDivisionTruncates: true,
-    sources: ["https://docs.aws.amazon.com/redshift/latest/dg/r_numeric_computations201.html"],
+    keyedDefaultStrategy: "delete+insert",
+    sources: ["https://docs.getdbt.com/docs/build/incremental-strategy", "https://docs.aws.amazon.com/redshift/latest/dg/r_numeric_computations201.html"],
   },
   trino: {
     integerDivisionTruncates: true,
-    sources: ["https://trino.io/docs/current/functions/math.html"],
+    contractTableReplaceAtomic: false,
+    sources: [
+      "https://trino.io/docs/current/functions/math.html",
+      // create_table_as with an enforced contract: `create or replace table` then `insert`;
+      // on_table_exists='drop' drops the table before building it.
+      "https://github.com/starburstdata/dbt-trino/blob/master/dbt/include/trino/macros/adapters.sql",
+      "https://github.com/starburstdata/dbt-trino/blob/master/dbt/include/trino/macros/materializations/table.sql",
+    ],
   },
   athena: {
     // Athena SQL runs on Trino.
@@ -43,11 +66,13 @@ export const ADAPTER_CAPABILITIES: Record<string, AdapterCapability> = {
   },
   snowflake: {
     integerDivisionTruncates: false,
-    sources: ["https://docs.snowflake.com/en/sql-reference/operators-arithmetic"],
+    keyedDefaultStrategy: "merge",
+    sources: ["https://docs.getdbt.com/docs/build/incremental-strategy", "https://docs.snowflake.com/en/sql-reference/operators-arithmetic"],
   },
   bigquery: {
     integerDivisionTruncates: false,
-    sources: ["https://cloud.google.com/bigquery/docs/reference/standard-sql/operators#arithmetic_operators"],
+    keyedDefaultStrategy: "merge",
+    sources: ["https://docs.getdbt.com/docs/build/incremental-strategy", "https://cloud.google.com/bigquery/docs/reference/standard-sql/operators#arithmetic_operators"],
   },
   databricks: {
     integerDivisionTruncates: false,
