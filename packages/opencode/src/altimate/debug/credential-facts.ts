@@ -35,7 +35,8 @@ export interface CredentialInputs {
 const AUTH_TYPES = new Set(["oauth", "api", "wellknown"])
 const decodeAuth = Schema.decodeUnknownOption(Auth.Info)
 
-/** The entries `Auth.all()` keeps: one the auth schema rejects (a stored `api` sign-in with no key) is ignored by the app. */
+/** The `auth.json` entries `Auth.all()` keeps: it drops one the auth schema rejects (an `api` sign-in with no key).
+ * `OPENCODE_AUTH_CONTENT` is used as parsed, without this filter, so it is not applied to that. */
 function usable(auth: CredentialInputs["auth"]): CredentialInputs["auth"] {
   return Object.fromEntries(Object.entries(auth).filter(([, a]) => decodeAuth(a)._tag === "Some"))
 }
@@ -118,7 +119,7 @@ export async function readCredentialFacts(
       const auth = asObject(JSON.parse(override))
       if (auth)
         return credentialFacts({
-          auth: usable(auth),
+          auth,
           authSource: "OPENCODE_AUTH_CONTENT",
           catalogEnv: await catalogEnv(),
           env: process.env,

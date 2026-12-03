@@ -64,7 +64,8 @@ export async function nativeModule(
 
 /** Bytes in a file, or in a folder's files (walked without following symlinks below it, up to the cap). The target
  * itself is followed when it is a symlink, so a linked log or database is measured, not the link. `partial` is set
- * when the cap stopped the walk, so the bytes are a lower bound. Folders are read entry by entry, so a huge one is
+ * when the cap stopped the walk with entries left, or a folder could not be read in full, so the bytes are a lower
+ * bound. Folders are read entry by entry, so a huge one is
  * not listed in full before the cap applies. */
 export function sizeOf(target: string, cap = SIZE_WALK_CAP): { bytes: number; partial?: true } | undefined {
   let st: fs.Stats
@@ -76,17 +77,23 @@ export function sizeOf(target: string, cap = SIZE_WALK_CAP): { bytes: number; pa
   if (!st.isDirectory()) return { bytes: st.size }
   let total = 0
   let seen = 0
+  let partial = false
   const stack = [target]
-  while (stack.length && seen < cap) {
+  while (stack.length && !partial) {
     const d = stack.pop()!
     let dir: fs.Dir
     try {
       dir = fs.opendirSync(d)
     } catch {
+      partial = true
       continue
     }
     try {
-      for (let e = dir.readSync(); e && seen < cap; e = dir.readSync()) {
+      for (let e = dir.readSync(); e; e = dir.readSync()) {
+        if (seen >= cap) {
+          partial = true
+          break
+        }
         seen++
         const p = path.join(d, e.name)
         if (e.isDirectory()) stack.push(p)
@@ -100,11 +107,12 @@ export function sizeOf(target: string, cap = SIZE_WALK_CAP): { bytes: number; pa
       }
     } catch {
       // unreadable part way through; keep what was counted
+      partial = true
     } finally {
       dir.closeSync()
     }
   }
-  return seen >= cap ? { bytes: total, partial: true } : { bytes: total }
+  return partial ? { bytes: total, partial: true } : { bytes: total }
 }
 
 function freeDisk(dir: string): number | undefined {

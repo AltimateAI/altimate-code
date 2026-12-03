@@ -246,17 +246,26 @@ describe("credential facts", () => {
     expect(JSON.stringify(c)).not.toContain("sk-test-value")
   })
 
-  test("a stored sign-in the app would ignore (an api entry with no key) is not shown as a credential", async () => {
+  test("an auth.json entry the app drops (an api sign-in with no key) is not listed; OPENCODE_AUTH_CONTENT is listed as the app loads it", async () => {
+    const entries = { complete: { type: "api", key: "k" }, partial: { type: "api" } }
+    const file = path.join(Global.Path.data, "auth.json")
+    const hadFile = fs.existsSync(file)
+    const saved = hadFile ? fs.readFileSync(file) : undefined
     const prev = process.env["OPENCODE_AUTH_CONTENT"]
-    process.env["OPENCODE_AUTH_CONTENT"] = JSON.stringify({
-      complete: { type: "api", key: "k" },
-      partial: { type: "api" },
-    })
+    delete process.env["OPENCODE_AUTH_CONTENT"]
     try {
-      const c = await readCredentialFacts([], [])
-      expect(c.providers.find((p) => p.provider === "complete")?.sources).toContain("OPENCODE_AUTH_CONTENT (api)")
-      expect(c.providers.find((p) => p.provider === "partial")).toBeUndefined()
+      fs.mkdirSync(Global.Path.data, { recursive: true })
+      fs.writeFileSync(file, JSON.stringify(entries))
+      const fromFile = await readCredentialFacts([], [])
+      expect(fromFile.providers.find((p) => p.provider === "complete")?.sources).toContain("auth.json (api)")
+      expect(fromFile.providers.find((p) => p.provider === "partial")).toBeUndefined()
+
+      process.env["OPENCODE_AUTH_CONTENT"] = JSON.stringify(entries)
+      const fromEnv = await readCredentialFacts([], [])
+      expect(fromEnv.providers.find((p) => p.provider === "partial")?.sources).toContain("OPENCODE_AUTH_CONTENT (api)")
     } finally {
+      if (saved) fs.writeFileSync(file, saved)
+      else fs.rmSync(file, { force: true })
       if (prev === undefined) delete process.env["OPENCODE_AUTH_CONTENT"]
       else process.env["OPENCODE_AUTH_CONTENT"] = prev
     }
@@ -406,6 +415,8 @@ describe("runtime health", () => {
     expect(sizeOf(path.join(dir, "a"))).toEqual({ bytes: 5 })
     expect(sizeOf(dir)).toEqual({ bytes: 8 })
     expect(sizeOf(dir, 2)).toEqual({ bytes: 5, partial: true })
+    // Exactly as many entries as the cap (a, sub, sub/b): the walk finished, so the size is exact.
+    expect(sizeOf(dir, 3)).toEqual({ bytes: 8 })
     expect(sizeOf(path.join(dir, "missing"))).toBeUndefined()
     // A symlinked target is measured, not the link; a symlink below it is not followed.
     fs.symlinkSync(path.join(dir, "a"), path.join(dir, "link-to-a"))
