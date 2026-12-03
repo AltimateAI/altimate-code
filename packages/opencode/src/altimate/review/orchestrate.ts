@@ -50,6 +50,7 @@ import {
 } from "./rule-catalog"
 import { listKey, listLabel, listMirrorsModel, type ConsumerColumnList, type ConsumerListLoad } from "./consumer-lists"
 import { detectUnitTestFixtures } from "./unit-tests"
+import { detectTestAdequacy, detectThresholdLoosening, testKeys } from "./test-adequacy"
 import { incrementalFindings, snapshotFindings, snapshotYmlFindings } from "./incremental-semantics"
 import { type AiLaneStatus, type AiReviewInput, type AiReviewResult } from "./ai-review"
 import { hasInternalFailure, reportFailure } from "./failure"
@@ -703,25 +704,122 @@ function outputColumns(sql: string): Set<string> | undefined {
 }
 
 /** Output columns added and removed by the change; `unknown` when either side's
- *  column list is not complete, so nothing can be said about removals. */
+ *  column list is not complete, so nothing can be said about removals. With
+ *  compiled SQL missing on either side (`dbt parse`-only CI, or a base that did
+ *  not compile) both sides are read from the raw models instead. */
 function columnDelta(ctx: ModelContext): { added: string[]; removed: string[]; unknown: boolean; baseMissing?: boolean } {
   const none = { added: [], removed: [], unknown: false }
   const unknown = { added: [], removed: [], unknown: true }
-  const { file, engineNewSql, engineOldSql } = ctx
-  if (!engineNewSql || file.status === "deleted") return none
-  const current = outputColumns(engineNewSql)
+  const { file, engineNewSql, engineOldSql, newSql, oldSql } = ctx
+  if (file.status === "deleted") return none
+  const withOld = hasOldSide(file)
+  const compiled = !!engineNewSql && (!withOld || !!engineOldSql)
+  const read = compiled ? outputColumns : rawOutputColumns
+  const headSql = compiled ? engineNewSql : newSql
+  if (!headSql) return none
+  const current = read(headSql)
   if (!current) return unknown
-  if (!hasOldSide(file)) return { added: [...current], removed: [], unknown: false }
-  // No base SQL for the engine (not compiled, or unreadable): that gap is
-  // already recorded for the file, under its own reason.
-  if (!engineOldSql) return { ...unknown, baseMissing: true }
-  const before = outputColumns(engineOldSql)
-  if (!before) return unknown
+  if (!withOld) return { added: [...current], removed: [], unknown: false }
+  const baseSql = compiled ? engineOldSql : oldSql
+  // No base SQL to read (unreadable): that gap is already recorded for the
+  // file, under its own reason.
+  if (!baseSql) return { ...unknown, baseMissing: true }
+  const before = read(baseSql)
+  // A base without compiled SQL is already listed as such: its raw code being
+  // unreadable to the parser adds no second reason.
+  if (!before) return !engineOldSql ? { ...unknown, baseMissing: true } : unknown
   return {
     added: [...current].filter((c) => !before.has(c)),
     removed: [...before].filter((c) => !current.has(c)),
     unknown: false,
   }
+}
+
+const JINJA_BLOCK_OPEN = /^(if|for|macro|call|filter)$/
+const JINJA_BLOCK_CLOSE = /^end(if|for|macro|call|filter|set)$/
+const TAG_MARK = "\u0001"
+const JINJA_PLACEHOLDER = "__jinja__"
+/** A character that, next to a `{{ … }}`, makes the expression part of a name. */
+const GLUE = /[\w"`$]/
+
+/**
+ * Output columns of a raw (Jinja) model, read without rendering it: `{{ … }}`
+ * becomes a placeholder and `{% … %}` tags are dropped. Undefined whenever the
+ * template could change the list:
+ * - a column name holding a Jinja expression (`{{ var('c') }}_amount`, an
+ *   alias `"amount_{{ … }}"`) or a Jinja expression standing as an item;
+ * - a tag inside a SELECT list;
+ * - a `select` inside an `{% if %}` / `{% for %}` / `{% set %}` block, other
+ *   than a subquery whose parentheses open and close within the block (the
+ *   `{% if is_incremental() %} where ts > (select max(ts) …)` filter);
+ * - anything `finalOutputs` cannot name completely, which includes two
+ *   top-level SELECTs with no set operator joining them.
+ */
+function rawOutputColumns(sql: string): Set<string> | undefined {
+  const parts = sql
+    .replace(/\{#[\s\S]*?#\}/g, (m) => m.replace(/[^\n]/g, " "))
+    // An expression glued to a name stays part of that name, so the name
+    // holds the placeholder and reads as unknown.
+    .replace(/\{\{[\s\S]*?\}\}/g, (m, at: number, text: string) =>
+      GLUE.test(text[at - 1] ?? "") || GLUE.test(text[at + m.length] ?? "") ? JINJA_PLACEHOLDER : ` ${JINJA_PLACEHOLDER} `,
+    )
+    .split(/(\{%[\s\S]*?%\})/)
+  // `plain`: tags blanked. `flat`: same offsets, string literals and SQL
+  // comments blanked too and each tag marked, for the structural scan.
+  let plain = ""
+  let flat = ""
+  let blocks = 0
+  for (const [i, part] of parts.entries()) {
+    if (i % 2 === 1) {
+      const word = /^\{%-?\s*(\w+)/.exec(part)?.[1]?.toLowerCase() ?? ""
+      if (JINJA_BLOCK_OPEN.test(word) || (word === "set" && !/=/.test(part))) blocks++
+      else if (JINJA_BLOCK_CLOSE.test(word)) blocks = Math.max(0, blocks - 1)
+      const blank = part.replace(/[^\n]/g, " ")
+      plain += blank
+      flat += TAG_MARK + blank.slice(1)
+      continue
+    }
+    const stripped = part.replace(/'(?:[^']|'')*'|--[^\n]*|\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, " "))
+    if (blocks > 0 && selectOutsideOwnParens(stripped)) return undefined
+    plain += part
+    flat += stripped
+  }
+  // Top-level keywords of the flattened statement.
+  const top: Array<{ word: string; at: number }> = []
+  let depth = 0
+  for (let i = 0; i < flat.length; i++) {
+    const ch = flat[i]
+    if (ch === "(") depth++
+    else if (ch === ")") depth--
+    else if (depth === 0 && /[a-z]/i.test(ch) && !/\w/.test(flat[i - 1] ?? "")) {
+      const w = /^(with|select|from|union|intersect|except|minus)\b/i.exec(flat.slice(i, i + 10))?.[1]?.toLowerCase()
+      if (w) top.push({ word: w, at: i })
+    }
+  }
+  const selects = top.filter((t) => t.word === "select")
+  if (!selects.length) return undefined
+  // A tag inside any top-level SELECT list makes its columns conditional.
+  for (const s of selects) {
+    const listEnd = top.find((t) => t.at > s.at && t.word !== "with")?.at ?? flat.length
+    if (flat.slice(s.at, listEnd).includes(TAG_MARK)) return undefined
+  }
+  // Text before the statement (`{{ config(…) }}`) is not SQL.
+  const begin = top.find((t) => t.word === "with" || t.word === "select")!.at
+  const columns = finalOutputs(" ".repeat(begin) + plain.slice(begin)).columns
+  if (!columns?.length || columns.some((c) => !c || c.toLowerCase().includes(JINJA_PLACEHOLDER))) return undefined
+  return new Set(columns.map((c) => c!.toLowerCase()))
+}
+
+/** True when `text` (one stretch of SQL inside a Jinja block) has a `select`
+ *  that is not inside parentheses opened within the stretch. */
+function selectOutsideOwnParens(text: string): boolean {
+  let depth = 0
+  for (const m of text.matchAll(/[()]|\bselect\b/gi)) {
+    if (m[0] === "(") depth++
+    else if (m[0] === ")") depth--
+    else if (depth <= 0) return true
+  }
+  return false
 }
 
 /** Names from the repository or the manifest, as code spans that a backtick,
@@ -1858,9 +1956,8 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   // (regardless of whether the forced value happens to match the classifier),
   // so audits can see the bypass every time the flag was used. The reasons
   // list gets a leading "forced" marker so downstream doesn't confuse the
-  // forced tier for a natural one. Codex-R18-review fix — the earlier
-  // `!== classifiedTier` gate silently hid the bypass when the forced tier
-  // matched the classifier's result.
+  // forced tier for a natural one. A `!== classifiedTier` gate would hide the
+  // bypass whenever the forced tier matched the classifier's result.
   const tier = input.forceTier ?? classifiedTier
   const tierForced = input.forceTier !== undefined
   const tierReasons = tierForced
@@ -2384,8 +2481,13 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   // Fetches run in parallel across schema files (a schema-heavy PR could touch
   // dozens of yml files; serial `git show` per file adds up).
   const schemaFiles = reviewable.filter((f) => f.kind === "schema_yml")
+  const abstainOn = (file: { path: string }) => (reason: string) =>
+    unverified.push({ path: file.path, reason, kind: "abstained" })
   if (schemaFiles.length) {
-    const schemaFindingSets = await Promise.all(
+    // The head's dbt_project.yml (test thresholds inherited by new tests), read once.
+    const projectYmlPath = `${input.layout?.root ? `${input.layout.root.replace(/\/$/, "")}/` : ""}dbt_project.yml`
+    const projectYml = await Promise.resolve(getContent?.(projectYmlPath, "new")).catch(() => undefined)
+    const contents = await Promise.all(
       schemaFiles.map(async (file) => {
         try {
           const oldRef = file.oldPath ?? file.path
@@ -2393,31 +2495,63 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
             file.status !== "added" ? getContent?.(oldRef, "old") : Promise.resolve(undefined),
             file.status !== "deleted" ? getContent?.(file.path, "new") : Promise.resolve(undefined),
           ])
-          // The diff fallback misses inline removals (`tests: [unique]` → `tests: []`),
-          // so a side that could not be read leaves the file not fully reviewed.
-          if (getContent) {
-            if (file.status !== "added" && oldContent === undefined) failedFile(file, undefined, "base")
-            if (file.status !== "deleted" && newContent === undefined) failedFile(file, undefined, "head")
-          }
-          return [
-            ...detectSchemaYmlPatterns(file, input.rubric, { oldContent, newContent }),
-            // An unreadable base (reported above) cannot tell new unit tests
-            // from unchanged ones: the detector skips the file.
-            ...(getContent && file.status !== "added" && oldContent === undefined
-              ? []
-              : detectUnitTestFixtures(file, oldContent, newContent)),
-            ...snapshotYmlFindings(file, oldContent, newContent, (reason) =>
-              unverified.push({ path: file.path, reason, kind: "abstained" }),
-            ),
-          ]
+          return { file, oldContent, newContent }
         } catch (err) {
-          // One malformed schema file degrades that file only.
-          failedFile(file, err)
-          return [] as Finding[]
+          return { file, err }
         }
       }),
     )
-    for (const findings of schemaFindingSets) all.push(findings)
+    // Tests in the base of every yml in the PR: one moved between files is not new.
+    const baseTests = new Set(contents.flatMap((c) => [...testKeys(c.oldContent)]))
+    for (const { file, oldContent, newContent, err } of contents) {
+      try {
+        if (err) throw err
+        // The diff fallback misses inline removals (`tests: [unique]` → `tests: []`),
+        // so a side that could not be read leaves the file not fully reviewed.
+        if (getContent) {
+          if (file.status !== "added" && oldContent === undefined) failedFile(file, undefined, "base")
+          if (file.status !== "deleted" && newContent === undefined) failedFile(file, undefined, "head")
+        }
+        all.push([
+          ...detectSchemaYmlPatterns(file, input.rubric, { oldContent, newContent }),
+          // An unreadable base (reported above) cannot tell new unit tests
+          // from unchanged ones: the detector skips the file.
+          ...(getContent && file.status !== "added" && oldContent === undefined
+            ? []
+            : detectUnitTestFixtures(file, oldContent, newContent)),
+          ...snapshotYmlFindings(file, oldContent, newContent, abstainOn(file)),
+          ...detectTestAdequacy({ file, oldContent, newContent, projectYml, layout: input.layout, baseTests, abstain: abstainOn(file) }),
+        ])
+      } catch (err) {
+        // One malformed schema file degrades that file only.
+        failedFile(file, err)
+      }
+    }
+  }
+  // A dbt_project.yml change that loosens test thresholds for a whole path. A
+  // version that cannot be read holds back approval like any unreadable file;
+  // one that does not parse lists the file as not fully verified.
+  for (const file of reviewable.filter((f) => f.kind === "project_config" && /(^|\/)dbt_project\.ya?ml$/.test(f.path))) {
+    if (file.status !== "modified" || !getContent) continue
+    try {
+      const read = (side: "old" | "new") =>
+        Promise.resolve(getContent(file.path, side)).then(
+          (text) => ({ text, err: undefined as unknown }),
+          (err: unknown) => ({ text: undefined, err }),
+        )
+      const [before, after] = await Promise.all([read("old"), read("new")])
+      // As `failedFile` for a side, with the read error in the job log.
+      const unreadable = (side: "head" | "base", err: unknown) => {
+        const failure = reportFailure("file_unreadable", { path: file.path, side }, err)
+        unverified.push({ path: file.path, reason: failure.message, kind: "failed", category: failure.category })
+      }
+      if (before.text === undefined) unreadable("base", before.err)
+      if (after.text === undefined) unreadable("head", after.err)
+      if (before.text === undefined || after.text === undefined) continue
+      all.push(detectThresholdLoosening(file, before.text, after.text, abstainOn(file)))
+    } catch (err) {
+      failedFile(file, err)
+    }
   }
 
   // Architectural dedup: the regex `dbt-patterns`/`rule-catalog` layer is a

@@ -208,10 +208,14 @@ function clip(text: string, max: number): string {
   return `${cut.replace(/\s+\S*$/, "") || cut}…`
 }
 
-/** Backticked names blanked, so the same rule on different models/columns
+/** A code span of any fence length: the opening run, then text up to the next
+ *  run of exactly that length (as `codeSpan` writes them). */
+const CODE_SPAN = /(?<!`)(`+)(?!`)([\s\S]*?)(?<!`)\1(?!`)/g
+
+/** Code spans blanked, so the same rule on different models/columns
  *  normalizes to the same text. */
 function blankNames(s: string): string {
-  return s.replace(/`[^`]*`/g, "`…`")
+  return s.replace(CODE_SPAN, "`…`")
 }
 
 /** A finding's title without its leading `model: ` or `file: `, with its model
@@ -230,7 +234,10 @@ function groupKeyTitle(f: Finding): string {
  *  and file: what tells one member of a group from another. */
 function distinguishingValues(f: Finding): string[] {
   const own = new Set([f.model, f.file].filter(Boolean))
-  const values = [...`${f.title} ${f.body}`.matchAll(/`([^`]*)`/g)].map((m) => m[1]).filter((v) => !own.has(v))
+  // `codeSpan` pads a value that starts or ends with a backtick by one space.
+  const values = [...`${f.title} ${f.body}`.matchAll(CODE_SPAN)]
+    .map((m) => (m[1].length > 1 && /^ [\s\S]* $/.test(m[2]) ? m[2].slice(1, -1) : m[2]))
+    .filter((v) => !own.has(v))
   return [...new Set(values)]
 }
 
@@ -304,7 +311,7 @@ function bulletsFor(items: Finding[], group: boolean): Array<{ text: string; cou
       // not stop the shorter names after it from being listed.
       const listed = takeWhole(
         names
-          .map((n) => `\`${n}\``)
+          .map((n) => codeSpan(n))
           .filter((n) => n.length <= BULLET_NAMES_MAX)
           .slice(0, 8),
         BULLET_NAMES_MAX,
@@ -327,7 +334,7 @@ function bulletsFor(items: Finding[], group: boolean): Array<{ text: string; cou
       // the count of the rest.
       const entries = values
         .slice(0, 8)
-        .map(({ f, v }) => `\`${f.model ?? f.file}\`: ${v.map((x) => `\`${x}\``).join(", ") || "—"}`)
+        .map(({ f, v }) => `${codeSpan(f.model ?? f.file)}: ${v.map((x) => codeSpan(x)).join(", ") || "—"}`)
       const kept = takeWhole(entries, BULLET_BODY_MAX - body.length, " · ")
       const rest = values.length - kept.length
       const detail = hasDetail ? `  ${kept.join(" · ")}${rest ? `${kept.length ? " " : ""}(+${rest} more)` : ""}  \n` : ""
@@ -343,7 +350,7 @@ function bulletsFor(items: Finding[], group: boolean): Array<{ text: string; cou
     for (const f of g) {
       const loc = f.file + (f.startLine ? `:${f.startLine}` : "")
       out.push({
-        text: `- **${titleOf(f.title)}**  \n  ${bodyOf(oneLine(f.body))}  \n  <sub>\`${loc}\`${f.degraded ? " · _unverified_" : ""} · ${f.category}</sub>`,
+        text: `- **${titleOf(f.title)}**  \n  ${bodyOf(oneLine(f.body))}  \n  <sub>${codeSpan(loc)}${f.degraded ? " · _unverified_" : ""} · ${f.category}</sub>`,
         count: 1,
       })
     }

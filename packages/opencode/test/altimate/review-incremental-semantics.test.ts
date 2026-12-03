@@ -554,6 +554,304 @@ describe("end to end through the orchestrator", () => {
   })
 })
 
+describe("dedup windows split across lines", () => {
+  const sql = "select *,\n  row_number() over (\n    partition by job_id\n    order by ingestion_timestamp desc\n  ) as rn\nfrom t"
+  const rulesFor = (diffAdded: string) =>
+    detectModelPatterns({ path: "models/m.sql", status: "modified", diff: diffAdded }, sql, DEFAULT_RUBRIC).map(
+      (f) => (f.evidence?.result as { rule?: string })?.rule,
+    )
+  test("an ORDER BY on its own line is seen: no false 'no ORDER BY', and the load-timestamp rule fires", () => {
+    const r = rulesFor("+  row_number() over (\n")
+    expect(r).not.toContain("dedup_no_tiebreaker")
+    expect(r).toContain("dedup_load_timestamp_only")
+  })
+  test("a window the PR doesn't touch is not reported", () => {
+    expect(rulesFor("+select 1 as unrelated\n")).not.toContain("dedup_load_timestamp_only")
+  })
+  test("with hunk headers, an added line matching window text elsewhere doesn't touch the window", () => {
+    const noOrder =
+      "select\n  tenant\n  , row_number() over (partition by tenant, id) as rn\nfrom t\nunion all\nselect\n  tenant\n  , id\nfrom u"
+    const rules = (diff: string) =>
+      detectModelPatterns({ path: "models/m.sql", status: "modified", diff }, noOrder, DEFAULT_RUBRIC).map(
+        (f) => (f.evidence?.result as { rule?: string })?.rule,
+      )
+    // Line 8 (`  , id`) in the second branch was added; the window on line 3 is old code.
+    expect(rules("@@ -7,1 +7,2 @@\n   tenant\n+  , id\n")).not.toContain("dedup_no_tiebreaker")
+    expect(rules("@@ -3,1 +3,1 @@\n-  , row_number() over () as rn\n+  , row_number() over (partition by tenant, id) as rn\n")).toContain(
+      "dedup_no_tiebreaker",
+    )
+  })
+  test("without hunk headers, a bare identifier that also appears in the window doesn't touch it", () => {
+    const window = "select customer_id, row_number() over (partition by customer_id) as rn\nfrom t\ngroup by\n  customer_id"
+    const rules = (diff: string) =>
+      detectModelPatterns({ path: "models/m.sql", status: "modified", diff }, window, DEFAULT_RUBRIC).map(
+        (f) => (f.evidence?.result as { rule?: string })?.rule,
+      )
+    expect(rules("+  customer_id\n")).not.toContain("dedup_no_tiebreaker")
+    // An added line that is the window itself (whitespace differing) still counts.
+    expect(rules("+select customer_id, row_number()  over (partition by   customer_id) as rn\n")).toContain("dedup_no_tiebreaker")
+  })
+})
+
+describe("column changes without compiled SQL (dbt parse-only CI)", () => {
+  test("on_schema_change='fail' sees columns added to the raw model's SELECT", async () => {
+    const cfg = "{{ config(materialized='incremental', unique_key='id', on_schema_change='fail') }}\n"
+    const oldSql = `${cfg}select id, amount from {{ ref('src') }}`
+    const newSql = `${cfg}select id, amount, region from {{ ref('src') }}`
+    const env = await runReview({
+      changedFiles: [{ path: "models/marts/fct.sql", status: "modified", diff: `-${oldSql}\n+${newSql}\n` }],
+      config: { ...DEFAULT_REVIEW_CONFIG, reviewers: ["dbt_patterns"] },
+      rubric: DEFAULT_RUBRIC,
+      mode: "comment",
+      runner: {
+        async impact() {
+          return { hasManifest: true, severity: "SAFE", directCount: 0, transitiveCount: 0, testCount: 0 }
+        },
+        async grade() {
+          return {}
+        },
+        async check() {
+          return { issues: [], ran: true }
+        },
+        async equivalence() {
+          return { decided: false }
+        },
+        async detectPii() {
+          return { columns: [] }
+        },
+        async columnLineage() {
+          return []
+        },
+      } as ReviewRunner,
+      getContent: async (_f, side) => (side === "old" ? oldSql : newSql),
+    })
+    expect(env.findings.find((f) => f.title.includes("on_schema_change"))?.body).toContain("adds `region`")
+  })
+
+  test("columns inside a `{% if %}` block are unknown, not added", async () => {
+    const cfg = "{{ config(materialized='incremental', unique_key='id', on_schema_change='fail') }}\n"
+    const review = (oldSql: string, newSql: string) =>
+      runReview({
+        changedFiles: [{ path: "models/marts/fct.sql", status: "modified", diff: `-${oldSql}\n+${newSql}\n` }],
+        config: { ...DEFAULT_REVIEW_CONFIG, reviewers: ["dbt_patterns"] },
+        rubric: DEFAULT_RUBRIC,
+        mode: "comment",
+        runner: {
+          async impact() {
+            return { hasManifest: true, severity: "SAFE", directCount: 0, transitiveCount: 0, testCount: 0 }
+          },
+          async grade() {
+            return {}
+          },
+          async check() {
+            return { issues: [], ran: true }
+          },
+          async equivalence() {
+            return { decided: false }
+          },
+          async detectPii() {
+            return { columns: [] }
+          },
+          async columnLineage() {
+            return []
+          },
+        } as ReviewRunner,
+        getContent: async (_f, side) => (side === "old" ? oldSql : newSql),
+      })
+    const conditional = await review(
+      `${cfg}select id, amount from {{ ref('src') }}`,
+      `${cfg}select id, amount {% if var('with_region', false) %}, region {% endif %} from {{ ref('src') }}`,
+    )
+    expect(conditional.findings.some((f) => f.title.includes("on_schema_change"))).toBe(false)
+    // An item with no name of its own (an unaliased expression) makes the list
+    // unknown, so the column it replaced is neither removed nor others added.
+    const unnamed = await review(
+      `${cfg}select id, amount from {{ ref('src') }}`,
+      `${cfg}select id, amount * 100, region from {{ ref('src') }}`,
+    )
+    expect(unnamed.findings.some((f) => f.title.includes("on_schema_change"))).toBe(false)
+  })
+})
+
+describe("raw column lists under Jinja control flow (no compiled SQL)", () => {
+  const consumersRunner = {
+    async impact() {
+      return { hasManifest: true, severity: "SAFE", directCount: 0, transitiveCount: 0, testCount: 0 }
+    },
+    async grade() {
+      return {}
+    },
+    async check() {
+      return { issues: [], ran: true }
+    },
+    async equivalence() {
+      return { decided: false }
+    },
+    async detectPii() {
+      return { columns: [] }
+    },
+    async columnLineage() {
+      return []
+    },
+    async modelConsumers() {
+      return { exposures: [{ name: "revenue_dashboard", type: "dashboard" }], contractEnforced: false, contractColumns: [] }
+    },
+  } as unknown as ReviewRunner
+  const reviewRaw = (oldSql: string, newSql: string) =>
+    runReview({
+      changedFiles: [{ path: "models/fct_orders.sql", status: "modified", diff: `-${oldSql}\n+${newSql}\n` }],
+      config: { ...DEFAULT_REVIEW_CONFIG, reviewers: ["lineage_breakage", "contract_violation"] },
+      rubric: DEFAULT_RUBRIC,
+      mode: "gate",
+      runner: consumersRunner,
+      getContent: async (_f, side) => (side === "old" ? oldSql : newSql),
+    })
+  const removed = (env: Awaited<ReturnType<typeof runReview>>) => env.findings.filter((f) => f.title.includes("removed column(s)"))
+  const listed = (env: Awaited<ReturnType<typeof runReview>>) =>
+    JSON.stringify(env).includes("output columns could not be listed")
+  const base = "with orders as (select * from {{ ref('stg_orders') }})\nselect order_id, customer_id, email, amount from orders"
+
+  test("`{% if %}` / `{% else %}` branches with their own SELECT are unknown, not a removal", async () => {
+    const env = await reviewRaw(
+      base,
+      "with orders as (select * from {{ ref('stg_orders') }})\n{% if var('include_pii', true) %}\nselect order_id, customer_id, email, amount from orders\n{% else %}\nselect order_id, customer_id, amount from orders\n{% endif %}",
+    )
+    expect(removed(env)).toEqual([])
+    expect(listed(env)).toBe(true)
+  })
+
+  test("a `{% set %}` block holding a query is unknown, not the model's SELECT", async () => {
+    const env = await reviewRaw(
+      base,
+      `${base}\n{% set audit_query %}\nselect count(*) as n from {{ ref('stg_orders') }}\n{% endset %}\n{% do log(audit_query) %}`,
+    )
+    expect(removed(env)).toEqual([])
+    expect(listed(env)).toBe(true)
+  })
+
+  test("a SELECT inside a block that changes which branch names the columns is unknown", async () => {
+    // Rendered with the default, the model is the second SELECT; read flat, the
+    // union's first branch would name `total` and drop `amount`.
+    const old = "select order_id, amount from {{ ref('orders') }}"
+    const env = await reviewRaw(old, `{% if var('include_legacy', false) %}\nselect order_id, total from {{ ref('legacy_orders') }}\nunion all\n{% endif %}\n${old}`)
+    expect(removed(env)).toEqual([])
+    expect(listed(env)).toBe(true)
+  })
+
+  test("a real removal is still reported, also next to an `is_incremental()` subquery filter", async () => {
+    const filter = "\n{% if is_incremental() %} where order_id > (select max(order_id) from {{ this }}) {% endif %}"
+    const env = await reviewRaw(`${base}${filter}`, `with orders as (select * from {{ ref('stg_orders') }})\nselect order_id, customer_id, amount from orders${filter}`)
+    expect(removed(env).map((f) => f.body)).toEqual([expect.stringContaining("removes `email`")])
+  })
+})
+
+describe("dedup windows: comment-only edits", () => {
+  const head = "with source as (select * from events),\ndeduped as (\n  select *,\n    row_number() over (\n      -- one row per event\n      partition by event_id\n    ) as rn\n  from source\n)\nselect * from deduped where rn = 1\n"
+  const rules = (diff: string) =>
+    detectModelPatterns({ path: "models/stg_events.sql", status: "modified", diff }, head, DEFAULT_RUBRIC).map(
+      (f) => (f.evidence?.result as { rule?: string })?.rule,
+    )
+  test("a comment line added inside an existing window does not touch it; a code line does", () => {
+    expect(rules("@@ -4,2 +4,3 @@\n     row_number() over (\n+      -- one row per event\n       partition by event_id\n")).not.toContain("dedup_no_tiebreaker")
+    expect(rules("@@ -4,3 +4,3 @@\n     row_number() over (\n       -- one row per event\n-      partition by id\n+      partition by event_id\n")).toContain("dedup_no_tiebreaker")
+  })
+})
+
+describe("raw column names glued to a Jinja expression", () => {
+  const exposures = (models: string[]) =>
+    ({
+      async impact() {
+        return { hasManifest: true, severity: "SAFE", directCount: 0, transitiveCount: 0, testCount: 0 }
+      },
+      async grade() {
+        return {}
+      },
+      async check() {
+        return { issues: [], ran: true }
+      },
+      async equivalence() {
+        return { decided: false }
+      },
+      async detectPii() {
+        return { columns: [] }
+      },
+      async columnLineage() {
+        return []
+      },
+      async modelConsumers(model: string) {
+        return models.includes(model)
+          ? { exposures: [{ name: `${model}_dash`, type: "dashboard" }], contractEnforced: false, contractColumns: [] }
+          : undefined
+      },
+    }) as unknown as ReviewRunner
+  const run = (
+    pairs: Array<{ model: string; oldSql: string; newSql: string; compiledNew?: string }>,
+  ) =>
+    runReview({
+      changedFiles: pairs.map((p) => ({ path: `models/${p.model}.sql`, status: "modified" as const, diff: `-${p.oldSql}\n+${p.newSql}\n` })),
+      config: { ...DEFAULT_REVIEW_CONFIG, reviewers: ["lineage_breakage", "contract_violation"] },
+      rubric: DEFAULT_RUBRIC,
+      mode: "gate",
+      runner: exposures(pairs.map((p) => p.model)),
+      getContent: async (f, side) => {
+        const p = pairs.find((x) => f === `models/${x.model}.sql`)!
+        return side === "old" ? p.oldSql : p.newSql
+      },
+      getCompiled: async (f, side) => (side === "new" ? pairs.find((x) => f === `models/${x.model}.sql`)?.compiledNew : undefined),
+    })
+  const columnNotes = (env: Awaited<ReturnType<typeof runReview>>) =>
+    (env.scope?.unverified ?? []).filter((u) => u.kind === "abstained" && u.reason.includes("output columns could not be listed"))
+  const removed = (env: Awaited<ReturnType<typeof runReview>>) => env.findings.filter((f) => f.title.includes("removed column(s)"))
+  const sel = (cols: string) => `select ${cols}\nfrom {{ ref('stg_orders') }}`
+
+  test("a name built from `{{ var() }}` or a Jinja alias is unknown, not a removal", async () => {
+    const cases = {
+      h07: [sel("order_id, usd_amount"), sel("order_id, {{ var('currency', 'usd') }}_amount")],
+      h08: [sel(`order_id, amount as "amount_usd"`), sel(`order_id, amount as "amount_{{ var('currency', 'usd') }}"`)],
+      h26: [
+        "with f as (select order_id, usd_amount from {{ ref('p') }})\nselect * from f",
+        "with f as (select order_id, {{ var('c', 'usd') }}_amount from {{ ref('p') }})\nselect * from f",
+      ],
+      // A real rename hidden in the default: unknown, never read as "no change".
+      r13: [sel("order_id, {{ var('c', 'usd') }}_amount"), sel("order_id, {{ var('c', 'eur') }}_amount")],
+    }
+    for (const [name, [oldSql, newSql]] of Object.entries(cases)) {
+      const env = await run([{ model: name, oldSql, newSql }])
+      expect(removed(env)).toEqual([])
+      expect(columnNotes(env).map((u) => u.path)).toEqual([`models/${name}.sql`])
+    }
+  })
+
+  test("three such models in parse-only CI are listed, not REQUEST_CHANGES", async () => {
+    const pair = { oldSql: sel("order_id, usd_amount"), newSql: sel("order_id, {{ var('currency', 'usd') }}_amount") }
+    const env = await run(["fct_a", "fct_b", "fct_c"].map((model) => ({ model, ...pair })))
+    expect(env.verdict).not.toBe("REQUEST_CHANGES")
+    expect(removed(env)).toEqual([])
+    expect(columnNotes(env)).toHaveLength(3)
+  })
+
+  test("with compiled SQL on the head only, both sides are read raw only when both are fully known", async () => {
+    const oldSql = sel("order_id, usd_amount")
+    const newSql = sel("order_id, {{ var('currency', 'usd') }}_amount")
+    const env = await run([{ model: "fct_a", oldSql, newSql, compiledNew: "select order_id, usd_amount\nfrom analytics.stg_orders" }])
+    expect(env.verdict).not.toBe("REQUEST_CHANGES")
+    expect(removed(env)).toEqual([])
+    expect(columnNotes(env)).toHaveLength(1)
+  })
+
+  test("a Jinja expression standing as an item is unknown, not a removed column", async () => {
+    const env = await run([{ model: "fct_a", oldSql: sel("order_id, amount"), newSql: sel("order_id, {{ amount_expr() }}") }])
+    expect(removed(env)).toEqual([])
+    expect(columnNotes(env)).toHaveLength(1)
+  })
+
+  test("two top-level SELECTs with no set operator are unknown", async () => {
+    const env = await run([{ model: "fct_a", oldSql: sel("order_id, amount"), newSql: `${sel("order_id")}\n{# legacy #}\n${sel("order_id, amount")}` }])
+    expect(removed(env)).toEqual([])
+    expect(columnNotes(env)).toHaveLength(1)
+  })
+})
+
 describe("no error text from these checks reaches the comment, the envelope or telemetry; the job log has it", () => {
   // A unique string per run: if it shows up in public output, error text leaked.
   const marker = () => ["leak", "marker", Math.random().toString(36).slice(2, 10)].join("-")
