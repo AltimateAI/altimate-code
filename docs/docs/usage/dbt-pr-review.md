@@ -330,6 +330,13 @@ allowForceTier: true          # set false in gate CI: --force-tier is then rejec
 checkContractColumns: false   # opt-in: new columns missing from an enforced contract (CI that doesn't run `dbt build`)
 incrementalSliceVars: []      # opt-in: vars that pick one slice per incremental run (e.g. [tenant])
 consumerColumnLists: []       # OFF by default — see "Consumers outside dbt" below
+rules:                        # per-rule posting tier: inline | summary | off (see "Posting policy")
+  rule-catalog:large-in-list: summary
+  "dbt-patterns:*": summary   # a `tool:*` glob; an exact id wins over a glob
+posting:
+  inlineBudget: 10            # inline comments per PR, counting ones already posted
+  inlineSeverityFloor: warning # suggestions stay in the summary
+  silentWhenClean: true       # a clean run posts nothing
 rubric:
   blockOn: [lineage_breakage, contract_violation, pii_exposure, semantic_change]
   warningPatternThreshold: 3
@@ -365,9 +372,50 @@ rubric:
   PII check. Now pattern-rule findings comment but don't block, except the one
   highly sensitive PII finding described in the previous bullet. To keep
   another pattern rule blocking, add its id to `rubric.blockingRules`.
-- **A blocking review stays until it is dismissed.** The review re-runs on each
-  push and posts its own verdict; an earlier blocking review is not dismissed
-  automatically.
+- **An earlier request for changes stays until a maintainer dismisses it.**
+  The review re-runs on each push and posts its own verdict; it never
+  dismisses or replaces a review, its own included. While this tool's own
+  latest decisive review on the PR is "changes requested" (a review by the
+  token's own account that carries this tool's headline), every run posts or
+  updates its summary, even a clean one under `silentWhenClean`, and says that
+  the earlier request is still in place and that a maintainer can dismiss it
+  once the findings are resolved; a clean, complete run adds that it found
+  nothing blocking. When the reviews cannot be read, the summary says an
+  earlier request may still be in place. This changes only the summary, never
+  the verdict, the review event or the exit code.
+
+### Posting policy (`rules:` and `posting:`)
+
+Both are read from the base branch, like the rest of the policy.
+
+- **Every finding has a rule id** (`tool:rule`, for example
+  `rule-catalog:large-in-list` or `altimate-core.structural-diff:join-key-regression`),
+  shown in the verdict envelope. `rules:` sets a rule's tier: `inline` (an
+  inline comment on the diff line), `summary` (the summary comment only) or
+  `off` (not posted). Keys may be exact ids or `tool:*` globs; an exact id wins,
+  then the longest glob, then the shipped defaults (from per-rule judging of
+  replayed dbt PRs), then `summary`. A glob cannot turn off the engine checks
+  for equivalence, lineage, impact, PII, contracts and data-diff; an exact id can.
+- **`off` hides a finding; it never changes the verdict.** A finding that counts
+  toward the verdict still does when its rule is `off`, and the summary says how
+  many such findings there are and which rules. Other `off` findings are
+  counted per rule in one summary line. The envelope's `withheld` field (signed)
+  has the per-rule counts.
+- **Join-key regression** (a changed join key, from the structural diff) is the
+  one structural check that can block. It is on the `summary` tier by default:
+  one line in the summary, no inline comment, and it blocks in `gate` mode.
+- **Inline comments:** at most `inlineBudget` (default 10) per PR. Comments this
+  tool already posted on the PR count, so findings over the budget are not
+  posted on later pushes either; they are listed in full in the summary.
+  Findings below `inlineSeverityFloor` (default `warning`, so suggestions) stay
+  in the summary. The summary lists inline findings as one-line pointers.
+- **Clean runs post nothing** by default (`silentWhenClean: true`): an
+  approval with no findings, no lint-only banner and no coverage note adds no
+  comment and no review; the CI check records the run. A summary from an
+  earlier push is still updated, so it does not keep showing findings that are
+  gone. An AI lane skipped on purpose (not part of the tier, `--no-ai`, no model
+  configured) does not count as a coverage note. A run is never silent while
+  an earlier request for changes from this tool may still stand (see above).
 
 ### Consumers outside dbt
 
@@ -431,8 +479,21 @@ verified on every run until the entry is fixed or removed.
   model and column names) at the same severity on two or more models is one
   bullet listing the models, with each model's own names when they differ.
   Local CLI output lists every finding with its location.
-- **Inline comments only on lines of the PR's diff.** Findings computed on
-  compiled SQL, or on unchanged lines, stay in the summary.
+- **Inline comments only on lines of the PR's diff**, for inline-tier rules at
+  or above the severity floor, within the per-PR budget (see "Posting policy").
+  Findings computed on compiled SQL, or on lines outside the diff, stay in the
+  summary. If GitHub rejects some inline comments (a file without a known
+  patch), the review is posted with the rest and the summary lists every
+  dropped finding in full.
+- **Pre-existing findings:** a finding from a whole-file check (the rule
+  catalog, regex patterns, the lexical scan) on a line the PR did not add is
+  listed in a collapsed "Pre-existing" block. It does not count toward the
+  verdict or the headline. Engine checks compare head with base and report only
+  what is new, so their findings are never pre-existing.
+- **Not reviewed:** a collapsed "Not reviewed" block lists every changed file
+  the review did not look at, with the reason (outside the dbt project, moved
+  without edits, not a dbt file, no check at this tier, no manifest, equivalence
+  that could not be decided).
 - **No re-posting on reruns:** each inline comment carries the finding's
   fingerprint, so a push does not repeat findings already on the PR, and a
   non-blocking rerun with nothing new and the same headline as the bot's last
@@ -562,7 +623,10 @@ verified on every run until the entry is fixed or removed.
   in `scope.unverified` (`internal_error`, `file_unreadable`); a failed AI lane
   sets `ai.state` to `error` with a fixed reason and logs `ai_error`. A failed
   `git fetch` stops the review with a fixed message, and its log line carries
-  `git_fetch_failed` or `git_fetch_timeout`. The one exception is data diff:
+  `git_fetch_failed` or `git_fetch_timeout`. A GitHub API call that fails
+  while posting (listing, posting the review, updating the summary, a rate
+  limit) logs `post_failed` with the call and the HTTP status; the CLI prints
+  the same fixed sentence, never GitHub's response. The one exception is data diff:
   its driver message can quote warehouse row values, so its log line carries
   only the class of failure (see "Data-diff in CI"). A project
   reviewed without `dbt compile` (parse-only) therefore never gets APPROVE for

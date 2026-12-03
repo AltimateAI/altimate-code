@@ -1,5 +1,11 @@
-import { type Finding, type Severity, CODE_SPAN, blankNames } from "./finding"
-import { holdsBackApproval, reviewIncomplete, type VerdictEnvelope } from "./verdict"
+import { type Confidence, type Finding, type Severity, CODE_SPAN, SEVERITY_ORDER, blankNames } from "./finding"
+import {
+  type PostingPolicy,
+  type VerdictEnvelope,
+  DEFAULT_POSTING_POLICY,
+  holdsBackApproval,
+  reviewIncomplete,
+} from "./verdict"
 
 /**
  * Render a verdict envelope for humans (PR summary markdown) and for the VCS
@@ -29,7 +35,11 @@ export function verdictHeadline(env: VerdictEnvelope): string {
       .filter(Boolean)
       .join(", ") ||
     // Without findings, a run that broke would otherwise read as merely quiet.
-    (reviewIncomplete(env) ? "no findings, the review did not complete" : "no findings")
+    (reviewIncomplete(env)
+      ? "no findings, the review did not complete"
+      : env.findings.some((f) => f.preExisting)
+        ? `no new findings (${env.findings.filter((f) => f.preExisting).length} pre-existing)`
+        : "no findings")
   // tierClassified is optional in the schema — guard against externally-built
   // envelopes that mark tierForced without threading the original classification.
   const tierLabel = env.tierForced
@@ -37,7 +47,10 @@ export function verdictHeadline(env: VerdictEnvelope): string {
     : `${env.tier} tier`
   // An approval with checks left unverified says so where it is read first.
   const unverified = unverifiedFiles(env)
-  const partial = env.verdict === "APPROVE" && unverified ? ` (${unverified} not fully verified)` : ""
+  // So does a run without counted findings, whatever its verdict: "no
+  // findings" alone would read as fully checked.
+  const quiet = !(critical || warning || suggestion) && !reviewIncomplete(env)
+  const partial = (env.verdict === "APPROVE" || quiet) && unverified ? ` (${unverified} not fully verified)` : ""
   return `${VERDICT_LABEL[env.verdict]} — ${counts}${partial} (${tierLabel})`
 }
 
@@ -60,12 +73,72 @@ export interface RenderOptions {
   /** Character budget for the comment; findings beyond it are counted, not listed.
    *  `Infinity` renders everything (local CLI output). */
   maxChars?: number
+  /** Finding ids already commented inline on the PR by this tool (see postedFindingIds). */
+  alreadyPosted?: Set<string>
+  /** False when the summary is the only output (local CLI, agent tool, or the
+   *  inline comments could not be posted): every finding is then rendered in
+   *  full instead of as an inline one-line pointer. */
+  inline?: boolean
+  /** False renders a clean run even under `silentWhenClean` (to replace an
+   *  earlier summary that listed findings). */
+  allowSilent?: boolean
+  /** Every file the PR lists, mapped to its head-side commentable lines (see
+   *  `commentableLines`; `undefined` lines: unknown hunks). Findings outside
+   *  them are not posted inline, so they render in full here. */
+  commentable?: Map<string, Set<number> | undefined>
+  /** The exact findings that are on the PR as inline comments, when the
+   *  poster knows them (after a partial post): replaces the budget estimate. */
+  onPr?: Set<string>
+  /** Text for a terminal or an agent, not GitHub: finding text is printed as
+   *  written, without the escapes that make it inert in a GitHub comment. */
+  terminal?: boolean
+  /** A sentence about the earlier blocking review this run leaves standing
+   *  (see post-github.ts), shown under the headline. */
+  priorBlockNote?: string
 }
 
-/** Full PR/MR summary comment body (markdown), prefixed with the dedup marker. */
+/**
+ * True when a run has nothing to post under `silentWhenClean`: an approval
+ * with no findings, no override, no lint-only banner and no coverage note.
+ * A deliberately skipped AI lane (tier, `ai: false`, no model configured) and
+ * findings withheld by `rules:` that do not count toward the verdict are policy
+ * choices, not coverage gaps, so they do not force a post: their per-rule
+ * count stays in the signed envelope. A withheld finding that counts toward
+ * the verdict is never silent.
+ */
+export function isSilentClean(env: VerdictEnvelope): boolean {
+  if (env.verdict !== "APPROVE" || env.findings.length || env.summary.degraded || env.override) return false
+  // A withheld finding that counts toward the verdict is always shown.
+  if ((env.withheld ?? []).some((w) => w.verdict > 0)) return false
+  if (!postingPolicy(env).silentWhenClean) return false
+  const quiet: VerdictEnvelope = {
+    ...env,
+    ai: env.ai?.state === "skipped" ? undefined : env.ai,
+    withheld: [],
+  }
+  return coverageNotes(quiet).length === 0
+}
+
+/** Full PR/MR summary comment body (markdown), prefixed with the dedup marker.
+ *  Returns `""` for a clean run under `silentWhenClean` (see isSilentClean). */
 export function renderSummary(env: VerdictEnvelope, opts: RenderOptions = {}): string {
+  const previous = inert
+  inert = opts.terminal ? (t) => t : safeText
+  try {
+    return renderSummaryWith(env, opts)
+  } finally {
+    inert = previous
+  }
+}
+
+/** How finding text is made inert while a summary renders (`safeText` for GitHub). */
+let inert: (text: string) => string = safeText
+
+function renderSummaryWith(env: VerdictEnvelope, opts: RenderOptions): string {
   const maxChars = opts.maxChars ?? SUMMARY_BUDGET_CHARS
+  if (opts.allowSilent !== false && isSilentClean(env)) return ""
   const lines: string[] = [REVIEW_MARKER, "", `## ${verdictHeadline(env)}`, ""]
+  if (opts.priorBlockNote) lines.push(`> ℹ️ ${opts.priorBlockNote}`, "")
 
   if (env.summary.degraded) {
     lines.push(
@@ -109,6 +182,7 @@ export function renderSummary(env: VerdictEnvelope, opts: RenderOptions = {}): s
       (env.manifestHash ? ` · manifest \`${env.manifestHash.slice(0, 10)}\`` : "") +
       (env.scope?.baseRef ? ` · base \`${env.scope.baseRef}\`` : "") +
       (env.ai?.state === "ok" && env.ai.model ? ` · AI \`${env.ai.model}\`` : "") +
+      (env.ai?.tokens ? ` · tokens ${(env.ai.tokens.inputTotal + env.ai.tokens.output).toLocaleString("en-US")}` : "") +
       "</sub>",
   )
 
@@ -119,12 +193,36 @@ export function renderSummary(env: VerdictEnvelope, opts: RenderOptions = {}): s
     lines.push(
       reviewIncomplete(env)
         ? "No issues were reported, but the review did not complete (see above)."
-        : unverified
+        : (env.withheld ?? []).some((w) => w.verdict > 0)
+          ? "No findings are listed: the findings behind this verdict are hidden by the review policy (see above)."
+          : unverified
           ? `No issues found; ${unverified} file(s) not fully verified (see above).`
           : "No issues found in the changed dbt models. 🎉",
       "",
     )
     return [...lines, ...tail].join("\n")
+  }
+
+  // Findings posted inline get a one-line pointer here; the comment on the
+  // diff carries the detail. Findings over the inline budget, below the floor
+  // or outside the diff render in full. Pre-existing findings sit in a
+  // collapsed list.
+  const inline =
+    opts.inline === false
+      ? []
+      : opts.onPr
+        ? eligibleInOrder(env, opts.commentable).filter((f) => opts.onPr!.has(f.id))
+        : inlinePointers(env, opts.alreadyPosted ?? new Set(), opts.commentable)
+  const inlineIds = new Set(inline.map((f) => f.id))
+  const preExisting = env.findings.filter((f) => f.preExisting && !inlineIds.has(f.id))
+  const rest = env.findings.filter((f) => !f.preExisting && !inlineIds.has(f.id))
+  if (inline.length) {
+    lines.push(
+      `### Inline (${inline.length})`,
+      "",
+      ...inline.map((f) => `- ${codeSpan(`${f.file}:${f.startLine}`)} — ${inert(oneLine(f.title))}`),
+      "",
+    )
   }
 
   // Findings fill the budget left after the fixed parts, most severe first.
@@ -136,21 +234,18 @@ export function renderSummary(env: VerdictEnvelope, opts: RenderOptions = {}): s
   let used = [...lines, ...tail].join("\n").length + overflowReserve
   const hidden: Record<Severity, number> = { critical: 0, warning: 0, suggestion: 0 }
   let full = false
-  const grouped = groupBySeverity(env.findings)
-  for (const sev of ["critical", "warning", "suggestion"] as const) {
-    const items = grouped[sev]
-    if (!items.length) continue
-    // Uncapped (local) output lists every finding with its own location.
-    const bullets = bulletsFor(items, maxChars !== Infinity)
+  // Uncapped (local) output lists every finding with its own location.
+  const group = maxChars !== Infinity
+  // One block: the bullets that fit, under a heading in its longest form (`k of N`).
+  const fit = (items: Finding[], heading: (count: string) => string, close: string[]) => {
     const shown: string[] = []
     let shownCount = 0
-    // Room for the heading in its longest form (`k of N`).
-    let headCost = `### ${SEVERITY_EMOJI[sev]} ${capitalize(sev)} (${items.length} of ${items.length})`.length + 3
-    for (const b of bullets) {
+    let headCost = heading(`${items.length} of ${items.length}`).length + close.join("\n").length + 3
+    for (const b of bulletsFor(items, group)) {
       const cost = b.text.length + 1 + headCost
       if (full || used + cost > maxChars) {
         full = true
-        hidden[sev] += b.count
+        for (const f of b.members) hidden[f.severity]++
         continue
       }
       shown.push(b.text)
@@ -158,10 +253,16 @@ export function renderSummary(env: VerdictEnvelope, opts: RenderOptions = {}): s
       used += cost
       headCost = 0
     }
-    if (!shown.length) continue
+    if (!shown.length) return
     const count = shownCount < items.length ? `${shownCount} of ${items.length}` : `${items.length}`
-    lines.push(`### ${SEVERITY_EMOJI[sev]} ${capitalize(sev)} (${count})`, "", ...shown, "")
+    lines.push(heading(count), "", ...shown, ...close, "")
   }
+  const grouped = groupBySeverity(rest)
+  for (const sev of ["critical", "warning", "suggestion"] as const) {
+    if (grouped[sev].length) fit(grouped[sev], (n) => `### ${SEVERITY_EMOJI[sev]} ${capitalize(sev)} (${n})`, [])
+  }
+  if (preExisting.length)
+    fit(preExisting, (n) => `<details><summary>Pre-existing (${n})</summary>`, ["", "</details>"])
   const hiddenTotal = hidden.critical + hidden.warning + hidden.suggestion
   if (hiddenTotal) {
     const bySeverity = (["critical", "warning", "suggestion"] as const)
@@ -285,10 +386,11 @@ function clipTitle(text: string, max: number): string {
 /** Render findings of one severity as bullets. With `group`, findings that say
  *  the same thing (same category, title and body once names are blanked) on
  *  GROUP_MIN_MODELS or more distinct models collapse into one bullet. */
-function bulletsFor(items: Finding[], group: boolean): Array<{ text: string; count: number }> {
+function bulletsFor(items: Finding[], group: boolean): Array<{ text: string; count: number; members: Finding[] }> {
   // Budgeted (grouped) output clips bodies; local output keeps them whole.
-  const bodyOf = (text: string) => (group ? clip(text, BULLET_BODY_MAX) : text)
-  const titleOf = (text: string) => (group ? clipTitle(text, BULLET_TITLE_MAX) : text)
+  // Titles and bodies can quote PR text or model output: `safeText` first.
+  const bodyOf = (text: string) => (group ? clampBody(inert(text), BULLET_BODY_MAX) : inert(text))
+  const titleOf = (text: string) => (group ? clipTitle(inert(oneLine(text)), BULLET_TITLE_MAX) : inert(oneLine(text)))
   const groups = new Map<string, Finding[]>()
   for (const f of items) {
     // The body is part of the key: one rule with different messages (e.g. a
@@ -298,7 +400,7 @@ function bulletsFor(items: Finding[], group: boolean): Array<{ text: string; cou
     if (g) g.push(f)
     else groups.set(key, [f])
   }
-  const out: Array<{ text: string; count: number }> = []
+  const out: Array<{ text: string; count: number; members: Finding[] }> = []
   for (const g of groups.values()) {
     // Group by distinct models: several findings of one rule on the SAME model
     // (e.g. two different columns) are distinct issues and stay separate bullets.
@@ -326,7 +428,7 @@ function bulletsFor(items: Finding[], group: boolean): Array<{ text: string; cou
       // a per-model detail the body takes half the budget and the detail the rest.
       const same = g.every((f) => f.body === g[0].body)
       const bodyText = same ? oneLine(g[0].body) : blankNames(oneLine(g[0].body))
-      const body = hasDetail ? clipTitle(bodyText, BULLET_BODY_MAX / 2) : bodyOf(bodyText)
+      const body = hasDetail ? clipTitle(inert(bodyText), BULLET_BODY_MAX / 2) : bodyOf(bodyText)
       // Whole entries that fit, so a cut never lands inside a code span or drops
       // the count of the rest.
       const entries = values
@@ -341,14 +443,19 @@ function bulletsFor(items: Finding[], group: boolean): Array<{ text: string; cou
           `- **${titleOf(groupKeyTitle(g[0]))}** — ${g.length} findings across ${names.length} model(s): ${shown}${more}  \n` +
           `  ${body}  \n${detail}  <sub>${g[0].category}${unverified}</sub>`,
         count: g.length,
+        members: g,
       })
       continue
     }
     for (const f of g) {
       const loc = f.file + (f.startLine ? `:${f.startLine}` : "")
       out.push({
-        text: `- **${titleOf(f.title)}**  \n  ${bodyOf(oneLine(f.body))}  \n  <sub>${codeSpan(loc)}${f.degraded ? " · _unverified_" : ""} · ${f.category}</sub>`,
+        text:
+          `- **${titleOf(f.title)}**  \n` +
+          (f.evidenceLine ? `  ${evidenceText(f)}  \n` : "") +
+          `  ${bodyOf(oneLine(f.body))}  \n  <sub>${codeSpan(loc)}${f.degraded ? " · _unverified_" : ""} · ${f.category}</sub>`,
         count: 1,
+        members: [f],
       })
     }
   }
@@ -449,13 +556,16 @@ export function coverageNotes(env: VerdictEnvelope, maxChars = Infinity): string
         `${paths.slice(0, 5).map(codeSpan).join(", ")}${paths.length > 5 ? ` and ${paths.length - 5} more` : ""}.`,
     )
   }
-  if (env.scope?.outOfScopeFiles)
+  // The ledger lists out-of-scope and moved files by path; the count lines are
+  // for envelopes that carry only the counts.
+  const ledger = notReviewedLedger(env)
+  const listed = new Set(ledger.map((e) => e.path))
+  const scopePaths = env.scope?.notReviewed ?? []
+  const inLedger = (reason: RegExp) => scopePaths.some((e) => reason.test(e.reason) && listed.has(e.path))
+  if (env.scope?.outOfScopeFiles && !inLedger(/^outside the dbt project/))
     notes.push(`${env.scope.outOfScopeFiles} changed file(s) outside the dbt project were not reviewed.`)
-  if (env.scope?.movedUnchangedFiles)
-    notes.push(
-      `${env.scope.movedUnchangedFiles} file(s) moved without edits (no content changes to review). ` +
-        "Folder-level config in `dbt_project.yml` (`+schema`, `+materialized`, `+tags`) can still change where and how a moved model builds.",
-    )
+  if (env.scope?.movedUnchangedFiles && !inLedger(/^moved without edits/))
+    notes.push(`${env.scope.movedUnchangedFiles} file(s) moved without edits (no content changes to review). ${MOVED_HINT}`)
   if (env.policy?.changedInPr?.length) {
     notes.push(
       `This PR changes the review policy (\`.altimate/review.yml\`: ${env.policy.changedInPr.join(", ")}). ` +
@@ -466,11 +576,35 @@ export function coverageNotes(env: VerdictEnvelope, maxChars = Infinity): string
     const what = { skipped: "skipped", timeout: "timed out", error: "failed" }[env.ai.state]
     // The reason is fixed text (`failure.ts`), never the model's or provider's message.
     notes.push(`Advisory AI review ${what}${env.ai.reason ? `: ${clipReason(env.ai.reason).replace(/\.$/, "")}` : ""}.`)
+  } else if (env.ai?.reason) {
+    // Some calls answered and some failed: the files in the failed calls were not reviewed by the AI.
+    notes.push(`Advisory AI review partly failed: ${clipReason(env.ai.reason).replace(/\.$/, "")}.`)
   }
+  // Findings `rules:` turned off: counted per rule. Those that count toward
+  // the verdict lead in a banner outside the budget, so a reader always sees
+  // what decided a verdict the comment does not list.
+  const withheld = env.withheld ?? []
+  const withheldTotal = withheld.reduce((n, w) => n + w.count, 0)
+  const decisive = withheld.filter((w) => w.verdict > 0)
+  const withheldList = (entries: typeof withheld) => entries.map((w) => `${codeSpan(w.rule)} ×${w.count}`).join(", ")
+  // Rule, file and line, so the author can act on a verdict the comment does not list.
+  const policyFrom = env.policy?.source === "base" ? "the base branch's review policy" : "the review policy"
+  const decisiveList = decisive
+    .map((w) => `${codeSpan(w.rule)} ×${w.verdict}${w.at?.length ? ` at ${w.at.map(codeSpan).join(", ")}${w.verdict > w.at.length ? " and more" : ""}` : ""}`)
+    .join("; ")
+  const withheldBanner = decisive.length
+    ? `> ℹ️ This verdict counts ${decisive.reduce((n, w) => n + w.verdict, 0)} finding(s) that ${policyFrom} hides (\`rules:\` sets the rule to \`off\`): ${decisiveList}. ` +
+      "The findings are in the verdict envelope (`altimate review --json`); set the rule to `summary` to list them here."
+    : undefined
+  const quietWithheld = withheld.filter((w) => w.verdict === 0)
+  if (quietWithheld.length)
+    notes.push(
+      `${quietWithheld.reduce((n, w) => n + w.count, 0)} of ${withheldTotal} finding(s) not posted under the \`rules:\` policy (\`off\`): ${withheldList(quietWithheld)}.`,
+    )
   // Whole notes within the budget; one that does not fit is skipped, not the
   // end of the list, so a long note cannot push out every later one. The
   // skipped ones are counted.
-  const banners = [banner, incompleteBanner].filter((b): b is string => !!b)
+  const banners = [banner, incompleteBanner, withheldBanner].filter((b): b is string => !!b)
   const budgetLeft = maxChars - 80 - banners.reduce((n, b) => n + b.length + 1, 0)
   const lines: string[] = []
   let used = 0
@@ -483,15 +617,213 @@ export function coverageNotes(env: VerdictEnvelope, maxChars = Infinity): string
   }
   if (lines.length < notes.length) lines.push(`> ℹ️ +${notes.length - lines.length} more note(s) in the verdict envelope.`)
   lines.unshift(...banners)
-  return lines.length ? [...lines, ""] : []
+  return [...(lines.length ? [...lines, ""] : []), ...ledgerBlock(ledger)]
 }
 
-/** GitHub `pulls.createReview` inline comments — only findings with a line. */
+/** Paths shown in the "Not reviewed" block at most; the rest are counted. */
+export const LEDGER_MAX_PATHS = 30
+
+/** The coverage ledger minus the `unverified` entries, which have their own
+ *  note above it. */
+function notReviewedLedger(env: VerdictEnvelope): Array<{ path: string; reason: string }> {
+  const unverified = new Set((env.scope?.unverified ?? []).map((u) => `${u.path}\0${u.reason}`))
+  return (env.scope?.notReviewed ?? []).filter((e) => !unverified.has(`${e.path}\0${e.reason}`))
+}
+
+const MOVED_HINT =
+  "Folder-level config in `dbt_project.yml` (`+schema`, `+materialized`, `+tags`) can still change where and how a moved model builds."
+
+/** Collapsed "Not reviewed: n file(s)" block, grouped by reason. */
+function ledgerBlock(ledger: Array<{ path: string; reason: string }>): string[] {
+  if (!ledger.length) return []
+  const byReason = new Map<string, string[]>()
+  for (const e of ledger) byReason.set(e.reason, [...(byReason.get(e.reason) ?? []), e.path])
+  const lines = [`<details><summary>Not reviewed: ${ledger.length} file(s)</summary>`, ""]
+  let shown = 0
+  for (const [reason, paths] of byReason) {
+    if (shown >= LEDGER_MAX_PATHS) break
+    const take = paths.slice(0, LEDGER_MAX_PATHS - shown)
+    shown += take.length
+    // Escape Markdown emphasis so a glob like `**/*.md` in a reason renders literally.
+    lines.push(`${inert(oneLine(reason)).replace(/([*_])/g, "\\$1")} (${paths.length}):`, ...take.map((p) => `- ${codeSpan(p)}`))
+    if (/^moved without edits/.test(reason)) lines.push("", MOVED_HINT)
+    lines.push("")
+  }
+  if (ledger.length > shown) lines.push(`… and ${ledger.length - shown} more`, "")
+  lines.push("</details>", "")
+  return lines
+}
+
+/** GitHub `pulls.createReview` inline comments — only findings with a line.
+ *  A multi-line range (a suggestion block) sets `start_line`/`start_side`. */
 export interface InlineComment {
   path: string
   line: number
   side: "RIGHT"
+  start_line?: number
+  start_side?: "RIGHT"
   body: string
+}
+
+/** Rendered length cap for a finding body; the envelope keeps the full text. */
+export const BODY_MAX_CHARS = 600
+
+/** Cut `body` to at most `max` characters at a sentence boundary (a word
+ *  boundary when no sentence ends late enough) and append "…". A code fence
+ *  left open by the cut is closed. */
+export function clampBody(body: string, max = BODY_MAX_CHARS): string {
+  if (body.length <= max) return body
+  const head = body.slice(0, max - 1)
+  const sentence = Math.max(...[". ", "! ", "? ", ".\n", "\n\n"].map((t) => head.lastIndexOf(t)))
+  const word = head.search(/\s\S*$/)
+  const cut = sentence >= max / 2 ? sentence + 1 : word > 0 ? word : head.length
+  let out = head.slice(0, cut).trimEnd() + "…"
+  if ((out.match(/^```/gm) ?? []).length % 2) out += "\n```"
+  return out
+}
+
+/**
+ * Free text that may quote the PR or a model (finding titles and bodies, AI
+ * output, reasons), made inert for a GitHub comment. Outside code:
+ * - `<` is escaped: no raw HTML, no `<!--` that hides the rest of the comment
+ *   or forges this tool's hidden markers, no autolink;
+ * - `&` is escaped unless it starts an escape this function writes, so
+ *   `&#64;name` cannot decode into a mention;
+ * - an `@` before a name gets a zero-width space: no mention or team ping;
+ * - `[` is escaped: no link or image;
+ * - a line-leading `#`, and a `===`/`---` line under text, are escaped: no
+ *   forged heading;
+ * - a backtick that does not open a code span is escaped, so it cannot pair
+ *   with a code span written later.
+ * Code spans (an opening run not preceded by a backslash escape) and closed
+ * fenced blocks (a backtick fence only when its info string has no backtick)
+ * are kept: GitHub renders them literally. Anything else that looks like a
+ * fence is plain text. Applying it twice gives the same text.
+ */
+export function safeText(text: string): string {
+  const lines = text.split("\n")
+  const out: string[] = []
+  let plain: string[] = []
+  const flush = () => {
+    if (plain.length) out.push(safeInline(plain.join("\n")))
+    plain = []
+  }
+  for (let i = 0; i < lines.length; i++) {
+    const open = /^ {0,3}(`{3,})[^`]*$/.exec(lines[i]) ?? /^ {0,3}(~{3,}).*$/.exec(lines[i])
+    if (open) {
+      const fence = open[1]
+      const close = new RegExp(`^ {0,3}${fence[0] === "`" ? "`" : "~"}{${fence.length},}[ \\t]*$`)
+      const end = lines.findIndex((l, j) => j > i && close.test(l))
+      if (end > i) {
+        flush()
+        out.push(lines.slice(i, end + 1).join("\n"))
+        i = end
+        continue
+      }
+    }
+    plain.push(lines[i])
+  }
+  flush()
+  return out.join("\n")
+}
+
+/** True when `text[i]` is backslash-escaped (an odd run of backslashes before it). */
+function escapedAt(text: string, i: number): boolean {
+  let n = 0
+  while (i - n - 1 >= 0 && text[i - n - 1] === "\\") n++
+  return n % 2 === 1
+}
+
+/** Code spans as CommonMark reads them: an opening backtick run that is not
+ *  backslash-escaped, closed by the next run of the same length on the same
+ *  line. Returns [start, end) ranges. */
+function codeSpanRanges(text: string): Array<[number, number]> {
+  const out: Array<[number, number]> = []
+  const runAt = (i: number) => {
+    let n = 0
+    while (text[i + n] === "`") n++
+    return n
+  }
+  let i = 0
+  while (i < text.length) {
+    if (text[i] !== "`" || escapedAt(text, i) || (i > 0 && text[i - 1] === "`" && !escapedAt(text, i - 1))) {
+      i++
+      continue
+    }
+    const n = runAt(i)
+    let j = i + n
+    let close = -1
+    while (j < text.length) {
+      if (text[j] === "`") {
+        const m = runAt(j)
+        if (m === n) {
+          close = j
+          break
+        }
+        j += m
+      } else j++
+    }
+    // One line only: a line break could be followed by a line that starts a
+    // block (a fence, a heading), which ends the paragraph and the span with it.
+    if (close >= 0 && !text.slice(i, close).includes("\n")) {
+      out.push([i, close + n])
+      i = close + n
+    } else i += n
+  }
+  return out
+}
+
+/** Escapes this module writes, kept as they are on a second pass. */
+const OWN_ENTITY = /^&(?:lt|amp|#8203);/
+
+/** `safeText` for text outside fenced blocks: code spans kept, the rest escaped. */
+function safeInline(text: string): string {
+  const plain = (t: string, lineStart: boolean): string => {
+    let out = ""
+    for (let i = 0; i < t.length; i++) {
+      const c = t[i]
+      const esc = escapedAt(t, i)
+      const nl = i > 0 ? t.lastIndexOf("\n", i - 1) : -1
+      const atLineStart = /^[ \t]*$/.test(t.slice(nl + 1, i)) && (nl >= 0 || lineStart)
+      if (c === "@" && /[\w-]/.test(t[i + 1] ?? "")) out += "@&#8203;"
+      else if (esc) out += c
+      else if (c === "`") out += "\\`"
+      else if (c === "<") out += "&lt;"
+      else if (c === "[") out += "\\["
+      else if (c === "&") out += OWN_ENTITY.test(t.slice(i)) ? "&" : "&amp;"
+      else if (c === "#" && atLineStart) out += "\\#"
+      else out += c
+    }
+    return out
+  }
+  let out = ""
+  let at = 0
+  for (const [start, end] of codeSpanRanges(text)) {
+    out += plain(text.slice(at, start), at === 0 || text[at - 1] === "\n") + text.slice(start, end)
+    at = end
+  }
+  out += plain(text.slice(at), at === 0 || text[at - 1] === "\n")
+  // A `===` or `---` line under a text line would turn it into a heading.
+  return out.replace(/(^|\n)([^\n]*\S[^\n]*\n)([ ]{0,3})([=-])(?=\4*[ \t]*(\n|$))/g, "$1$2$3\\$4")
+}
+
+/** `` `file:line` — `<source line>` ``: the line a finding quotes as evidence. */
+function evidenceText(f: Finding): string {
+  const loc = f.file + (f.startLine ? `:${f.startLine}` : "")
+  return `${codeSpan(loc)} — ${codeSpan(oneLine(f.evidenceLine ?? ""))}`
+}
+
+/** A fenced code block whose fence is longer than any backtick run in `text`,
+ *  so the text cannot close it early and continue as markdown. */
+export function codeBlock(info: string, text: string): string {
+  const runs = text.match(/`{3,}/g)
+  const fence = "`".repeat(Math.max(3, ...(runs ?? []).map((r) => r.length + 1)))
+  return `${fence}${info}\n${text}\n${fence}`
+}
+
+/** A GitHub suggestion block replacing the comment's line range. */
+export function suggestionBlock(replacement: string): string {
+  return codeBlock("suggestion", replacement)
 }
 
 /** Hidden per-finding marker on inline comments, keyed by the finding's stable
@@ -538,34 +870,107 @@ export function commentableLines(diff: string | undefined): Set<number> {
   return out
 }
 
+/** The posting policy an envelope was produced under (defaults for envelopes
+ *  from releases that did not record one). */
+export function postingPolicy(env: VerdictEnvelope): PostingPolicy {
+  return env.policy?.posting ?? DEFAULT_POSTING_POLICY
+}
+
+const CONFIDENCE_ORDER: Record<Confidence, number> = { high: 3, medium: 2, low: 1, unknown: 0 }
+
+/** Whether a finding may be posted as an inline comment: an inline-tier rule
+ *  (AI findings default to inline in `ruleTier`), not pre-existing, at or above
+ *  the severity floor, on a line GitHub accepts. With `commentable` (every file
+ *  the PR lists, mapped to its head-side commentable lines, see
+ *  `commentableLines`), only lines inside the PR's diff hunks qualify: GitHub
+ *  rejects the whole batch over one line outside the diff. A file listed with
+ *  `undefined` lines has unknown hunks (GitHub omits the patch for large
+ *  diffs): its lines are attempted, and the 422 fallback covers a miss. A file
+ *  the PR does not list gets no inline comment. */
+export function inlineEligible(
+  f: Finding,
+  posting: PostingPolicy,
+  commentable?: Map<string, Set<number> | undefined>,
+): boolean {
+  if (f.tier !== "inline") return false
+  if (f.preExisting || typeof f.startLine !== "number") return false
+  if (commentable) {
+    if (!commentable.has(f.file)) return false
+    const lines = commentable.get(f.file)
+    if (lines && !lines.has(f.startLine)) return false
+  }
+  return SEVERITY_ORDER[f.severity] >= SEVERITY_ORDER[posting.inlineSeverityFloor]
+}
+
+/** Eligible findings in posting order: most severe and most confident first. */
+function eligibleInOrder(env: VerdictEnvelope, commentable?: Map<string, Set<number> | undefined>): Finding[] {
+  const posting = postingPolicy(env)
+  return env.findings
+    .filter((f) => inlineEligible(f, posting, commentable))
+    .sort(
+      (a, b) =>
+        SEVERITY_ORDER[b.severity] - SEVERITY_ORDER[a.severity] ||
+        CONFIDENCE_ORDER[b.confidence] - CONFIDENCE_ORDER[a.confidence] ||
+        a.file.localeCompare(b.file) ||
+        a.startLine! - b.startLine!,
+    )
+}
+
+/** The findings that are on the PR as inline comments after this run: those
+ *  already posted by this tool, plus the new ones within the budget. */
+function inlinePointers(
+  env: VerdictEnvelope,
+  alreadyPosted: Set<string>,
+  commentable?: Map<string, Set<number> | undefined>,
+): Finding[] {
+  const fresh = new Set(inlineComments(env, alreadyPosted, commentable).posted.map((f) => f.id))
+  return eligibleInOrder(env, commentable).filter((f) => alreadyPosted.has(f.id) || fresh.has(f.id))
+}
+
+/** One inline comment body. Titles and bodies go through `safeText`, so PR
+ *  text or model output can neither ping, inject HTML, nor forge the marker
+ *  appended last. */
+function inlineBody(f: Finding): string {
+  const parts = [`${SEVERITY_EMOJI[f.severity]} **${safeText(oneLine(f.title))}**`]
+  if (f.evidenceLine) parts.push(evidenceText(f))
+  parts.push(safeText(clampBody(f.body)))
+  if (f.suggestion) parts.push(suggestionBlock(f.suggestion.replacement))
+  parts.push(findingMarker(f.id))
+  return parts.join("\n\n")
+}
+
 /**
- * Inline comments for findings with a line. With `commentable` (every file the
- * PR lists, mapped to its head-side commentable lines, see `commentableLines`),
- * only lines inside the PR's diff hunks are kept: GitHub rejects the whole batch
- * over one line outside the diff. A file listed with `undefined` lines has
- * unknown hunks (GitHub omits the patch for large diffs): its lines are
- * attempted, and the 422 fallback covers a miss. A file the PR does not list
- * gets no inline comment. The finding keeps its line in the envelope and summary.
+ * Inline comments for this run: eligible findings not already on the PR, most
+ * severe and most confident first. The per-PR budget (`inlineBudget`) counts
+ * the eligible findings this tool already posted, so findings deferred on one
+ * push do not trickle in on the next. Findings over the budget are `deferred`
+ * and render in full in the summary.
  */
 export function inlineComments(
   env: VerdictEnvelope,
   alreadyPosted: Set<string> = new Set(),
   commentable?: Map<string, Set<number> | undefined>,
-): InlineComment[] {
-  const onDiff = (file: string, line: number) => {
-    if (!commentable) return true
-    if (!commentable.has(file)) return false
-    const lines = commentable.get(file)
-    return !lines || lines.has(line)
-  }
-  return env.findings
-    .filter((f) => typeof f.startLine === "number" && !alreadyPosted.has(f.id) && onDiff(f.file, f.startLine))
-    .map((f) => ({
+): { comments: InlineComment[]; posted: Finding[]; deferred: Finding[] } {
+  const eligible = eligibleInOrder(env, commentable)
+  const onPr = eligible.filter((f) => alreadyPosted.has(f.id)).length
+  const room = Math.max(0, postingPolicy(env).inlineBudget - onPr)
+  const fresh = eligible.filter((f) => !alreadyPosted.has(f.id))
+  const posted = fresh.slice(0, room)
+  const comments = posted.map((f): InlineComment => {
+    const body = inlineBody(f)
+    const s = f.suggestion
+    // GitHub applies a suggestion to the comment's line range, so the
+    // comment spans exactly the replaced lines.
+    if (!s) return { path: f.file, line: f.startLine!, side: "RIGHT", body }
+    return {
       path: f.file,
-      line: f.startLine!,
-      side: "RIGHT" as const,
-      body: `${SEVERITY_EMOJI[f.severity]} **${f.title}**\n\n${f.body}\n\n${findingMarker(f.id)}`,
-    }))
+      line: s.endLine,
+      side: "RIGHT",
+      ...(s.startLine !== s.endLine ? { start_line: s.startLine, start_side: "RIGHT" as const } : {}),
+      body,
+    }
+  })
+  return { comments, posted, deferred: fresh.slice(room) }
 }
 
 function groupBySeverity(findings: Finding[]): Record<Severity, Finding[]> {

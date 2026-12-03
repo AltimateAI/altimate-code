@@ -1,0 +1,536 @@
+import { describe, test, expect, spyOn } from "bun:test"
+import { runReview, type ReviewRunner } from "../../src/altimate/review/orchestrate"
+import { DEFAULT_REVIEW_CONFIG } from "../../src/altimate/review/config"
+import { DEFAULT_RUBRIC } from "../../src/altimate/review/rubric"
+import { buildEnvelope, signEnvelope, type VerdictEnvelope } from "../../src/altimate/review/verdict"
+import { makeFinding, type Finding } from "../../src/altimate/review/finding"
+import { findingMarker, inlineComments, renderSummary, REVIEW_MARKER, safeText, verdictHeadline } from "../../src/altimate/review/format"
+import { postGitHubReview } from "../../src/altimate/review/post-github"
+import { classifyPostOutcome, emitReviewPostOutcome } from "../../src/altimate/review/telemetry"
+import { Telemetry } from "../../src/altimate/telemetry"
+
+const BOT = "github-actions[bot]"
+const target = { token: "placeholder", owner: "o", repo: "r", prNumber: 7, botLogin: BOT }
+
+/** A stub GitHub client recording every write. `fail` maps a call name to the error it throws (once per listed call number, or always). */
+function fakeClient(opts: {
+  comments?: any[]
+  reviewComments?: any[]
+  reviews?: any[]
+  files?: any[]
+  createReview?: (n: number, p: any) => unknown
+  fail?: Record<string, unknown>
+}) {
+  const calls: Array<[string, any]> = []
+  const failing = (name: string) => {
+    if (opts.fail?.[name]) throw opts.fail[name]
+  }
+  const octo = {
+    paginate: async (fn: (p: any) => Promise<any[]>, p: any) => fn(p),
+    rest: {
+      issues: {
+        listComments: async () => (failing("listComments"), opts.comments ?? []),
+        createComment: async (p: any) => {
+          calls.push(["createComment", p])
+          failing("createComment")
+          return { data: { id: 1, user: { login: BOT } } }
+        },
+        updateComment: async (p: any) => {
+          calls.push(["updateComment", p])
+          failing("updateComment")
+          return { data: { id: p.comment_id, user: { login: BOT } } }
+        },
+      },
+      users: { getAuthenticated: async () => ({ data: { login: BOT } }) },
+      pulls: {
+        listReviewComments: async () => (failing("listReviewComments"), opts.reviewComments ?? []),
+        listReviews: async () => (failing("listReviews"), opts.reviews ?? []),
+        listFiles: async () => (failing("listFiles"), opts.files ?? []),
+        get: async () => ({ data: { head: { sha: "abc" } } }),
+        createReview: async (p: any) => {
+          calls.push(["createReview", p])
+          const n = calls.filter((c) => c[0] === "createReview").length
+          const r = opts.createReview?.(n, p)
+          if (r instanceof Error) throw r
+          return r ?? { data: { id: 9 } }
+        },
+      },
+    },
+  }
+  return { octo: octo as any, calls, reviews: () => calls.filter((c) => c[0] === "createReview").map((c) => c[1]) }
+}
+
+const ownBlock = { id: 11, state: "CHANGES_REQUESTED", body: "🛑 Changes requested — 1 critical (lite tier)", user: { login: BOT } }
+
+const runner = (over: Partial<ReviewRunner> = {}): ReviewRunner =>
+  ({
+    async impact() {
+      return { hasManifest: true, severity: "SAFE", directCount: 0, transitiveCount: 0, testCount: 0 }
+    },
+    async grade() {
+      return { grade: "B" }
+    },
+    async check() {
+      return { issues: [], ran: true }
+    },
+    async equivalence() {
+      return { decided: true, equivalent: false }
+    },
+    async detectPii() {
+      return { columns: [] }
+    },
+    ...over,
+  }) as unknown as ReviewRunner
+
+const OLD = "select o.id, c.name\nfrom orders o\njoin customers c on o.customer_id = c.id\n"
+const NEW = "select o.id, c.name\nfrom orders o\njoin customers c on o.customer_id = c.region_id\n"
+const DIFF = "@@ -1,3 +1,3 @@\n select o.id, c.name\n from orders o\n-join customers c on o.customer_id = c.id\n+join customers c on o.customer_id = c.region_id\n"
+
+const review = (r: ReviewRunner, extra: Record<string, unknown> = {}) =>
+  runReview({
+    changedFiles: [{ path: "models/m.sql", status: "modified", diff: DIFF }],
+    config: { ...DEFAULT_REVIEW_CONFIG, reviewers: ["semantic_change", "sql_quality"], dialect: "postgres", ...extra },
+    rubric: DEFAULT_RUBRIC,
+    mode: "gate",
+    runner: r,
+    getContent: async (_p: string, side: string) => (side === "old" ? OLD : NEW),
+    forceTier: "full",
+  })
+
+describe("a rules tier never removes a finding from the verdict", () => {
+  const joinKey = runner({
+    async structuralDiff() {
+      return [{ rule: "join_key_regression", code: "SC010", severity: "error", message: "join key changed from c.id to c.region_id" }]
+    },
+  } as Partial<ReviewRunner>)
+
+  test("a join-key regression blocks in gate mode by default, from the summary, not inline", async () => {
+    const env = await review(joinKey)
+    expect(env.verdict).toBe("REQUEST_CHANGES")
+    const f = env.findings.find((x) => x.rule === "altimate-core.structural-diff:join-key-regression")
+    expect(f?.severity).toBe("critical")
+    expect(f?.tier).toBe("summary")
+    expect(inlineComments(env).comments).toHaveLength(0)
+  })
+
+  test("turned off by rules:, it still blocks, and the summary and envelope say what was withheld", async () => {
+    const env = await review(joinKey, { rules: { "altimate-core.structural-diff:join-key-regression": "off" } })
+    expect(env.verdict).toBe("REQUEST_CHANGES")
+    expect(env.findings.some((x) => x.rule === "altimate-core.structural-diff:join-key-regression")).toBe(false)
+    expect(env.withheld).toEqual([
+      { rule: "altimate-core.structural-diff:join-key-regression", count: 1, verdict: 1, at: ["models/m.sql"] },
+    ])
+    const md = renderSummary(env)
+    // Rule, where, and that the review policy hides it; never "No issues found".
+    expect(md).toContain("🛑 Changes requested")
+    expect(md).toContain("that the review policy hides (`rules:` sets the rule to `off`): `altimate-core.structural-diff:join-key-regression` ×1 at `models/m.sql`")
+    expect(md).not.toContain("No issues found")
+  })
+
+  test("a block decided only by hidden findings says so instead of \"No issues found\"", () => {
+    const hidden = crit("m: join key changed")
+    const env = buildEnvelope({
+      findings: [],
+      verdictFindings: [hidden],
+      tier: "lite",
+      mode: "gate",
+      policy: { source: "base", hash: "h" },
+      withheld: [{ rule: "altimate-core.structural-diff:join-key-regression", count: 1, verdict: 1, at: ["models/m.sql:3"] }],
+    })
+    expect(env.verdict).toBe("REQUEST_CHANGES")
+    const md = renderSummary(env)
+    expect(md).not.toContain("No issues found")
+    expect(md).toContain("that the base branch's review policy hides")
+    expect(md).toContain("at `models/m.sql:3`")
+    expect(md).toContain("No findings are listed: the findings behind this verdict are hidden by the review policy")
+  })
+
+  test("an off finding that does not count toward the verdict is counted in one line, and the count is signed", () => {
+    const off = [{ rule: "rule-catalog:large-in-list", count: 3, verdict: 0 }]
+    const env = signEnvelope(buildEnvelope({ findings: [warn("m: w")], tier: "lite", mode: "comment", withheld: off }), "k")
+    expect(env.withheld).toEqual(off)
+    expect(renderSummary(env)).toContain("3 of 3 finding(s) not posted under the `rules:` policy (`off`): `rule-catalog:large-in-list` ×3.")
+    const tampered = signEnvelope({ ...env, withheld: [] } as VerdictEnvelope, "k")
+    expect(tampered.signature).not.toBe(env.signature)
+  })
+})
+
+describe("pre-existing is for whole-file scanning lanes only", () => {
+  test("a new engine check issue on an unchanged context line blocks", async () => {
+    const r = runner({
+      async check(_sql: string, _d: string, old?: string) {
+        return old !== undefined
+          ? { issues: [{ rule: "contract_type_mismatch", category: "contract", message: "column id no longer matches contract type", severity: "error", line: 1 }], ran: true }
+          : { issues: [], ran: true }
+      },
+      async equivalence() {
+        return { decided: true, equivalent: true }
+      },
+    } as Partial<ReviewRunner>)
+    const env = await review(r, { reviewers: ["sql_quality"] })
+    expect(env.verdict).toBe("REQUEST_CHANGES")
+    expect(env.findings.find((f) => f.category === "contract_violation")?.preExisting).toBeUndefined()
+  })
+
+  test("a pre-existing finding is not counted in the headline", () => {
+    const pre = { ...crit("m: old"), evidence: { tool: "rule-catalog", result: { rule: "x" } }, preExisting: true }
+    const env = buildEnvelope({ findings: [pre], tier: "lite", mode: "gate" })
+    expect(env.summary.critical).toBe(0)
+    expect(verdictHeadline(env)).not.toContain("critical")
+  })
+})
+
+function warn(title: string, over: Partial<Finding> = {}): Finding {
+  return makeFinding({
+    severity: "warning",
+    category: "sql_quality",
+    title,
+    body: `body of ${title}`,
+    file: "models/m.sql",
+    model: "m",
+    confidence: "high",
+    tier: "inline",
+    startLine: 3,
+    endLine: 3,
+    evidence: { tool: "rule-catalog", result: { rule: "x" } },
+    ruleKey: `x:${title}`,
+    ...over,
+  })
+}
+
+function crit(title: string): Finding {
+  return makeFinding({
+    severity: "critical",
+    category: "join_risk",
+    title,
+    body: "b",
+    file: "models/m.sql",
+    model: "m",
+    confidence: "high",
+    tier: "summary",
+    evidence: { tool: "altimate_core.structural_diff", result: { rule: "join_key_regression" } },
+  })
+}
+
+const posting = (silentWhenClean: boolean) => ({ source: "base" as const, hash: "h", posting: { inlineBudget: 10, inlineSeverityFloor: "warning" as const, silentWhenClean } })
+
+describe("an earlier request for changes from this tool", () => {
+  const SENTENCE = "An earlier request for changes from this tool is still in place"
+  const engineError = [{ method: "check", count: 1, reason: "fixed", category: "engine_error" as const }]
+  const runs = {
+    clean: { findings: [] as Finding[] },
+    incomplete: { findings: [] as Finding[], engineErrors: engineError },
+    findings: { findings: [warn("m: w")] },
+  }
+  const prior = (extra: object = {}) => ({ reviews: [ownBlock], ...extra })
+  const summaryOf = (calls: Array<[string, any]>) => calls.filter((c) => c[0] === "createComment" || c[0] === "updateComment").at(-1)?.[1].body as string | undefined
+
+  for (const [name, run] of Object.entries(runs))
+    for (const mode of ["gate", "comment"] as const)
+      for (const silentWhenClean of [true, false])
+        test(`${name}, ${mode}, silent ${silentWhenClean ? "on" : "off"}: never silent, the summary says so, nothing approves`, async () => {
+          const env = buildEnvelope({ tier: "lite", mode, ai: { state: "ok" }, policy: posting(silentWhenClean), ...run })
+          const withBlock = fakeClient(prior())
+          const r = await postGitHubReview(env, target, withBlock.octo)
+          const without = fakeClient({})
+          const r0 = await postGitHubReview(env, target, without.octo)
+          expect(r.silent).toBeUndefined()
+          expect(r.ownBlockStands).toBe(true)
+          const summary = summaryOf(withBlock.calls)!
+          expect(summary).toContain(SENTENCE)
+          expect(summary).toContain("A maintainer can dismiss it once the findings are resolved.")
+          expect(summary.includes("This run found nothing blocking.")).toBe(name === "clean")
+          // The review event follows the verdict and mode exactly as without the prior block.
+          const events = withBlock.reviews().map((x) => x.event)
+          expect(events).not.toContain("APPROVE")
+          expect(events).toEqual(r0.silent ? ["COMMENT"] : without.reviews().map((x) => x.event))
+          expect(withBlock.calls.some((c) => c[0] === "dismissReview")).toBe(false)
+          expect(summaryOf(without.calls) ?? "").not.toContain(SENTENCE)
+        })
+
+  test("listing reviews fails: not silent, and the summary says earlier reviews could not be read", async () => {
+    const env = buildEnvelope({ findings: [], tier: "lite", mode: "gate", ai: { state: "ok" }, policy: posting(true) })
+    const c = fakeClient({ fail: { listReviews: Object.assign(new Error("boom"), { status: 500 }) } })
+    const r = await postGitHubReview(env, target, c.octo)
+    expect(r.silent).toBeUndefined()
+    expect(summaryOf(c.calls)).toContain("Earlier reviews on this PR could not be read")
+    expect(c.reviews().map((x) => x.event)).toEqual(["COMMENT"])
+  })
+
+  test("another user's CHANGES_REQUESTED, or one forged by the PR author: no sentence, a clean run stays silent", async () => {
+    const env = buildEnvelope({ findings: [], tier: "lite", mode: "gate", ai: { state: "ok" }, policy: posting(true) })
+    for (const other of [
+      { ...ownBlock, user: { login: "maintainer" } },
+      { ...ownBlock, user: { login: "pr-author" }, body: `${ownBlock.body}\n\n<!-- altimate-code-review:verdict -->` },
+      { ...ownBlock, body: "please fix the naming" },
+    ]) {
+      const c = fakeClient({ reviews: [other] })
+      const r = await postGitHubReview(env, target, c.octo)
+      expect(r.silent).toBe(true)
+      expect(c.calls).toHaveLength(0)
+    }
+    // With findings, normal behaviour and no sentence.
+    const f = buildEnvelope({ findings: [warn("m: w")], tier: "lite", mode: "gate", policy: posting(true) })
+    const c = fakeClient({ reviews: [{ ...ownBlock, user: { login: "maintainer" } }] })
+    await postGitHubReview(f, target, c.octo)
+    expect(summaryOf(c.calls)).not.toContain(SENTENCE)
+  })
+
+  test("a later approval by this account ends its request: a clean run stays silent", async () => {
+    const env = buildEnvelope({ findings: [], tier: "lite", mode: "gate", ai: { state: "ok" }, policy: posting(true) })
+    const approved = { id: 12, state: "APPROVED", body: "✅ Approved — no findings (lite tier)", user: { login: BOT } }
+    expect((await postGitHubReview(env, target, fakeClient({ reviews: [ownBlock, approved] }).octo)).silent).toBe(true)
+  })
+})
+
+describe("silentWhenClean", () => {
+  test("withheld findings: silent only when none of them counts toward the verdict", () => {
+    const clean = (withheld: VerdictEnvelope["withheld"]) =>
+      buildEnvelope({ findings: [], tier: "lite", mode: "gate", ai: { state: "ok" }, withheld })
+    // Not verdict-eligible: the run stays silent; the signed envelope keeps the count.
+    const quiet = clean([{ rule: "rule-catalog:large-in-list", count: 2, verdict: 0 }])
+    expect(renderSummary(quiet)).toBe("")
+    expect(quiet.withheld?.[0].count).toBe(2)
+    // Verdict-eligible (an envelope built by hand, so the verdict is still APPROVE): never silent.
+    const decisive = clean([{ rule: "altimate-core.check:x", count: 1, verdict: 1, at: ["models/m.sql:3"] }])
+    expect(renderSummary(decisive)).toContain("`altimate-core.check:x` ×1 at `models/m.sql:3`")
+  })
+
+  test("an undecided equivalence is listed as not fully verified, never as plain \"no findings\"", async () => {
+    const env = await review(runner({ async equivalence() { return { decided: false } } } as Partial<ReviewRunner>), { reviewers: ["semantic_change"] })
+    expect(env.verdict).toBe("APPROVE")
+    expect(env.scope?.unverified).toEqual([expect.objectContaining({ path: "models/m.sql", kind: "abstained" })])
+    expect(verdictHeadline(env)).toContain("(1 not fully verified)")
+    const md = renderSummary(env)
+    expect(md).toContain("not fully verified — `equivalence could not be proven")
+    expect(md).toContain("does not hold back approval")
+  })
+
+  test("a deliberately skipped AI lane does not force a post; a failed one does", () => {
+    const silent = (ai: VerdictEnvelope["ai"]) => renderSummary(buildEnvelope({ findings: [], tier: "trivial", mode: "comment", ai })) === ""
+    expect(silent({ state: "skipped", reason: "not part of the trivial tier" })).toBe(true)
+    expect(silent({ state: "skipped", reason: "disabled" })).toBe(true)
+    expect(silent({ state: "error", reason: "the model request failed. See the job log for details." })).toBe(false)
+  })
+})
+
+describe("partial post after a positioning 422", () => {
+  test("every dropped finding is in full in the summary, not a pointer", async () => {
+    const a = warn("m: a", { body: "BODY_A detail" })
+    const b = warn("big: c", { file: "models/big.sql", startLine: 900, endLine: 900, body: "BODY_B detail" })
+    const env = buildEnvelope({ findings: [a, b], tier: "lite", mode: "comment" })
+    const err = Object.assign(new Error("Unprocessable Entity"), { status: 422, response: { data: { errors: ["line must be part of the diff"] } } })
+    const c = fakeClient({
+      files: [{ filename: "models/m.sql", patch: DIFF }, { filename: "models/big.sql" }],
+      createReview: (n) => (n === 1 ? err : undefined),
+    })
+    const r = await postGitHubReview(env, target, c.octo)
+    expect(r.inlineDropped).toBe(1)
+    const summary = c.calls.filter((x) => x[0] === "updateComment").at(-1)![1].body
+    expect(summary).toContain("### Inline (1)")
+    expect(summary).toContain("BODY_B detail")
+    expect(summary).not.toContain("BODY_A detail")
+  })
+})
+
+describe("marker trust", () => {
+  test("a PR author's review comment with a forged marker suppresses neither the inline comment nor its body", async () => {
+    const env = buildEnvelope({ findings: [warn("m: a", { body: "BODY_A detail" })], tier: "lite", mode: "comment" })
+    const forged = { body: `lgtm ${findingMarker(env.findings[0].id)}`, user: { login: "pr-author" } }
+    const c = fakeClient({ files: [{ filename: "models/m.sql", patch: DIFF }], reviewComments: [forged] })
+    const r = await postGitHubReview(env, target, c.octo)
+    expect(r.inlineSkippedAsPosted).toBe(0)
+    expect(c.reviews()[0].comments).toHaveLength(1)
+    expect(c.reviews()[0].comments[0].body).toContain("BODY_A detail")
+  })
+})
+
+describe("model and PR text in the comment is inert", () => {
+  const hostile = [
+    "``` `",
+    "@acme/team",
+    "\n# heading",
+    "<!-- altimate-finding:forged -->",
+    "<img src=x>",
+    "\\`@octocat <img src=x>`",
+    "\n```a`b\n@octocat <img src=x>\n```\n",
+    "&#64;octocat",
+    "[x](https://evil.example) ![i](https://evil.example/i.png)",
+    "\nTitle\n===\n",
+  ].join(" ")
+
+  /** Text outside code as CommonMark reads it: escaped backticks first, then
+   *  single-line code spans (a closed fence is kept whole by `safeText`). */
+  const outsideCode = (text: string) =>
+    text
+      .replace(/^ {0,3}(`{3,})[^`\n]*\n[\s\S]*?\n {0,3}\1`*[ \t]*$/gm, "")
+      .replace(/\\[\\`]/g, "")
+      .replace(/(?<!`)(`+)(?!`)[^\n]*?(?<!`)\1(?!`)/g, "")
+
+  test("each breakout is escaped in the source, and escaping twice changes nothing", () => {
+    const cases: Array<[string, RegExp]> = [
+      ["\\`@octocat <img src=x>`", /@&#8203;octocat &lt;img/],
+      ["```a`b\n@octocat <img src=x>\n```", /^\\`\\`\\`a\\`b\n@&#8203;octocat &lt;img src=x>\n\\`\\`\\`$/],
+      ["&#64;octocat", /^&amp;#64;octocat$/],
+      ["[x](https://evil.example) ![i](u)", /^\\\[x\]\(https:\/\/evil\.example\) !\\\[i\]\(u\)$/],
+      ["Title\n===\nmore\n---", /^Title\n\\===\nmore\n\\---$/],
+      ["~~~\n@kept <b>\n~~~", /^~~~\n@kept <b>\n~~~$/],
+    ]
+    for (const [raw, want] of cases) {
+      const once = safeText(raw)
+      expect(once).toMatch(want)
+      expect(safeText(once)).toBe(once)
+    }
+    expect(safeText(hostile)).toBe(safeText(safeText(hostile)))
+  })
+
+  test("inline bodies and the summary carry no live mention, heading, HTML or forged marker", () => {
+    const ai = makeFinding({
+      severity: "warning",
+      category: "sql_correctness",
+      title: `m: ${hostile}`,
+      body: `See ${hostile} and more`,
+      file: "models/m.sql",
+      model: "m",
+      confidence: "high",
+      tier: "inline",
+      startLine: 3,
+      endLine: 3,
+      evidence: { tool: "ai-review", result: {} },
+    })
+    const marker = warn("m: temporary", {
+      file: "models/`@x`.sql",
+      evidenceLine: `limit 100 -- temporary ${hostile}`.replace(/\n/g, " ").slice(0, 200),
+    })
+    const env = buildEnvelope({ findings: [ai, marker], tier: "lite", mode: "comment" })
+    const bodies = inlineComments(env).comments.map((c) => c.body)
+    const outputs = [...bodies, renderSummary(env), renderSummary(env, { inline: false })]
+    for (const text of outputs) {
+      // Outside code: no `@name`, no raw `<`, no line-leading `#`, no link, no
+      // entity that decodes to `@`, no setext underline.
+      const plain = outsideCode(text)
+      expect(plain).not.toMatch(/@[\w-]/)
+      expect(plain).not.toMatch(/<img|<!-- altimate-finding:forged/)
+      expect(plain).not.toMatch(/(^|\n)\s*# heading/)
+      expect(plain).not.toMatch(/(?<!\\)\[[^\]]*\]\(/)
+      expect(plain).not.toMatch(/(?<!&amp;)&#64;/)
+      expect(plain).not.toMatch(/\n {0,3}=+[ \t]*(\n|$)/)
+    }
+    for (const body of bodies) {
+      // The only hidden marker outside code is the real one, last.
+      const outside = outsideCode(body)
+      expect(outside.match(/<!-- altimate-finding:/g)).toHaveLength(1)
+      expect(body).toMatch(/<!-- altimate-finding:f_[0-9a-f]+ -->$/)
+    }
+  })
+
+  test("a suggestion fallback cannot close its fence early", async () => {
+    const { validateSuggestions } = await import("../../src/altimate/review/orchestrate")
+    const f = { ...warn("m: s"), suggestion: { startLine: 99, endLine: 99, replacement: "select 1\n```\n@acme/team <img src=x>" } }
+    const [out] = await validateSuggestions([f], undefined, new Map())
+    expect(out.suggestion).toBeUndefined()
+    expect(out.body).toContain("````sql\nselect 1\n```\n@acme/team <img src=x>\n````")
+  })
+})
+
+describe("AI lane coverage", () => {
+  const seed = { path: "seeds/countries.csv", status: "modified" as const, diff: "@@ -1 +1,2 @@\n code\n+NL\n" }
+  const run = (aiReview: (i: any) => Promise<any>) =>
+    runReview({
+      changedFiles: [seed],
+      config: { ...DEFAULT_REVIEW_CONFIG, reviewers: ["ai_review"] },
+      rubric: DEFAULT_RUBRIC,
+      mode: "comment",
+      runner: runner(),
+      getContent: async () => "code\nNL\n",
+      forceTier: "full",
+      aiReview,
+    })
+  const notReviewed = (env: VerdictEnvelope) => (env.scope?.notReviewed ?? []).some((e) => e.path === seed.path && /^no checks run/.test(e.reason))
+
+  test("files are covered only when the lane answered", async () => {
+    expect(notReviewed(await run(async () => ({ findings: [], status: { state: "ok" }, reviewedPaths: [seed.path] })))).toBe(false)
+    const failed = await run(async () => {
+      throw new Error("provider down")
+    })
+    expect(notReviewed(failed)).toBe(true)
+    // A call that did not answer covers none of its files.
+    expect(notReviewed(await run(async () => ({ findings: [], status: { state: "ok" }, reviewedPaths: [] })))).toBe(true)
+  })
+})
+
+describe("local output", () => {
+  test("the terminal gets finding text as written; GitHub gets it escaped", () => {
+    const env = buildEnvelope({ findings: [warn("m: a < b", { body: "see @team & <x>" })], tier: "lite", mode: "comment" })
+    const local = renderSummary(env, { maxChars: Infinity, inline: false, allowSilent: false, terminal: true })
+    expect(local).toContain("**m: a < b**")
+    expect(local).toContain("see @team & <x>")
+    expect(local).not.toMatch(/&lt;|&amp;|&#8203;/)
+    expect(renderSummary(env, { inline: false })).toContain("see @&#8203;team &amp; &lt;x>")
+  })
+})
+
+describe("GitHub API failures stay in the job log", () => {
+  // Built at run time: a token-shaped value inside each GitHub error.
+  const secret = "ghp_" + "Q7".repeat(18)
+  const MARK = "plantedmarker1758"
+  const apiError = (status: number, extra: object = {}) =>
+    Object.assign(new Error(`${MARK} token=${secret} request failed`), {
+      status,
+      response: { data: { message: `${MARK} ${secret}`, errors: [`${MARK} line must be part of the diff`] }, headers: { authorization: secret } },
+      ...extra,
+    })
+
+  const cases: Array<[string, Parameters<typeof fakeClient>[0]]> = [
+    ["listing reviews and files", { fail: { listReviews: apiError(500), listFiles: apiError(502) } }],
+    ["listing review comments", { fail: { listReviewComments: apiError(500) } }],
+    ["posting the review (5xx)", { createReview: () => apiError(503) }],
+    ["a positioning 422 body", { files: [{ filename: "models/m.sql" }], createReview: (n) => (n === 1 ? apiError(422) : undefined) }],
+    ["rate limit", { createReview: () => apiError(429, { response: { status: 429, data: { message: `${MARK} rate limit ${secret}` } } }) }],
+    ["updating the summary", { comments: [{ id: 5, body: `${REVIEW_MARKER}\nold`, user: { login: BOT } }], fail: { updateComment: apiError(500), createComment: apiError(500) } }],
+    ["listing comments", { fail: { listComments: apiError(500) } }],
+  ]
+
+  for (const [name, opts] of cases) {
+    test(name, async () => {
+      const env = buildEnvelope({ findings: [warn("m: a")], tier: "lite", mode: "comment" })
+      const c = fakeClient(opts)
+      const log: string[] = []
+      const out: string[] = []
+      const events: unknown[] = []
+      const stderr = spyOn(process.stderr, "write").mockImplementation(((s: any) => (log.push(String(s)), true)) as any)
+      const stdout = spyOn(process.stdout, "write").mockImplementation(((s: any) => (out.push(String(s)), true)) as any)
+      const track = spyOn(Telemetry, "track").mockImplementation(((e: unknown) => void events.push(e)) as any)
+      let result: unknown
+      let thrown: unknown
+      try {
+        result = await postGitHubReview(env, target, c.octo)
+        emitReviewPostOutcome({ outcome: classifyPostOutcome(result as any), durationMs: 1, sessionID: "" })
+      } catch (e) {
+        thrown = e
+      } finally {
+        stderr.mockRestore()
+        stdout.mockRestore()
+        track.mockRestore()
+      }
+      const publicText = [
+        JSON.stringify(c.calls),
+        JSON.stringify(env),
+        JSON.stringify(result ?? {}),
+        thrown instanceof Error ? thrown.message : "",
+        JSON.stringify(events),
+        out.join(""),
+      ].join("\n")
+      expect(publicText).not.toContain(MARK)
+      expect(publicText).not.toContain(secret)
+      const jobLog = log.join("")
+      expect(jobLog).toContain("post_failed")
+      if (name === "listing reviews and files") {
+        expect(jobLog).toContain("check=pulls.listReviews ")
+        expect(jobLog).toContain("check=pulls.listFiles ")
+      }
+      expect(jobLog).toContain(MARK)
+      expect(jobLog).not.toContain(secret)
+    })
+  }
+})

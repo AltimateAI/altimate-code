@@ -154,7 +154,7 @@ export const ReviewCommand = cmd({
           process.stdout.write(JSON.stringify(env, null, 2) + "\n")
         } else {
           // Local output is complete; the size budget applies to the posted comment.
-          process.stdout.write(renderSummary(env, { maxChars: Infinity }) + "\n")
+          process.stdout.write(renderSummary(env, { maxChars: Infinity, inline: false, allowSilent: false, terminal: true }) + "\n")
         }
 
         if (args.post) {
@@ -188,18 +188,28 @@ export const ReviewCommand = cmd({
             emitPostOnce(classifyPostOutcome(r), postDuration())
             const where = `${target.owner}/${target.repo}#${target.prNumber}`
             if (r.postError) {
+              // `postError` is fixed text; the GitHub error itself is in the job log.
               UI.println(
-                r.reviewId !== undefined
-                  ? `⚠️  Posted the review to ${where} without its inline comments: ${r.postError}`
-                  : `⚠️  Posted the summary comment to ${where}, but the review event failed: ${r.postError}`,
+                r.reviewId === undefined
+                  ? `⚠️  Posted the summary comment to ${where}, but the review event failed: ${r.postError}`
+                  : `⚠️  Posted the review to ${where} without its inline comments: ${r.postError}`,
               )
             } else {
               UI.println(
                 `Posted review to ${where}` +
-                  (r.inlineFellBack ? " (inline comments fell back to summary-only)" : "") +
-                  (r.inlineDropped ? ` (${r.inlineDropped} inline comment(s) on files without a known patch dropped)` : "") +
+                  (r.inlineFellBack ? " (inline comments could not be posted; the summary lists every finding in full)" : "") +
+                  (r.inlineDropped
+                    ? ` (${r.inlineDropped} inline comment(s) on files without a known patch dropped; listed in full in the summary)`
+                    : "") +
                   (r.inlineSkippedAsPosted ? ` (${r.inlineSkippedAsPosted} inline already on the PR)` : "") +
-                  (r.reviewSkipped ? " (summary updated; no new review needed)" : ""),
+                  (r.silent
+                    ? r.summaryWritten
+                      ? " (clean run: earlier summary updated; no review posted)"
+                      : " (clean run: nothing to post)"
+                    : r.reviewSkipped
+                      ? " (summary updated; no new review needed)"
+                      : "") +
+                  (r.ownBlockStands ? " (an earlier request for changes from this tool may still be in place)" : ""),
               )
             }
           }

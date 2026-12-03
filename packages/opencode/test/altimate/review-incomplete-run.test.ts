@@ -677,7 +677,7 @@ describe("a run that did not complete is never summarised as clean", () => {
       expect(md).not.toContain("No issues found")
       expect(md).toContain("the review did not complete")
     }
-    expect(renderSummary(env([]))).toContain("No issues found in the changed dbt models. 🎉")
+    expect(renderSummary(env([]), { allowSilent: false })).toContain("No issues found in the changed dbt models. 🎉")
     expect(renderSummary(env([entry({ kind: "abstained" })]))).toContain(
       "No issues found; 1 file(s) not fully verified (see above).",
     )
@@ -702,7 +702,7 @@ describe("a clean run with files not fully verified says so", () => {
     // Only models/a.sql counts: models/b.sql lacks only its compiled base.
     expect(md).toContain("No issues found; 1 file(s) not fully verified (see above).")
     expect(md).not.toContain("🎉")
-    expect(renderSummary(env([]))).toContain("No issues found in the changed dbt models. 🎉")
+    expect(renderSummary(env([]), { allowSilent: false })).toContain("No issues found in the changed dbt models. 🎉")
   })
 
   test("the approval headline carries the count; a clean one does not", () => {
@@ -1222,7 +1222,15 @@ describe("Python models and the SQL PII check", () => {
       scope: ACTION_SCOPE,
     })
     expect(env.engineErrors).toBeUndefined()
-    expect(env.scope?.unverified).toBeUndefined()
+    // Only the equivalence the engine could not decide is listed (abstained,
+    // which does not hold back approval).
+    expect(env.scope?.unverified).toEqual([
+      {
+        path: "models/events.py",
+        reason: "equivalence could not be proven (no schema or unsupported SQL); verify with a data-diff",
+        kind: "abstained",
+      },
+    ])
   }, 30000)
 
   test("a changed Python model is not marked not-fully-verified for it", async () => {

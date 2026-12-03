@@ -342,7 +342,16 @@ const inlineCode = (x: string) => codeSpan(x.replace(/[\u0000-\u001f\u007f\s]+/g
 const ticks = (xs: string[]) => xs.map(inlineCode).join(", ")
 const IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/
 
-function finding(input: { file: ChangedFile; model: string }, rule: string, severity: Finding["severity"], category: Finding["category"], title: string, body: string): Finding {
+function finding(
+  input: { file: ChangedFile; model: string },
+  rule: string,
+  severity: Finding["severity"],
+  category: Finding["category"],
+  title: string,
+  body: string,
+  /** The raw added line the rule matched, when it matches one. */
+  line?: string,
+): Finding {
   // A plain identifier stays bare (the summary drops the `model: ` prefix);
   // any other name, such as a yml snapshot's free-text `name`, is a code span.
   const plain = IDENT.test(input.model)
@@ -355,7 +364,7 @@ function finding(input: { file: ChangedFile; model: string }, rule: string, seve
     file: input.file.path,
     model: plain ? input.model : undefined,
     confidence: "high",
-    evidence: { tool: "dbt-semantics", result: { rule } },
+    evidence: { tool: "dbt-semantics", result: line === undefined ? { rule } : { rule, line } },
     ruleKey: `${category}:${rule}`,
   })
 }
@@ -407,6 +416,7 @@ export async function incrementalFindings(input: IncrementalInput): Promise<Find
   const cfg = modelSemantics(inlineNew, input.manifestConfig)
   const isNew = input.file.status === "added"
   const addedText = input.added.join("\n")
+  const addedLine = (re: RegExp) => input.added.find((l) => re.test(l))
   const out: Finding[] = []
   const cap = input.dialectKnown ? capabilityFor(input.dialect) : undefined
 
@@ -456,7 +466,10 @@ export async function incrementalFindings(input: IncrementalInput): Promise<Find
     if (!isNew && inlineConfigChanged("partition_by", inlineOld, inlineNew, input.manifestConfig))
       out.push(
         finding(input, "incremental-partition-change", "warning", "materialization", "`partition_by` changed on an incremental model",
-          "Incremental runs don't rebuild the existing table: depending on the adapter, the next incremental run fails or the table keeps its old partitioning. Run `--full-refresh` on deploy."),
+          "Incremental runs don't rebuild the existing table: depending on the adapter, the next incremental run fails or the table keeps its old partitioning. Run `--full-refresh` on deploy.",
+          // The `partition_by` key, else an added line inside its value.
+          addedLine(/\bpartition_by\b/) ??
+            input.added.find((l) => /\w{2}/.test(l) && (inlineNew.partition_by ?? "").includes(l.trim()))),
       )
 
     // A full refresh rebuilds the table, so the first run can't fail: PR text
@@ -492,10 +505,12 @@ export async function incrementalFindings(input: IncrementalInput): Promise<Find
             ? finding(input, "unique-key-missing-slice-column", "suggestion", "dedup", `\`unique_key\` may not include ${ticks(missing)}`,
                 `Each run processes the slice selected by ${ticks(missing)} (a \`var()\` filter), and \`unique_key\` is ${ticks(cfg.uniqueKey)}, ` +
                   `which is not a column the model passes through, so whether it covers ${ticks(missing)} could not be told. If it doesn't, a run for one slice ${effect} ` +
-                  `other slices' rows that share a key; add ${ticks(missing)} to \`unique_key\`.`)
+                  `other slices' rows that share a key; add ${ticks(missing)} to \`unique_key\`.`,
+                addedLine(/\bunique_key\b/))
             : finding(input, "unique-key-missing-slice-column", "warning", "dedup", `\`unique_key\` doesn't include ${ticks(missing)}`,
                 `Each run processes the slice selected by ${ticks(missing)} (a \`var()\` filter), but \`unique_key\` is ${ticks(cfg.uniqueKey)}. ` +
-                  `A run for one slice ${effect} other slices' rows that share a key. Add ${ticks(missing)} to \`unique_key\`.`),
+                  `A run for one slice ${effect} other slices' rows that share a key. Add ${ticks(missing)} to \`unique_key\`.`,
+                addedLine(/\bunique_key\b/)),
         )
       }
     }
@@ -515,7 +530,8 @@ export async function incrementalFindings(input: IncrementalInput): Promise<Find
       finding(input, "non-atomic-table-replace", "suggestion", "materialization", "table is unavailable while it rebuilds",
         `On ${input.dialect}, \`on_table_exists='${cfg.onTableExists}'\` ${gap}. ` +
           `Readers outside dbt${input.hasExposures ? " (this model has exposures)" : ""} can hit that window; ` +
-          "`on_table_exists='rename'` swaps the table in at the end."),
+          "`on_table_exists='rename'` swaps the table in at the end.",
+        addedLine(/on_table_exists|contract|materialized/i)),
     )
 
   return out

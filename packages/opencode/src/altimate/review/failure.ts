@@ -24,7 +24,7 @@ export interface FailureFacts {
   /** The file, repository relative. */
   path?: string
   side?: "head" | "base"
-  /** A known error code (`ENOENT`, `EACCES`) or a process exit code. */
+  /** A known error code (`ENOENT`, `EACCES`), a process exit code, or an HTTP status. */
   code?: string
   /** A time bound that ran out, in seconds. */
   seconds?: number
@@ -56,6 +56,8 @@ function sentence(category: FailureCategory, f: FailureFacts): string {
       return `git fetch timed out${f.seconds !== undefined ? ` after ${f.seconds} s` : ""}`
     case "ai_error":
       return `${AI_STAGE[f.check ?? ""] ?? "the AI review failed"}. ${SEE_LOG}`
+    case "post_failed":
+      return `Posting to GitHub failed${f.check ? ` in ${f.check}` : ""}${f.code ? ` (HTTP ${f.code})` : ""}. ${SEE_LOG}`
   }
 }
 

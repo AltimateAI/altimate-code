@@ -384,7 +384,9 @@ describe("no error text reaches the comment, the envelope or telemetry; the job 
           return buildEnvelope({ findings: [], tier: "full", mode: "gate", ai: res.status })
         })
         expect(env.ai).toMatchObject({ state: "skipped", reason: NO_DEFAULT_MODEL })
-        expect(renderSummary(env)).toContain("pass --no-ai")
+        expect(renderSummary(env, { allowSilent: false })).toContain("pass --no-ai")
+        // A deliberate skip is not a coverage gap: a clean run stays silent by default.
+        expect(renderSummary(env)).toBe("")
         expect(log).not.toContain("ai_error")
       } finally {
         getModel.mockRestore()
@@ -946,7 +948,11 @@ describe("posting: dedup and no repeat reviews", () => {
         if (fn === client.rest.issues.listComments) return []
         if (fn === client.rest.pulls.listReviewComments) return state.reviewComments ?? []
         if (fn === client.rest.pulls.listReviews) return state.reviews ?? []
-        if (fn === client.rest.pulls.listFiles) return state.files ?? []
+        // No file list given: the diff is unknown, so every inline line is attempted.
+        if (fn === client.rest.pulls.listFiles) {
+          if (!state.files) throw new Error("file list unavailable")
+          return state.files
+        }
         return []
       },
       rest: {
@@ -989,7 +995,30 @@ describe("posting: dedup and no repeat reviews", () => {
       startLine: line,
       evidence: { tool: "altimate_core.check", result: {} },
       ruleKey: "q:select-star",
+      tier: "inline",
     })
+
+  test("a rejected inline review rewrites the summary with every finding in full", async () => {
+    const f = { ...engineFinding(3), title: "m: code marked temporary", body: "remove the debug sample before merge" }
+    const env = buildEnvelope({ findings: [f], tier: "lite", mode: "comment" })
+    const { client, calls } = fakeClient({})
+    let attempt = 0
+    ;(client.rest.pulls as any).createReview = async (a: any) => {
+      calls.createReview.push(a)
+      if (attempt++ === 0)
+        throw Object.assign(new Error("Unprocessable Entity"), { status: 422, response: { data: { errors: ["line must be part of the diff"] } } })
+      return { data: { id: 99 } }
+    }
+    const r = await postGitHubReview(env, target, client)
+    expect(r.inlineFellBack).toBe(true)
+    expect(calls.createReview[1].comments).toBeUndefined()
+    // First post: a one-line inline pointer. After the fallback: the full body.
+    expect(calls.createComment[0].body).toContain("### Inline (1)")
+    expect(calls.createComment[0].body).not.toContain("remove the debug sample before merge")
+    expect(calls.updateComment).toHaveLength(1)
+    expect(calls.updateComment[0].body).not.toContain("### Inline")
+    expect(calls.updateComment[0].body).toContain("remove the debug sample before merge")
+  })
 
   test("findings already on the PR are not re-posted, and with nothing new no review is added", async () => {
     const f = engineFinding(3)
@@ -1013,5 +1042,13 @@ describe("posting: dedup and no repeat reviews", () => {
     expect(r.reviewSkipped).toBe(true)
     expect(calls.createReview).toHaveLength(0)
     expect(calls.createComment.length + calls.updateComment.length).toBe(1)
+  })
+
+  test("a silent clean run makes no write calls", async () => {
+    const env = buildEnvelope({ findings: [], tier: "lite", mode: "comment" })
+    const { client, calls } = fakeClient({})
+    const r = await postGitHubReview(env, target, client)
+    expect(r.silent).toBe(true)
+    expect(Object.values(calls).flat()).toHaveLength(0)
   })
 })

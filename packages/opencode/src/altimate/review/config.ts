@@ -4,7 +4,7 @@ import { promises as fs } from "node:fs"
 import YAML from "yaml"
 import { createHash } from "node:crypto"
 import { Rubric, DEFAULT_RUBRIC } from "./rubric"
-import { ReviewMode } from "./verdict"
+import { ReviewMode, DEFAULT_POSTING_POLICY } from "./verdict"
 import { Severity } from "./finding"
 
 /**
@@ -77,6 +77,28 @@ export const ReviewConfig = z.object({
     .default({ enabled: false, warehouse: "" }),
   /** Rubric overrides, deep-merged onto DEFAULT_RUBRIC. */
   rubric: Rubric.partial().default({}),
+  /**
+   * Per-rule posting policy, keyed by finding `rule` id (`tool:rule`) or a
+   * `tool:*` glob: `inline` posts on the diff, `summary` keeps it to the
+   * summary comment, `off` does not post it (it is counted; a finding that
+   * counts toward the verdict still does, and the summary says so). Overrides the shipped defaults in
+   * rule-tiers.ts. Read from the base branch, so a PR cannot relax it.
+   * Engine rules that decide the verdict can be turned off only by exact id.
+   */
+  rules: z.record(z.string(), z.enum(["inline", "summary", "off"])).default({}),
+  /**
+   * How findings reach the PR: `inlineBudget` caps new inline comments per run
+   * (the rest stay in the summary), `inlineSeverityFloor` keeps lower
+   * severities out of inline comments, and `silentWhenClean` posts nothing on
+   * a run with no findings and nothing to report about coverage.
+   */
+  posting: z
+    .object({
+      inlineBudget: z.number().int().min(0).default(DEFAULT_POSTING_POLICY.inlineBudget),
+      inlineSeverityFloor: Severity.default(DEFAULT_POSTING_POLICY.inlineSeverityFloor),
+      silentWhenClean: z.boolean().default(DEFAULT_POSTING_POLICY.silentWhenClean),
+    })
+    .default(() => ({ ...DEFAULT_POSTING_POLICY })),
   /** Extra path suffixes to exclude from review. */
   exclude: z.array(z.string()).default([]),
   /**
@@ -105,7 +127,6 @@ export const ReviewConfig = z.object({
   // alternative that matches everywhere between two boundary characters
   // (`(?:|foo)` matches the empty string), silently over-promoting paths
   // like `stg__orders.sql` where two boundary chars are adjacent.
-  // Cubic-review P2 on PR #1028.
   riskTierPathTokens: z.record(z.string(), z.array(z.string().min(1))).default({}),
 })
 export type ReviewConfig = z.infer<typeof ReviewConfig>
