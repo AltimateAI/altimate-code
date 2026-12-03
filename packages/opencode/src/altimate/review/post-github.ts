@@ -99,9 +99,11 @@ export interface PostResult {
    *  summary, unless one from an earlier run needed replacing). Implies `reviewSkipped`. */
   silent?: boolean
   /** True when this tool's own latest decisive review on the PR requested
-   *  changes (or the reviews could not be read), so that request may still
-   *  stand; the summary says so. */
+   *  changes, so that request still stands; the summary says so. */
   ownBlockStands?: boolean
+  /** True when the PR's reviews could not be read, so whether an earlier
+   *  request for changes stands is unknown; the summary says so. */
+  reviewsUnread?: boolean
 }
 
 /** Only a 422 that is actually about line POSITIONING justifies silently
@@ -168,7 +170,8 @@ function ownState(login: string | undefined, reviewComments: ListedComment[], re
 }
 
 const BLOCK_STANDS =
-  "An earlier request for changes from this tool is still in place; this tool never dismisses or replaces a review. " +
+  "An earlier request for changes from this tool on this pull request is still in place (with several dbt projects in the repository, it may belong to another project); " +
+  "this tool never dismisses or replaces a review. " +
   "A maintainer can dismiss it once the findings are resolved."
 const BLOCK_STANDS_CLEAN = " This run found nothing blocking."
 const REVIEWS_UNREAD =
@@ -245,7 +248,7 @@ export async function postGitHubReview(
   const priorBlockNote = () =>
     reviewsUnread
       ? REVIEWS_UNREAD
-      : own.blockStands
+      : own.blockStands && VCS_EVENT[env.verdict] !== "REQUEST_CHANGES"
         ? BLOCK_STANDS + (complete && env.verdict === "APPROVE" ? BLOCK_STANDS_CLEAN : "")
         : undefined
   const render = (
@@ -320,7 +323,8 @@ export async function postGitHubReview(
   //    always maps to a COMMENT event.
   const event: PostResult["event"] = VCS_EVENT[env.verdict]
   const reviewBody = verdictHeadline(env)
-  if (own.blockStands || reviewsUnread) result.ownBlockStands = true
+  if (own.blockStands) result.ownBlockStands = true
+  if (reviewsUnread) result.reviewsUnread = true
 
   const { comments, posted: postedNow } = inlineComments(env, own.posted, commentable)
   const posting = postingPolicy(env)

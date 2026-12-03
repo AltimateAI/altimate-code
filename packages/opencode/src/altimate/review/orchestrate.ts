@@ -1170,7 +1170,7 @@ async function consumerContractLane(
   if (removed.length && !declared) {
     out.push(
       makeFinding({
-        severity: "warning",
+        severity: "suggestion",
         category: "lineage_breakage",
         title: `${model}: removed column(s) on a final-layer model`,
         body:

@@ -209,7 +209,11 @@ export const ReviewCommand = cmd({
                     : r.reviewSkipped
                       ? " (summary updated; no new review needed)"
                       : "") +
-                  (r.ownBlockStands ? " (an earlier request for changes from this tool may still be in place)" : ""),
+                  (r.reviewsUnread
+                    ? " (earlier reviews could not be read)"
+                    : r.ownBlockStands
+                      ? " (an earlier request for changes from this tool is still in place)"
+                      : ""),
               )
             }
           }

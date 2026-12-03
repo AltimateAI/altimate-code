@@ -380,8 +380,11 @@ rubric:
   updates its summary, even a clean one under `silentWhenClean`, and says that
   the earlier request is still in place and that a maintainer can dismiss it
   once the findings are resolved; a clean, complete run adds that it found
-  nothing blocking. When the reviews cannot be read, the summary says an
-  earlier request may still be in place. This changes only the summary, never
+  nothing blocking. A run that itself requests changes does not repeat it. In
+  a repository with several dbt projects the request may come from another
+  project's review, and the sentence says so. When the reviews cannot be read,
+  the summary says an earlier request may still be in place, and the CLI says
+  the earlier reviews could not be read. This changes only the summary, never
   the verdict, the review event or the exit code.
 
 ### Posting policy (`rules:` and `posting:`)

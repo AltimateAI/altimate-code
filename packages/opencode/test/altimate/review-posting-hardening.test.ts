@@ -215,7 +215,7 @@ function crit(title: string): Finding {
 const posting = (silentWhenClean: boolean) => ({ source: "base" as const, hash: "h", posting: { inlineBudget: 10, inlineSeverityFloor: "warning" as const, silentWhenClean } })
 
 describe("an earlier request for changes from this tool", () => {
-  const SENTENCE = "An earlier request for changes from this tool is still in place"
+  const SENTENCE = "An earlier request for changes from this tool on this pull request is still in place"
   const engineError = [{ method: "check", count: 1, reason: "fixed", category: "engine_error" as const }]
   const runs = {
     clean: { findings: [] as Finding[] },
@@ -237,7 +237,13 @@ describe("an earlier request for changes from this tool", () => {
           expect(r.silent).toBeUndefined()
           expect(r.ownBlockStands).toBe(true)
           const summary = summaryOf(withBlock.calls)!
+          // A run that itself requests changes does not repeat the earlier request.
+          if (env.verdict === "REQUEST_CHANGES") {
+            expect(summary).not.toContain(SENTENCE)
+            return
+          }
           expect(summary).toContain(SENTENCE)
+          expect(summary).toContain("it may belong to another project")
           expect(summary).toContain("A maintainer can dismiss it once the findings are resolved.")
           expect(summary.includes("This run found nothing blocking.")).toBe(name === "clean")
           // The review event follows the verdict and mode exactly as without the prior block.
@@ -255,6 +261,20 @@ describe("an earlier request for changes from this tool", () => {
     expect(r.silent).toBeUndefined()
     expect(summaryOf(c.calls)).toContain("Earlier reviews on this PR could not be read")
     expect(c.reviews().map((x) => x.event)).toEqual(["COMMENT"])
+    // Unknown is not "still in place": the CLI says the reviews could not be read.
+    expect(r.reviewsUnread).toBe(true)
+    expect(r.ownBlockStands).toBeUndefined()
+  })
+
+  test("a run that itself requests changes omits the earlier-request sentence", async () => {
+    const crit = makeFinding({ severity: "critical", category: "sql_correctness", title: "m: c", body: "b", file: "models/m.sql", model: "m", confidence: "high", evidence: { tool: "altimate_core.check", result: {} } })
+    const env = buildEnvelope({ findings: [crit], tier: "lite", mode: "gate", ai: { state: "ok" }, policy: posting(false) })
+    expect(env.verdict).toBe("REQUEST_CHANGES")
+    const c = fakeClient({ reviews: [ownBlock] })
+    const r = await postGitHubReview(env, target, c.octo)
+    expect(r.ownBlockStands).toBe(true)
+    expect(summaryOf(c.calls)).not.toContain(SENTENCE)
+    expect(c.reviews().map((x) => x.event)).toEqual(["REQUEST_CHANGES"])
   })
 
   test("another user's CHANGES_REQUESTED, or one forged by the PR author: no sentence, a clean run stays silent", async () => {
@@ -370,9 +390,9 @@ describe("model and PR text in the comment is inert", () => {
   test("each breakout is escaped in the source, and escaping twice changes nothing", () => {
     const cases: Array<[string, RegExp]> = [
       ["\\`@octocat <img src=x>`", /@&#8203;octocat &lt;img/],
-      ["```a`b\n@octocat <img src=x>\n```", /^\\`\\`\\`a\\`b\n@&#8203;octocat &lt;img src=x>\n\\`\\`\\`$/],
+      ["```a`b\n@octocat <img src=x>\n```", /^&#96;&#96;&#96;a&#96;b\n@&#8203;octocat &lt;img src=x>\n&#96;&#96;&#96;$/],
       ["&#64;octocat", /^&amp;#64;octocat$/],
-      ["[x](https://evil.example) ![i](u)", /^\\\[x\]\(https:\/\/evil\.example\) !\\\[i\]\(u\)$/],
+      ["[x](https://evil.example) ![i](u)", /^&#91;x\]\(https:\/\/evil\.example\) !&#91;i\]\(u\)$/],
       ["Title\n===\nmore\n---", /^Title\n\\===\nmore\n\\---$/],
       ["~~~\n@kept <b>\n~~~", /^~~~\n@kept <b>\n~~~$/],
     ]
@@ -382,6 +402,54 @@ describe("model and PR text in the comment is inert", () => {
       expect(safeText(once)).toBe(once)
     }
     expect(safeText(hostile)).toBe(safeText(safeText(hostile)))
+  })
+
+  test("a backslash before `<`, `[`, `&` or a backtick is never trusted (a bare-URL autolink swallows it)", () => {
+    const AT = "@" + "octocat"
+    for (const raw of [
+      "see www.evil.example/a\\<img src=x>",
+      "see https://evil.example/a\\<img src=x>",
+      "see www.evil.example/a\\<!-- ",
+      "see https://evil.example/a\\<!-- ",
+      "www.evil.example/\\[a](https://evil.example/b)",
+      `www.evil.example/a\\\`${AT} <b>\``,
+      "www.evil.example/a\\&#64;x",
+    ]) {
+      const once = safeText(raw)
+      expect(once).not.toContain("<")
+      expect(once).not.toContain("[")
+      expect(once).not.toContain("`")
+      expect(once).not.toMatch(/(?<!&amp;)&#64;/)
+      expect(once).not.toContain(AT)
+      expect(safeText(once)).toBe(once)
+    }
+  })
+
+  test("legitimate SQL reads the same in the GitHub rendering and verbatim in the terminal rendering", () => {
+    // What a CommonMark renderer shows for text outside code: backslash escapes and entities decoded.
+    const shown = (md: string) =>
+      md
+        .replace(/\\([\\`<\[&#=\-])/g, "$1")
+        .replace(/&#8203;/g, "")
+        .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)))
+        .replace(/&lt;/g, "<")
+        .replace(/&amp;/g, "&")
+    for (const sql of ["a < b", "a <> b", "x <= 1", "arr[1]", "y[0] = 'a'", "-- c", "price & tax", "count(*)", "a\\b"]) {
+      expect(shown(safeText(sql))).toBe(sql)
+      const f = warn("m: t", { body: sql })
+      const term = renderSummary(buildEnvelope({ findings: [f], tier: "lite", mode: "comment" }), { terminal: true, maxChars: Infinity, inline: false, allowSilent: false })
+      expect(term).toContain(sql)
+    }
+    // A hostile sweep stays idempotent.
+    const parts = ["\\", "<", "[", "`", "&", "@x", "www.a.example/", "https://b.example/", " ", "\n", "#", "&lt;", "&#91;", "]("]
+    let seed = 7
+    for (let n = 0; n < 300; n++) {
+      let t = ""
+      for (let k = 0; k < 12; k++) t += parts[(seed = (seed * 1103515245 + 12345) % 2 ** 31) % parts.length]
+      const once = safeText(t)
+      expect(safeText(once)).toBe(once)
+      expect(once.replace(/^ {0,3}(`{3,}|~{3,})[\s\S]*$/m, "")).not.toMatch(/<[a-z!/]/i)
+    }
   })
 
   test("inline bodies and the summary carry no live mention, heading, HTML or forged marker", () => {
@@ -533,4 +601,48 @@ describe("GitHub API failures stay in the job log", () => {
       expect(jobLog).not.toContain(secret)
     })
   }
+})
+
+describe("the GitHub path always renders escaped text", () => {
+  const AT = "@" + "octocat"
+  const hostile = [
+    `see www.evil.example/a\\<img src=x> ${AT}`,
+    "see https://evil.example/a\\<img src=x>",
+    "www.evil.example/a\\<!-- rest hidden",
+    "\\[x](https://evil.example) <b>bold</b>",
+  ]
+  const raw = /<(?!!-- altimate-|sub>|\/sub>|details|\/details|summary|\/summary|br>)[a-z!/]/i
+  test("summary comment, review body and every inline body are escaped; the terminal rendering of the same envelope is not", async () => {
+    const findings = hostile.map((h, i) =>
+      makeFinding({
+        severity: "warning",
+        category: "sql_correctness",
+        title: `m: t${i} ${h}`,
+        body: h,
+        file: "models/m.sql",
+        model: "m",
+        startLine: i + 1,
+        endLine: i + 1,
+        confidence: "high",
+        tier: "inline",
+      }),
+    )
+    const env = buildEnvelope({ findings, tier: "lite", mode: "comment", ai: { state: "ok" }, policy: posting(false) })
+    const c = fakeClient({ files: [{ filename: "models/m.sql", patch: "@@ -0,0 +1,4 @@\n+a\n+b\n+c\n+d" }] })
+    await postGitHubReview(env, target, c.octo)
+    const bodies = [
+      ...c.calls.filter((x) => x[0] === "createComment" || x[0] === "updateComment").map((x) => x[1].body as string),
+      ...c.reviews().map((x) => x.body as string),
+      ...c.reviews().flatMap((x) => (x.comments ?? []).map((k: any) => k.body as string)),
+    ]
+    expect(c.reviews().flatMap((x) => x.comments ?? []).length).toBeGreaterThan(0)
+    for (const b of bodies) {
+      expect(b).not.toMatch(raw)
+      expect(b).not.toContain(AT)
+      expect(b).not.toContain("<img")
+    }
+    const terminal = renderSummary(env, { terminal: true, maxChars: Infinity, inline: false, allowSilent: false })
+    expect(terminal).toContain("<img src=x>")
+    expect(terminal).toContain(AT)
+  })
 })

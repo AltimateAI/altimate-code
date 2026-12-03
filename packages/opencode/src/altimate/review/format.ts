@@ -691,6 +691,9 @@ export function clampBody(body: string, max = BODY_MAX_CHARS): string {
  *   `&#64;name` cannot decode into a mention;
  * - an `@` before a name gets a zero-width space: no mention or team ping;
  * - `[` is escaped: no link or image;
+ * - `<`, `&`, `[` and a stray backtick are escaped even after a backslash
+ *   (the backslash is doubled, so it still shows), because a bare-URL
+ *   autolink can swallow that backslash;
  * - a line-leading `#`, and a `===`/`---` line under text, are escaped: no
  *   forged heading;
  * - a backtick that does not open a code span is escaped, so it cannot pair
@@ -774,7 +777,9 @@ function codeSpanRanges(text: string): Array<[number, number]> {
 }
 
 /** Escapes this module writes, kept as they are on a second pass. */
-const OWN_ENTITY = /^&(?:lt|amp|#8203);/
+const OWN_ENTITY = /^&(?:lt|amp|#8203|#91|#96);/
+/** Characters escaped whatever precedes them. */
+const ALWAYS_ESCAPED = new Set(["`", "<", "[", "&"])
 
 /** `safeText` for text outside fenced blocks: code spans kept, the rest escaped. */
 function safeInline(text: string): string {
@@ -786,11 +791,16 @@ function safeInline(text: string): string {
       const nl = i > 0 ? t.lastIndexOf("\n", i - 1) : -1
       const atLineStart = /^[ \t]*$/.test(t.slice(nl + 1, i)) && (nl >= 0 || lineStart)
       if (c === "@" && /[\w-]/.test(t[i + 1] ?? "")) out += "@&#8203;"
-      else if (esc) out += c
-      else if (c === "`") out += "\\`"
-      else if (c === "<") out += "&lt;"
-      else if (c === "[") out += "\\["
-      else if (c === "&") out += OWN_ENTITY.test(t.slice(i)) ? "&" : "&amp;"
+      else if (ALWAYS_ESCAPED.has(c)) {
+        // An author's backslash is never trusted here: a GFM bare-URL autolink
+        // swallows it (`www.x/a\<img>`), which would leave the character live.
+        // One more backslash makes the run even, so it renders as written.
+        if (esc) out += "\\"
+        if (c === "`") out += "&#96;"
+        else if (c === "<") out += "&lt;"
+        else if (c === "[") out += "&#91;"
+        else out += OWN_ENTITY.test(t.slice(i)) ? "&" : "&amp;"
+      } else if (esc) out += c
       else if (c === "#" && atLineStart) out += "\\#"
       else out += c
     }
