@@ -473,15 +473,17 @@ rubric:
   errors can quote connection strings, row values or tokens. It names the
   engine check that failed (with a count), or the file whose review failed
   with a fixed sentence for the kind of failure. The message itself is in the
-  job log, masked, and cut after the first credential it holds (nothing after
-  it is printed), on a line that starts with `altimate review:`, the kind,
+  job log, masked, and cut after the first masked value (nothing after it is
+  printed, and the line ends "(rest withheld after a masked value)"), on a line that starts with `altimate review:`, the kind,
   and the check or file (for example `altimate review: engine_error
   check=columnLineage: …`). The envelope records the kind as `category` on
   `engineErrors` entries (`engine_error`, `internal_error`) and on failed files
   in `scope.unverified` (`internal_error`, `file_unreadable`); a failed AI lane
   sets `ai.state` to `error` with a fixed reason and logs `ai_error`. A failed
   `git fetch` stops the review with a fixed message, and its log line carries
-  `git_fetch_failed` or `git_fetch_timeout`. A project
+  `git_fetch_failed` or `git_fetch_timeout`. The one exception is data diff:
+  its driver message can quote warehouse row values, so its log line carries
+  only the class of failure (see "Data-diff in CI"). A project
   reviewed without `dbt compile` (parse-only) therefore never gets APPROVE for
   a changed Jinja model. A failure on one file marks that file unverified and
   the rest of the PR is still reviewed, and so does a changed model whose head
@@ -507,12 +509,14 @@ rubric:
   verified)", and is listed as "compared without compiled base SQL". A changed
   model that the manifest marks disabled (`enabled: false`, or listed only
   under `disabled`) is not built by dbt, so it has no compiled SQL by design:
-  that is not counted as a gap and does not hold back approval. Every check
-  that reads the model's own SQL still runs (the catalog, dbt patterns, PII,
-  and the engine checks when compiled SQL exists), since "disabled" comes from
-  the PR's own manifest. The model is listed as "disabled in this manifest:
-  dbt does not build them, so no compiled SQL is expected; the checks that
-  read the model's own SQL still ran". The exemption applies only when the
+  that is not counted as a gap and does not hold back approval. The checks
+  that read its raw SQL (the catalog and dbt patterns) still run, since
+  "disabled" comes from the PR's own manifest; the engine checks (PII,
+  lineage, equivalence) run only when compiled SQL exists for it, which for a
+  disabled model is usually not the case. The model is listed as "disabled in this manifest:
+  dbt does not build them, so no compiled SQL is expected; the catalog and
+  dbt-pattern checks still ran; the PII and engine checks need compiled SQL".
+  The exemption applies only when the
   manifest is newer than the model file; with an older manifest the model
   counts as having no compiled head SQL. A model disabled only in some targets
   (`enabled: "{{ target.name != 'ci' }}"`) is judged by the manifest you pass.

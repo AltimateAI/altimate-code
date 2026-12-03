@@ -17,13 +17,14 @@ import * as postModule from "../../src/altimate/review/post-github"
 import * as freeTierModule from "../../src/altimate/free/client"
 import * as consentModule from "../../src/altimate/free/consent"
 import { createDispatcherRunner } from "../../src/altimate/review/runner"
-import { logDetail, reportFailure } from "../../src/altimate/review/failure"
+import { hasInternalFailure, logDetail, reportFailure } from "../../src/altimate/review/failure"
 import { resolveHeadRef } from "../../src/altimate/review/git"
 import { emitReviewRun } from "../../src/altimate/review/telemetry"
 import { Dispatcher } from "../../src/altimate/native"
 import { Telemetry } from "../../src/altimate/telemetry"
 import { NO_DEFAULT_MODEL, runAiReview } from "../../src/altimate/review/ai-review"
 import { Provider } from "../../src/provider/provider"
+import { Config } from "../../src/config/config"
 import { LLM } from "../../src/session/llm"
 
 /**
@@ -267,7 +268,7 @@ describe("no error text reaches the comment, the envelope or telemetry; the job 
       })
       expect(log).not.toContain(tail)
       expect(log).not.toContain(first)
-      expect(log).toContain("(rest withheld: the message holds a credential)")
+      expect(log).toContain("(rest withheld after a masked value)")
       expect(logDetail(new Error(message))).not.toContain(tail)
     }
     // A message without a credential is logged whole.
@@ -276,6 +277,16 @@ describe("no error text reaches the comment, the envelope or telemetry; the job 
       reportFailure("engine_error", { check: "check" }, new Error(plain))
     })
     expect(log).toBe(`altimate review: engine_error check=check: ${plain}\n`)
+  })
+
+  test("a long CI path that is over-masked gets the neutral suffix, not a claim of a credential", async () => {
+    const message =
+      "ENOENT: no such file or directory, open '/home/runner/work/analytics/analytics/target/compiled/proj/models/staging/stg_orders.sql'"
+    const { log } = await captured(async () => {
+      reportFailure("file_unreadable", { path: "models/staging/stg_orders.sql" }, new Error(message))
+    })
+    expect(log).toContain("ENOENT: no such file or directory, open '/[REDACTED] (rest withheld after a masked value)")
+    expect(log).not.toContain("credential")
   })
 
   // The production AI lane, with the provider and model stubbed to fail at each stage.
@@ -340,6 +351,25 @@ describe("no error text reaches the comment, the envelope or telemetry; the job 
         } finally {
           for (const spy of spies) spy.mockRestore()
         }
+      }
+    })
+
+    test("a config that cannot be read is an AI error with fixed text, through the whole review", async () => {
+      const m = marker()
+      const spies = [
+        spyOn(Config, "get").mockImplementation((async () => {
+          throw new Error(`config said ${m}`)
+        }) as any),
+        spyOn(Dispatcher, "call").mockImplementation((async () => ({ success: true, data: { prompt: "p" } })) as any),
+      ]
+      try {
+        const { env, log, events } = await captured(() => review({}, { aiReview: runAiReview }))
+        expect(env.ai).toMatchObject({ state: "error", reason: "no usable model. See the job log for details." })
+        expect(JSON.stringify(env) + renderSummary(env) + events).not.toContain(m)
+        expect(log).toContain("altimate review: ai_error check=model:")
+        expect(log).toContain(m)
+      } finally {
+        for (const spy of spies) spy.mockRestore()
       }
     })
 
@@ -448,16 +478,28 @@ describe("an internal exception fails the job in every mode", () => {
       }) as any),
       spyOn(process.stdout, "write").mockImplementation((() => true) as any),
     ]
+    // Bun does not clear an exit code assigned `undefined`: reset to 0, and
+    // restore with `?? 0`, so this test cannot change the run's own exit code.
     const saved = process.exitCode
-    process.exitCode = undefined
+    process.exitCode = 0
     try {
       await (ReviewCommand.handler as any)({ post: true, json: true, cwd: process.cwd() })
-      expect(exitCodeWhenPosting).toBeUndefined()
+      expect(exitCodeWhenPosting).toBe(0)
       expect(process.exitCode as number | undefined).toBe(EXIT_INTERNAL_FAILURE)
     } finally {
-      process.exitCode = saved
+      process.exitCode = saved ?? 0
       for (const spy of spies) spy.mockRestore()
     }
+  })
+
+  test("an internal failure is decided by category, whatever list holds the entry", () => {
+    const lane = (category: "engine_error" | "file_unreadable" | "internal_error") => ({ method: "lane", reason: "r", count: 1, category })
+    expect(hasInternalFailure([lane("engine_error")])).toBe(false)
+    expect(hasInternalFailure([lane("file_unreadable")])).toBe(false)
+    expect(hasInternalFailure([{ category: undefined }])).toBe(false)
+    expect(hasInternalFailure([lane("engine_error"), lane("internal_error")])).toBe(true)
+    const failedFile = { path: "models/a.sql", kind: "failed", category: "internal_error" as const }
+    expect(hasInternalFailure([failedFile])).toBe(true)
   })
 
   test("a side that could not be read keeps the run from approving but exits 0, as before", async () => {
@@ -731,7 +773,7 @@ describe("a model the manifest marks disabled", () => {
     expect(env.findings).toEqual([])
     expect(env.verdict).toBe("APPROVE")
     expect(renderSummary(env)).toContain(
-      "1 model(s) disabled in this manifest: dbt does not build them, so no compiled SQL is expected; the checks that read the model's own SQL still ran: `models/marts/fct_customers.sql`.",
+      "1 model(s) disabled in this manifest: dbt does not build them, so no compiled SQL is expected; the catalog and dbt-pattern checks still ran; the PII and engine checks need compiled SQL: `models/marts/fct_customers.sql`.",
     )
   }, 30000)
 })
@@ -767,6 +809,39 @@ describe("PII abstention", () => {
       reason: "the PII check could not analyse the base model",
       kind: "abstained",
     })
+  })
+
+  test("an unparseable base keeps the precise classifier's PII finding undecided, never critical", async () => {
+    // The base uses syntax the engine cannot parse, so its lineage resolves no
+    // column and its PII check abstains; `ssn` already existed in it.
+    const base = "select ssn from t |> select ssn"
+    const head = "select ssn from t"
+    const env = await runReview({
+      changedFiles: [{ path: "models/marts/a.sql", status: "modified" as const, diff: `-${base}\n+${head}\n` }],
+      config: { ...DEFAULT_REVIEW_CONFIG, reviewers: ["pii_exposure"] },
+      rubric: DEFAULT_RUBRIC,
+      mode: "gate",
+      runner: runner({
+        async detectPii(sql: string) {
+          return sql === base ? { columns: [], abstained: true } : { columns: ["ssn"] }
+        },
+        async columnLineage(sql: string) {
+          return sql === base ? [] : [{ source: "t.ssn", target: "ssn" }]
+        },
+        async classifyPii(columns: string[]) {
+          return columns.map((column) => ({ column, classification: "SSN", confidence: 0.99 }))
+        },
+      }),
+      getContent: async (_f, side) => (side === "new" ? head : base),
+    })
+    const pii = env.findings.filter((f) => f.category === "pii_exposure")
+    const precise = pii.find((f) => f.evidence?.tool === "altimate_core.classify_pii")
+    expect(precise).toMatchObject({ severity: "warning", confidence: "unknown" })
+    expect(precise?.body).toContain(
+      "The base model could not be analysed, so whether this column is new could not be decided.",
+    )
+    expect(pii.filter((f) => f.severity === "critical")).toEqual([])
+    expect(env.verdict).not.toBe("REQUEST_CHANGES")
   })
 
   test("a PII check that could not analyse the model is reported, not treated as clean", async () => {

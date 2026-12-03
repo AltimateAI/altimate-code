@@ -131,7 +131,8 @@ function dataDiffSkipped(message: string, warehouse?: string): boolean {
 
 /** The class of a `data.diff` failure, a public fact: driver messages can quote
  *  warehouse row values (`invalid input syntax for type integer: "<a customer's
- *  email>"`), so only the class is shown and the message goes to the job log. */
+ *  email>"`), so only the class is shown, and the job log too gets only the
+ *  class, never the message (`reportFailure`). */
 function dataDiffClass(message: string): "timeout" | "connection" | "query" | "unknown" {
   return /timed? ?out|timeout|etimedout/i.test(message)
     ? "timeout"

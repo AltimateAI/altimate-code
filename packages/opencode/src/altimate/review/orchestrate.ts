@@ -48,7 +48,7 @@ import {
   selectSources,
 } from "./rule-catalog"
 import { type AiLaneStatus, type AiReviewInput, type AiReviewResult } from "./ai-review"
-import { reportFailure } from "./failure"
+import { hasInternalFailure, reportFailure } from "./failure"
 
 /**
  * The deterministic review recipe.
@@ -1070,6 +1070,8 @@ async function piiClassifyLane(
   dialect: string,
   /** The file's raw base as `rawBaseCode` reads it, parsed once per file. */
   baseLacks: (column: string) => boolean,
+  /** The PII check could not analyse the compiled base. */
+  baseAbstained = false,
 ): Promise<{ findings: Finding[]; classifiedColumns: Set<string>; completed: boolean }> {
   const empty = { findings: [], classifiedColumns: new Set<string>(), completed: false }
   if (!runner.classifyPii) return empty
@@ -1080,6 +1082,9 @@ async function piiClassifyLane(
   // Output columns the change INTRODUCED = head targets − base targets (precise;
   // a pre-existing column merely mentioned in the diff is NOT counted).
   let newCols: string[]
+  // A compiled base whose lineage resolves no output column (it did not
+  // parse) says nothing about which head columns already existed.
+  let baseUnresolved = false
   try {
     const headCols = [...new Set((await runner.columnLineage(engineNewSql, dialect)).map((e) => e.target).filter(Boolean))]
     // Zero head targets means lineage could NOT resolve this model's output
@@ -1091,6 +1096,7 @@ async function piiClassifyLane(
     const baseCols = ctx.engineOldSql
       ? new Set((await runner.columnLineage(ctx.engineOldSql, dialect)).map((e) => e.target.toLowerCase()))
       : undefined
+    baseUnresolved = baseCols !== undefined && baseCols.size === 0
     newCols = baseCols ? headCols.filter((c) => !baseCols.has(c.toLowerCase())) : headCols
   } catch {
     return empty
@@ -1118,13 +1124,16 @@ async function piiClassifyLane(
   // pre-existing column can't be told apart: never escalate to critical then,
   // unless the raw base provably lacks the output (`baseLacks`: it cannot have exposed it).
   const baseUnknown = hasOldSide(file) && !ctx.engineOldSql
+  // A base that could not be analysed leaves every column undecided, as in the
+  // fallback path: a warning that never blocks, whatever the raw base shows.
+  const baseUnanalysed = baseAbstained || baseUnresolved
   for (const p of pii) {
     const classification = String(p.classification ?? "")
     const lowRiskClass = PII_LOW_RISK_CLASS.test(classification)
     const minConfidence = lowRiskClass ? PII_LOW_RISK_MIN_CONFIDENCE : PII_DEFAULT_MIN_CONFIDENCE
     if (p.confidence < minConfidence || !p.column) continue
     const col = p.column.toLowerCase()
-    const undecided = baseUnknown && !baseLacks(col)
+    const undecided = baseUnanalysed || (baseUnknown && !baseLacks(col))
     const highConfidence = p.confidence >= 0.9
     const severity: Severity = highExposureLayer && highConfidence && !lowRiskClass && !undecided ? "critical" : "warning"
     out.push(
@@ -1135,7 +1144,8 @@ async function piiClassifyLane(
         body:
           `This change surfaces a **${p.classification}**-classified column \`${p.column}\` ` +
           `(confidence ${(p.confidence * 100).toFixed(0)}%). Confirm masking / access policy before merging to a non-restricted schema` +
-          (p.masking ? `; suggested masking: \`${p.masking}\`.` : "."),
+          (p.masking ? `; suggested masking: \`${p.masking}\`.` : ".") +
+          (baseUnanalysed ? PII_UNDECIDED_BASE_UNANALYSED : ""),
         file: file.path,
         model,
         // Without a base, exposure is undecided: `unknown` keeps these warnings
@@ -1797,17 +1807,6 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     const currentCtx = ctx
     tasks.push(
       (async () => {
-        const diffScopedPii = await piiClassifyLane(currentCtx, input.runner, dialect, (col) => baseLacksOutput(currentCtx.file.path, col))
-        if (diffScopedPii.completed) {
-          diffScopedPiiCompletedFiles.add(currentCtx.file.path)
-          classifiedPiiColumnsByFile.set(currentCtx.file.path, diffScopedPii.classifiedColumns)
-        }
-        if (diffScopedPii.findings.some((f) => f.confidence !== "unknown")) diffScopedPiiFindingFiles.add(currentCtx.file.path)
-        flaggedPiiColumnsByFile.set(
-          currentCtx.file.path,
-          new Set(diffScopedPii.findings.map((f) => String((f.evidence?.result as any)?.column ?? "").toLowerCase())),
-        )
-        const findings = [...diffScopedPii.findings]
         let basePii = new Set<string>()
         let baseAbstained = false
         if (hasOldSide(currentCtx.file) && currentCtx.engineOldSql) {
@@ -1820,6 +1819,23 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
           }
           basePiiColumnsByFile.set(currentCtx.file.path, basePii)
         }
+        const diffScopedPii = await piiClassifyLane(
+          currentCtx,
+          input.runner,
+          dialect,
+          (col) => baseLacksOutput(currentCtx.file.path, col),
+          baseAbstained,
+        )
+        if (diffScopedPii.completed) {
+          diffScopedPiiCompletedFiles.add(currentCtx.file.path)
+          classifiedPiiColumnsByFile.set(currentCtx.file.path, diffScopedPii.classifiedColumns)
+        }
+        if (diffScopedPii.findings.some((f) => f.confidence !== "unknown")) diffScopedPiiFindingFiles.add(currentCtx.file.path)
+        flaggedPiiColumnsByFile.set(
+          currentCtx.file.path,
+          new Set(diffScopedPii.findings.map((f) => String((f.evidence?.result as any)?.column ?? "").toLowerCase())),
+        )
+        const findings = [...diffScopedPii.findings]
         if (lanes.has("pii_exposure")) {
           // The broad fallback covers output PII columns the precise lane did NOT
           // classify (pre-existing columns, or ones core's classifier missed) —
@@ -2348,7 +2364,7 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   // An exception in the review's own code (a lane, a file's pre-compute) is a
   // fault in the review itself, unlike an engine reporting failure, a missing
   // compile or a side that could not be read.
-  const internalFailure = laneErrors.length > 0 || unverified.some((u) => u.category === "internal_error")
+  const internalFailure = hasInternalFailure([...laneErrors, ...unverified])
 
   const envelope = buildEnvelope({
     engineErrors: engineErrors.length ? engineErrors : undefined,
