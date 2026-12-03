@@ -321,8 +321,9 @@ rubric:
   "What the PR comment shows"). The advisory AI lane never blocks.
 - **Upgrading a `gate` setup.** Before this policy, any critical finding in a
   `blockOn` category could block, including pattern rules such as the regex
-  PII check. Now pattern-rule findings comment but don't block. To keep a
-  pattern rule blocking, add its id to `rubric.blockingRules`. A blocking
+  PII check. Now pattern-rule findings comment but don't block, except the one
+  highly sensitive PII finding described in the previous bullet. To keep
+  another pattern rule blocking, add its id to `rubric.blockingRules`. A blocking
   review is dismissed only by a later run that completed: when an engine call
   or a file failed, a check (such as PII) could not analyse a model, or a
   changed model had no compiled head SQL, the earlier block stays. A rerun also
@@ -349,13 +350,101 @@ rubric:
   non-blocking rerun with nothing new and the same headline as the bot's last
   review only updates the summary.
 - **PII:** flagged only for PII columns the change newly exposes, not for
-  columns the base already surfaced. That comparison needs the base version's
-  SQL; when it can't be compiled, PII columns are reported as non-blocking
-  warnings that may predate the PR. One case still blocks without a compiled
-  base: the diff adds a highly sensitive column (an SSN, a passport or card
-  number, a date of birth) to a `marts/` or `reporting/` model, the base file's
-  own SQL cannot expose it (it does not name the column, select `*`, or call a
-  macro), and the column reaches the model's output unmasked, directly or
+  columns the base already surfaced. A table read under another schema is the
+  same table only when the model's own code reads it the same way on both sides,
+  compiled into another environment: the same `ref` or `source` call or table
+  name (the quote style and spacing inside a `ref` or `source` call aside; a
+  quoted SQL name is compared as written). So qualifying a raw table name
+  (`from customers` → `from analytics.customers`) is reported: the qualified
+  name may be another table. A model whose compiled table name is not the name
+  in its `ref` (an `alias`, a version such as `ref('customers', v=2)`, a custom
+  alias macro, a source `identifier:`) counts as the same table when no
+  relation in the model's code was added or replaced (removing a join to a
+  table with another name is fine). When a relation was replaced, even an unrelated join, the compiled
+  name cannot be tied to the unchanged call, so it counts as a different table
+  and can block; this also holds for a table read through an ephemeral model
+  (its compiled CTE reads a table the model's code never names). A changed
+  schema, `source`, `var` or package (`ref('a', 'm')` → `ref('b', 'm')`) a
+  relation is built from is a different table, and so is one built from a
+  `{% set %}` variable (`{{ s }}.customers`) when a plain string value of that
+  variable was replaced by another (`'masked'` → `"raw"`, in any of its
+  assignments; the quote style and `{# … #}` comments do not count), and,
+  under another schema, a quoted name whose case changed. When the code cannot
+  decide (such a model only gained a relation; its SQL is a shape the review
+  does not fully parse and no relation it lists was replaced, or it lists none,
+  as when a macro emits the query; it reads two different relations with one
+  table name, such as two `source()` calls for `customers`, or a second one was
+  added or removed beside an unchanged one; a `ref` gained or lost a package
+  argument; a `{% set %}` the relation names changed in another way, such as an
+  expression, a block or an added assignment; or another `{% set %}` variable
+  changed while a relation is built from Jinja), the column is reported as a
+  non-blocking warning that may predate the PR. Renaming a CTE or a subquery
+  alias, turning a CTE into a subquery, qualifying a column (`email`,
+  `l.email`, `leads.email`), adding a join, or reading a CTE through `select *`
+  instead of naming its columns, is not a change: a computed PII column
+  (`lower(email) as email`) is compared by how it is computed from the source
+  columns, not by how they are written or what its CTEs are called. Which
+  column sits in which argument does count (`coalesce(m.email, r.email)`
+  reversed, where `m` masks the column, is reported), also between two tables
+  with one name in different schemas (`crm.customers` and `erp.customers`);
+  when those two are `source()` calls compiled into another environment than
+  the base, the review cannot tell them apart, and a model that reads both gets
+  a non-blocking warning. An alias or qualifier inside `over (…)`,
+  `filter (…)` or `within group (…)` is not a change either, while a column
+  there switched to another table is. A read moved from one CTE or subquery to
+  another is reported, and so is one that skips a CTE that filters, joins or
+  groups, unless the new one is the old one plus a filter (fewer rows at most)
+  or is only a new layer on top; editing the CTE it reads is not
+  a change by itself, so a filter removed there is not detected. When a CTE's columns
+  cannot be listed (`* replace (…)`, a struct field), any change to its body
+  counts; when only the new version is in a shape the review does not follow
+  (DuckDB `from … select`), the column is a non-blocking warning. A `ref` or
+  `source` call with a variable argument, a macro call that stands for a
+  relation, and an `{% if %}` that chooses the relation do not name their
+  table: a change around them is a non-blocking warning, never a swap. A source whose schema changes only in YAML
+  is flagged the same way when the same PR edits a `schema:`, `database:` or
+  `identifier:` key in a source YAML (a YAML file that declares `sources:`; a
+  deleted one counts; a schema set through a YAML anchor or a folded
+  multi-line value is not recognised) and also changes a model that reads a source; the warning
+  then covers every `source()` the reviewed models read, not only the edited
+  source. A PR that edits only the YAML gets no PII finding, and a `+schema`
+  set for sources in `dbt_project.yml`, a schema from `var()` or `env_var()`,
+  and changes made outside the PR are not detected. A UNION branch that
+  computes PII under a name the base already exposed (`lower(ssn) as email`) is
+  reported. After a first branch that selects `*` from a CTE or subquery whose
+  columns are all known, each later-branch column is matched to the output
+  column it lands in (`select *, 'web' as channel from c` puts `channel` after
+  all of `c`'s columns). After a `*` over a table, a `ref()`, a CTE that
+  itself selects `*`, or a `using`/`natural` join (which outputs each merged
+  column once), the columns are unknown, so any later-branch column (raw or
+  computed) at or after that `*`'s position may go unreported: it is matched
+  only by its position among the first branch's select items, which the `*`
+  throws off (a column past the last of them is a non-blocking warning). Any column
+  of a later branch that itself selects `*` (`… union all select * from s`)
+  is not reliably detected yet either. That
+  comparison needs the base version's SQL; when it can't be compiled, a PII
+  column is reported as a non-blocking warning that may predate the PR, unless
+  the base file's own SQL cannot have exposed that output column name: then it
+  is reported as new, as with a compiled base, and can block. The base cannot
+  have exposed the name when it does not name it anywhere outside comments
+  (string literals count), its final query has its own select list naming each
+  column (no `*`, though `count(*)` is fine as it reads no column; no dynamic column selector such as `COLUMNS(…)`, no source
+  selected as a whole row such as `select c` or `to_json(c)`, no struct or array
+  expansion such as `unnest(payload)`, no Unicode-escaped name such as
+  `U&"e\006Dail"`; a final `table c` or `from c` selects
+  every column), the review reads that base query fully (comments, string
+  literals and quoted names aside; a CTE column list such as `with x(a, b) as`,
+  a parenthesised UNION, an integer division `//`, a column named like an
+  unaliased `ref`, or a quote, block comment or dollar tag left unclosed leave
+  it undecided), and it holds no Jinja but `ref`, `source`, `config`, `this` and
+  `if`/`for`/`set` tags (a macro call, a variable or an `{% include %}` could
+  emit any column). The proof covers the output name and the source columns it reads:
+  `email as contact` is new only when the base names neither `contact` nor
+  `email`; over a base that already names `email` it is a non-blocking warning. The pattern check also blocks
+  without a compiled base when the diff adds a highly sensitive column (an SSN,
+  a passport or card number, a date of birth) to a `marts/` or `reporting/`
+  model, the base file's own SQL cannot expose that column (by the same test),
+  and the column reaches the model's output unmasked, directly or
   through CTEs and subqueries, from the added line or from anywhere else in the
   model. A column that is hashed, masked or dropped everywhere it is read
   (`sha2(ssn)`, `right(ssn, 4)`, `* exclude (ssn)`) stays a warning; one that

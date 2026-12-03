@@ -2684,14 +2684,14 @@ describe("orchestrate", () => {
       expect({ reviewers, pii: env.findings.filter((f) => f.category === "pii_exposure" && !isTwin(f)).length }).toEqual({ reviewers, pii: 0 })
   })
 
-  test("a table moved to another schema: quiet as an environment change, reported when the base read that schema", async () => {
-    // One schema on each side (`analytics` → `raw_restricted`): indistinguishable
-    // from a base compiled into another environment, so not new exposure.
+  test("a table moved to another schema in the model's own code is a different source", async () => {
+    // One schema on each side (`analytics` → `raw_restricted`): the raw model code
+    // names the table differently, so it is a swap, not an environment change
+    // (the same `{{ ref }}` compiled into two schemas stays quiet, see below).
     const base = "select customer_id,\n  ssn\nfrom analytics.customers"
     const head = base.replace("analytics.customers", "raw_restricted.customers")
     const diff = "-from analytics.customers\n+from raw_restricted.customers\n"
-    for (const { reviewers, env } of await piiRuns(head, base, diff, ["ssn"]))
-      expect({ reviewers, pii: env.findings.filter((f) => f.category === "pii_exposure") }).toEqual({ reviewers, pii: [] })
+    expectReportedPii(await piiRuns(head, base, diff, ["ssn"]), ["ssn"], "none")
     // The base already read `raw_restricted`: moving `customers` there is a swap.
     const baseBoth = "select c.customer_id,\n  c.ssn\nfrom analytics.customers c\njoin raw_restricted.orders o using (customer_id)"
     const headBoth = baseBoth.replace("analytics.customers", "raw_restricted.customers")
@@ -2749,19 +2749,23 @@ describe("orchestrate", () => {
       expect({ reviewers, pii: env.findings.filter((f) => f.category === "pii_exposure") }).toEqual({ reviewers, pii: [] })
       expect(env.verdict).not.toBe("REQUEST_CHANGES")
     }
-    // An unqualified column over a join compiled into other schemas is the same exposure.
-    const joined = (schema: string) =>
-      `select customer_id,\n  ssn\nfrom analytics.${schema}.customers c\njoin raw.crm.orders o on true`
-    const joinRuns = await piiRuns(joined("dbt_ci").replace("customer_id,", "customer_id, region,"), joined("dbt_prod"), "-select customer_id,\n+select customer_id, region,\n", ["ssn"])
+    // An unqualified column over a join compiled into other schemas is the same
+    // exposure (the raw model code reads both tables the same way on both sides).
+    const joined = (customers: string) => `select customer_id,\n  ssn\nfrom ${customers} c\njoin {{ source('crm', 'orders') }} o on true`
+    const joinedRaw = joined("{{ ref('customers') }}")
+    const joinedCompiled = (schema: string) => joined(`analytics.${schema}.customers`).replace("{{ source('crm', 'orders') }}", "raw.crm.orders")
+    const widen = (sql: string) => sql.replace("customer_id,", "customer_id, region,")
+    const joinRuns = await piiRuns(widen(joinedRaw), joinedRaw, "-select customer_id,\n+select customer_id, region,\n", ["ssn"], {
+      head: widen(joinedCompiled("dbt_ci")),
+      base: joinedCompiled("dbt_prod"),
+    })
     for (const { reviewers, env } of joinRuns)
       expect({ reviewers, pii: env.findings.filter((f) => f.category === "pii_exposure") }).toEqual({ reviewers, pii: [] })
-    // An unqualified base table and a qualified head table are the same table too.
-    const quiet = await piiRuns(
-      "select customer_id,\n  ssn\nfrom analytics.customers",
-      "select customer_id,\n  ssn\nfrom customers",
-      "-from customers\n+from analytics.customers\n",
-      ["ssn"],
-    )
+    // An unqualified compiled base table and a qualified head table are the same table too.
+    const quiet = await piiRuns(widen(raw), raw, "-select customer_id,\n+select customer_id, region,\n", ["ssn"], {
+      head: widen(raw).replace("{{ ref('customers') }}", "analytics.customers"),
+      base: raw.replace("{{ ref('customers') }}", "customers"),
+    })
     for (const { reviewers, env } of quiet)
       expect({ reviewers, pii: env.findings.filter((f) => f.category === "pii_exposure") }).toEqual({ reviewers, pii: [] })
   })
@@ -3526,20 +3530,27 @@ describe("orchestrate", () => {
   })
 
   test("the broad PII fallback without a compiled base is an unknown-confidence warning", async () => {
-    const env = await runReview({
-      changedFiles: [{ path: "models/marts/dim_customers.sql", status: "modified", diff: "+    ssn\n" }],
-      config: { ...DEFAULT_REVIEW_CONFIG },
-      rubric: DEFAULT_RUBRIC,
-      mode: "gate",
-      runner: piiRunner(["ssn"], async () => {
-        throw new Error("classifier unavailable")
-      }),
-      getContent: content("select customer_id, ssn from customers", "select customer_id from {{ ref('customers') }}"),
-    })
-    const fallback = env.findings.filter((f) => f.evidence?.tool === "schema.detect_pii")
+    const fallbackOf = async (rawBase: string) => {
+      const env = await runReview({
+        changedFiles: [{ path: "models/marts/dim_customers.sql", status: "modified", diff: "+    ssn\n" }],
+        config: { ...DEFAULT_REVIEW_CONFIG },
+        rubric: DEFAULT_RUBRIC,
+        mode: "gate",
+        runner: piiRunner(["ssn"], async () => {
+          throw new Error("classifier unavailable")
+        }),
+        getContent: content("select customer_id, ssn from customers", rawBase),
+      })
+      return env.findings.filter((f) => f.evidence?.tool === "schema.detect_pii")
+    }
+    // A raw base that may expose `ssn` (a `*`) leaves the column undecided.
+    const fallback = await fallbackOf("select * from {{ ref('customers') }}")
     expect(fallback.length).toBe(1)
     expect(fallback[0].severity).toBe("warning")
     expect(fallback[0].confidence).toBe("unknown")
+    // A raw base that provably lacks `ssn` cannot have exposed it: new exposure.
+    const proven = await fallbackOf("select customer_id from {{ ref('customers') }}")
+    expect(proven.map((f) => [f.severity, f.confidence])).toEqual([["critical", "high"]])
   })
 
   test("case-variant PII detector output does not duplicate core diff-scoped finding", async () => {
