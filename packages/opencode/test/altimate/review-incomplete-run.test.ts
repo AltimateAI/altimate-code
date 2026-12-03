@@ -699,13 +699,83 @@ describe("engine error reasons never carry secret text", () => {
     expect(errorReason(`${"x ".repeat(40)}password='placeholder two words' tail`)).not.toContain("placeholder")
   })
 
-  test("a value is cut at `;` or `&` only inside a connection string or URL query", () => {
+  test("a bare value is masked to the next whitespace, later fields included", () => {
+    // Any split point can sit inside a secret, so the fields after it go too.
     expect(errorReason("Password=pl@ce;holder")).toBe("Password=[REDACTED]")
     expect(errorReason("Password=pl&ce;holder host=h")).toBe("Password=[REDACTED] host=h")
-    expect(errorReason("Server=h;User Id=u;Password=placeholder;Database=d")).toBe("Server=h;User Id=u;Password=[REDACTED];Database=d")
+    expect(errorReason("Server=h;User Id=u;Password=placeholder;Database=d")).toBe("Server=h;User Id=u;Password=[REDACTED]")
     expect(errorReason("jdbc:postgresql://h:5432/db?user=u&password=placeholder&ssl=true")).toBe(
-      "jdbc:postgresql://h:5432/db?user=u&password=[REDACTED]&ssl=true",
+      "jdbc:postgresql://h:5432/db?user=u&password=[REDACTED]",
     )
+  })
+
+  test("a credential glued to the previous value by punctuation is masked too", () => {
+    const a = ["PLACE", "HOLDER", "a1"].join("")
+    const b = ["PLACE", "HOLDER", "b2"].join("")
+    const inputs = [
+      `password=${a},token: ${b}`,
+      `{password=${a},api_key: ${b}}`,
+      `secret=${a}"token: ${b}`,
+      `pass=${a}}secret: ${b}`,
+      `PWD=/x"secret: ${b}`,
+      `PWD=/home/runner,password=${b}`,
+      `Unexpected token=FROM,"api_key": "${b}"`,
+      `unexpected token: FROM,password=${b}`,
+      `PWD=/home/u: token: ${b}`,
+    ]
+    for (const input of inputs) {
+      const out = errorReason(input, 1000)
+      expect(out).not.toContain(a)
+      expect(out).not.toContain(b)
+    }
+    // Base64 padding does not pull in the next word or the next line.
+    const padded = ["QUJD", "REVG", "R0g="].join("")
+    expect(errorReason(`_auth=${padded} rest of the message`, 1000)).toBe("_auth=[REDACTED] rest of the message")
+    expect(errorReason(`token=${padded}\nuser: svc`, 1000)).toContain("user: svc")
+  })
+
+  test("no secret of a connection string or URL query survives, whatever its shape", () => {
+    const a = ["PLACE", "HOLDER", "a1"].join("")
+    const b = ["PLACE", "HOLDER", "b2"].join("")
+    const cases: Array<[string, string]> = [
+      [`DSN=example;PWD=${a};TOKEN=${b};Server=example`, "DSN=example;PWD=[REDACTED]"],
+      [`DSN=example;TOKEN=${b};PWD=${a};Server=example`, "DSN=example;TOKEN=[REDACTED]"],
+      [`PWD=${a};TOKEN=${b};Server=example`, "PWD=[REDACTED]"],
+      [`TOKEN=${b};DSN=example;PWD=${a}`, "TOKEN=[REDACTED]"],
+      [`Server=x;UID=svc;PWD=${a}`, "Server=x;UID=svc;PWD=[REDACTED]"],
+      [`https://example.test?password=${a}&token=${b}&ssl=true`, "https://example.test?password=[REDACTED]"],
+      [`https://example.test?token=${b}&password=${a}`, "https://example.test?token=[REDACTED]"],
+      [`jdbc:postgresql://h/db?user=u&password=${a}&sslpassword=${b}&ssl=true`, "jdbc:postgresql://h/db?user=u&password=[REDACTED]"],
+      // A leading separator, a quote, an empty field or a `k=` inside the value.
+      [`password=&${a}`, "password=[REDACTED]"],
+      [`PWD=;${a} retrying`, "PWD=[REDACTED] retrying"],
+      [`PWD=${a}"${b};Server=y`, "PWD=[REDACTED]"],
+      [`DSN=x;PWD=${a};;${b};Server=y`, "DSN=x;PWD=[REDACTED]"],
+      [`password=${a};${b}=1`, "password=[REDACTED]"],
+      [`DSN=x;PWD=${a};${b}=c`, "DSN=x;PWD=[REDACTED]"],
+      // Spaces around a separator do not end the run.
+      [`PWD = ${a};TOKEN = ${b}`, "PWD = [REDACTED]"],
+      [`PWD: ${a};TOKEN: ${b}`, "PWD: [REDACTED]"],
+      // Quoted and braced values end at their closing quote; the fields after them are still scanned.
+      [`PWD="${a};x";TOKEN=${b}`, "PWD=[REDACTED];TOKEN=[REDACTED]"],
+      [`PWD={${a};x};TOKEN=${b}`, "PWD=[REDACTED];TOKEN=[REDACTED]"],
+      // An exempt value hides nothing behind a separator.
+      [`PWD=/home/u;pass:${a}`, "PWD=[REDACTED]"],
+      [`max_tokens=40;${a}`, "max_tokens=[REDACTED]"],
+      [`unexpected token=FROM;secret:${a}`, "unexpected token=[REDACTED]"],
+    ]
+    for (const [input, expected] of cases) {
+      const out = errorReason(input, 1000)
+      expect(out).toBe(expected)
+      expect(out).not.toContain("HOLDER")
+    }
+    // Exemptions without anything behind them still hold.
+    for (const c of ["max_tokens=4096", "PWD=/home/runner", "Unexpected token: FROM; check syntax"]) expect(errorReason(c)).toBe(c)
+    // Linear: a generous bound, far above the few milliseconds it takes.
+    const started = performance.now()
+    errorReason(`PWD=${a};`.repeat(50000) + "x;".repeat(50000))
+    errorReason("pwd= " + "a: ".repeat(300000))
+    expect(performance.now() - started).toBeLessThan(2000)
   })
 
   test("numbers are exempt only for count keys; npm `_auth`, PGP keys and JWTs are masked", () => {
@@ -825,6 +895,42 @@ describe("engine error reasons never carry secret text", () => {
     expect(errorReason(`Bearer ${tok}, Basic ${btoa("u:" + P)}`)).toBe("Bearer [REDACTED], Basic [REDACTED]")
     expect(errorReason(`Authorization: Basic ${btoa("u:" + tok)}`)).toBe("Authorization: [REDACTED]")
     expect(errorReason(`Authorization: Bearer ${tok}`)).toBe("Authorization: [REDACTED]")
+    // After a naming word, the next word is checked too.
+    expect(errorReason(`Bearer token ${tok} rejected`)).toBe("Bearer token [REDACTED] rejected")
+    expect(errorReason(`Bearer tokens ${tok}`)).toBe("Bearer tokens [REDACTED]")
+    expect(errorReason(`Basic auth ${btoa("u:" + tok)}`)).toBe("Basic auth [REDACTED]")
+    expect(errorReason(`Basic credentials '${tok}'`)).toBe("Basic credentials '[REDACTED]'")
+    for (const c of ["Bearer token missing", "Bearer auth required", "Bearer authorization syntax error", "Basic credentials rejected"])
+      expect(errorReason(c)).toBe(c)
+    // A credential-shaped word (20+ characters, a digit, mixed case) after up to
+    // three listed words is masked. A shorter value after listed words
+    // (`Bearer token is <short>`) is a known limit.
+    const shaped = ["Qz8k", "WpLm", "3vXa", "Rt7y", "Hn2b", "Uc5d"].join("")
+    for (const lead of ["Bearer token is", "Bearer auth token", "Bearer credentials for", "Bearer token value", "Bearer token token"])
+      expect(errorReason(`${lead} ${shaped} rejected`)).toBe(`${lead} [REDACTED] rejected`)
+    expect(errorReason(`Bearer token ${tok} rejected`)).toBe("Bearer token [REDACTED] rejected")
+    expect(errorReason(`Basic auth ${btoa("u:" + tok)}`)).toBe("Basic auth [REDACTED]")
+    // `:` before the value: masked unless listed; `,`/`;`: masked when credential-shaped.
+    expect(errorReason(`Basic auth: ${btoa("u:" + tok)}`)).toBe("Basic auth: [REDACTED]")
+    expect(errorReason(`Bearer token, ${shaped}`)).toBe("Bearer token, [REDACTED]")
+    expect(errorReason(`Bearer token;${shaped}`)).toBe("Bearer token;[REDACTED]")
+    // Realistic diagnostics stay readable.
+    for (const c of [
+      "Bearer token has expired",
+      "Bearer token was rejected by the server",
+      "Basic auth must be enabled",
+      "Bearer tokens are not supported",
+      "Bearer token signature could not be verified",
+      "Bearer token audience does not match",
+      "Basic auth required for acct.us-east-1.snowflakecomputing.com",
+      "Bearer token expired; ErrorCode=AADSTS700082",
+      "Bearer token expired for SnowflakeConnector",
+      "Bearer token from OAuth2Provider rejected",
+      "Bearer auth failed with HTTP/1.1 401 Unauthorized",
+      "Bearer token rejected: ORA-01017: invalid",
+      "Basic auth, then OAuth fallback failed",
+    ])
+      expect(errorReason(c)).toBe(c)
   })
 
   test("a failed data.diff records a fixed reason, never the driver's message", async () => {

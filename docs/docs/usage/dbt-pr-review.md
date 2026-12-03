@@ -472,7 +472,10 @@ rubric:
   changed schema YAML file whose base or head version could not be read is
   listed too. A Python model is not listed for
   these: the SQL checks cannot parse Python, so their abstention says nothing
-  about it.
+  about it. A changed model whose base has no compiled SQL (the usual CI setup
+  without a `target-base/` compile) only weakens the base comparison: it does
+  not hold back approval, is not counted in the headline's "(N not fully
+  verified)", and is listed as "compared without compiled base SQL".
 
 ### Risk-tier path tokens
 

@@ -279,15 +279,16 @@ function summarize(findings: Finding[], degraded: boolean): VerdictEnvelope["sum
 /** A credential-named key (`password`, ODBC `PWD`, `passphrase`, `private_key`,
  *  `AccountKey`, `credentials`, npm `_auth`, …), also with a short prefix
  *  (`db_password`, `PGPASSWORD`, `aws_secret_access_key`), or a whole-word SAS
- *  `sig`, `pass` or `pw` (`bypass=1` is not a key), a `:`, `=` or `=>`
- *  separator, and its whole value: a quoted value with spaces and escaped
+ *  `sig`, `pass` or `pw` (`bypass=1` is not a key), or a whole-word token
+ *  count (`max_tokens`: a value its exemption does not cover is masked), a
+ *  `:`, `=` or `=>` separator, and its whole value: a quoted value with spaces and escaped
  *  quotes (to the end of the text when the quote is unterminated), an ODBC
- *  `{…}` value (a `}` in it is written `}}`), or a bare value up to whitespace,
- *  a comma or a quote; where it ends inside a connection string is decided by
- *  context (`credentialEnd`). Quantifiers are bounded so the pattern stays
- *  linear on any input. */
+ *  `{…}` value (a `}` in it is written `}}`), or a bare value to the next
+ *  whitespace, carried on (never across a line) over a separator that spaces
+ *  cut off: `PWD = a;TOKEN = b`, and `PWD: a;TOKEN: b` after a `;`/`&` field. Quantifiers are bounded so the
+ *  pattern stays linear on any input. */
 const SECRET_VALUE_RE =
-  /(["']?)\b((?:[\w-]{0,40}?(?:pwd|passw(?:or)?d|passphrase|private[-_]?key|(?:secret|account|access)[-_]?key|client[-_]?secret|secret|api[-_]?key|(?:auth|access)[-_]?token|token|credentials|sharedaccesssignature|_auth))|sig|pass|pw)\1(\s{0,16}(?:=>|[:=])\s{0,16})("(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.|'')*(?:'|$)|\{(?:[^}]|\}\})*(?:\}|$)|[^\s,"'}]+)/gi
+  /(["']?)\b((?:[\w-]{0,40}?(?:pwd|passw(?:or)?d|passphrase|private[-_]?key|(?:secret|account|access)[-_]?key|client[-_]?secret|secret|api[-_]?key|(?:auth|access)[-_]?token|token|credentials|sharedaccesssignature|_auth))|sig|pass|pw|(?:max|total)[-_]?tokens)\1(\s{0,16}(?:=>|[:=])\s{0,16})("(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.|'')*(?:'|$)|\{(?:[^}]|\}\})*(?:\}|$)|\S+(?:[ \t]{0,16}(?:=>|[:=])[ \t]{0,16}\S+|(?<=[;&,"'{}()\[\]|!][\w .-]{1,64}["']?[:=>])[ \t]{1,16}\S+){0,64})/gi
 
 /** A PEM or PGP private key, to its END line or to the end of the text. */
 const PEM_KEY_RE = /-----BEGIN [A-Z0-9 ]{0,40}KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]{0,40}KEY(?: BLOCK)?-----|$)/g
@@ -349,6 +350,22 @@ const AUTH_SCHEME_WORDS = new Set([
   "only",
   "or",
   "and",
+  "authorization",
+  "syntax",
+  "has",
+  "was",
+  "were",
+  "are",
+  "for",
+  "from",
+  "could",
+  "must",
+  "with",
+  "signature",
+  "audience",
+  "format",
+  "cannot",
+  "does",
 ])
 
 /** True when the value after `Basic`/`Bearer` is a diagnostic word. Trailing
@@ -358,13 +375,54 @@ function authSchemeWord(value: string): boolean {
   return AUTH_SCHEME_WORDS.has(value.replace(/[.,;:!?)\]}"'=]+$/, "").toLowerCase())
 }
 
-/** Where a bare value ends: at the next `;` in an ODBC/JDBC `k=v;k=v` string,
- *  at the next `&` in a URL query, else at whitespace (a free-text
- *  `Password=pl@ce;holder` is one value). */
-function credentialEnd(value: string, before: string): number {
-  const stop = /;\s{0,16}$/.test(before) ? ";" : /[?&]$/.test(before) ? "&" : undefined
-  const at = stop && !/^["'{]/.test(value) ? value.indexOf(stop) : -1
-  return at === -1 ? value.length : at
+/** `Bearer`/`Basic` and the up to four words after it. */
+const AUTH_PHRASE_RE = /\b(?:bearer|basic)(?:(?:\s{0,16}[:,;]\s{0,16}|\s{1,16})["']?[^\s"',;:]+["']?){1,4}/gi
+const AUTH_PHRASE_WORD = /(\s{0,16}[:,;]?\s{0,16})(["']?)([^\s"',;:]+)(["']?)/g
+
+/** An opaque credential: 20+ token characters (base64 padding only at the
+ *  end) with a digit and either mixed case or `+`, `/` or `=`. Hostnames,
+ *  error codes (`ErrorCode=AADSTS700082`) and class names do not fit. */
+function credentialShaped(word: string): boolean {
+  return (
+    /^[A-Za-z0-9+/_-]{20,}={0,2}$/.test(word) &&
+    /\d/.test(word) &&
+    (/[a-z]/.test(word) && /[A-Z]/.test(word) || /[+/=]/.test(word))
+  )
+}
+
+/** In a `Bearer`/`Basic` phrase, after up to three listed words, a
+ *  credential-shaped word is masked (`Bearer token is <value>`). */
+function maskShapedAfterWords(phrase: string): string {
+  const head = /^(?:bearer|basic)/i.exec(phrase)![0]
+  let listed = 0
+  let done = false
+  const rest = phrase.slice(head.length).replace(AUTH_PHRASE_WORD, (whole, sep, q1, word: string, q2) => {
+    if (done) return whole
+    if (authSchemeWord(word) && listed < 3) {
+      listed++
+      return whole
+    }
+    done = true
+    return listed && credentialShaped(word) ? `${sep}${q1}[REDACTED]${q2}` : whole
+  })
+  return head + rest
+}
+
+/** Mask the value of every credential-keyed field. A bare value is masked to
+ *  the next whitespace as one span, later `;k=v` / `&k=v` fields included:
+ *  any split point can sit inside a secret, so `Server=x` after it is lost. A
+ *  quoted or `{…}` value ends at its closing quote, and the scan goes on to
+ *  the fields after it. An exempt value (a count, a directory, a parser word)
+ *  is exempt only when, minus trailing punctuation, it is one clean token, so
+ *  nothing can hide behind it (`PWD=/home/runner,password=…`). */
+function maskSecretValues(text: string): string {
+  return text.replace(SECRET_VALUE_RE, (whole, q: string, key: string, sep: string, value: string, offset: number) => {
+    const before = text.slice(Math.max(0, offset - 32), offset)
+    const bare = !/^["'{]/.test(value)
+    const core = bare ? value.replace(/[.,;:!?)\]}"']+$/, "") : value
+    if (!(bare && /[\s;&,"'{}=:>]/.test(core)) && notASecret(key, core, before)) return whole
+    return `${q}${key}${q}${sep}[REDACTED]`
+  })
 }
 
 /** An error as one bounded line, for envelope reasons and the PR comment.
@@ -377,15 +435,23 @@ function credentialEnd(value: string, before: string): number {
  *  and stops a value at the first space (`password='a b'` would keep `b'`).
  *  Its credential shapes that apply here are below. */
 export function errorReason(err: unknown, max = 200): string {
-  return (err instanceof Error ? err.message : String(err))
-    .replace(PEM_KEY_RE, "[REDACTED]")
-    .replace(SECRET_VALUE_RE, (whole, q: string, key: string, sep: string, value: string, offset: number, text: string) => {
-      const before = text.slice(Math.max(0, offset - 32), offset)
-      if (notASecret(key, value, before)) return whole
-      const end = credentialEnd(value, before)
-      return `${q}${key}${q}${sep}[REDACTED]${value.slice(end)}`
-    })
+  return maskSecretValues((err instanceof Error ? err.message : String(err)).replace(PEM_KEY_RE, "[REDACTED]"))
     .replace(/((?:proxy-)?authorization\s{0,16}[:=]\s{0,16})(["']?)\S+.*$/gim, "$1$2[REDACTED]")
+    // Listed words never let a credential-shaped word after them through
+    // (`Bearer token is <value>`, `Bearer credentials for <value>`).
+    .replace(AUTH_PHRASE_RE, maskShapedAfterWords)
+    // A credential can follow a naming word (`Bearer token <value>`,
+    // `Basic auth: <value>`): the word after it is checked too. After a `,`
+    // or `;` the next word usually starts a new clause, so only a
+    // credential-shaped one is masked there.
+    .replace(
+      /\b((?:bearer|basic)(?:\s{0,16}:\s{0,16}|\s{1,16})(?:tokens?|auth|credentials)(?:\s{0,16}:\s{0,16}|\s{1,16}))(["']?)([^\s"',;]+)/gi,
+      (whole, lead, q, value) => (authSchemeWord(value) ? whole : `${lead}${q}[REDACTED]`),
+    )
+    .replace(
+      /\b((?:bearer|basic)(?:\s{0,16}:\s{0,16}|\s{1,16})(?:tokens?|auth|credentials)\s{0,16}[,;]\s{0,16})(["']?)([^\s"',;]+)/gi,
+      (whole, lead, q, value) => (credentialShaped(value) ? `${lead}${q}[REDACTED]` : whole),
+    )
     // The whole value up to a delimiter, so a `%`, `:` or `!` inside it does
     // not leave its tail behind.
     .replace(/\b((?:bearer|basic)(?:\s{0,16}:\s{0,16}|\s{1,16}))(["']?)([^\s"',;]+)/gi, (whole, kw, q, value) =>

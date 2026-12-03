@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test"
-import { existsSync, writeFileSync, mkdirSync, utimesSync, symlinkSync, unlinkSync } from "node:fs"
+import { chmodSync, existsSync, readFileSync, writeFileSync, mkdirSync, utimesSync, symlinkSync, unlinkSync } from "node:fs"
 import { execFileSync } from "node:child_process"
 import path from "node:path"
 import { createDispatcherRunner } from "../../src/altimate/review/runner"
@@ -7,7 +7,7 @@ import { Dispatcher } from "../../src/altimate/native"
 import { buildEnvelope, errorReason, signEnvelope } from "../../src/altimate/review/verdict"
 import { renderSummary } from "../../src/altimate/review/format"
 import { reviewPullRequest } from "../../src/altimate/review/run"
-import { resolveHeadRef } from "../../src/altimate/review/git"
+import { resolveHeadRef, resolveReviewBase } from "../../src/altimate/review/git"
 import { compiledHeadDirs, disabledModelPaths, makeCompiledResolver } from "../../src/altimate/review/compiled"
 import { tmpdir } from "../fixture/fixture"
 
@@ -48,6 +48,26 @@ describe("engine error reasons carry no credentials", () => {
     expect(env.engineErrors?.[0]?.reason).toBe("data.diff failed (connection error)")
   })
 
+  test("an engine failure quoting a connection string with several credential fields is masked end to end", async () => {
+    await using tmp = await tmpdir()
+    const manifestPath = path.join(tmp.path, "manifest.json")
+    writeFileSync(manifestPath, JSON.stringify({ metadata: { adapter_type: "duckdb" }, nodes: {}, sources: {} }))
+    const secrets = ["a1", "b2", "c3"].map((s) => ["PLACE", "HOLDER", s].join(""))
+    const msg = `connect failed: DSN=example;PWD=${secrets[0]};TOKEN=${secrets[1]};Server=example via https://example.test?password=${secrets[0]}&token=${secrets[2]}`
+    spy = spyOn(Dispatcher, "call").mockImplementation((async () => ({ success: false, error: msg })) as any)
+    const runner = createDispatcherRunner({ manifestPath })
+    await runner.check("select 1 as id", "duckdb")
+    const env = signEnvelope(buildEnvelope({ findings: [], tier: "full", mode: "gate", engineErrors: runner.failures!() }))
+    const serialized = JSON.stringify(env)
+    const summary = renderSummary(env)
+    for (const secret of secrets) {
+      expect(serialized).not.toContain(secret)
+      expect(summary).not.toContain(secret)
+    }
+    expect(env.engineErrors?.[0]?.reason).toContain("DSN=example;PWD=[REDACTED]")
+    expect(env.idealVerdict).toBe("COMMENT")
+  })
+
   test("errorReason masks URL userinfo of any scheme before truncating", () => {
     const r = errorReason(new Error("connect snowflake://fake-user:fake-pass@acct/db failed"))
     expect(r).not.toContain("fake-pass")
@@ -78,7 +98,7 @@ describe("engine error reasons carry no credentials", () => {
     ])
       expect(errorReason(c)).not.toContain("laceholder")
     expect(errorReason("Driver={x};Server=h;UID=svc;PWD=/Placeholder9;Database=d")).toBe(
-      "Driver={x};Server=h;UID=svc;PWD=[REDACTED];Database=d",
+      "Driver={x};Server=h;UID=svc;PWD=[REDACTED]",
     )
     for (const c of ["PWD=/home/runner/work", "cwd: PWD=/home/runner OLDPWD=/tmp"]) expect(errorReason(c)).toBe(c)
   })
@@ -152,6 +172,35 @@ describe("--head is never read as a git option", () => {
       await expect(resolveHeadRef(ref, tmp.path)).rejects.toThrow('a git ref cannot start with "-"')
     expect(existsSync(marker)).toBe(false)
   })
+})
+
+describe("git fetch argv", () => {
+  test("no fetch passes `--end-of-options` (git before 2.24 rejects it)", async () => {
+    await using tmp = await tmpdir({ git: true })
+    const bin = path.join(tmp.path, "bin")
+    const log = path.join(tmp.path, "git-argv.log")
+    mkdirSync(bin)
+    const realGit = execFileSync("sh", ["-c", "command -v git"]).toString().trim()
+    writeFileSync(path.join(bin, "git"), `#!/bin/sh\nprintf '%s\\n' "$*" >> '${log}'\nexec '${realGit}' "$@"\n`)
+    chmodSync(path.join(bin, "git"), 0o755)
+    execFileSync("git", ["remote", "add", "origin", path.join(tmp.path, "no-such-remote")], { cwd: tmp.path })
+    const savedPath = process.env.PATH
+    process.env.PATH = `${bin}:${savedPath}`
+    try {
+      // A head the checkout lacks, and a target branch it lacks: both fetch.
+      await expect(resolveHeadRef("origin/feature", tmp.path)).rejects.toThrow("not available locally")
+      await expect(resolveReviewBase({ cwd: tmp.path, env: { GITHUB_BASE_REF: "release" } })).rejects.toThrow(
+        "not available locally",
+      )
+    } finally {
+      process.env.PATH = savedPath
+    }
+    const fetches = readFileSync(log, "utf8")
+      .split("\n")
+      .filter((l) => l.startsWith("fetch "))
+    expect(fetches.length).toBeGreaterThanOrEqual(2)
+    for (const argv of fetches) expect(argv).not.toContain("--end-of-options")
+  }, 30000)
 })
 
 describe("--head that the checkout lacks", () => {
@@ -255,6 +304,8 @@ describe("the head's compiled SQL is read where dbt wrote it", () => {
     renameTo?: string
     /** Where the model lives (default `models/m.sql`). */
     file?: string
+    /** Delete the model from the working tree after the head commit. */
+    removedFromWorkTree?: boolean
   }) {
     await using tmp = await tmpdir({ git: true })
     const dir = tmp.path
@@ -279,6 +330,7 @@ describe("the head's compiled SQL is read where dbt wrote it", () => {
     g("add", "-A")
     g("commit", "-qm", "pr")
     for (const [rel, body] of Object.entries(opts.build)) put(rel, body)
+    if (opts.removedFromWorkTree) unlinkSync(path.join(dir, modelPath))
     if (opts.editedAfterBuild) {
       const later = new Date(Date.now() + 60_000)
       utimesSync(path.join(dir, modelPath), later, later)
@@ -348,6 +400,14 @@ describe("the head's compiled SQL is read where dbt wrote it", () => {
     ).toHaveLength(1)
     // With a manifest written after the change, it is exempt.
     expect(await review({ ...custom, head: disabledBase + "-- note\n", build: { "target/manifest.json": transformsManifest } })).toEqual([])
+    // A changed model missing from the working tree cannot be judged fresh: never exempt.
+    expect(
+      await review({
+        head,
+        removedFromWorkTree: true,
+        build: { "target/manifest.json": manifest({}, { "model.demo.m": [model("m")] }) },
+      }),
+    ).toHaveLength(1)
     // An enabled model without compiled SQL is still reported.
     expect(await review({ build: { "target/manifest.json": manifest({ "model.demo.m": model("m") }) } })).toHaveLength(1)
   }, 60000)
