@@ -844,6 +844,68 @@ describe("PII abstention", () => {
     expect(env.verdict).not.toBe("REQUEST_CHANGES")
   })
 
+  test("a column the raw base never mentions stays critical, even if the base's PII pass abstained", async () => {
+    const base = "select id, array_agg(tag ignore nulls) as tags from t group by id"
+    const head = "select id, ssn from t"
+    const env = await runReview({
+      changedFiles: [{ path: "models/marts/a.sql", status: "modified" as const, diff: `-${base}\n+${head}\n` }],
+      config: { ...DEFAULT_REVIEW_CONFIG, reviewers: ["pii_exposure"] },
+      rubric: DEFAULT_RUBRIC,
+      mode: "gate",
+      runner: runner({
+        async detectPii(sql: string) {
+          return sql === base ? { columns: [], abstained: true } : { columns: ["ssn"] }
+        },
+        async columnLineage(sql: string) {
+          return sql === base
+            ? [{ source: "t.id", target: "id" }]
+            : [
+                { source: "t.id", target: "id" },
+                { source: "t.ssn", target: "ssn" },
+              ]
+        },
+        async classifyPii(columns: string[]) {
+          return columns.filter((c) => c === "ssn").map((column) => ({ column, classification: "SSN", confidence: 0.99 }))
+        },
+      }),
+      getContent: async (_f, side) => (side === "new" ? head : base),
+    })
+    const precise = env.findings.find((f) => f.category === "pii_exposure" && f.evidence?.tool === "altimate_core.classify_pii")
+    expect(precise).toMatchObject({ severity: "critical", confidence: "high" })
+    expect(precise?.body).not.toContain("could not be analysed")
+    expect(env.verdict).toBe("REQUEST_CHANGES")
+  })
+
+  test("a base with partial lineage and an abstained PII pass leaves a column the raw base has undecided", async () => {
+    // Lineage resolves only `id` in the base; `email` already existed there.
+    const base = "select id, any_value(email) as email, array_agg(tag ignore nulls) as tags from customers group by id"
+    const head = "select id, email, tags from customers_dedup"
+    const env = await runReview({
+      changedFiles: [{ path: "models/marts/dim_customers.sql", status: "modified" as const, diff: `-${base}\n+${head}\n` }],
+      config: { ...DEFAULT_REVIEW_CONFIG, reviewers: ["pii_exposure"] },
+      rubric: DEFAULT_RUBRIC,
+      mode: "gate",
+      runner: runner({
+        async detectPii(sql: string) {
+          return sql === base ? { columns: [], abstained: true } : { columns: ["email"] }
+        },
+        async columnLineage(sql: string) {
+          return sql === base
+            ? [{ source: "customers.id", target: "id" }]
+            : ["id", "email", "tags"].map((c) => ({ source: `customers_dedup.${c}`, target: c }))
+        },
+        async classifyPii(columns: string[]) {
+          return columns.filter((c) => c === "email").map((column) => ({ column, classification: "Email", confidence: 0.99 }))
+        },
+      }),
+      getContent: async (_f, side) => (side === "new" ? head : base),
+    })
+    const pii = env.findings.filter((f) => f.category === "pii_exposure")
+    expect(pii.filter((f) => f.severity === "critical")).toEqual([])
+    expect(pii.find((f) => f.evidence?.tool === "altimate_core.classify_pii")).toMatchObject({ severity: "warning", confidence: "unknown" })
+    expect(env.verdict).toBe("COMMENT")
+  })
+
   test("a PII check that could not analyse the model is reported, not treated as clean", async () => {
     const env = await runReview({
       changedFiles: [two[0]],
