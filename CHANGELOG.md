@@ -5,9 +5,9 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.12.13] - 2026-12-03
+## [0.12.13] - 2026-12-04
 
-**`/logout` signs you out of the provider behind your current model, Amazon Bedrock works in the compiled binary, and a pull request can no longer relax the `altimate review` policy it is judged by.** `altimate review` comments now sit on the changed lines, are not reposted on every run and fit GitHub's size limit. dbt Fusion projects no longer need Python. Two changes can break existing setups, both first under the heads-up below: in `gate` mode `altimate review` blocks only on engine findings and the rules you name, and `dbt_cost_estimate` now estimates BigQuery only.
+**`/logout` signs you out of the provider behind your current model, Amazon Bedrock works in the compiled binary, and a pull request can no longer relax the `altimate review` policy it is judged by.** `altimate review` comments now sit on the changed lines, are not reposted on every run and fit GitHub's size limit. dbt Fusion projects no longer need Python, and `debug bundle` now covers config, credentials, sessions and runtime health. Two changes can break existing setups, both first under the heads-up below: in `gate` mode `altimate review` blocks only on engine findings and the rules you name, and `dbt_cost_estimate` now estimates BigQuery only.
 
 **Heads-up for support:**
 - **Breaking: in `gate` mode, `altimate review` blocks only on engine findings, on rules named in `rubric.blockingRules`, and on one proven-new PII finding.** Pattern rules from the rule catalog, such as the regex PII check, and findings from tools the engine does not own now comment without blocking. The AI lane never blocks. A new SSN, passport, card number or date-of-birth column still blocks when the base or the head cannot be compiled. **To keep a rule blocking, add its id to `rubric.blockingRules` in `.altimate/review.yml` on the base branch.** (#1722)
@@ -24,6 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **dbt Fusion without Python** — With `dbtIntegration: fusion`, `altimate-dbt` and the dbt tools look for a dbt 2.x binary (next to the configured Python, in `~/.local/bin` or on `PATH`, launcher scripts included) and need no Python or dbt-core. In Fusion mode their refusals say what Fusion needs and to run `altimate-dbt doctor`. (#1757, #1825)
 - **`dbt_cost_estimate` with `history: true` reads what a model's earlier runs cost on BigQuery** — It runs billed `INFORMATION_SCHEMA.JOBS` queries, up to eight per call; see the dbt tools page. (#1840)
 - **`--ai-model provider/model` picks the model for `altimate review`'s advisory AI lane.** (#1720)
+- **`debug bundle` reports config, credentials, sessions and runtime health** — Config files in load order and the file that set `model` and `small_model`; where each provider's credential was found, never its value; the workspace link and sync status; native modules, disk and cache sizes; and 14 days of session statistics. Failed session-title and prompt-enhancement requests are now logged and become findings. The bundle holds names, counts and error classes, never prompts, file contents or credential values, and keys are redacted by their shape wherever they appear. It still sends no model requests. (#1860)
+- **`debug probe` tests the chat model and the small model** — One tool-less request to each, printing the model, where it was set, the HTTP status, latency and error class. Each request counts toward provider usage. (#1860)
 - **Docs: install the Claude Code plugin from Altimate's marketplace,** with its panes and commands. (#1809)
 
 ### Fixed
