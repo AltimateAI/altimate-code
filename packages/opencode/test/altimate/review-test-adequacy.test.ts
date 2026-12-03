@@ -211,12 +211,17 @@ describe("names and values from the repository are code spans in the summary", (
       ],
       async (f, side) => (f === ymlPath ? (side === "new" ? yml : undefined) : side === "new" ? head : base),
     )
+    // The two circular tests on one yml are merged into one finding (same rule, same file).
     expect(rule(env.findings).sort()).toEqual([
-      "test-compares-model-with-itself",
       "test-compares-model-with-itself",
       "test-inherits-threshold",
       "test-thresholds-loosened",
     ])
+    // The second instance survives inside the merged finding.
+    const merged = env.findings.find((f) => (f.evidence?.result as { rule?: string })?.rule === "test-compares-model-with-itself")
+    expect(merged?.title).toMatch(/\(\+1 more\)$/)
+    expect(merged?.body).toContain("Same rule, also here:")
+    expect(env.summary.warning + env.summary.suggestion + env.summary.critical).toBe(4)
     const md = renderSummary(env, { maxChars: 100_000 })
     expect(md).toContain("@acme/team")
     const prose = md.replace(/(`+)[\s\S]*?\1/g, "")

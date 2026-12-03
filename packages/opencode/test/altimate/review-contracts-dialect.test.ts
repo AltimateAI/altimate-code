@@ -176,6 +176,21 @@ describe("consumers outside the DAG", () => {
     expect(plain.findings.some((x) => x.title.includes("declared consumers"))).toBe(false)
   })
 
+  test("nothing declared: a final-layer model still gets a suggestion, an intermediate model does not", async () => {
+    const none = { exposures: [], contractEnforced: false, contractColumns: [] }
+    const mart = (await review(none)).findings.find((x) => x.title.includes("final-layer"))
+    expect(mart?.severity).toBe("suggestion")
+    expect(mart?.body).toContain("`email`")
+    const inter = await review(none, {
+      changedFiles: [{ ...changed[0], path: "models/intermediate/int_x.sql" }],
+    })
+    expect(inter.findings.some((x) => x.title.includes("final-layer"))).toBe(false)
+    const nested = await review(none, {
+      changedFiles: [{ ...changed[0], path: "models/extracts/tableau/intermediate/int_roster.sql" }],
+    })
+    expect(nested.findings.some((x) => x.title.includes("final-layer"))).toBe(false)
+  })
+
   const optIn = { config: { ...DEFAULT_REVIEW_CONFIG, reviewers: ["lineage_breakage", "contract_violation"], checkContractColumns: true } }
 
   test("opt-in: a new column missing from the enforced contract is reported, and never blocks", async () => {
@@ -643,7 +658,8 @@ describe("opt-in consumer column lists", () => {
       (await review(undefined, { consumerLists: loaded(at(content)) })).findings.filter((x) => x.title.includes("loaders/x.py")).map((x) => x.id)
     const body = 'load(["id", "email", "amount"])\nload(["id", "email", "amount"])\n'
     const before = await ids(body)
-    expect(before).toHaveLength(2)
+    // Repeats of one rule in one file are merged into one finding, keyed by the group.
+    expect(before).toHaveLength(1)
     expect(await ids("# a comment\n" + body)).toEqual(before)
   })
 
@@ -877,11 +893,9 @@ describe("opt-in consumer column lists", () => {
     expect(lists.map((l) => listLabel(l, lists))).toEqual(["columns (line 3)", "columns (line 7)"])
     const env = await review(undefined, { consumerLists: loaded(lists) })
     const hits = env.findings.filter((x) => x.title.includes("exports/fct.yml"))
-    expect(hits.map((x) => x.title)).toEqual([
-      "fct: column list `columns (line 3)` in `exports/fct.yml` is out of step",
-      "fct: column list `columns (line 7)` in `exports/fct.yml` is out of step",
-    ])
-    expect(new Set(hits.map((x) => x.id)).size).toBe(2)
+    // Repeats of one rule in one file merge into one finding that lists each list.
+    expect(hits.map((x) => x.title)).toEqual(["fct: column list `columns (line 3)` in `exports/fct.yml` is out of step (+1 more)"])
+    expect(hits[0].body).toContain("`columns (line 7)`")
   })
 
   test("the multi-list file from the audit: no finding for the other model's list", async () => {

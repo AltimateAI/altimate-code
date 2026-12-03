@@ -69,19 +69,16 @@ describe("dbt-patterns detectors", () => {
     expect(has(f, "sql_correctness", "warning")).toBe(true)
   })
 
-  test("SELECT * added → warehouse_cost suggestion; passthrough select * from {{ ref }} is NOT flagged", () => {
-    const flagged = detectModelPatterns(
-      modelFile("models/marts/m.sql", "select *, 1 from x", ["    select *, 1 from x"]),
-      "x",
-      DEFAULT_RUBRIC,
-    )
+  test("a final SELECT * across a join → warehouse_cost suggestion; passthrough select * from {{ ref }} / {{ source }} is NOT flagged", () => {
+    const joined = "select * from {{ ref('orders') }} o\njoin {{ ref('customers') }} c on o.customer_id = c.id"
+    const flagged = detectModelPatterns(modelFile("models/marts/m.sql", joined, joined.split("\n")), joined, DEFAULT_RUBRIC)
     expect(has(flagged, "warehouse_cost")).toBe(true)
-    const passthrough = detectModelPatterns(
-      modelFile("models/staging/m.sql", "select * from {{ ref('x') }}", ["select * from {{ ref('x') }}"]),
-      "x",
-      DEFAULT_RUBRIC,
-    )
-    expect(has(passthrough, "warehouse_cost")).toBe(false)
+    for (const sql of ["select * from {{ ref('x') }}", "select * from {{ source('shop', 'orders') }}"]) {
+      for (const path of ["models/staging/m.sql", "models/marts/m.sql"]) {
+        const passthrough = detectModelPatterns(modelFile(path, sql, [sql]), sql, DEFAULT_RUBRIC)
+        expect(has(passthrough, "warehouse_cost")).toBe(false)
+      }
+    }
   })
 
   test("ROW_NUMBER() dedup with NO order by → dedup warning; any order by → clean (tie-prone case is core L039)", () => {
@@ -129,14 +126,14 @@ describe("dbt-patterns detectors", () => {
     expect(has(f, "sql_correctness", "warning")).toBe(true)
   })
 
-  test("fanout: new join into an aggregating model → fanout warning", () => {
+  test("fanout: new join into an aggregating model → fanout suggestion", () => {
     const sql = `select customer_id, sum(amount) from o left join {{ ref('items') }} i on i.oid = o.id group by 1`
     const f = detectModelPatterns(
       modelFile("models/marts/m.sql", sql, ["left join {{ ref('items') }} i on i.oid = o.id"]),
       sql,
       DEFAULT_RUBRIC,
     )
-    expect(has(f, "fanout", "warning")).toBe(true)
+    expect(has(f, "fanout", "suggestion")).toBe(true)
   })
 
   test("schema.yml: removed unique/not_null test → test_coverage finding", () => {
@@ -281,8 +278,8 @@ models:
     }
   })
 
-  test("schema.yml (structural): relationships discriminator survives colons in `to`/`field` args (codex round-5 minor)", () => {
-    // Codex flagged that a `:`-joined discriminator would collide when
+  test("schema.yml (structural): relationships discriminator survives colons in `to`/`field` args", () => {
+    // A `:`-joined discriminator would collide when
     // either arg contains `:` (e.g. `to='a:b', field='c'` vs `to='a',
     // field='b:c'`). Discriminator now retains the internal `\x02`
     // separator inside ruleKey (hashed, not displayed) so distinct
@@ -682,7 +679,7 @@ models:
     expect(withSummary.body).toContain("`orders`")
   })
 
-  test("deleted schema.yml: every prior test surfaces as a removal finding (cubic-review P2)", () => {
+  test("deleted schema.yml: every prior test surfaces as a removal finding", () => {
     // Regression: deleting a whole schema.yml removes every test declared in
     // it — arguably a bigger removal than dropping a single test. Previously
     // the detector early-returned `[]` for `status === "deleted"`, so the
@@ -713,7 +710,7 @@ models:
     expect(f.length).toBe(4)
     expect(has(f, "test_coverage", "warning")).toBe(true)
     // Structured attribution surfaces on the top-level Finding, not just in
-    // evidence.result (cubic-review P3).
+    // evidence.result.
     const byModel = f.filter((x) => x.model === "customers")
     expect(byModel.length).toBe(3)
     const byColumn = f.filter((x) => x.column === "email")
@@ -788,7 +785,7 @@ models: []
   // `not_null` coverage on the same model (constraint if contracted, data_test
   // if view). Directly targets PR D×2 + PR A×2 human findings in the R20
   // corpus study; explicit rule in DBT_GUIDELINES.md.
-  test("R20 S1: unique_combination_of_columns with grain col missing not_null → warning finding", () => {
+  test("R20 S1: unique_combination_of_columns with grain col missing not_null → suggestion finding", () => {
     // `price_start_time` is grain but has no not_null coverage → gap.
     // `metastore_id` / `sku_name` have not_null via constraints on the
     // contracted model → covered. Test scoped as a newly-added model to
@@ -824,7 +821,9 @@ models:
     )
     const gap = f.find((x) => (x.evidence?.result as any)?.rule === "grain_key_not_null_missing")
     expect(gap).toBeDefined()
-    expect(gap!.severity).toBe("warning")
+    // Suggestion: unique_combination_of_columns still catches duplicates (NULL keys group together).
+    expect(gap!.severity).toBe("suggestion")
+    expect(gap!.body).toContain("still catches duplicates")
     expect(gap!.model).toBe("mrt_x")
     expect(gap!.column).toBe("price_start_time")
     // Contract is enforced → recommendation should point at `constraints:`.
@@ -834,7 +833,7 @@ models:
   })
 
   test("R20 S1: steady-state grain gap on unchanged model is NOT re-surfaced (change-scoped precision)", () => {
-    // altimate-harness-bot review, PR #1029 dbt-patterns.ts:1099. A
+    // A
     // housekeeping edit (description bump, meta tag) on a file whose grain
     // declarations are identical old→new must not surface pre-existing
     // gaps on unrelated models. Otherwise reviewers suppress the rule.
@@ -908,7 +907,6 @@ models:
   })
 
   test("R20 S1: grain detector also covers snapshots (SCD-2 grain declaration)", () => {
-    // altimate-harness-bot review, PR #1029 dbt-patterns.ts:963.
     // Snapshots carry `unique_combination_of_columns` for SCD-2 unique_key
     // semantics — a legitimate grain-declaration site the previous
     // models-only iteration silently skipped.
@@ -958,12 +956,12 @@ sources:
     const gaps = f.filter((x) => (x.evidence?.result as any)?.rule === "grain_key_not_null_missing")
     expect(gaps.length).toBe(1)
     // Source-table entity is qualified as `<source>.<table>` so two
-    // sources with same-named tables don't conflate (cubic-review P2).
+    // sources with same-named tables don't conflate.
     expect(gaps[0].model).toBe("raw.orders")
     expect(gaps[0].column).toBe("event_ts")
   })
 
-  test("R20 S1: same source-table name in two sources does NOT conflate (cubic-review P2)", () => {
+  test("R20 S1: same source-table name in two sources does NOT conflate", () => {
     // Two sources both containing a table named `orders`. A grain gap on
     // one must not surface / suppress gaps on the other, and the finding
     // fingerprint must distinguish them.
@@ -1153,7 +1151,7 @@ models:
   test("R20 S1: non-contracted model — `constraints: [not_null]` does NOT count as coverage", () => {
     // On a view / non-contracted model, `constraints:` is documentation
     // only (not enforced by the DB). Only column-level `not_null` data_tests
-    // should count as coverage. Codex R20 S1 high #3.
+    // should count as coverage.
     const newContent = `version: 2
 models:
   - name: stg_x   # ← no config.contract.enforced

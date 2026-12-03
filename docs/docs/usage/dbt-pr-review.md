@@ -154,7 +154,7 @@ Options:
 
 !!! note "Current limitations"
     - **BigQuery equivalence** on some compiled SQL (3-part backtick relations)
-      is currently *undecidable* — the reviewer reports a warning ("could not
+      is currently *undecidable* — the reviewer reports a suggestion ("could not
       prove equivalent") rather than an `APPROVE`-on-proof. It never reports a
       false equivalence; it just can't prove some BigQuery refactors yet.
     - With no manifest, the SQL dialect defaults to `snowflake`. For a
@@ -310,7 +310,9 @@ manifestPath: target/manifest.json
 dialect: snowflake
 # portability: true           # cross-engine advice. Unset: off once the engine is known
                               # (configured or detected). An explicit value applies even when
-                              # the engine is unknown. Set true for multi-adapter packages.
+                              # the engine is unknown. A project with an adapter-specific macro
+                              # variant (`postgres__x`) still gets advice on constructs that
+                              # adapter lacks. Set true to see all of it.
 reviewers: []                 # empty = risk-tier defaults; or pin lanes (sql_quality, lineage_breakage,
                               # semantic_change, contract_violation, pii_exposure, materialization,
                               # warehouse_cost, test_coverage, dbt_patterns, ai_review); any other
@@ -423,10 +425,12 @@ verified on every run until the entry is fixed or removed.
   5,000 characters. Critical findings come first; anything that does not fit is
   counted, and the full list is always in the job log and the verdict envelope
   (`altimate review --json --output <file>`). Local CLI output is never truncated.
-- **Repeated findings are grouped:** the same rule and message (ignoring model
-  and column names) at the same severity on three or more models is one bullet
-  listing the models, with each model's own names when they differ. Local CLI output lists every
-  finding with its location.
+- **Repeated findings are grouped:** the same rule several times in one file
+  (one finding per column of a grain test, say) is one finding listing each
+  instance; critical findings stay separate. The same rule and message (ignoring
+  model and column names) at the same severity on two or more models is one
+  bullet listing the models, with each model's own names when they differ.
+  Local CLI output lists every finding with its location.
 - **Inline comments only on lines of the PR's diff.** Findings computed on
   compiled SQL, or on unchanged lines, stay in the summary.
 - **No re-posting on reruns:** each inline comment carries the finding's
@@ -802,6 +806,27 @@ The deterministic rules group into four families:
   the build, so readers outside dbt can see an empty or missing table (a
   suggestion). `unique_key` and strategy changes are covered by the engine's
   `DBT011`/`DBT012`.
+- **Incremental `unique_key` vs uniqueness tests.** With a manifest, an
+  incremental model whose `unique_key` is not the column set of any of its
+  `unique` / `unique_combination_of_columns` tests gets a suggestion (it never
+  counts toward the verdict). It is checked only when the PR adds the model,
+  changes its `unique_key` / materialization / strategy, or edits the yml that
+  declares it; only for a strategy that matches on the key (`merge`,
+  `delete+insert`, or the adapter's default when none is set); and not when the
+  key is a single hash (`generate_surrogate_key`, `md5`, `hash`) of exactly a
+  tested column set, or a tested key plus date/partition columns. A hash of more
+  columns (an `updated_at`) or fewer is reported. With no strategy set, adapters
+  without a known keyed default (Databricks, which shares its dialect with
+  dbt-spark) are not checked. A hash whose inputs cannot be told (an
+  expression in the key list, a Jinja variable) is not reported.
+- **Limit:** a whole-file reformat (every line removed and re-added with other
+  whitespace) can attribute existing catalog suggestions to the PR.
+- **SQL that may not parse.** When the review's parser for the project's
+  dialect reports a syntax or tokenization error in a changed model's compiled
+  SQL (an unbalanced parenthesis, an unterminated string), the model gets a
+  warning naming it, so the verdict is at least COMMENT. This is usually a real
+  syntax error; confirm with `dbt compile` or a run. The parser's message is not
+  shown.
 - **dbt config / Jinja (`DBT0xx`).** A core **minijinja** parser reads
   `{{ config(...) }}` and the model body: incremental model without an
   `is_incremental()` guard, `merge`/`delete+insert` without a `unique_key`,
@@ -843,6 +868,16 @@ across 12 dialects all plan; anything still unrecognized stays *undecidable*, ne
 3. **AI reviewer lane (layer 3).** When a model is configured, the LLM reviewer
    runs **after** the deterministic lanes, grounded in their findings, and adds
    advisory contextual comments (intent, naming, business logic, test coverage).
+   It sees every changed dbt file, not only models: macros, singular data tests,
+   snapshots, schema/source yml, seeds (diff only) and project config such as
+   `packages.yml` and `dbt_project.yml`, each labeled with its role, with models
+   first under the 20-file cap. The text of these supporting files is masked
+   before it is sent (credentials in URLs and credential-shaped values such as
+   `password:` or `token:`). Connection profiles (`profiles.yml`) are never sent.
+   The masking is best-effort: provider-prefixed tokens in a seed row, a test
+   comment or a macro default are not all recognised, and an ordinary word after
+   `Basic` or `Authorization:` can be masked. A package `git:` URL is printed as
+   host and path only; a token written into the URL path itself is printed.
    Findings are clamped to ≤ warning and never block. Skipped (clean degrade) if
    no model is available.
 4. **Rubric → verdict.** Findings map to a verdict by a versioned rubric (data,
@@ -857,10 +892,10 @@ across 12 dialects all plan; anything still unrecognized stays *undecidable*, ne
 ## The safety invariant
 
 Query equivalence is undecidable in general. An **undecidable** equivalence
-result is always a `warning` with `confidence: unknown` — **never** a block. The
-reviewer never claims a refactor is unsafe when it could not prove it; it asks you
-to verify with a data-diff instead. A false "this is safe" is worse than a noisy
-warning, so the rubric clamps unknown/low-confidence findings out of `critical`.
+result is always a `suggestion` — **never** a block. The reviewer never claims a
+refactor is unsafe when it could not prove it; it asks you to verify with a
+data-diff instead. A false "this is safe" is worse than a noisy suggestion, so
+the rubric clamps unknown/low-confidence findings out of `critical`.
 
 ## Agent & skill
 

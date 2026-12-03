@@ -1,4 +1,4 @@
-import { type Finding, type Severity } from "./finding"
+import { type Finding, type Severity, CODE_SPAN, blankNames } from "./finding"
 import { holdsBackApproval, reviewIncomplete, type VerdictEnvelope } from "./verdict"
 
 /**
@@ -53,8 +53,8 @@ const isBaseCompileGap = (u: { kind?: string; side?: string }) => u.kind === "no
 
 /** Default size budget for the posted PR comment (characters). */
 export const SUMMARY_BUDGET_CHARS = 5_000
-/** The same rule on this many models or more collapses into one bullet. */
-export const GROUP_MIN_MODELS = 3
+/** The same finding on this many models or more collapses into one bullet. */
+export const GROUP_MIN_MODELS = 2
 
 export interface RenderOptions {
   /** Character budget for the comment; findings beyond it are counted, not listed.
@@ -208,22 +208,13 @@ function clip(text: string, max: number): string {
   return `${cut.replace(/\s+\S*$/, "") || cut}…`
 }
 
-/** A code span of any fence length: the opening run, then text up to the next
- *  run of exactly that length (as `codeSpan` writes them). */
-const CODE_SPAN = /(?<!`)(`+)(?!`)([\s\S]*?)(?<!`)\1(?!`)/g
-
-/** Code spans blanked, so the same rule on different models/columns
- *  normalizes to the same text. */
-function blankNames(s: string): string {
-  return s.replace(CODE_SPAN, "`…`")
-}
-
-/** A finding's title without its leading `model: ` or `file: `, with its model
- *  name and backticked names blanked: the title half of the grouping key. */
+/** A finding's title without its leading `model: ` or `file: ` or a merged
+ *  `(+N more)` suffix, with its model name and backticked names blanked: the
+ *  title half of the grouping key. */
 function groupKeyTitle(f: Finding): string {
   const prefixes = [f.model, f.file, f.file.split("/").pop()].filter((p): p is string => !!p)
   const lead = prefixes.find((p) => f.title.startsWith(`${p}: `))
-  let title = lead ? f.title.slice(lead.length + 2) : f.title
+  let title = (lead ? f.title.slice(lead.length + 2) : f.title).replace(/ \(\+\d+ more\)$/, "")
   // `Model orders modified — …`: the model named mid-title, as a whole word.
   if (f.model)
     title = title.replace(new RegExp(`(?<![\\w.])${f.model.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w])`, "g"), "…")
@@ -250,6 +241,12 @@ const BULLET_TITLE_MAX = 200
 // A grouped bullet's model list; its body and per-model detail share
 // BULLET_BODY_MAX, so a grouped bullet is no larger than a single one.
 const BULLET_NAMES_MAX = 200
+
+/** URLs with their `user:password@` / `token@` userinfo removed, so a credential
+ *  written into a package or remote URL is never printed. */
+export function stripUrlUserinfo(text: string): string {
+  return text.replace(/\b([a-z][a-z0-9+.-]{0,30}:\/\/)[^\s/@'"]+@/gi, "$1")
+}
 
 /** `text` as one inline code span, so a reason quoting `@user`, backticks or
  *  `<!--` can neither ping anyone nor break the comment. The fence is longer

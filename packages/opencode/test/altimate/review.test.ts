@@ -596,8 +596,8 @@ describe("risk-tier", () => {
     expect(r.tier).toBe("trivial")
   })
 
-  test("R20 S4: block-scalar header with explicit indentation indicator or trailing comment (kilo-bot review)", () => {
-    // kilo-code-bot suggestion — `blockScalarStart` earlier accepted only
+  test("R20 S4: block-scalar header with explicit indentation indicator or trailing comment", () => {
+    // `blockScalarStart` earlier accepted only
     // `|`/`>` with an optional `+`/`-` chomp, so `description: |2`,
     // `description: |+2`, and `description: | # legacy` were skipped and
     // their body lines could false-positive promote. All three shapes
@@ -615,8 +615,8 @@ describe("risk-tier", () => {
     }
   })
 
-  test("R20 S4: `|1` block scalar in context — body indent measured consistently (cubic P2 bot review)", () => {
-    // Cubic P2 — the diff-marker vs indentation calculation was
+  test("R20 S4: `|1` block scalar in context — body indent measured consistently", () => {
+    // the diff-marker vs indentation calculation was
     // inconsistent between context lines (retained their leading space)
     // and changed lines (whose `+`/`-` marker was stripped). A valid `|1`
     // block scalar opened in context with a body indented exactly one
@@ -636,8 +636,8 @@ describe("risk-tier", () => {
     expect(r.tier).toBe("trivial")
   })
 
-  test("R20 S4: block-scalar OPENED IN CONTEXT (not changed) still suppresses body (codex round-6 HIGH)", () => {
-    // Codex R20 round-6 HIGH — an earlier version stripped only the
+  test("R20 S4: block-scalar OPENED IN CONTEXT (not changed) still suppresses body", () => {
+    // an earlier version stripped only the
     // filtered +/- slice, so a pre-existing `description: |` in the
     // context would be invisible and a `+      data_tests: ...` line
     // inside its body would wrongly promote. The scan now walks the
@@ -692,8 +692,8 @@ describe("risk-tier", () => {
     expect(r.tier).toBe("full")
   })
 
-  test("R20 S4: raw `git diff -p` free-form headers do NOT reach the scanner (harness-bot review)", () => {
-    // altimate-harness-bot review, PR #1028 risk-tier.ts:251. The earlier
+  test("R20 S4: raw `git diff -p` free-form headers do NOT reach the scanner", () => {
+    // The earlier
     // guard skipped only `+++`/`---`/`@@` unified-diff headers and
     // context (space-prefixed) lines; free-form lines from a raw
     // `git diff -p` output (`diff --git`, `index abc..def`, `Author:`,
@@ -817,7 +817,7 @@ describe("risk-tier", () => {
   })
 
   test("R20 S4: high-risk token — unknown preset name throws with the known-list in the message", () => {
-    // cubic-review P2 + altimate-harness-bot on PR #1028 — a typo in a
+    // a typo in a
     // `preset:<name>` entry (e.g. `preset:finop` instead of `preset:finops`)
     // must not silently no-op the category. Fail loud at resolver-build so
     // the misconfiguration is caught before any diff is scanned.
@@ -839,8 +839,8 @@ describe("risk-tier", () => {
     expect(ok!("models/marts/mrt_cost_daily.sql")).toBe("finops")
   })
 
-  test("R20 S4: runReview does NOT crash on an unknown-preset config typo — degrades gracefully (cubic P2)", async () => {
-    // cubic-review P2 on PR #1028 — a typo like `preset:finop` in
+  test("R20 S4: runReview does NOT crash on an unknown-preset config typo — degrades gracefully", async () => {
+    // a typo like `preset:finop` in
     // `.altimate/review.yml` would make `compilePathTokenResolver` throw
     // and, previously, take the entire review run down with it. Catch
     // in orchestrate.ts, log to stderr, and continue with no path-token
@@ -889,8 +889,8 @@ describe("risk-tier", () => {
     }
   })
 
-  test("R20 S4: config error surfaces in envelope even WITHOUT --explain-tier (coderabbit review)", async () => {
-    // coderabbit review on PR #1028 orchestrate.ts:1129 — a normal
+  test("R20 S4: config error surfaces in envelope even WITHOUT --explain-tier", async () => {
+    // a normal
     // `comment` / `gate` run does NOT set `explainTier`, so the envelope's
     // `tierReasons` field is dropped. That silently strips the config
     // error, and a user with a typoed `.altimate/review.yml` sees no
@@ -1028,7 +1028,7 @@ describe("config", () => {
     expect(rubric.exclusions.excludeGlobs).toContain("legacy/old.sql")
   })
 
-  test("riskTierPathTokens rejects empty-string tokens (cubic-review P2)", () => {
+  test("riskTierPathTokens rejects empty-string tokens", () => {
     // An empty token would compile to a `(?:|foo)` alternative that
     // matches the empty string between two boundary chars — e.g.
     // `stg__orders.sql` would silently over-promote. Zod schema
@@ -1879,7 +1879,7 @@ describe("orchestrate", () => {
     expect(env.verdict).not.toBe("REQUEST_CHANGES")
   })
 
-  test("modified high-fanout model → warning (not critical), does not block", async () => {
+  test("modified high-fanout model → no lineage finding (blast radius goes to the tier), does not block", async () => {
     const files: ChangedFile[] = [{ path: "models/staging/stg_orders.sql", status: "modified", diff: "+select 1\n" }]
     const runner: ReviewRunner = {
       ...fakeRunner({}),
@@ -1896,8 +1896,8 @@ describe("orchestrate", () => {
       getContent: content("select 1", "select 1"), // identical → no semantic finding, isolates lineage
       generatedAt: "2026-05-29T00:00:00Z",
     })
-    const lin = env.findings.find((f) => f.category === "lineage_breakage")
-    expect(lin?.severity).toBe("warning")
+    expect(env.findings.find((f) => f.category === "lineage_breakage")).toBeUndefined()
+    expect(env.tierReasons?.some((r) => /42 downstream models/.test(r))).toBe(true)
     expect(env.verdict).not.toBe("REQUEST_CHANGES")
   })
 
@@ -3926,7 +3926,7 @@ describe("orchestrate", () => {
     expect(env.summary.degraded).toBe(true)
   })
 
-  test("renderSummary escapes backticks in tierReasons (cubic-review P3)", async () => {
+  test("renderSummary escapes backticks in tierReasons", async () => {
     // Regression: a fixed single-backtick fence around each tier reason meant a
     // path like `weird`path`.sql` would terminate the code span mid-way and
     // inject Markdown into the summary. Fence now sizes to max(backtick-run)+1
