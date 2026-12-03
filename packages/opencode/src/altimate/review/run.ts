@@ -1,5 +1,6 @@
 import path from "node:path"
-import { readFile, realpath, stat, access } from "node:fs/promises"
+import { readFile, realpath, stat, access, readdir } from "node:fs/promises"
+import YAML from "yaml"
 import { Installation } from "../../installation"
 import { loadReviewPolicy, policyHash, resolveRubric } from "./config"
 import { SEVERITY_ORDER, type Severity } from "./finding"
@@ -9,6 +10,9 @@ import {
   resolveReviewBase,
   type ResolvedBase,
   gitRepoRoot,
+  listFilesAt,
+  listWorkingTreeFiles,
+  grepMatchesAt,
   manifestHash,
   resolveHeadRef,
   showAtRef,
@@ -19,6 +23,7 @@ import { scopeToProject } from "./diff-filter"
 import { buildCatalogSchemaContext } from "./schema-context"
 import { createDispatcherRunner } from "./runner"
 import { runReview } from "./orchestrate"
+import { ADAPTERS } from "./dbt-patterns"
 import { runAiReview } from "./ai-review"
 import { knownReviewers, TIER_LANES } from "./risk-tier"
 import { droppedLists, loadConsumerLists } from "./consumer-lists"
@@ -131,8 +136,7 @@ async function autoDiscoverManifest(cwd: string): Promise<{ path: string; projec
           // belongs to that grandparent's project, not to this one, and
           // reviewing against it would compile the wrong DAG. Deliberate:
           // "found a project, it just hasn't been compiled" — silent
-          // fallback to a sibling project would surprise the caller
-          // (altimate-harness-bot review, PR #1027 run.ts:114).
+          // fallback to a sibling project would surprise the caller.
           return undefined
         }
       } catch {
@@ -155,8 +159,7 @@ export function isManifestAffecting(rel: string): boolean {
   // dbt docs blocks (`.md`) are only manifest-affecting under `models/` and
   // `analyses/` — where `{% docs %}` blocks are canonically parsed. A
   // `macros/README.md` / `tests/README.md` / `seeds/README.md` is package
-  // documentation, not manifest input (altimate-harness-bot review,
-  // PR #1027 run.ts:133).
+  // documentation, not manifest input.
   if (/(^|\/)(models|analyses)\/.*\.md$/i.test(rel)) return true
   // Top-level dbt project config files.
   if (/(^|\/)(dbt_project|packages|profiles|dependencies)\.ya?ml$/i.test(rel)) return true
@@ -174,8 +177,8 @@ export function isManifestAffecting(rel: string): boolean {
  *  A deleted or renamed manifest-affecting file is treated as unconditionally
  *  stale: the file's mtime cannot be checked (the path is gone) but the
  *  manifest still references it, so the metadata is by definition out of date
- *  (cubic-review PR #1041 — the prior path-only signature silently reported
- *  clean for deletions and could false-certify verdicts against ghost models). */
+ *  (a path-only check silently reported clean for deletions and could
+ *  false-certify verdicts against ghost models). */
 async function detectStaleManifest(manifestAbs: string, changed: ChangedFile[], fsRoot: string): Promise<boolean> {
   try {
     const manifestMtime = (await stat(manifestAbs)).mtimeMs
@@ -430,7 +433,7 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
   // or any other symlinked-parent layout the `path.relative` result was a
   // meaningless climb path (`../../var/...`) that never matched incoming
   // repo-relative paths, and compiled SQL was silently missed
-  // (cubic-review P2 + kilo suggestion). Falls back gracefully when the
+  // Falls back gracefully when the
   // realpath call fails (e.g. path deleted mid-run).
   let gitRootReal = gitRoot
   let dbtRootReal = dbtRoot
@@ -504,6 +507,7 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
   }
 
   return runReview({
+    resourceNames: () => projectResourceNames(opts.cwd, opts.head, projectRootRel, dbtRoot),
     changedFiles,
     config,
     rubric,
@@ -520,7 +524,7 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
     // don't thread the version get the audit-trail field populated too.
     // Only the CLI command explicitly forwards Installation.VERSION today,
     // so a missing default silently regresses envelope provenance for tool-
-    // path verdicts (cubic-review PR #1041).
+    // path verdicts.
     cliVersion: opts.cliVersion ?? Installation.VERSION,
     aiReview: opts.noAi || config.ai === false ? undefined : runAiReview,
     aiDisabledReason,
@@ -532,6 +536,7 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
     staleManifest,
     layout,
     suppressPortability: shouldSuppressPortability(config.portability, dialectKnown),
+    portabilityTargets: await projectAdapters(opts.cwd, opts.head, projectRootRel),
     dialectKnown,
     consumerLists,
     policy: { source: policy.source, hash: policy.hash, changedInPr: policy.changedInPr.length ? policy.changedInPr : undefined },
@@ -632,4 +637,130 @@ async function repoRelative(gitRoot: string, dir: string, known: boolean): Promi
   const rel = path.relative(a, b).replace(/\\/g, "/")
   if (rel.startsWith("..") || path.isAbsolute(rel)) return undefined
   return rel
+}
+
+const RESOURCE_FILE = /\.(sql|py|csv)$/i
+const resourceName = (f: string) => path.basename(f).replace(RESOURCE_FILE, "").toLowerCase()
+
+/**
+ * Adapters the project's own macros carry variants for (`postgres__x`,
+ * `snowflake__x`, ...). A project with variants for several adapters is meant
+ * to run on all of them, so portability advice is judged against each one,
+ * not just the adapter this checkout is configured for.
+ */
+export async function projectAdapters(
+  cwd: string,
+  head: string | undefined,
+  projectRootRel: string | undefined,
+): Promise<string[]> {
+  if (projectRootRel === undefined) return []
+  const prefix = projectRootRel ? projectRootRel + "/" : ""
+  const lines = await grepMatchesAt(cwd, head, `macro[[:space:]]+(${ADAPTERS.join("|")})__`, `${prefix}*.sql`)
+  const seen = new Set<string>()
+  for (const line of lines ?? []) {
+    if (line.includes("/dbt_packages/")) continue
+    const m = /macro\s+(\w+?)__$/.exec(line)
+    if (m) seen.add(m[1] === "presto" ? "trino" : m[1])
+  }
+  return [...seen].sort()
+}
+
+/**
+ * Names `ref()` can resolve to: model/seed/snapshot files in the repo at head,
+ * `{% snapshot name %}` blocks, snapshots defined in YAML, and the resources of
+ * installed packages (`dbt_packages/`, following `local:` package symlinks).
+ * Undefined when that can't be known: no project root, git can't list the tree
+ * or search it, a snapshot YAML can't be read or parsed, or packages are
+ * declared but `dbt_packages` can't be read in full.
+ */
+export async function projectResourceNames(
+  cwd: string,
+  head: string | undefined,
+  projectRootRel: string | undefined,
+  dbtRoot: string,
+): Promise<Set<string> | undefined> {
+  if (projectRootRel === undefined) return undefined
+  const files = await listFilesAt(cwd, head)
+  if (!files) return undefined
+  // Working-tree review: models added but not yet committed are refable too.
+  if (head === undefined) files.push(...((await listWorkingTreeFiles(cwd)) ?? []))
+  const prefix = projectRootRel ? projectRootRel + "/" : ""
+  const names = new Set<string>()
+  for (const f of files) if (f.startsWith(prefix) && RESOURCE_FILE.test(f)) names.add(resourceName(f))
+  // A snapshot is refed by its block name, which need not match its file name.
+  const blocks = await grepMatchesAt(cwd, head, SNAPSHOT_BLOCK_GREP, `${prefix}*.sql`)
+  if (!blocks) return undefined
+  for (const line of blocks) for (const n of snapshotBlockNames(line)) names.add(n)
+  // Working-tree review reads the files on disk, from the repository root.
+  const repoRoot = head ? undefined : await gitRepoRoot(cwd)
+  // dbt 1.9+ snapshots can be YAML-only (`snapshots: - name: x  relation: ...`), with no .sql file.
+  const yamlSnapshots = await grepMatchesAt(cwd, head, "^snapshots:", `${prefix}*.yml`)
+  if (!yamlSnapshots) return undefined
+  for (const line of yamlSnapshots) {
+    const rel = line.slice(line.indexOf(":") + 1, line.lastIndexOf(":snapshots:"))
+    if (rel.includes("/dbt_packages/")) continue
+    let doc: { snapshots?: { name?: unknown }[] } | null = null
+    try {
+      const text = head ? await showAtRef(cwd, head, rel) : await readFile(path.join(repoRoot ?? cwd, rel), "utf8")
+      doc = YAML.parse(text ?? "")
+    } catch {
+      // Its snapshot names are unknown, so a ref to one cannot be called missing.
+      return undefined
+    }
+    for (const snap of Array.isArray(doc?.snapshots) ? doc.snapshots : []) if (typeof snap?.name === "string") names.add(snap.name.toLowerCase())
+  }
+  if (files.includes(prefix + "packages.yml") || files.includes(prefix + "dependencies.yml")) {
+    if (!(await addPackageResources(path.join(dbtRoot, "dbt_packages"), names))) return undefined
+  }
+  return names
+}
+
+const SNAPSHOT_BLOCK_GREP = "\\{%-?[[:space:]]*snapshot[[:space:]]+[A-Za-z0-9_]+"
+const snapshotBlockNames = (text: string) =>
+  [...text.matchAll(/\{%-?\s*snapshot\s+(\w+)/g)].map((m) => m[1].toLowerCase())
+
+/**
+ * Resource names under an installed-packages directory, added to `names`. dbt
+ * installs a `local:` package as a symlink, which is followed. False when any
+ * directory or link in it cannot be read: the listing would be incomplete.
+ */
+async function addPackageResources(pkgDir: string, names: Set<string>): Promise<boolean> {
+  const seen = new Set<string>()
+  const walk = async (dir: string, depth: number): Promise<boolean> => {
+    let real: string
+    let entries
+    try {
+      real = await realpath(dir)
+      entries = await readdir(dir, { withFileTypes: true })
+    } catch {
+      return false
+    }
+    // A link back into a directory already walked (a cycle, or two links to one package).
+    if (seen.has(real)) return true
+    seen.add(real)
+    for (const e of entries) {
+      const full = path.join(dir, e.name)
+      let isDir = e.isDirectory()
+      let isFile = e.isFile()
+      if (e.isSymbolicLink()) {
+        const target = await stat(full).catch(() => undefined)
+        if (!target) return false
+        isDir = target.isDirectory()
+        isFile = target.isFile()
+      }
+      if (isDir && e.name !== ".git") {
+        if (depth >= 12 || !(await walk(full, depth + 1))) return false
+      } else if (isFile && RESOURCE_FILE.test(e.name)) {
+        names.add(resourceName(e.name))
+        // A package's snapshots are refed by block name too.
+        if (/\.sql$/i.test(e.name) && /(^|\/)snapshots\//.test(full)) {
+          const text = await readFile(full, "utf8").catch(() => undefined)
+          if (text === undefined) return false
+          for (const n of snapshotBlockNames(text)) names.add(n)
+        }
+      }
+    }
+    return true
+  }
+  return walk(pkgDir, 0)
 }

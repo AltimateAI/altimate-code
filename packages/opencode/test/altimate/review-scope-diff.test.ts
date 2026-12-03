@@ -1,4 +1,4 @@
-import { describe, test, expect, afterEach } from "bun:test"
+import { describe, test, expect, afterEach, afterAll } from "bun:test"
 import { promises as fs } from "node:fs"
 import path from "node:path"
 import { tmpdir } from "node:os"
@@ -35,8 +35,15 @@ async function commitAll(root: string, msg: string) {
   return g(root, "rev-parse", "HEAD")
 }
 
+// Every repo `newRepo` creates, removed once this file's tests are done.
+const repos: string[] = []
+afterAll(async () => {
+  await Promise.all(repos.map((dir) => fs.rm(dir, { recursive: true, force: true })))
+})
+
 async function newRepo(): Promise<string> {
   const root = await fs.realpath(await fs.mkdtemp(path.join(tmpdir(), "review-scope-")))
+  repos.push(root)
   await g(root, "init", "-q", "-b", "main")
   await g(root, "config", "user.email", "t@test")
   await g(root, "config", "user.name", "t")
@@ -203,6 +210,25 @@ describe("collectChangedFiles: only the PR's own changes", () => {
     expect(moved?.path).toBe("models/b/ü.sql")
     expect(moved?.oldPath).toBe("models/a/ü.sql")
     expect(classifyDbtFile(edited!.path)).toBe("model_sql")
+  })
+
+  test("run from a dbt project in a subdirectory, each file still gets its hunk diff", async () => {
+    const root = await newRepo()
+    await write(root, "src/dbt/shop/dbt_project.yml", "name: shop\n")
+    await write(root, "src/dbt/shop/models/a.sql", "select 1 as id\n")
+    await write(root, "src/dbt/shop/models/old.sql", "select 1 as id\nfrom src\nwhere true\n")
+    await commitAll(root, "seed")
+    const base = await g(root, "rev-parse", "HEAD")
+    await write(root, "src/dbt/shop/models/a.sql", "select 1 as id\ngroup by 1\n")
+    await g(root, "mv", "src/dbt/shop/models/old.sql", "src/dbt/shop/models/new.sql")
+    await write(root, "src/dbt/shop/models/new.sql", "select 1 as id\nfrom src\nwhere false\n")
+    await commitAll(root, "pr")
+    const files = await collectChangedFiles({ base, head: "HEAD", cwd: path.join(root, "src/dbt/shop") })
+    const byPath = Object.fromEntries(files.map((f) => [f.path, f]))
+    expect(byPath["src/dbt/shop/models/a.sql"].diff).toContain("+group by 1")
+    const moved = byPath["src/dbt/shop/models/new.sql"]
+    expect(moved.status).toBe("renamed")
+    expect(moved.diff).toContain("+where false")
   })
 })
 

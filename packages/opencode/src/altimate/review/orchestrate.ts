@@ -7,6 +7,7 @@ import {
   ReviewCategory as ReviewCategoryEnum,
   makeFinding,
   dedupe,
+  mergeRepeats,
   SEVERITY_ORDER,
 } from "./finding"
 import {
@@ -28,7 +29,7 @@ import {
   buildEnvelope,
   signEnvelope,
 } from "./verdict"
-import { detectModelPatterns, detectSchemaYmlPatterns, splitDiff } from "./dbt-patterns"
+import { detectMacroPatterns, detectModelPatterns, detectSchemaYmlPatterns, splitDiff } from "./dbt-patterns"
 import {
   type FinalOutputs,
   type RawReach,
@@ -47,17 +48,33 @@ import {
   normalizeSelectLine,
   selectItems,
   selectSources,
+  parenBody,
 } from "./rule-catalog"
 import { listKey, listLabel, listMirrorsModel, type ConsumerColumnList, type ConsumerListLoad } from "./consumer-lists"
 import { detectUnitTestFixtures } from "./unit-tests"
 import { detectTestAdequacy, detectThresholdLoosening, testKeys } from "./test-adequacy"
-import { incrementalFindings, snapshotFindings, snapshotYmlFindings } from "./incremental-semantics"
-import { type AiLaneStatus, type AiReviewInput, type AiReviewResult } from "./ai-review"
+import { incrementalFindings, inlineConfig, snapshotFindings, snapshotYmlFindings } from "./incremental-semantics"
+import { type AiLaneStatus, type AiReviewFile, type AiReviewInput, type AiReviewResult, maskForAi } from "./ai-review"
 import { hasInternalFailure, reportFailure } from "./failure"
+import {
+  dbtProjectFindings,
+  jinjaFindings,
+  joinTargets,
+  missingRefFindings,
+  modelConfigFindings,
+  packagesFindings,
+  partitionColumns,
+  testsOnNullColumns,
+} from "./project-rules"
 import { codeSpan } from "./format"
+import { capabilityFor } from "./adapter-capabilities"
 
 /** Where an unusable `consumerColumnLists` entry is reported. */
 const REVIEW_POLICY_PATH = ".altimate/review.yml"
+
+const AI_SUPPORTING_KINDS = new Set(["macro", "test", "snapshot", "schema_yml", "source_yml", "seed", "project_config"])
+// Connection profiles hold warehouse credentials: never send their diff or content to the AI lane.
+const AI_CREDENTIAL_FILE = /(^|\/)profiles\.ya?ml$/i
 
 /**
  * The deterministic review recipe.
@@ -202,6 +219,8 @@ export interface ReviewRunner {
   >
   /** A model's or snapshot's merged dbt `config` from the manifest (project + yml + inline). */
   modelConfig?(name: string): Promise<Record<string, unknown> | undefined>
+  /** Column sets the model's `unique` / `unique_combination_of_columns` tests declare unique. */
+  declaredUniqueKeys?(model: string): Promise<string[][]>
   /** Column-lineage edges for a query: source `"table"."col"` → target output column. */
   columnLineage?(sql: string, dialect: string): Promise<Array<{ source: string; target: string }>>
   /** Classify a set of column names as PII (Email/SSN/…) with confidence + masking. */
@@ -283,10 +302,14 @@ export interface OrchestrateInput {
   staleManifest?: boolean
   /** The dbt project's directories from dbt_project.yml (custom model-paths). */
   layout?: DbtProjectLayout
+  /** Names `ref()` can resolve to at head (repo resources + installed packages); undefined = unknown. */
+  resourceNames?: () => Promise<Set<string> | undefined>
   /** What the review covered: base resolution and files left out of scope. */
   scope?: Omit<ReviewScope, "unverified" | "disabledModels">
   /** Drop the regex catalog's cross-engine portability findings (single known engine). */
   suppressPortability?: boolean
+  /** Other adapters the project supports (from its adapter-specific macros); portability advice is kept when any of them lacks the construct. */
+  portabilityTargets?: string[]
   /** The dialect came from config or the manifest, not the default guess. */
   dialectKnown?: boolean
   /** Opt-in explicit column lists outside dbt, with the lookups that failed
@@ -303,14 +326,15 @@ export function isCatalogPortability(f: Finding): boolean {
 
 /**
  * Portability advice that is noise for a project on `dialect`: dropped only
- * when the rule names `dialect` among the engines that support the construct.
- * Otherwise (engine not listed, or support never established) it may be an
- * error on this project's own engine and is kept.
+ * when the rule names `dialect`, and each of the project's other supported
+ * adapters (`targets`), among the engines that support the construct.
+ * Otherwise (an engine not listed, or support never established) it may be an
+ * error on one of the project's engines and is kept.
  */
-export function isSuppressiblePortability(f: Finding, dialect: string): boolean {
+export function isSuppressiblePortability(f: Finding, dialect: string, targets: string[] = []): boolean {
   if (!isCatalogPortability(f)) return false
   const worksOn = (f.evidence?.result as { worksOn?: string[] })?.worksOn
-  return !!worksOn && worksOn.includes(dialect.toLowerCase())
+  return !!worksOn && [dialect.toLowerCase(), ...targets].every((d) => worksOn.includes(d))
 }
 
 /** True when SQL text contains Jinja (`{{ }}`, `{% %}` or `{# #}`). */
@@ -342,21 +366,6 @@ function mapCheckCategory(raw?: unknown): ReviewCategory {
   if (/cost|perf|scan|spill|prune/.test(norm)) return "warehouse_cost"
   if (/freshness|stale/.test(norm)) return "freshness"
   return "sql_quality"
-}
-
-/** Map an impact severity bucket to a finding severity. */
-function impactToSeverity(impact: ImpactResult): Severity | null {
-  switch (impact.severity) {
-    case "BREAKING":
-    case "HIGH":
-      return "critical"
-    case "MEDIUM":
-      return "warning"
-    case "LOW":
-      return "suggestion"
-    default:
-      return null // SAFE / UNKNOWN → no standalone finding
-  }
 }
 
 function lineageBreakageLane(file: ChangedFile & { kind: string }, impact: ImpactResult, rubric: Rubric): Finding[] {
@@ -397,33 +406,10 @@ function lineageBreakageLane(file: ChangedFile & { kind: string }, impact: Impac
     ]
   }
 
-  const sev = impactToSeverity(impact)
-  if (!sev) return []
-  // For a MODIFIED model, blast radius alone is NOT a breaking change — a wide
-  // fan-out doesn't mean the edit broke anything (it may be additive/safe). Until
-  // a real column-drop classifier exists, cap modified-model lineage impact at
-  // `warning` so merely touching a popular model never blocks. Only delete/rename
-  // (handled above) is treated as a genuine break.
-  const capped: Severity = sev === "critical" ? "warning" : sev
-  const clamped = clampSeverity("lineage_breakage", capped, degraded ? "unknown" : "high")
-  return [
-    makeFinding({
-      severity: clamped,
-      category: "lineage_breakage",
-      title: `${model}: high downstream fan-out (${total} model${total !== 1 ? "s" : ""})`,
-      body:
-        `\`${model}\` has ${impact.directCount} direct and ${impact.transitiveCount} transitive` +
-        ` downstream models (+${impact.testCount} tests). Blast radius is informational — verify the` +
-        ` change is backward-compatible (no removed/renamed columns) for these consumers.` +
-        (degraded ? "\n\n_Lint-only: no manifest, blast radius unverified._" : ""),
-      file: file.path,
-      model,
-      confidence: degraded ? "unknown" : "high",
-      degraded,
-      evidence: { tool: "impact_analysis", result: impact },
-      ruleKey: "lineage_breakage:impact",
-    }),
-  ]
+  // A modified model's blast radius is not a defect: it feeds risk tiering
+  // (tier reasons name the downstream count), and concrete breakage on a
+  // modified model comes from the column-removal lanes.
+  return []
 }
 
 async function semanticChangeLane(
@@ -446,10 +432,11 @@ async function semanticChangeLane(
   if (eq.decided && eq.equivalent) return []
 
   if (!eq.decided) {
-    // Undecidable / no schema → WARNING with unknown confidence, never block.
+    // Undecidable / no schema → a suggestion to data-diff: the engine not knowing is
+    // not evidence of a change (1 of 426 such findings matched a real defect on replay).
     return [
       makeFinding({
-        severity: clampSeverity("semantic_change", "critical", "unknown"),
+        severity: "suggestion",
         category: "semantic_change",
         title: `${model}: refactor could not be proven equivalent`,
         body:
@@ -502,6 +489,8 @@ async function qualityLane(
   oldSql?: string,
   /** True when `sql` is the raw file; compiled-SQL line numbers do not exist in the PR's file. */
   linesMatchFile = false,
+  /** Where a validation the engine could not complete is recorded instead of read as clean. */
+  report?: { engineError: (message: string) => void },
 ): Promise<Finding[]> {
   if (!sql || file.status === "deleted") return []
   const model = modelNameFromPath(file.path)
@@ -525,6 +514,36 @@ async function qualityLane(
     // (and false-fire on idiomatic dbt SQL like a correlated NOT EXISTS):
     if (rule === "correlated-subquery" || rule === "correlated_subquery") continue
     if (rule === "function-on-filter-column" || rule === "function-on-join-column") continue
+    // Injection rules target queries assembled from user input; a model's UNION or
+    // comment is ordinary SQL.
+    if (INJECTION_RULE.test(rule)) continue
+    // The engine's planner covers less than the warehouses do: a type it can't coerce or a
+    // feature it doesn't implement is a gap in the engine, not an error in the model. It is
+    // not clean either: it is an engine error (the run cannot approve), with no engine text
+    // in public output. Unresolved columns and tables are kept.
+    const msg = String(issue.message ?? "")
+    if (rule === "validate" && ENGINE_LIMIT_MESSAGE.test(msg)) {
+      report?.engineError(msg)
+      continue
+    }
+    // SQL that does not parse (syntax or tokenization) would fail in the warehouse too: a
+    // warning with a fixed text naming the model; the engine's message is not shown.
+    if (rule === "validate" && SYNTAX_MESSAGE.test(msg)) {
+      findings.push(
+        makeFinding({
+          severity: "warning",
+          category: "sql_correctness",
+          title: `${model}: SQL may not parse`,
+          body: `The review's parser for the project's dialect (${inlineCode(dialect || "default")}) could not read the ${linesMatchFile ? "" : "compiled "}SQL of ${inlineCode(model)}. This is usually a syntax error; confirm with \`dbt compile\` or a run on the warehouse.`,
+          file: file.path,
+          model,
+          confidence: "high",
+          evidence: { tool: "altimate_core.check", result: { rule: "validate", kind: "syntax" } },
+          ruleKey: "quality:validate:syntax",
+        }),
+      )
+      continue
+    }
     const cat = mapCheckCategory(issue.category)
     const isError = issue.severity === "error"
     // Error-severity contract/PII issues are blockable; others are warning/suggestion.
@@ -556,6 +575,11 @@ async function qualityLane(
  * compiled core's `review_lexical_scan` over the raw ADDED diff lines (these
  * are pre-parse lexical checks; the curated lists live in the binary). Advisory.
  */
+// `unbalanced_quote` is kept: an unterminated literal is certain, not a parser gap.
+const INJECTION_RULE = /injection/
+const SYNTAX_MESSAGE = /^syntax error|\bsql parser error\b|\b(parse|syntax) error at line \d|\btokeni[sz]ation error\b|\bfailed to parse\b/i
+const ENGINE_LIMIT_MESSAGE = /^(error during planning|execution error|this feature is not implemented)/i
+
 async function lexicalLane(file: ChangedFile & { kind: string }, runner: ReviewRunner): Promise<Finding[]> {
   if (!runner.lexicalScan || file.status === "deleted") return []
   const added = splitDiff(file.diff).added
@@ -827,6 +851,10 @@ function selectOutsideOwnParens(text: string): boolean {
 const inlineCode = (x: string) => codeSpan(x.replace(/\s+/g, " "))
 const ticks = (xs: string[]) => xs.map(inlineCode).join(", ")
 
+const FINAL_LAYER = /(^|\/)(marts?|reporting|dimensional|presentation|extracts|exports)\//i
+// Intermediate/staging models nested under a final-layer folder are not read directly.
+const NOT_FINAL = /(^|\/)(intermediate|staging|base)\/|(^|\/)(int|stg|base)_[^/]*$/i
+
 /** Column names (lowercased) the given schema yml texts declare for `model`:
  *  the `models:` entry with that name (all its versions), or a versioned
  *  model's file name (`orders_v2` → `orders`, version 2). Unparsable files
@@ -898,15 +926,40 @@ async function consumerContractLane(
     opts.abstain("several models in the manifest match this file, so its declared consumers were not checked")
     return []
   }
-  if (!consumers || (!consumers.exposures.length && !consumers.contractEnforced)) return []
+  if (!consumers) return []
+  const declared = consumers.exposures.length > 0 || consumers.contractEnforced
+  // A final-layer model is read outside dbt (BI, exports) even when nothing is declared.
+  const finalLayer = FINAL_LAYER.test(ctx.file.path) && !NOT_FINAL.test(ctx.file.path)
+  if (!declared && !(finalLayer && hasOldSide(ctx.file))) return []
   const { added, removed, unknown, baseMissing } = columnDelta(ctx)
   if (unknown) {
-    if (!baseMissing) opts.abstain("the model's output columns could not be listed (a `*`, an unnamed expression or SQL the parser does not follow), so its declared consumers were not checked")
+    // The final-layer suggestion stays silent when the columns cannot be
+    // listed, and a missing base is already listed under its own reason.
+    if (declared && !baseMissing)
+      opts.abstain("the model's output columns could not be listed (a `*`, an unnamed expression or SQL the parser does not follow), so its declared consumers were not checked")
     return []
   }
   const out: Finding[] = []
 
-  if (removed.length) {
+  if (removed.length && !declared) {
+    out.push(
+      makeFinding({
+        severity: "suggestion",
+        category: "lineage_breakage",
+        title: `${model}: removed column(s) on a final-layer model`,
+        body:
+          `This change removes ${ticks(removed)} from ${inlineCode(model)}, a final-layer model that dashboards and exports usually read directly; ` +
+          `those readers aren't in the DAG. Keep the old column alongside the new one for a deprecation period, or declare the consumers as exposures.`,
+        file: ctx.file.path,
+        model,
+        confidence: "medium",
+        evidence: { tool: "dbt.manifest", result: { removed, finalLayer: true } },
+        ruleKey: "lineage_breakage:final-layer-column-removed",
+      }),
+    )
+  }
+
+  if (removed.length && declared) {
     const who: string[] = []
     if (consumers.exposures.length)
       who.push(`exposure(s) ${consumers.exposures.map((e) => `${inlineCode(e.name)}${e.type ? ` (${e.type.replace(/[^\w -]/g, "")})` : ""}`).join(", ")}`)
@@ -1306,6 +1359,106 @@ async function missingGrainTestLane(ctx: ModelContext, runner: ReviewRunner): Pr
   ]
 }
 
+/** Var names defined under `vars:` in dbt_project.yml (top level and project-scoped). */
+export function definedVars(projectYml?: string): Set<string> {
+  const out = new Set<string>()
+  if (!projectYml) return out
+  let doc: any
+  try {
+    doc = YAML.parse(projectYml)
+  } catch {
+    return out
+  }
+  const vars = doc?.vars
+  if (!vars || typeof vars !== "object") return out
+  for (const [k, v] of Object.entries(vars)) {
+    out.add(k)
+    if (v && typeof v === "object" && !Array.isArray(v)) for (const k2 of Object.keys(v)) out.add(k2)
+  }
+  return out
+}
+
+/**
+ * `{% set cfg = {"materialized": "incremental", ...} %}` + `config(**cfg)` is a
+ * common way to share config; inline a flat literal dict's entries as kwargs so
+ * the config lint sees them.
+ */
+export function inlineConfigSplats(sql: string): string {
+  const dicts = new Map<string, string>()
+  for (const m of sql.matchAll(/\{%-?\s*set\s+(\w+)\s*=\s*\{/g)) {
+    // The dict body up to its matching brace; nested dicts (a BigQuery partition_by) stay as written.
+    const open = m.index! + m[0].length - 1
+    let depth = 0
+    let end = -1
+    for (let i = open; i < sql.length; i++) {
+      if (sql[i] === "{") depth++
+      else if (sql[i] === "}" && --depth === 0) {
+        end = i
+        break
+      }
+    }
+    if (end < 0 || !/^\s*-?%\}/.test(sql.slice(end + 1))) continue
+    const body = sql.slice(open + 1, end)
+    // Only top-level `"key":` becomes `key=`.
+    let out = ""
+    let d = 0
+    for (let i = 0; i < body.length; i++) {
+      const c = body[i]
+      if ("{[(".includes(c)) d++
+      else if ("}])".includes(c)) d--
+      const key = d === 0 ? /^["'](\w+)["']\s*:/.exec(body.slice(i)) : null
+      if (key) {
+        out += key[1] + "="
+        i += key[0].length - 1
+      } else out += c
+    }
+    dicts.set(m[1], out.replace(/,\s*$/, ""))
+  }
+  if (!dicts.size) return sql
+  return sql.replace(/\bconfig\s*\(([\s\S]*?)\)\s*\}\}/g, (whole) =>
+    whole.replace(/\*\*(\w+)/g, (splat, name) => dicts.get(name) ?? splat),
+  )
+}
+
+const MUTABLE_TIME_COLUMN = /(^|_)(updated|modified|changed|synced|loaded|ingested|refreshed|extracted)(_at|_on|_ts|_time|_date)?$|^_?(fivetran|airbyte|stitch|sdc)_/i
+const MATERIALIZED = /\bmaterialized\s*=\s*['"](\w+)['"]/i
+const MICROBATCH = /\bincremental_strategy\s*=\s*['"]microbatch['"]/i
+
+/**
+ * An unguarded incremental model is this PR's problem only when the PR creates it: a model
+ * whose SQL a macro generates carries its guard in the macro, and a model that was already
+ * incremental without a guard (same materialization, no `is_incremental()`) predates the PR.
+ */
+function introducesUnguardedIncremental(newSql: string, oldSql: string | undefined): boolean {
+  const outsideJinja = newSql.replace(/\{\{[\s\S]*?\}\}|\{%[\s\S]*?%\}|\{#[\s\S]*?#\}/g, " ")
+  if (!/\bselect\b/i.test(outsideJinja)) return false
+  if (oldSql === undefined) return true
+  // Read through `config(**cfg)` splats, as the config lint did.
+  const materialized = (sql: string) => MATERIALIZED.exec(inlineConfigSplats(sql))?.[1]?.toLowerCase()
+  const sameMaterialization = materialized(oldSql) === materialized(newSql)
+  return !(sameMaterialization && !/\bis_incremental\s*\(/.test(oldSql))
+}
+
+/**
+ * A `unique_key` change moves the merge grain, except under microbatch (which replaces by
+ * `event_time` batch and ignores `unique_key`) and when the only added key columns are the
+ * model's partition columns (a coarser column derived from the row, added for pruning).
+ */
+function changesMergeGrain(message: string, newSql: string, oldSql: string | undefined): boolean {
+  if (MICROBATCH.test(newSql) || (oldSql && MICROBATCH.test(oldSql))) return false
+  const m = /\[([^\]]*)\]\s*→\s*\[([^\]]*)\]/.exec(message)
+  if (!m) return true
+  const cols = (s: string) => s.split(",").map((c) => c.trim().toLowerCase()).filter(Boolean)
+  const before = cols(m[1])
+  const after = cols(m[2])
+  const added = after.filter((c) => !before.includes(c))
+  if (!before.length || !before.every((c) => after.includes(c)) || !added.length) return true
+  const partition = new Set(partitionColumns(inlineConfig(inlineConfigSplats(newSql)).partition_by))
+  // Only an immutable date/event partition column keeps the grain: a row's `updated_at` or
+  // sync time changes, so merging on it inserts a new row per change.
+  return !added.every((c) => partition.has(c) && !MUTABLE_TIME_COLUMN.test(c))
+}
+
 /**
  * dbt CONFIG lint — runs the core dbt-config parser (minijinja) over the RAW model
  * (the `{{ config() }}` block + body) and emits the config/Jinja findings: incremental
@@ -1313,14 +1466,22 @@ async function missingGrainTestLane(ctx: ModelContext, runner: ReviewRunner): Pr
  * var-without-default, and materialization change (vs base). This replaces the regex
  * dbt-patterns config detectors — the parsing now lives in core.
  */
-async function dbtConfigLane(ctx: ModelContext, runner: ReviewRunner): Promise<Finding[]> {
+async function dbtConfigLane(ctx: ModelContext, runner: ReviewRunner, projectVars: Set<string> = new Set()): Promise<Finding[]> {
   if (!runner.dbtConfigLint) return []
   const { file, newSql, oldSql } = ctx
   if (!newSql || file.status === "deleted") return []
   const model = modelNameFromPath(file.path)
-  const raw = await runner.dbtConfigLint(newSql, hasOldSide(file) ? oldSql : undefined)
+  const raw = await runner.dbtConfigLint(inlineConfigSplats(newSql), hasOldSide(file) && oldSql ? inlineConfigSplats(oldSql) : undefined)
   const out: Finding[] = []
   for (const f of raw) {
+    // A var defined in dbt_project.yml, or given a default elsewhere in the model, compiles fine.
+    if (f.rule === "var_no_default") {
+      const name = /var\(\s*['"]([^'"]+)['"]/.exec(f.message)?.[1]
+      const esc = name?.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+      if (name && (projectVars.has(name) || new RegExp(`var\\(\\s*['"]${esc}['"]\\s*,`).test(newSql))) continue
+    }
+    if (f.rule === "incremental_no_guard" && !introducesUnguardedIncremental(newSql, hasOldSide(file) ? oldSql : undefined)) continue
+    if (f.rule === "unique_key_change" && !changesMergeGrain(f.message, newSql, hasOldSide(file) ? oldSql : undefined)) continue
     const cat: ReviewCategory = /var_no_default|microbatch|incremental|materialization/.test(f.rule)
       ? "materialization"
       : /contract/.test(f.rule)
@@ -1345,6 +1506,151 @@ async function dbtConfigLane(ctx: ModelContext, runner: ReviewRunner): Promise<F
     )
   }
   return out
+}
+
+/**
+ * A new LEFT JOIN onto a model whose declared uniqueness tests don't cover the
+ * join key: the joined model has stated its grain and the join ignores it (an
+ * SCD2 dimension joined without `is_current`, a natural key instead of the
+ * declared one), so a repeated key multiplies the left rows. Inner joins are
+ * skipped, since they are often one-to-many on purpose, as are models with no
+ * declared key, where nothing says what one row means.
+ */
+async function joinKeyUniquenessLane(ctx: ModelContext, runner: ReviewRunner): Promise<Finding[]> {
+  if (!runner.declaredUniqueKeys || !runner.modelConfig || !ctx.newSql || ctx.file.status === "deleted") return []
+  const added = (ctx.file.diff ?? "").split("\n").filter((l) => l.startsWith("+") && !l.startsWith("+++")).map((l) => l.slice(1))
+  const out: Finding[] = []
+  const model = modelNameFromPath(ctx.file.path)
+  for (const t of joinTargets(ctx.newSql, added)) {
+    // Unknown to the manifest (a package model, a typo): nothing to compare against.
+    if (!t.left || !(await runner.modelConfig(t.model))) continue
+    const declared = (await runner.declaredUniqueKeys(t.model)).filter((k) => k.length)
+    if (!declared.length || declared.some((k) => k.every((c) => t.keys.includes(c.toLowerCase())))) continue
+    out.push(
+      makeFinding({
+        severity: "suggestion",
+        category: "fanout",
+        title: `${model}: LEFT JOIN key on ${inlineCode(t.model)} isn't its declared unique key`,
+        body:
+          `${inlineCode(t.join)} matches ${inlineCode(t.model)} on [${ticks(t.keys)}], but its uniqueness tests cover ` +
+          `${declared.map((k) => `[${ticks(k)}]`).join(", ")}, which the join doesn't fully constrain.` +
+          ` If a key repeats there, this join multiplies rows. Add a \`unique\` / \`unique_combination_of_columns\` test on the join key, or join on the declared key.`,
+        file: ctx.file.path,
+        model,
+        confidence: "medium",
+        evidence: { tool: "dbt.manifest", result: { joined: t.model, keys: t.keys, declared } },
+        ruleKey: `fanout:join-key-untested:${t.model}`,
+      }),
+    )
+  }
+  return out
+}
+
+const TIME_PARTITION_COLUMN = /(^|_)(date|day|week|month|quarter|year|period|hour|ts|time|timestamp)(_|$)|_at$/i
+const HASH_FN = /\b(?:dbt_utils\.)?(?:generate_surrogate_key|surrogate_key|md5|sha1|sha2|sha256|sha512|hash|farm_fingerprint)\s*\(/gi
+
+/** Words in a hash's argument text that are not column names. */
+const HASH_ARG_WORDS = new Set(
+  "as cast try_cast safe_cast varchar nvarchar char string text int integer bigint smallint int64 number numeric decimal float float64 double real bool boolean date timestamp coalesce ifnull nvl concat concat_ws to_varchar to_char lower upper trim null and or case when then else end is not".split(" "),
+)
+
+/** The column names a hash reads: the quoted list of `generate_surrogate_key(['a', 'b'])`,
+ *  or the bare column references of `md5(a || '-' || cast(b as varchar))`. Undefined when
+ *  that cannot be told: a list item that is not a plain (optionally qualified) column name,
+ *  or a surrogate-key macro given something other than a literal list (a Jinja variable). */
+function hashInputs(fn: string, args: string): Set<string> | undefined {
+  const list = /^\s*\[([\s\S]*)\]\s*$/.exec(args)
+  if (list) {
+    const items = list[1].split(",").map((i) => i.trim()).filter(Boolean)
+    const names = items.map((i) => /^(['"])((?:\w+\.)?\w+)\1$/.exec(i)?.[2])
+    if (!names.length || names.some((n) => !n)) return undefined
+    return new Set(names.map((n) => n!.toLowerCase().replace(/^.*\./, "")))
+  }
+  if (/surrogate_key/i.test(fn)) return undefined
+  const plain = args.replace(/'(?:[^']|'')*'/g, " ")
+  return new Set(
+    [...plain.matchAll(/(?<![\w.])(?:\w+\.)?([a-z_]\w*)(?![\w(])/gi)].map((m) => m[1].toLowerCase()).filter((w) => !HASH_ARG_WORDS.has(w)),
+  )
+}
+
+/** True when the model computes `column` as one hash of exactly `keyColumns`, or as a hash
+ *  whose inputs cannot be told
+ *  (`{{ dbt_utils.generate_surrogate_key(['a', 'b']) }} as order_sk`, `md5(a || b) as order_sk`).
+ *  A hash of more columns (an `updated_at`) or fewer is a different key. */
+function hashedSurrogateOf(sql: string, column: string, keyColumns: string[]): boolean {
+  const key = new Set(keyColumns.map((c) => c.toLowerCase()))
+  for (const m of sql.matchAll(HASH_FN)) {
+    const open = m.index! + m[0].length - 1
+    const args = parenBody(sql, open)
+    const after = sql.slice(open + args.length + 2)
+    if (!new RegExp(String.raw`^\s*(?:\}\}\s*)?(?:as\s+)?["\x60]?${column.replace(/\W/g, "")}["\x60]?(?!\w)`, "i").test(after)) continue
+    const inputs = hashInputs(m[0], args)
+    // Inputs that cannot be told: no suggestion rather than a guess.
+    if (!inputs) return true
+    if (inputs.size === key.size && [...key].every((c) => inputs.has(c))) return true
+  }
+  return false
+}
+
+/**
+ * An incremental merge key that differs from every uniqueness test on the model:
+ * one of the two may be wrong. Advice only (a suggestion, never verdict-eligible):
+ * the manifest cannot tell which side is intended. Reported when the PR touches
+ * the model's own config (or adds the model) or its own yml, only for a strategy
+ * that matches on `unique_key` (merge, delete+insert; unset = the adapter's
+ * keyed default), and not for a single hashed surrogate of the tested columns.
+ *
+ * `ownYmlChanged`: whether a schema yml in the PR declares this model.
+ */
+async function uniqueKeyMismatchLane(
+  ctx: ModelContext,
+  runner: ReviewRunner,
+  dialect: string,
+  ownYmlChanged: (model: string) => boolean,
+): Promise<Finding[]> {
+  if (!runner.modelConfig || !runner.declaredUniqueKeys || ctx.file.status === "deleted") return []
+  const model = modelNameFromPath(ctx.file.path)
+  // A long-standing mismatch is not re-reported on every edit to the model.
+  const configTouched = splitDiff(ctx.file.diff).added.some((l) => /\b(unique_key|materialized|incremental_strategy)\b/i.test(l))
+  if (!configTouched && ctx.file.status !== "added" && !ownYmlChanged(model)) return []
+  const cfg = await runner.modelConfig(model)
+  if (cfg?.materialized !== "incremental" || !cfg.unique_key) return []
+  const uk = (Array.isArray(cfg.unique_key) ? cfg.unique_key : String(cfg.unique_key).split(","))
+    .map((c) => String(c).trim().toLowerCase())
+    .filter(Boolean)
+  const strategy = String(cfg.incremental_strategy ?? "").toLowerCase() || (uk.length ? capabilityFor(dialect)?.keyedDefaultStrategy : undefined)
+  if (strategy !== "merge" && strategy !== "delete+insert") return []
+  const declared = await runner.declaredUniqueKeys(model)
+  if (!uk.length || !declared.length) return []
+  const same = (k: string[]) => k.length === uk.length && k.every((c) => uk.includes(c.toLowerCase()))
+  if (declared.some(same)) return []
+  // A merge key that is a declared key plus date/partition columns (`block_month`,
+  // `effective_date`) is the common pruning pattern; those columns don't change which rows match.
+  const timeOnlyExtra = (k: string[]) => {
+    const lk = k.map((c) => c.toLowerCase())
+    return lk.every((c) => uk.includes(c)) && uk.filter((c) => !lk.includes(c)).every((c) => TIME_PARTITION_COLUMN.test(c))
+  }
+  if (declared.some(timeOnlyExtra)) return []
+  // One hashed surrogate of a tested column set is that key in another form.
+  const sql = ctx.newSql ?? ""
+  if (uk.length === 1 && declared.some((k) => hashedSurrogateOf(sql, uk[0], k))) return []
+  const tests = declared.map((k) => `[${ticks(k)}]`).join(", ")
+  return [
+    makeFinding({
+      severity: "suggestion",
+      category: "materialization",
+      title: `${model}: incremental unique_key differs from the declared uniqueness test`,
+      body:
+        `${inlineCode(model)} merges on \`unique_key\` [${ticks(uk)}], but its uniqueness test${declared.length > 1 ? "s declare" : " declares"} ${tests}. ` +
+        `If the merge key is right the test fails as soon as two rows share the test key; if the test is right the merge collapses or duplicates rows. Check they describe the same grain.`,
+      file: ctx.file.path,
+      model,
+      confidence: "medium",
+      // Not engine evidence: the comparison is advice and never counts toward the verdict.
+      evidence: { tool: "dbt-project-rules", result: { rule: "unique-key-test-mismatch", unique_key: uk, declared, strategy } },
+      ruleKey: "materialization:unique-key-test-mismatch",
+    }),
+  ]
 }
 
 /**
@@ -1978,6 +2284,9 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   // code, and its category (`file_unreadable`) keeps it from setting
   // `internalFailure` (`hasInternalFailure`).
   const listErrors: NonNullable<ConsumerListLoad["errors"]> = []
+  // Engine validations that could not complete: engine errors (not approvable), kept apart
+  // from `laneErrors` for the same reason, so they do not set `internalFailure`.
+  const validationErrors: Array<{ method: string; reason: string; count: number; category: FailureCategory }> = []
   if (input.consumerLists && (lanes.has("lineage_breakage") || lanes.has("contract_violation"))) {
     listErrors.push(...input.consumerLists.errors)
     for (const reason of input.consumerLists.invalid)
@@ -2204,12 +2513,43 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   }
   // Indexes of the abstentions recorded while some file's lanes ran.
   const inFileLanes = new Set<number>()
+  // The head's dbt_project.yml, read once: inherited test thresholds and defined vars.
+  const projectYmlPath = `${input.layout?.root ? `${input.layout.root.replace(/\/$/, "")}/` : ""}dbt_project.yml`
+  const projectYml = await Promise.resolve(getContent?.(projectYmlPath, "new")).catch(() => undefined)
+  const projectVars = definedVars(projectYml)
+  // Models a schema yml in the PR declares (either side): their own yml changed.
+  const ymlModels = new Set<string>()
+  await Promise.all(
+    reviewable
+      .filter((f) => f.kind === "schema_yml")
+      .flatMap((f) => [
+        f.status !== "deleted" ? getContent?.(f.path, "new") : undefined,
+        f.status !== "added" ? getContent?.(f.oldPath ?? f.path, "old") : undefined,
+      ])
+      .map(async (text) => {
+        let doc: any
+        try {
+          doc = YAML.parse((await Promise.resolve(text).catch(() => undefined)) ?? "")
+        } catch {
+          return
+        }
+        for (const m of Array.isArray(doc?.models) ? doc.models : []) if (m?.name) ymlModels.add(String(m.name).toLowerCase())
+      }),
+  )
+  const ownYmlChanged = (model: string) => ymlModels.has(model.toLowerCase())
   for (const ctx of ctxByPath.values()) {
     const tasks: Promise<Finding[]>[] = []
     // Engine lanes consume COMPILED SQL (rendered by dbt) when available.
     if (lanes.has("sql_quality") || lanes.has("warehouse_cost"))
       tasks.push(
-        qualityLane(ctx.file, input.runner, ctx.engineNewSql, dialect, ctx.engineOldSql, ctx.engineNewSql === ctx.newSql),
+        qualityLane(ctx.file, input.runner, ctx.engineNewSql, dialect, ctx.engineOldSql, ctx.engineNewSql === ctx.newSql, {
+          engineError: (message) => {
+            const failure = reportFailure("engine_error", { check: "check", path: ctx.file.path }, message)
+            const prev = validationErrors.find((e) => e.method === "check")
+            if (prev) prev.count++
+            else validationErrors.push({ method: "check", reason: failure.message, count: 1, category: "engine_error" })
+          },
+        }),
       )
     if (lanes.has("semantic_change")) {
       tasks.push(dataDiffLane(ctx, input.runner, dialect, input.config.dataDiff))
@@ -2339,7 +2679,11 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     if (lanes.has("dbt_patterns")) {
       tasks.push(
         Promise.resolve().then(() =>
-          detectModelPatterns(ctx.file, ctx.newSql, input.rubric, { dialect, dialectKnown: !!input.dialectKnown }),
+          detectModelPatterns(ctx.file, ctx.newSql, input.rubric, {
+            dialect,
+            dialectKnown: !!input.dialectKnown,
+            oldSql: hasOldSide(ctx.file) ? ctx.oldSql : undefined,
+          }),
         ),
       )
       tasks.push(lexicalLane(ctx.file, input.runner))
@@ -2362,7 +2706,17 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     // own concerns, not just dbt_patterns, so it isn't silently dropped on a tier that
     // enables those concerns without dbt_patterns.
     if (lanes.has("dbt_patterns") || lanes.has("materialization") || lanes.has("contract_violation")) {
-      tasks.push(dbtConfigLane(ctx, input.runner))
+      tasks.push(dbtConfigLane(ctx, input.runner, projectVars))
+      tasks.push(uniqueKeyMismatchLane(ctx, input.runner, dialect, ownYmlChanged))
+      tasks.push(joinKeyUniquenessLane(ctx, input.runner))
+      tasks.push(
+        (input.runner.modelConfig?.(modelNameFromPath(ctx.file.path)) ?? Promise.resolve(undefined))
+          .catch(() => undefined)
+          .then((mc) => [
+            ...jinjaFindings(ctx.file, ctx.oldSql, ctx.newSql, { baseUnknown: hasOldSide(ctx.file) && ctx.oldSql === undefined }),
+            ...modelConfigFindings(ctx.file, ctx.newSql && inlineConfigSplats(ctx.newSql), dialect, mc),
+          ]),
+      )
     }
     // Base-vs-head structural diff is a `semantic_change` concern (DISTINCT/UNION/grain/
     // surrogate-key/predicate changes) — gate on semantic_change, keeping dbt_patterns
@@ -2434,6 +2788,96 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     for (const findings of sets) all.push(findings)
   }
 
+  // Macros: the catalog rules that hold in a SQL template, and vars with no default.
+  if (lanes.has("dbt_patterns")) {
+    const macros = reviewable.filter((f) => f.kind === "macro" && f.status !== "deleted")
+    const sets = await Promise.all(
+      macros.map(async (file) => {
+        try {
+          let headErr: unknown
+          const [newSql, oldSql] = await Promise.all([
+            Promise.resolve(getContent?.(file.path, "new")).catch((err) => {
+              headErr = err ?? "read failed"
+              return undefined
+            }),
+            file.status === "added" ? Promise.resolve(undefined) : Promise.resolve(getContent?.(file.oldPath ?? file.path, "old")).catch(() => undefined),
+          ])
+          // A head the diff says exists but that could not be read is unreadable, not clean.
+          if (newSql === undefined) {
+            if (getContent || headErr !== undefined) failedFile(file, headErr, "head")
+            return []
+          }
+          if (!newSql) return []
+          const baseUnknown = file.status !== "added" && oldSql === undefined
+          if (baseUnknown) failedFile(file, undefined, "base")
+          return [
+            ...detectMacroPatterns(file, newSql, input.rubric, projectVars, { dialect, dialectKnown: !!input.dialectKnown }),
+            ...jinjaFindings(file, oldSql, newSql, { baseUnknown }),
+          ]
+        } catch (err) {
+          failedFile(file, err)
+          return []
+        }
+      }),
+    )
+    for (const findings of sets) all.push(findings)
+  }
+
+  // ref() to a name no model, seed or snapshot carries: dbt fails to parse the project.
+  // When the names cannot be listed, the models adding a ref are listed as not fully verified.
+  if (lanes.has("dbt_patterns") && input.resourceNames) {
+    const models = [...ctxByPath.values()].filter((c) => c.file.status !== "deleted" && splitDiff(c.file.diff).added.some((l) => /\bref\s*\(/.test(l)))
+    const names = models.length ? await input.resourceNames().catch(() => undefined) : undefined
+    for (const c of models) {
+      if (names) all.push(missingRefFindings(c.file, names, c.newSql))
+      else
+        unverified.push({
+          path: c.file.path,
+          reason: "the project's models, seeds and snapshots could not be listed, so new `ref()` targets were not checked",
+          kind: "abstained",
+        })
+    }
+  }
+
+  // Singular tests and snapshots: Jinja structure. packages.yml / dbt_project.yml: pins and config.
+  if (lanes.has("dbt_patterns")) {
+    const others = reviewable.filter(
+      (f) => f.status !== "deleted" && ((f.kind === "test" || f.kind === "snapshot") || f.kind === "project_config"),
+    )
+    const sets = await Promise.all(
+      others.map(async (file) => {
+        try {
+          // A read that throws is an unreadable side, as when the resolver returns nothing.
+          const read = (path: string, side: "old" | "new") => Promise.resolve(getContent?.(path, side)).catch(() => undefined)
+          const [newContent, oldContent] = await Promise.all([
+            read(file.path, "new"),
+            file.status === "added" ? Promise.resolve(undefined) : read(file.oldPath ?? file.path, "old"),
+          ])
+          // Snapshots and a modified dbt_project.yml already report an unreadable side below this lane.
+          const reportedElsewhere = file.kind === "snapshot" || (file.status === "modified" && /(^|\/)dbt_project\.ya?ml$/.test(file.path))
+          if (newContent === undefined) {
+            if (getContent && !reportedElsewhere) failedFile(file, undefined, "head")
+            return []
+          }
+          // A base that could not be read is unknown, not empty: nothing is compared against it.
+          const baseUnknown = file.status !== "added" && oldContent === undefined
+          const abstain = (reason: string) => unverified.push({ path: file.path, reason, kind: "abstained" })
+          if (baseUnknown && !reportedElsewhere) failedFile(file, undefined, "base")
+          if (file.kind === "project_config")
+            return [
+              ...packagesFindings(file, newContent, abstain),
+              ...(baseUnknown ? [] : dbtProjectFindings(file, oldContent, newContent, abstain)),
+            ]
+          return jinjaFindings(file, oldContent, newContent, { baseUnknown })
+        } catch (err) {
+          failedFile(file, err)
+          return []
+        }
+      }),
+    )
+    for (const findings of sets) all.push(findings)
+  }
+
   // Abstentions of calls made outside one file's lanes (pre-compute, the PR-level
   // lanes) belong to the changed model whose SQL could not be parsed.
   const sqlKey = (sql: string | undefined) => sql?.trim().replace(/;\s*$/, "")
@@ -2483,10 +2927,8 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   const schemaFiles = reviewable.filter((f) => f.kind === "schema_yml")
   const abstainOn = (file: { path: string }) => (reason: string) =>
     unverified.push({ path: file.path, reason, kind: "abstained" })
+  const sqlByModel = new Map([...ctxByPath.values()].filter((c) => c.newSql).map((c) => [modelNameFromPath(c.file.path).toLowerCase(), c.newSql!]))
   if (schemaFiles.length) {
-    // The head's dbt_project.yml (test thresholds inherited by new tests), read once.
-    const projectYmlPath = `${input.layout?.root ? `${input.layout.root.replace(/\/$/, "")}/` : ""}dbt_project.yml`
-    const projectYml = await Promise.resolve(getContent?.(projectYmlPath, "new")).catch(() => undefined)
     const contents = await Promise.all(
       schemaFiles.map(async (file) => {
         try {
@@ -2514,6 +2956,7 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
         }
         all.push([
           ...detectSchemaYmlPatterns(file, input.rubric, { oldContent, newContent }),
+          ...testsOnNullColumns(file, newContent, sqlByModel),
           // An unreadable base (reported above) cannot tell new unit tests
           // from unchanged ones: the detector skips the file.
           ...(getContent && file.status !== "added" && oldContent === undefined
@@ -2855,6 +3298,20 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     merged[i] = { ...f, severity: f.severity === "critical" ? "warning" : f.severity, confidence: "unknown" }
   }
 
+  // The findings a reader sees before the severity threshold: deduped, rubric
+  // exclusions and off-engine portability advice dropped, repeats merged, most
+  // severe first. The AI lane is grounded in this list (its prompt keeps the
+  // top 40), so dropped or repeated findings don't crowd out real ones.
+  const cleanFindings = (list: Finding[], merge = true): Finding[] => {
+    let out = dedupe(list).filter((f) => !exclusionReason(f, input.rubric))
+    // Cross-engine portability advice from the regex catalog is noise for a
+    // project that runs on one known engine. Core's dialect-aware check (a
+    // function missing on THIS engine) is a real error and is kept.
+    if (input.suppressPortability) out = out.filter((f) => !isSuppressiblePortability(f, dialect, input.portabilityTargets))
+    if (merge) out = mergeRepeats(out)
+    return out.sort((a, b) => SEVERITY_ORDER[b.severity] - SEVERITY_ORDER[a.severity] || a.file.localeCompare(b.file))
+  }
+
   // AI reviewer lane — runs AFTER the deterministic lanes so it can be GROUNDED
   // in (and told not to duplicate) the engine findings. Advisory only: its
   // findings are clamped to ≤ warning upstream, so they enrich the review but
@@ -2866,17 +3323,30 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   } else if (!input.aiReview) {
     aiStatus = { state: "skipped", reason: input.aiDisabledReason ?? "disabled" }
   } else {
-    const aiFiles = [...ctxByPath.values()].map((ctx) => ({
+    const aiFiles: AiReviewFile[] = [...ctxByPath.values()].map((ctx) => ({
       path: ctx.file.path,
       status: ctx.file.status,
       model: modelNameFromPath(ctx.file.path),
+      kind: ctx.file.kind,
       diff: ctx.file.diff,
       sql: ctx.engineNewSql ?? ctx.newSql,
     }))
+    // Macros, data tests, snapshots, yml and seeds carry defects no model diff shows.
+    // Seeds go as a diff only: the full CSV is data, not logic. Their text is masked
+    // (URL userinfo, credential-shaped values) before it leaves for the provider.
+    const supporting = reviewable.filter(
+      (f) => AI_SUPPORTING_KINDS.has(f.kind) && f.status !== "deleted" && !AI_CREDENTIAL_FILE.test(f.path),
+    )
+    const contents = await Promise.all(
+      supporting.map((f) => (f.kind === "seed" ? undefined : getContent?.(f.path, "new")?.catch(() => undefined))),
+    )
+    supporting.forEach((f, i) =>
+      aiFiles.push({ path: f.path, status: f.status, model: modelNameFromPath(f.path), kind: f.kind, diff: maskForAi(f.diff), sql: maskForAi(contents[i]) }),
+    )
     try {
       const res = await input.aiReview({
         files: aiFiles,
-        grounding: merged,
+        grounding: cleanFindings(merged),
         prTitle: input.prTitle,
         prBody: input.prBody,
         model: input.aiModel,
@@ -2892,22 +3362,16 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   }
 
   // Flatten, drop excluded, dedupe, threshold-filter.
-  let findings = dedupe(merged)
-  findings = findings.filter((f) => !exclusionReason(f, input.rubric))
-  // Cross-engine portability advice from the regex catalog is noise for a
-  // project that runs on one known engine. Core's dialect-aware check (a
-  // function missing on THIS engine) is a real error and is kept.
-  if (input.suppressPortability) findings = findings.filter((f) => !isSuppressiblePortability(f, dialect))
   const minSev = SEVERITY_ORDER[input.config.severityThreshold]
-  findings = findings.filter((f) => SEVERITY_ORDER[f.severity] >= minSev)
-  // Sort by severity desc, then file.
-  findings.sort((a, b) => SEVERITY_ORDER[b.severity] - SEVERITY_ORDER[a.severity] || a.file.localeCompare(b.file))
+  const findings = cleanFindings(merged).filter((f) => SEVERITY_ORDER[f.severity] >= minSev)
+  // The verdict counts every instance; merging repeats is presentation only.
+  const verdictFindings = cleanFindings(merged, false).filter((f) => SEVERITY_ORDER[f.severity] >= minSev)
 
   // Lint-only means no changed model resolved against a manifest. A single
   // undecidable finding does not make the whole run lint-only; those findings
   // carry their own `degraded` flag and are counted separately in the summary.
   const degraded = runDegraded
-  const engineErrors = [...(input.runner.failures?.() ?? []), ...laneErrors, ...listErrors]
+  const engineErrors = [...(input.runner.failures?.() ?? []), ...laneErrors, ...listErrors, ...validationErrors]
 
   // An exception in the review's own code (a lane, a file's pre-compute) is a
   // fault in the review itself, unlike an engine reporting failure, a missing
@@ -2920,6 +3384,7 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     ai: aiStatus,
     policy: input.policy,
     findings,
+    verdictFindings,
     tier,
     mode: input.mode,
     rubric: input.rubric,

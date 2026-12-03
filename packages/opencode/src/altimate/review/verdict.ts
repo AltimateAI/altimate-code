@@ -26,7 +26,7 @@ export type ReviewMode = z.infer<typeof ReviewMode>
  * An `APPROVE` verdict posts a **COMMENT** review event, NOT a GitHub "APPROVE".
  * The reviewer is a bot: it must never submit a formal approval that could
  * satisfy branch protection / required reviews and let a PR merge without human
- * sign-off (matching CodeRabbit/Greptile/etc., which comment but never approve).
+ * sign-off (review bots comment but never approve).
  * The "approved — no findings" outcome is conveyed in the comment body instead.
  * `REQUEST_CHANGES` still maps through (in `gate` mode it blocks; `comment` mode
  * softens it to COMMENT via {@link applyMode}).
@@ -278,6 +278,9 @@ export type VerdictEnvelope = z.infer<typeof VerdictEnvelope>
 
 export interface BuildEnvelopeInput {
   findings: Finding[]
+  /** Every instance before same-rule repeats were merged for display. The verdict
+   *  and severity counts come from this list, so merging never softens the gate. */
+  verdictFindings?: Finding[]
   tier: RiskTier
   mode: ReviewMode
   rubric?: Rubric
@@ -558,7 +561,8 @@ export function buildEnvelope(input: BuildEnvelopeInput): VerdictEnvelope {
   // An engine failure, a file whose review failed, or a model without compiled
   // head SQL means the run broke: "no findings" is then unknown, not clean, so
   // the verdict cannot be APPROVE.
-  const computed = computeIdealVerdict(input.findings, rubric)
+  const instances = input.verdictFindings ?? input.findings
+  const computed = computeIdealVerdict(instances, rubric)
   const ideal = computed === "APPROVE" && reviewIncomplete(input) ? "COMMENT" : computed
   const verdict = applyMode(ideal, input.mode)
   const degraded = input.degraded ?? input.findings.some((f) => f.degraded)
@@ -572,7 +576,7 @@ export function buildEnvelope(input: BuildEnvelopeInput): VerdictEnvelope {
     tierForced: input.tierForced,
     tierClassified: input.tierClassified,
     findings: input.findings.map((f) => ({ ...f, origin: findingOrigin(f) })),
-    summary: summarize(input.findings, degraded),
+    summary: summarize(instances, degraded),
     engine: EngineVersions.parse(input.engine ?? {}),
     manifestHash: input.manifestHash,
     staleManifest: input.staleManifest ? true : undefined,
