@@ -120,7 +120,9 @@ describe("fix 1: a reindent does not hide a changed FROM/JOIN source", () => {
     for (const from of ["from customers", "from customers c\njoin orders o on o.id = c.id", "from {{ ref('customers') }}"]) {
       const r = await twins(`select customer_id,\n  ssn\n${from}`, `select customer_id,\n    ssn\n${from}`, "-  ssn\n+    ssn\n")
       expect(r.pii).toEqual([])
-      expect(r.verdict).toBe("APPROVE")
+      // Plain SQL is checked whole; the raw-Jinja source has no compiled head SQL, so it is only not blocked.
+      if (from.includes("{{")) expect(r.verdict).not.toBe("REQUEST_CHANGES")
+      else expect(r.verdict).toBe("APPROVE")
     }
   })
 

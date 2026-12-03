@@ -8,7 +8,7 @@ import { renderSummary } from "../../altimate/review/format"
 import { postGitHubReview, resolveGitHubTarget } from "../../altimate/review/post-github"
 // altimate_change — review feature telemetry
 import { classifyPostOutcome, emitReviewPostOutcome, emitReviewRun } from "../../altimate/review/telemetry"
-import type { ReviewMode } from "../../altimate/review/verdict"
+import type { ReviewMode, VerdictEnvelope } from "../../altimate/review/verdict"
 import type { Severity } from "../../altimate/review/finding"
 
 /**
@@ -211,10 +211,22 @@ export const ReviewCommand = cmd({
       }
       // altimate_change end
 
-      // Gate: exit non-zero when blocking, so CI fails the check.
-      if (env.mode === "gate" && env.verdict === "REQUEST_CHANGES") {
-        process.exitCode = 2
-      }
+      const code = reviewExitCode(env)
+      if (code) process.exitCode = code
     })
   },
 })
+
+/** Exit code when the review hit an internal exception (see `internalFailure`). */
+export const EXIT_INTERNAL_FAILURE = 3
+/** Exit code in gate mode when the verdict blocks. */
+export const EXIT_BLOCKED = 2
+
+/** The process exit code for a completed review: an internal failure fails the
+ *  job in every mode (an uncaught exception did, before failures were caught
+ *  and reported); gate mode also fails it on a blocking verdict. */
+export function reviewExitCode(env: Pick<VerdictEnvelope, "mode" | "verdict" | "internalFailure">): number {
+  if (env.internalFailure) return EXIT_INTERNAL_FAILURE
+  if (env.mode === "gate" && env.verdict === "REQUEST_CHANGES") return EXIT_BLOCKED
+  return 0
+}
