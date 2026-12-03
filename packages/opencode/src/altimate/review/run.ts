@@ -10,14 +10,17 @@ import {
   type ResolvedBase,
   gitRepoRoot,
   manifestHash,
+  resolveHeadRef,
   showAtRef,
+  workingTreeMatchesCommit,
 } from "./git"
-import { makeCompiledResolver, dbtProjectName, dbtProjectLayout } from "./compiled"
+import { makeCompiledResolver, dbtProjectName, dbtProjectLayout, compiledHeadDirs, disabledModelPaths, projectCompiledDir } from "./compiled"
 import { scopeToProject } from "./diff-filter"
 import { buildCatalogSchemaContext } from "./schema-context"
 import { createDispatcherRunner } from "./runner"
 import { runReview } from "./orchestrate"
 import { runAiReview } from "./ai-review"
+import { knownReviewers, TIER_LANES } from "./risk-tier"
 import type { ReviewMode, VerdictEnvelope } from "./verdict"
 import type { ChangedFile } from "./diff-filter"
 
@@ -175,46 +178,70 @@ async function detectStaleManifest(manifestAbs: string, changed: ChangedFile[], 
   try {
     const manifestMtime = (await stat(manifestAbs)).mtimeMs
     for (const f of changed) {
-      // For renamed files, the OLD path is what the manifest still knows about;
-      // check both sides so both a rename-away and a rename-to a
-      // manifest-affecting shape trigger the signal.
-      const paths: string[] = [f.path]
-      if (f.status === "renamed" && f.oldPath) paths.push(f.oldPath)
-      if (!paths.some(isManifestAffecting)) continue
-
-      // Deleted / renamed files no longer exist at their old path on disk, so
-      // stat would fail. The manifest still references them though, so the
-      // metadata is stale by definition — fire immediately.
-      if (f.status === "deleted" || f.status === "renamed") {
+      const why = await staleFor(manifestMtime, f, fsRoot)
+      if (why) {
         process.stderr.write(
-          `⚠️  manifest ${manifestAbs} appears stale — ${f.status} \`${f.path}\` is a manifest-affecting path. ` +
+          `⚠️  manifest ${manifestAbs} appears stale — ${why}. ` +
             `Re-run \`dbt compile\` (or \`dbt build\`) to refresh before reviewing.\n`,
         )
         return true
-      }
-
-      // `changed` paths are repo-root relative (from `git diff --name-status`),
-      // so root at the git top-level rather than the caller's cwd. When the
-      // CLI is invoked from a subdir the naive path.join(cwd, rel) points at
-      // a non-existent path and the stale check silently no-ops.
-      const abs = path.isAbsolute(f.path) ? f.path : path.join(fsRoot, f.path)
-      try {
-        const changedMtime = (await stat(abs)).mtimeMs
-        if (changedMtime > manifestMtime) {
-          process.stderr.write(
-            `⚠️  manifest ${manifestAbs} appears stale — ${f.path} was modified after the manifest was written. ` +
-              `Re-run \`dbt compile\` (or \`dbt build\`) to refresh before reviewing.\n`,
-          )
-          return true
-        }
-      } catch {
-        /* file not on disk for an added/modified entry — skip (rare race) */
       }
     }
   } catch {
     /* manifest unreadable → detectDialect will have already returned undefined */
   }
   return false
+}
+
+/** Why the manifest predates changed file `f`, or undefined when it does not. */
+async function staleFor(manifestMtime: number, f: ChangedFile, fsRoot: string): Promise<string | undefined> {
+  // For renamed files, the OLD path is what the manifest still knows about;
+  // check both sides so both a rename-away and a rename-to a
+  // manifest-affecting shape trigger the signal.
+  const paths: string[] = [f.path]
+  if (f.status === "renamed" && f.oldPath) paths.push(f.oldPath)
+  if (!paths.some(isManifestAffecting)) return undefined
+
+  // Deleted / renamed files no longer exist at their old path on disk, so
+  // stat would fail. The manifest still references them though, so the
+  // metadata is stale by definition — fire immediately.
+  if (f.status === "deleted" || f.status === "renamed") return `${f.status} \`${f.path}\` is a manifest-affecting path`
+
+  // `changed` paths are repo-root relative (from `git diff --name-status`),
+  // so root at the git top-level rather than the caller's cwd. When the
+  // CLI is invoked from a subdir the naive path.join(cwd, rel) points at
+  // a non-existent path and the stale check silently no-ops.
+  const abs = path.isAbsolute(f.path) ? f.path : path.join(fsRoot, f.path)
+  try {
+    if ((await stat(abs)).mtimeMs > manifestMtime) return `${f.path} was modified after the manifest was written`
+  } catch {
+    /* file not on disk for an added/modified entry — skip (rare race) */
+  }
+  return undefined
+}
+
+/** Changed files the manifest may not describe: written after it, or not
+ *  readable on disk. Judged by mtime alone, whatever the directory (a project's
+ *  `model-paths` can be anything) and whether renamed or added (a manifest
+ *  compiled after a move knows the new path). */
+async function filesNewerThanManifest(manifestAbs: string, changed: ChangedFile[], fsRoot: string): Promise<Set<string>> {
+  const out = new Set<string>()
+  let manifestMtime: number
+  try {
+    manifestMtime = (await stat(manifestAbs)).mtimeMs
+  } catch {
+    return out // no manifest: it lists no model as disabled, so nothing is exempted
+  }
+  for (const f of changed) {
+    if (f.status === "deleted") continue
+    const abs = path.isAbsolute(f.path) ? f.path : path.join(fsRoot, f.path)
+    try {
+      if ((await stat(abs)).mtimeMs > manifestMtime) out.add(f.path)
+    } catch {
+      out.add(f.path)
+    }
+  }
+  return out
 }
 
 export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise<VerdictEnvelope> {
@@ -234,8 +261,13 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
   // the diff, and every "old" file version, come from the commit the PR
   // branched from, so commits the target gained since never leak in as changes.
   const needGit = !opts.changedFiles || !opts.getContent
+  // `--head` is resolved to a commit once and every later read uses that SHA:
+  // a branch that advances mid-run must not mix two commits' content into one
+  // review. A ref the checkout lacks (a shallow CI clone) is fetched; one that
+  // cannot be is reported as such.
+  const head = needGit && opts.head ? await resolveHeadRef(opts.head, opts.cwd) : opts.head
   const resolved: ResolvedBase | undefined = needGit
-    ? await resolveReviewBase({ cwd: opts.cwd, base: opts.base, head: opts.head })
+    ? await resolveReviewBase({ cwd: opts.cwd, base: opts.base, head })
     : undefined
 
   // The policy (.altimate/review.yml) comes from the BASE commit, so the PR
@@ -270,6 +302,14 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
     throw new Error("--force-tier is disabled by `allowForceTier: false` in the base branch's .altimate/review.yml")
   }
   if (opts.manifestPath) config.manifestPath = opts.manifestPath
+  const reviewers = knownReviewers(config.reviewers)
+  if (reviewers.unknown.length) {
+    process.stderr.write(
+      `⚠️  reviewers ignored, they select no review lane: ${reviewers.unknown.join(", ")} ` +
+        `(lanes: ${TIER_LANES.full.join(", ")}).\n`,
+    )
+    config.reviewers = reviewers.lanes
+  }
   // `--mode` / `--severity` come from the PR-editable workflow. Against a base
   // policy they may only tighten it: they cannot turn `gate` into `comment`
   // or hide severities the base policy surfaces.
@@ -335,7 +375,7 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
     process.stderr.write(`ℹ️  review base: ${resolved.ref} (${resolved.source}), merge-base ${resolved.sha.slice(0, 12)}\n`)
   }
   const base = resolved?.sha ?? opts.base ?? ""
-  const collected = opts.changedFiles ?? (await collectChangedFiles({ base, head: opts.head, cwd: opts.cwd }))
+  const collected = opts.changedFiles ?? (await collectChangedFiles({ base, head, cwd: opts.cwd }))
   const scoped = scopeToProject(collected, projectRootRel, layout)
   const changedFiles = scoped.inScope
   if (scoped.outOfScope > 0) {
@@ -349,7 +389,7 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
     changedFiles.filter((f) => f.status === "renamed" && f.oldPath).map((f) => [f.path, f.oldPath as string]),
   )
   const getContent =
-    opts.getContent ?? makeContentResolver({ base, head: opts.head, cwd: opts.cwd, renames, gitRoot })
+    opts.getContent ?? makeContentResolver({ base, head, cwd: opts.cwd, renames, gitRoot })
 
   // Freshness check: detect (and warn — non-fatal) when the manifest predates
   // change-affecting files. Runs for both the pinned-head CI shape AND the
@@ -408,9 +448,36 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
     /* keep original values on realpath failure */
   }
   const pathPrefix = path.relative(gitRootReal, dbtRootReal)
-  const getCompiled = opts.getContent
+  const compiledResolver = opts.getContent
     ? undefined
-    : makeCompiledResolver({ cwd: dbtRootReal, projectName, pathPrefix })
+    : makeCompiledResolver({
+        cwd: dbtRootReal,
+        projectName,
+        pathPrefix,
+        headDirs: await compiledHeadDirs(dbtRootReal, manifestAbs),
+        projectDir: await projectCompiledDir(dbtRootReal),
+      })
+  // dbt compiled the working tree. When `--head` names another commit, a model
+  // whose working-tree file differs from that commit's version has compiled SQL
+  // of the wrong version: it is not used, so the model reads as having no
+  // compiled head SQL instead of being analysed against another commit's SQL.
+  const checkedOut = head ? await resolveHeadRef("HEAD", opts.cwd).catch(() => undefined) : undefined
+  const getCompiled =
+    compiledResolver && head && head !== checkedOut
+      ? async (file: string, side: "old" | "new") => {
+          if (side === "new" && !(await workingTreeMatchesCommit(gitRoot, head, file))) return undefined
+          return compiledResolver(file, side)
+        }
+      : compiledResolver
+  // Manifest paths are dbt-root relative; changed-file paths are repo relative.
+  // A manifest older than the file may predate the PR enabling the model, so
+  // only a current manifest exempts it.
+  const disabled = disabledModelPaths(manifestAbs)
+  const newerThanManifest = disabled.size ? await filesNewerThanManifest(manifestAbs, changedFiles, gitRoot) : new Set<string>()
+  const modelPrefix = pathPrefix ? pathPrefix.replace(/\\/g, "/") + "/" : ""
+  const isDisabledModel = (file: string) =>
+    !newerThanManifest.has(file) &&
+    disabled.has(modelPrefix && file.startsWith(modelPrefix) ? file.slice(modelPrefix.length) : file)
 
   let aiDisabledReason: string | undefined
   if (opts.noAi) aiDisabledReason = "disabled by --no-ai"
@@ -424,6 +491,7 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
     runner,
     getContent,
     getCompiled,
+    isDisabledModel,
     generatedAt: new Date().toISOString(),
     manifestHash: mhash,
     modelVersion: opts.modelVersion,

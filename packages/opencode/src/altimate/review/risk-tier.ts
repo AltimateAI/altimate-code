@@ -410,7 +410,10 @@ export function classifyPR(files: ChangedFile[], opts: ClassifyOptions = {}): Ti
   return { tier: "full", reasons: [`${maxBlast} downstream models`], perFile }
 }
 
-/** Which reviewer lanes fire at each tier. */
+/** Which reviewer lanes fire at each tier. `full` names every lane: exactly
+ *  the names the orchestrator selects a lane by, so `knownReviewers` never
+ *  accepts a name that runs nothing. (Idempotency findings come from the
+ *  `dbt_patterns` lane; there is no lane of that name.) */
 export const TIER_LANES: Record<RiskTier, string[]> = {
   trivial: ["sql_quality", "dbt_patterns"],
   lite: ["sql_quality", "lineage_breakage", "semantic_change", "test_coverage", "dbt_patterns", "ai_review"],
@@ -423,8 +426,15 @@ export const TIER_LANES: Record<RiskTier, string[]> = {
     "materialization",
     "warehouse_cost",
     "test_coverage",
-    "idempotency",
     "dbt_patterns",
     "ai_review",
   ],
+}
+
+/** `reviewers` from the policy split into names that select a lane and the
+ *  rest. Any other name selects nothing, so it is dropped (and reported by the
+ *  caller) rather than silently narrowing the review to no lane at all. */
+export function knownReviewers(reviewers: string[]): { lanes: string[]; unknown: string[] } {
+  const known = new Set(TIER_LANES.full)
+  return { lanes: reviewers.filter((r) => known.has(r)), unknown: reviewers.filter((r) => !known.has(r)) }
 }

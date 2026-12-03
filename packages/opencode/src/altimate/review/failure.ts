@@ -1,0 +1,116 @@
+import { errorReason, type FailureCategory } from "./verdict"
+
+/*
+ * The one way a failure reaches public output.
+ *
+ * The PR comment, the signed envelope and telemetry never carry text from an
+ * error: an engine, git, file system or model message can quote a connection
+ * string, a row value or a token, and no masking pattern catches every shape.
+ * They carry a category from this closed set, structured facts that are not
+ * free text, and a fixed sentence written here. (One kind of text is not an
+ * error and is not covered: `tierReasons` can carry the validation message for
+ * a bad `riskTierPathTokens` value in the base branch's config.) The error
+ * itself goes to the job log (stderr) through `logDetail`, on a line that
+ * starts with the same category, check and file, so a reader can find it. The
+ * categories are `FailureCategory` in `verdict.ts`.
+ */
+
+/** Facts a failure may carry: names from this code base, a path, known constants. */
+export interface FailureFacts {
+  /** The engine check, lane or stage, by its name in this code base. */
+  check?: string
+  /** The file, repository relative. */
+  path?: string
+  side?: "head" | "base"
+  /** A known error code (`ENOENT`, `EACCES`) or a process exit code. */
+  code?: string
+  /** A time bound that ran out, in seconds. */
+  seconds?: number
+  /** The class of a data-diff failure. */
+  errorClass?: "connection" | "query" | "timeout" | "unknown"
+}
+
+export interface PublicFailure extends FailureFacts {
+  category: FailureCategory
+  /** Fixed text for the category and facts; never error text. */
+  message: string
+}
+
+const SEE_LOG = "See the job log for details."
+
+function sentence(category: FailureCategory, f: FailureFacts): string {
+  const code = f.code ? ` (${f.code})` : ""
+  switch (category) {
+    case "engine_error":
+      return `The engine call ${f.check ?? "for a check"} failed${f.errorClass ? ` (${f.errorClass} error)` : ""}. ${SEE_LOG}`
+    case "internal_error":
+      return `The review hit an internal error${f.check ? ` in ${f.check}` : ""}${code}. ${SEE_LOG}`
+    case "file_unreadable":
+      return `The ${f.side ? `${f.side} ` : ""}version of this file could not be read${code}. ${SEE_LOG}`
+    // The fetch sentences sit inside a longer error, so they end without a period.
+    case "git_fetch_failed":
+      return `git fetch failed${f.code ? ` with exit code ${f.code}` : ""}; see the job log for details`
+    case "git_fetch_timeout":
+      return `git fetch timed out${f.seconds !== undefined ? ` after ${f.seconds} s` : ""}`
+    case "ai_error":
+      return `${AI_STAGE[f.check ?? ""] ?? "the AI review failed"}. ${SEE_LOG}`
+  }
+}
+
+/** What failed in the AI lane, by stage. */
+const AI_STAGE: Record<string, string> = {
+  model: "no usable model",
+  answer: "the model's answer could not be parsed",
+  request: "the model request failed",
+}
+
+/** A Node-style error code, when the error carries a known constant. */
+function knownCode(err: unknown): string | undefined {
+  const code = (err as { code?: unknown } | null | undefined)?.code
+  return typeof code === "string" && /^E[A-Z0-9_]{2,20}$/.test(code) ? code : undefined
+}
+
+const REDACTED = "[REDACTED]"
+const WITHHELD = " (rest withheld: the message holds a credential)"
+
+/**
+ * An error as text for the job log, which is public in a public repository's
+ * CI. It is masked by `errorReason`, and once a credential is found nothing
+ * after it is printed: the masker can misjudge where a value ends (a bare
+ * value followed by a quoted one with spaces), and the rest of a message that
+ * held a credential is not needed to find the failure.
+ */
+export function logDetail(err: unknown): string {
+  const masked = errorReason(err, 2000)
+  const at = masked.indexOf(REDACTED)
+  return at === -1 ? masked : masked.slice(0, at + REDACTED.length) + WITHHELD
+}
+
+/**
+ * Record a failure: write the masked detail to the job log and return what
+ * public output may show. `err` is the error, or undefined when there is no
+ * detail beyond the facts.
+ */
+export function reportFailure(category: FailureCategory, facts: FailureFacts, err?: unknown): PublicFailure {
+  const code = facts.code ?? knownCode(err)
+  const all: FailureFacts = { ...facts, ...(code ? { code } : {}) }
+  const where = [
+    all.check && `check=${all.check}`,
+    all.path && `file=${all.path}`,
+    all.side && `side=${all.side}`,
+    all.code && `code=${all.code}`,
+  ]
+    .filter(Boolean)
+    .join(" ")
+    // A path can hold a newline, which would start a forged line in the job log.
+    .replace(/[\u0000-\u001f\u007f]/g, "?")
+  // A data-diff driver message can quote warehouse row values, which masking
+  // does not recognise: only its class is logged.
+  const detail = all.errorClass
+    ? `${all.errorClass} error; the driver message is not logged because it can quote warehouse row values`
+    : err === undefined
+      ? "no further detail"
+      : logDetail(err)
+  process.stderr.write(`altimate review: ${category}${where ? ` ${where}` : ""}: ${detail}\n`)
+  return { category, ...all, message: sentence(category, all) }
+}
