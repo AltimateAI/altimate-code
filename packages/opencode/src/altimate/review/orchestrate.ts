@@ -1355,16 +1355,19 @@ async function piiClassifyLane(
   // pre-existing column can't be told apart: never escalate to critical then,
   // unless the raw base provably lacks the output (`baseLacks`: it cannot have exposed it).
   const baseUnknown = hasOldSide(file) && !ctx.engineOldSql
-  // A base that could not be analysed leaves every column undecided, as in the
-  // fallback path: a warning that never blocks, whatever the raw base shows.
-  const baseUnanalysed = baseAbstained || baseUnresolved
+  // A base whose lineage resolved no column leaves every column undecided (a
+  // warning that never blocks). A base whose PII pass abstained may have had
+  // only part of its lineage resolved, so a column missing from that lineage is
+  // not proved new: the raw base decides, as for a base without compiled SQL.
+  // A column the raw base never mentions is new.
   for (const p of pii) {
     const classification = String(p.classification ?? "")
     const lowRiskClass = PII_LOW_RISK_CLASS.test(classification)
     const minConfidence = lowRiskClass ? PII_LOW_RISK_MIN_CONFIDENCE : PII_DEFAULT_MIN_CONFIDENCE
     if (p.confidence < minConfidence || !p.column) continue
     const col = p.column.toLowerCase()
-    const undecided = baseUnanalysed || (baseUnknown && !baseLacks(col))
+    const unanalysed = baseUnresolved || (baseAbstained && !baseLacks(col))
+    const undecided = unanalysed || (baseUnknown && !baseLacks(col))
     const highConfidence = p.confidence >= 0.9
     const severity: Severity = highExposureLayer && highConfidence && !lowRiskClass && !undecided ? "critical" : "warning"
     out.push(
@@ -1376,7 +1379,7 @@ async function piiClassifyLane(
           `This change surfaces a **${p.classification}**-classified column \`${p.column}\` ` +
           `(confidence ${(p.confidence * 100).toFixed(0)}%). Confirm masking / access policy before merging to a non-restricted schema` +
           (p.masking ? `; suggested masking: \`${p.masking}\`.` : ".") +
-          (baseUnanalysed ? PII_UNDECIDED_BASE_UNANALYSED : ""),
+          (unanalysed ? PII_UNDECIDED_BASE_UNANALYSED : ""),
         file: file.path,
         model,
         // Without a base, exposure is undecided: `unknown` keeps these warnings
