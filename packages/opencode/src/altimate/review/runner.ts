@@ -552,6 +552,19 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
       }
     },
 
+    async modelConfig(name: string) {
+      try {
+        const raw = loadRawManifest(opts.manifestPath)
+        const hit = Object.entries<any>(raw?.nodes ?? {}).find(
+          ([id, n]) => (id.startsWith("model.") || id.startsWith("snapshot.")) && n?.name === name,
+        )
+        return hit?.[1]?.config as Record<string, unknown> | undefined
+      } catch (err) {
+        fail("modelConfig", err)
+        return undefined
+      }
+    },
+
     async isComplex(sql: string, dialect?: string): Promise<boolean> {
       // Only a tiering hint: a failure reads as "not complex" and is recorded
       // nowhere, since no check was skipped and the run must not lose approval.

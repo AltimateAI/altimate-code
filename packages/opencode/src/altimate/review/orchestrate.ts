@@ -50,6 +50,7 @@ import {
 } from "./rule-catalog"
 import { listKey, listLabel, listMirrorsModel, type ConsumerColumnList, type ConsumerListLoad } from "./consumer-lists"
 import { detectUnitTestFixtures } from "./unit-tests"
+import { incrementalFindings, snapshotFindings, snapshotYmlFindings } from "./incremental-semantics"
 import { type AiLaneStatus, type AiReviewInput, type AiReviewResult } from "./ai-review"
 import { hasInternalFailure, reportFailure } from "./failure"
 import { codeSpan } from "./format"
@@ -198,6 +199,8 @@ export interface ReviewRunner {
       }
     | undefined
   >
+  /** A model's or snapshot's merged dbt `config` from the manifest (project + yml + inline). */
+  modelConfig?(name: string): Promise<Record<string, unknown> | undefined>
   /** Column-lineage edges for a query: source `"table"."col"` → target output column. */
   columnLineage?(sql: string, dialect: string): Promise<Array<{ source: string; target: string }>>
   /** Classify a set of column names as PII (Email/SSN/…) with confidence + masking. */
@@ -925,6 +928,45 @@ function consumerListLane(ctx: ModelContext, lists: ConsumerColumnList[], abstai
     )
   }
   return out
+}
+
+/** Incremental / table-replace semantics (incremental-semantics.ts). */
+async function incrementalSemanticsLane(
+  ctx: ModelContext,
+  runner: ReviewRunner,
+  dialect: string,
+  dialectKnown: boolean,
+  prText: string,
+  sliceVars: string[],
+  abstain: (reason: string) => void,
+  blockingRules: string[],
+): Promise<Finding[]> {
+  const { file, newSql, oldSql } = ctx
+  if (!newSql || file.status === "deleted") return []
+  const model = modelNameFromPath(file.path)
+  // Looked up by file first, as the consumer lane does: a versioned or package
+  // model is found under its own node.
+  const consumers = await runner.modelConsumers?.(model, file.path)
+  return incrementalFindings({
+    file,
+    model,
+    newSql,
+    oldSql: hasOldSide(file) ? oldSql : undefined,
+    manifestConfig: await runner.modelConfig?.(model),
+    added: splitDiff(file.diff).added,
+    dialect,
+    dialectKnown,
+    prText,
+    hasExposures: !!consumers?.exposures.length,
+    sliceVars,
+    columnDelta: () => columnDelta(ctx),
+    outputColumns: () => {
+      const cols = ctx.engineNewSql ? outputColumns(ctx.engineNewSql) : undefined
+      return cols && [...cols]
+    },
+    abstain,
+    blockingRules,
+  })
 }
 
 /**
@@ -1782,14 +1824,13 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   // undefined per file and no promotion fires.
   //
   // `compilePathTokenResolver` throws on an unknown `preset:<name>` (typo
-  // guard, cubic + harness-bot P2). Catch that here so a single config
+  // guard). Catch that here so a single config
   // typo in `.altimate/review.yml` doesn't crash every review run in the
   // project's CI — surface the error to stderr AND propagate a
   // `configError` reason into the envelope so the reader can see what
   // broke. The review continues with no path-token promotion (the
   // conservative safe fallback), so users notice their opt-in is dead
-  // rather than getting silent auto-approve on billing/PCI/etc. paths
-  // (cubic-review P2 on PR #1028 risk-tier.ts:134).
+  // rather than getting silent auto-approve on billing/PCI/etc. paths.
   let pathTokenCategoryOf: ((p: string) => string | undefined) | undefined
   let pathTokenConfigError: string | undefined
   try {
@@ -1846,6 +1887,7 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
       unverified.push({ path: REVIEW_POLICY_PATH, reason: `consumerColumnLists: ${reason}`, kind: "abstained" })
     for (const d of input.consumerLists.dropped ?? []) unverified.push({ ...d, kind: "abstained" })
   }
+  const prText = [input.prTitle, input.prBody].filter(Boolean).join("\n")
   // New content of the PR's changed schema files, read once and only if a lane asks.
   let ymlText: Promise<string[]> | undefined
   const changedYmlText = () =>
@@ -2205,6 +2247,20 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
       )
       tasks.push(lexicalLane(ctx.file, input.runner))
     }
+    if (lanes.has("dbt_patterns") || lanes.has("materialization")) {
+      tasks.push(
+        incrementalSemanticsLane(
+          ctx,
+          input.runner,
+          dialect,
+          !!input.dialectKnown,
+          prText,
+          input.config.incrementalSliceVars,
+          (reason) => unverified.push({ path: ctx.file.path, reason, kind: "abstained" }),
+          input.rubric.blockingRules,
+        ),
+      )
+    }
     // dbt config/Jinja lint (materialization / incremental / contract) — gate on its
     // own concerns, not just dbt_patterns, so it isn't silently dropped on a tier that
     // enables those concerns without dbt_patterns.
@@ -2256,6 +2312,31 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     all.push(await prLevel("topology_equivalence", topologyEquivalenceLane(modelFiles, input.runner, getCompiled, dialect)))
   }
 
+  // Snapshot definitions: a changed `check_cols`/strategy or query on an existing snapshot.
+  if (lanes.has("dbt_patterns") || lanes.has("materialization")) {
+    const snapshots = reviewable.filter((f) => f.kind === "snapshot" && f.status !== "deleted" && f.status !== "added")
+    const sets = await Promise.all(
+      snapshots.map(async (file) => {
+        try {
+          const [oldSql, newSql] = await Promise.all([getContent?.(file.oldPath ?? file.path, "old"), getContent?.(file.path, "new")])
+          // A side that could not be read leaves the snapshot not reviewed, not clean.
+          if (getContent) {
+            if (oldSql === undefined) failedFile(file, undefined, "base")
+            if (newSql === undefined) failedFile(file, undefined, "head")
+          }
+          if (!newSql) return []
+          const model = modelNameFromPath(file.path)
+          const manifestConfig = await input.runner.modelConfig?.(model)
+          return snapshotFindings({ file, model, newSql, oldSql, prText, manifestConfig, blockingRules: input.rubric.blockingRules })
+        } catch (err) {
+          failedFile(file, err)
+          return []
+        }
+      }),
+    )
+    for (const findings of sets) all.push(findings)
+  }
+
   // Abstentions of calls made outside one file's lanes (pre-compute, the PR-level
   // lanes) belong to the changed model whose SQL could not be parsed.
   const sqlKey = (sql: string | undefined) => sql?.trim().replace(/;\s*$/, "")
@@ -2295,7 +2376,7 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   // as a finding; the earlier `status === "modified"` gate silently skipped
   // renames. A whole schema.yml being DELETED removes every test declared in
   // it — an even bigger removal — so the detector runs against `oldContent`
-  // vs an empty new document (cubic-review P2).
+  // vs an empty new document.
   //
   // `newContent` fetch is skipped for deleted files (nothing at HEAD to read;
   // git-show would fail).
@@ -2325,6 +2406,9 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
             ...(getContent && file.status !== "added" && oldContent === undefined
               ? []
               : detectUnitTestFixtures(file, oldContent, newContent)),
+            ...snapshotYmlFindings(file, oldContent, newContent, (reason) =>
+              unverified.push({ path: file.path, reason, kind: "abstained" }),
+            ),
           ]
         } catch (err) {
           // One malformed schema file degrades that file only.

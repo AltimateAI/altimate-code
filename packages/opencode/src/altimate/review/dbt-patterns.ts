@@ -238,6 +238,41 @@ const detectDedupTie: Detector = (c) => {
   })
 }
 
+// 9b. Dedup ordered ONLY by a load/ingestion timestamp. Rows loaded in one batch
+// share that value, so which version survives is arbitrary (SCD2 versions ranked
+// by `ingestion_timestamp` alone). A business column (`updated_at`) stays
+// silent, and so do loader sync columns (`_fivetran_synced`, `_airbyte_*`):
+// ordering by them is the standard staging idiom and ties are rare per key.
+const LOAD_TS_RE =
+  /^(_?(ingest(ion|ed)?|load(ed)?|etl|extract(ed)?|batch)(_at|_ts|_time|_timestamp|_date|_dt)|_?(ingestion|load|etl|batch)_timestamp|_loaded_at)$/i
+const detectDedupLoadTimestamp: Detector = (c) => {
+  for (const line of c.added) {
+    const s = stripComments(line)
+    const m = /row_number\s*\(\s*\)\s*over\s*\(([^)]*)\)/i.exec(s)
+    if (!m) continue
+    const order = /order\s+by\s+(.+)$/i.exec(m[1])?.[1]
+    if (!order) continue
+    const keys = order.split(",").map((k) => k.trim().replace(/\s+(asc|desc)\b.*$/i, "").replace(/\s+nulls\s+(first|last)$/i, ""))
+    if (keys.length !== 1) continue
+    const col = keys[0].split(".").pop()!.replace(/["`]/g, "")
+    if (!LOAD_TS_RE.test(col)) continue
+    return makeFinding({
+      severity: "suggestion",
+      category: "dedup",
+      title: `${c.model}: dedup ordered only by load timestamp \`${col}\``,
+      body:
+        `\`row_number()\` is ordered only by \`${col}\`. Rows loaded in the same batch share it, so which version survives is ` +
+        "arbitrary and can change between runs. Order by the source's own change time first and add a unique tie-breaker.",
+      file: c.file.path,
+      model: c.model,
+      confidence: "high",
+      evidence: { tool: "dbt-patterns", result: { rule: "dedup_load_timestamp_only", line: line.trim() } },
+      ruleKey: "dedup:load-timestamp-only",
+    })
+  }
+  return null
+}
+
 // 11. Function/cast wrapped around a column in an added WHERE — defeats partition pruning.
 const detectPartitionFunction: Detector = (c) => {
   const hit = c.added.find((l) => {
@@ -729,6 +764,7 @@ const MODEL_DETECTORS: Detector[] = [
   detectFanout,
   detectNotIn,
   detectDedupTie,
+  detectDedupLoadTimestamp,
   detectPartitionFunction,
   detectCountDistinct,
   detectPiiIntoMart,
@@ -841,7 +877,7 @@ function extractTestOccurrences(doc: unknown): Set<string> {
         if (n === "relationships" && t && typeof t === "object") {
           const args = (t as Record<string, unknown>)[name]
           // dbt 1.10.5+ nests test args under `arguments:`; earlier versions
-          // put them at the top level of the test's value map (cubic-review P3).
+          // put them at the top level of the test's value map.
           const argsObj =
             args && typeof args === "object" ? (args as Record<string, unknown>) : undefined
           const nested =
@@ -927,8 +963,7 @@ function extractTestOccurrences(doc: unknown): Set<string> {
  * A `dbt_utils.unique_combination_of_columns` test names N columns as the
  * declared grain. If any grain column lacks `not_null` coverage, a NULL
  * grain-key silently passes the uniqueness test — the guardrail is toothless.
- * `DBT_GUIDELINES.md` in the corpus repo states this as a hard rule; kilo
- * catches it, we didn't.
+ * `DBT_GUIDELINES.md` in the corpus repo states this as a hard rule.
  *
  * Coverage sources (either counts):
  *  - `constraints: [{type: not_null}]` on the column — enforced by the
@@ -958,8 +993,7 @@ export interface GrainKeyGap {
  * miss vector when omitted. Sources declare table-level `columns:` + tests
  * on their `tables[]` entries, so we descend one level. Seeds are covered
  * for symmetry with `extractTestOccurrences` — grain-key tests on a seed
- * are rare but legal (altimate-harness-bot review, PR #1029
- * dbt-patterns.ts:963).
+ * are rare but legal.
  */
 function iterateGrainEntities(d: Record<string, unknown>): Array<{ name: string; body: Record<string, unknown> }> {
   const out: Array<{ name: string; body: Record<string, unknown> }> = []
@@ -977,7 +1011,7 @@ function iterateGrainEntities(d: Record<string, unknown>): Array<{ name: string;
   // `name` + `columns` + `tests`/`data_tests`, matching the model shape.
   // Qualify with the enclosing source name (`<source>.<table>`) so two
   // sources with a table of the same name don't conflate in change-scoping
-  // OR finding fingerprint (cubic-review P2 on PR #1029).
+  // OR finding fingerprint.
   const sources = d.sources
   if (Array.isArray(sources)) {
     for (const s of sources) {
@@ -1003,8 +1037,7 @@ function iterateGrainEntities(d: Record<string, unknown>): Array<{ name: string;
  * scope grain-gap findings to entities whose grain declaration actually
  * changed between the base and head of the PR — otherwise a housekeeping
  * edit (adding a description, bumping a meta tag) surfaces every
- * pre-existing gap in the file and trains reviewers to suppress the rule
- * (altimate-harness-bot review, PR #1029 dbt-patterns.ts:1099).
+ * pre-existing gap in the file and trains reviewers to suppress the rule.
  */
 function extractGrainDeclarations(doc: unknown): Map<string, Set<string>> {
   const out = new Map<string, Set<string>>()
@@ -1299,7 +1332,7 @@ export function detectSchemaYmlPatterns(
   // Deleting a whole schema.yml removes every test declared in it — arguably
   // a bigger removal than dropping a single test. Treat the new side as empty
   // and diff the old document against `{}` so every prior test surfaces as a
-  // removal (cubic-review P2). Requires `oldContent` from the caller.
+  // removal. Requires `oldContent` from the caller.
   const isDeletedFile = file.status === "deleted"
 
   // PREFERRED: structural YAML diff when we have both sides' content.
@@ -1386,8 +1419,7 @@ export function detectSchemaYmlPatterns(
       // (`combination_of_columns` set) actually changed between the base
       // and head of this PR. A housekeeping edit — adding a description,
       // bumping a meta tag — must not surface pre-existing gaps on
-      // unrelated entities; that trains reviewers to suppress the rule
-      // (altimate-harness-bot review, PR #1029 dbt-patterns.ts:1099).
+      // unrelated entities; that trains reviewers to suppress the rule.
       // When there's no old side (added file), every entity counts as
       // changed and every gap surfaces.
       if (!isDeletedFile && newDoc !== undefined) {
@@ -1522,7 +1554,7 @@ export function detectSchemaYmlPatterns(
         file: file.path,
         // Surface the extracted attribution on the top-level Finding so
         // downstream consumers (dedupe, formatting, telemetry) see it —
-        // not just inside `evidence.result` (cubic-review P3).
+        // not just inside `evidence.result`.
         model: r.model || undefined,
         column: r.column || undefined,
         confidence: "high",

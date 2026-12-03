@@ -303,6 +303,7 @@ riskTierPathTokens:           # OFF by default — see "Risk-tier path tokens" b
   pii: [ssn, email, phone]    # or supply your own case-insensitive tokens
 allowForceTier: true          # set false in gate CI: --force-tier is then rejected
 checkContractColumns: false   # opt-in: new columns missing from an enforced contract (CI that doesn't run `dbt build`)
+incrementalSliceVars: []      # opt-in: vars that pick one slice per incremental run (e.g. [tenant])
 consumerColumnLists: []       # OFF by default — see "Consumers outside dbt" below
 rubric:
   blockOn: [lineage_breakage, contract_violation, pii_exposure, semantic_change]
@@ -713,6 +714,56 @@ The deterministic rules group into four families:
 - **dbt unit tests.** A unit test whose `given` inputs are all `rows: []` is
   reported: it either never tests the model's logic, or expects rows the model has nothing to
   build from.
+- **Incremental and snapshot semantics.** Config is read from the manifest
+  (project, yml and inline, as dbt merges them) with the head's inline
+  `{{ config() }}` on top. Formatting-only edits never count as a change. A
+  model whose output columns can't be listed (a `*` over a table, an unnamed
+  expression), or a yml with snapshots that doesn't parse, is listed as not
+  fully verified instead of checked; that does not prevent approval (the
+  parser's message is not shown). A changed snapshot file that could not be
+  read is listed as failed and does prevent approval. A plan
+  named in the PR text answers the history-plan suggestion. It never removes
+  the `on_schema_change='fail'` or snapshot query warnings: it lowers them to a
+  suggestion that asks you to confirm the plan, and not at all for a rule
+  listed in `blockingRules`.
+    - an existing incremental model gains a column, or its `is_incremental()`
+      filter changes, and the PR doesn't say how existing rows are handled
+      (`--full-refresh`, a backfill, or forward-only) — a suggestion. Under
+      the default `on_schema_change='ignore'` the new column is not added on
+      incremental runs at all until a full refresh;
+    - an inline `partition_by` changes on an incremental model (needs a full
+      refresh). Only a value the base sets inline is compared; equivalent
+      spellings (dict key order, `'d'` and `['d']`) are not a change;
+    - `on_schema_change='fail'` and the change adds or removes columns, so the
+      first incremental run after merge fails;
+    - a snapshot's inline `check_cols` or `strategy` changes (a `.sql`
+      snapshot's `{{ config() }}`, or a dbt 1.9+ yml snapshot's `config`),
+      which can version every row on the next run. `check_cols` compares as a
+      set;
+    - a `check` snapshot's query changes and the PR doesn't say how history is
+      handled: rows the new query computes differently are versioned on the
+      next run. A `timestamp` snapshot, or one whose strategy can't be read,
+      is not reported;
+    - `row_number()` dedup ordered only by a load timestamp (`loaded_at`,
+      `ingestion_timestamp`) — a suggestion; loader sync columns such as
+      `_fivetran_synced` are not flagged.
+- **Opt-in: per-slice incremental runs.** For projects that run one slice per
+  invocation (a tenant or region chosen by a var), list those vars:
+  `incrementalSliceVars: [tenant]`. A `delete+insert` or `merge` model filtered
+  by one of them must include the filtered column in `unique_key`, or one
+  slice's run deletes or overwrites another's rows. A model with a
+  `unique_key` and no `incremental_strategy` runs the adapter's default, which
+  merges on the key on Snowflake and BigQuery and deletes and re-inserts on it
+  on Postgres and Redshift; other adapters are not checked for this case. When
+  the key is computed (a hash or an expression) or is not a column the model
+  passes through, it may already cover the slice, so the finding is a
+  suggestion.
+- **Adapter-dependent advice** fires only where the adapter table establishes
+  the behavior. On Trino, `on_table_exists='replace'` with an enforced contract
+  runs `create or replace` then `insert`, and `drop` removes the table during
+  the build, so readers outside dbt can see an empty or missing table (a
+  suggestion). `unique_key` and strategy changes are covered by the engine's
+  `DBT011`/`DBT012`.
 - **dbt config / Jinja (`DBT0xx`).** A core **minijinja** parser reads
   `{{ config(...) }}` and the model body: incremental model without an
   `is_incremental()` guard, `merge`/`delete+insert` without a `unique_key`,
