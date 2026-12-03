@@ -7,9 +7,11 @@ import { errorReason, type FailureCategory } from "./verdict"
  * error: an engine, git, file system or model message can quote a connection
  * string, a row value or a token, and no masking pattern catches every shape.
  * They carry a category from this closed set, structured facts that are not
- * free text, and a fixed sentence written here. (One kind of text is not an
- * error and is not covered: `tierReasons` can carry the validation message for
- * a bad `riskTierPathTokens` value in the base branch's config.) The error
+ * free text, and a fixed sentence written here. One exception, as on main:
+ * `tierReasons` can carry the message of the validation error thrown for a bad
+ * `riskTierPathTokens` value in the base branch's config, and it reaches the
+ * comment and the envelope. That message is config text, not driver or
+ * provider output. The error
  * itself goes to the job log (stderr) through `logDetail`, on a line that
  * starts with the same category, check and file, so a reader can find it. The
  * categories are `FailureCategory` in `verdict.ts`.
@@ -71,14 +73,14 @@ function knownCode(err: unknown): string | undefined {
 }
 
 const REDACTED = "[REDACTED]"
-const WITHHELD = " (rest withheld: the message holds a credential)"
+const WITHHELD = " (rest withheld after a masked value)"
 
 /**
  * An error as text for the job log, which is public in a public repository's
- * CI. It is masked by `errorReason`, and once a credential is found nothing
- * after it is printed: the masker can misjudge where a value ends (a bare
- * value followed by a quoted one with spaces), and the rest of a message that
- * held a credential is not needed to find the failure.
+ * CI. It is masked by `errorReason`, and nothing after the first masked value
+ * is printed: the masker can misjudge where a value ends (a bare value
+ * followed by a quoted one with spaces), and the rest of the message is not
+ * needed to find the failure.
  */
 export function logDetail(err: unknown): string {
   const masked = errorReason(err, 2000)
@@ -113,4 +115,11 @@ export function reportFailure(category: FailureCategory, facts: FailureFacts, er
       : logDetail(err)
   process.stderr.write(`altimate review: ${category}${where ? ` ${where}` : ""}: ${detail}\n`)
   return { category, ...all, message: sentence(category, all) }
+}
+
+/** True when some failure is an exception in the review's own code. Decided by
+ *  category, never by which list an entry is in: an engine failure or an
+ *  unreadable file exits as before, whatever collected it. */
+export function hasInternalFailure(entries: ReadonlyArray<{ category?: FailureCategory }>): boolean {
+  return entries.some((e) => e.category === "internal_error")
 }

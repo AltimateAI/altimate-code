@@ -218,7 +218,7 @@ describe("an AI-lane error reaches the comment as fixed text, its message only t
     const line = logged.find((l) => l.startsWith("altimate review: ai_error check=request:"))
     expect(line).toContain(marker)
     expect(line).not.toContain(pass)
-    expect(line).toContain("(rest withheld: the message holds a credential)")
+    expect(line).toContain("(rest withheld after a masked value)")
     expect(line).not.toContain("and more")
   })
 })

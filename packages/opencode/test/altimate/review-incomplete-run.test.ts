@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test"
-import { chmodSync, writeFileSync } from "node:fs"
+import { chmodSync, readFileSync, writeFileSync } from "node:fs"
 import { execFileSync } from "node:child_process"
 import path from "node:path"
 import { runReview, type ReviewRunner } from "../../src/altimate/review/orchestrate"
@@ -9,7 +9,7 @@ import { createDispatcherRunner, isParseFailure } from "../../src/altimate/revie
 import { Dispatcher } from "../../src/altimate/native"
 import { buildEnvelope, computeIdealVerdict, errorReason, type VerdictEnvelope } from "../../src/altimate/review/verdict"
 import { coverageNotes, renderSummary, verdictHeadline } from "../../src/altimate/review/format"
-import { resolveHeadRef, resolveReviewBase } from "../../src/altimate/review/git"
+import { FetchInterrupted, resolveHeadRef, resolveReviewBase } from "../../src/altimate/review/git"
 import { knownReviewers, TIER_LANES } from "../../src/altimate/review/risk-tier"
 import { tmpdir } from "../fixture/fixture"
 
@@ -1381,8 +1381,9 @@ describe.skipIf(process.platform === "win32")("network fetches of the target bra
     process.on("SIGINT", host)
     const savedPath = process.env.PATH
     process.env.PATH = `${bin.path}${path.delimiter}${savedPath}`
+    let pending: Promise<{ result: unknown; log: string }> | undefined
     try {
-      const pending = captureLog(() => resolveHeadRef("origin/feature", tmp.path, 60000).catch((e: Error) => e))
+      pending = captureLog(() => resolveHeadRef("origin/feature", tmp.path, 60000).catch((e: Error) => e))
       for (let i = 0; i < 100 && running() === 0; i++) await new Promise((resolve) => setTimeout(resolve, 50))
       expect(running()).toBe(1)
       process.emit("SIGINT", "SIGINT")
@@ -1393,6 +1394,15 @@ describe.skipIf(process.platform === "win32")("network fetches of the target bra
       expect(running()).toBe(0)
       expect(process.listenerCount("SIGINT")).toBe(1)
     } finally {
+      // A failed assertion must not leave the fetch pending or its sleep running:
+      // interrupt it (a no-op once it settled), wait for it, then kill leftovers.
+      process.emit("SIGINT", "SIGINT")
+      await pending?.catch(() => undefined)
+      try {
+        execFileSync("pkill", ["-f", `sleep ${marker}`])
+      } catch {
+        // Nothing left to kill.
+      }
       process.env.PATH = savedPath
       process.removeListener("SIGINT", host)
     }
@@ -1427,6 +1437,64 @@ describe.skipIf(process.platform === "win32")("network fetches of the target bra
       ).rejects.toThrow(/not available locally \(git fetch timed out after 0\.5 s\)/)
     } finally {
       process.env.PATH = savedPath
+    }
+  }, 20000)
+
+  test("SIGINT while deepening the head stops the deepen loop", async () => {
+    await using origin = await tmpdir({ git: true })
+    await using clone = await tmpdir()
+    await using bin = await tmpdir()
+    const g = (cwd: string, ...a: string[]) => execFileSync("git", a, { cwd }).toString().trim()
+    const main = g(origin.path, "rev-parse", "--abbrev-ref", "HEAD")
+    g(origin.path, "checkout", "-q", "-b", "pr")
+    for (const n of [1, 2]) {
+      writeFileSync(path.join(origin.path, `f${n}.sql`), `select ${n}\n`)
+      g(origin.path, "add", "-A")
+      g(origin.path, "commit", "-qm", `pr ${n}`)
+    }
+    execFileSync("git", ["clone", "-q", "--depth", "1", "--branch", "pr", `file://${origin.path}`, clone.path])
+    const realGit = execFileSync("which", ["git"]).toString().trim()
+    const calls = path.join(bin.path, "fetches.log")
+    const marker = `26.${process.pid % 1000}${Math.floor(Math.random() * 1000)}`
+    // Every fetch is logged; the head deepen (last argument: the head's SHA) stalls.
+    writeFileSync(
+      path.join(bin.path, "git"),
+      `#!/bin/sh\nif [ "$1" = fetch ]; then eval last=\\\${$#}; echo "$last" >> "${calls}"; if [ \${#last} -eq 40 ]; then sleep ${marker} & wait; exit 1; fi; fi\nexec "${realGit}" "$@"\n`,
+    )
+    chmodSync(path.join(bin.path, "git"), 0o755)
+    const running = () =>
+      execFileSync("ps", ["-axo", "command"]).toString().split("\n").filter((l) => l.trim() === `sleep ${marker}`).length
+    // The host's own handler keeps the process alive, so only the rejection can stop the loop.
+    const host = () => {}
+    process.on("SIGINT", host)
+    const savedPath = process.env.PATH
+    process.env.PATH = `${bin.path}${path.delimiter}${savedPath}`
+    let pending: Promise<unknown> | undefined
+    try {
+      pending = resolveReviewBase({ cwd: clone.path, env: { GITHUB_BASE_REF: main }, fetchTimeoutMs: 15000 }).catch(
+        (e: Error) => e,
+      )
+      for (let i = 0; i < 100 && running() === 0; i++) await new Promise((resolve) => setTimeout(resolve, 50))
+      expect(running()).toBe(1)
+      process.emit("SIGINT", "SIGINT")
+      const err = await pending
+      expect(err).toBeInstanceOf(FetchInterrupted)
+      expect((err as Error).message).toBe("git fetch interrupted by SIGINT")
+      await new Promise((resolve) => setTimeout(resolve, 300))
+      // The interrupted head deepen was the last fetch: no further depth was tried.
+      const lines = readFileSync(calls, "utf8").trim().split("\n")
+      expect(lines.at(-1)).toHaveLength(40)
+      expect(lines.filter((l) => l.length === 40)).toHaveLength(1)
+    } finally {
+      process.emit("SIGINT", "SIGINT")
+      await pending
+      try {
+        execFileSync("pkill", ["-f", `sleep ${marker}`])
+      } catch {
+        // Nothing left to kill.
+      }
+      process.env.PATH = savedPath
+      process.removeListener("SIGINT", host)
     }
   }, 20000)
 

@@ -441,7 +441,7 @@ export function coverageNotes(env: VerdictEnvelope, maxChars = Infinity): string
     const paths = env.scope.disabledModels
     notes.push(
       `${paths.length} model(s) disabled in this manifest: dbt does not build them, so no compiled SQL is expected; ` +
-        "the checks that read the model's own SQL still ran: " +
+        "the catalog and dbt-pattern checks still ran; the PII and engine checks need compiled SQL: " +
         `${paths.slice(0, 5).map(codeSpan).join(", ")}${paths.length > 5 ? ` and ${paths.length - 5} more` : ""}.`,
     )
   }

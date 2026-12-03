@@ -29,6 +29,15 @@ const STDERR_TAIL = 4096
 const FETCH_TIMED_OUT = "git fetch timed out"
 const timedOut = (e: unknown) => e instanceof Error && e.message.startsWith(FETCH_TIMED_OUT)
 
+/** A fetch stopped by SIGINT or SIGTERM: the run is being cancelled, so no
+ *  caller may retry or carry on with another fetch. */
+export class FetchInterrupted extends Error {
+  constructor(readonly signal: NodeJS.Signals) {
+    super(`git fetch interrupted by ${signal}`)
+    this.name = "FetchInterrupted"
+  }
+}
+
 /** A failed fetch for the "not available locally" error: a category and its
  *  fixed text (`git fetch timed out after N s`, `git fetch failed (exit code
  *  N)`). The detail goes to the job log: git's `fatal:` line (`fatal: …
@@ -84,7 +93,7 @@ function gitFetch(args: string[], cwd: string, timeoutMs: number): Promise<void>
       settle()
       // Settle now: with another handler keeping this process alive, the
       // caller must not wait on a child that may never report closing.
-      reject(new Error(`git fetch interrupted by ${signal}`))
+      reject(new FetchInterrupted(signal))
       if (process.listenerCount(signal) === 0) process.kill(process.pid, signal)
     }
     process.once("exit", onExit)
@@ -344,6 +353,7 @@ async function fetchTargetHistory(
       timeoutMs,
     )
   } catch (e) {
+    if (e instanceof FetchInterrupted) throw e
     throw fetchFailure(e)
   }
   if (await found()) return true
@@ -359,12 +369,16 @@ async function fetchTargetHistory(
       await deepen(["fetch", "--no-tags", `--deepen=${depth}`, "origin", target])
       if (await found()) return true
       // A head the remote does not serve (a local commit, a fork's head) is not
-      // fatal: the target's own deepening may still reach the merge-base. A
-      // timeout is: the remote is stalled, and the next deepen would stall too.
+      // fatal: git exits non-zero and the target's own deepening may still
+      // reach the merge-base. Anything else is: a timeout (the remote is
+      // stalled, and the next deepen would stall too), an interruption, or a
+      // fetch that could not start.
       await deepen(["fetch", "--no-tags", `--deepen=${depth}`, "origin", target, headSha]).catch((e) => {
-        if (timedOut(e)) throw e
+        if (timedOut(e) || e instanceof FetchInterrupted || typeof (e as { exitCode?: unknown })?.exitCode !== "number")
+          throw e
       })
     } catch (e) {
+      if (e instanceof FetchInterrupted) throw e
       throw fetchFailure(e)
     }
     if (await found()) return true
@@ -423,6 +437,7 @@ export async function resolveReviewBase(opts: ResolveBaseOptions): Promise<Resol
     let why = ""
     const fetched = async () =>
       fetchTargetHistory(target.branch, head, opts.cwd, find, opts.fetchTimeoutMs).catch((e: Error) => {
+        if (e instanceof FetchInterrupted) throw e
         why = ` (${e.message})`
         return false
       })

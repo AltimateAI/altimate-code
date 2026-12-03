@@ -474,7 +474,9 @@ function maskSecretValues(text: string): string {
 // braced one with spaces (the job-log sink in `failure.ts` withholds
 // everything after the first masked value for that reason). It also
 // over-masks: a long absolute file path reads as a blob, and the word after a
-// credential key is taken as its value.
+// credential key is taken as its value. That limits how useful the job log is:
+// long paths are over-masked, so the rest of the line is withheld (a CI
+// runner's path to a compiled model loses its file name).
 
 /** An error as one bounded line, for the job log only. No reason, comment,
  *  envelope or telemetry field carries its output: those hold a failure
@@ -528,8 +530,9 @@ export function errorReason(err: unknown, max = 200): string {
 }
 
 /** True when the run itself broke: an engine call failed, a file's review
- *  threw or its content could not be read, or a model had no compiled head SQL
- *  (its engine and PII checks were skipped). Missing findings then mean "not
+ *  threw or its content could not be read, the review's own code threw
+ *  (`internalFailure`), or a model had no compiled head SQL (its engine and PII
+ *  checks were skipped). Missing findings then mean "not
  *  checked", so the run cannot APPROVE. A check that could not parse a model
  *  (`abstained`) is not a broken run: SQL the engine does not support is
  *  common, and blocking every such PR from approval would teach people to
