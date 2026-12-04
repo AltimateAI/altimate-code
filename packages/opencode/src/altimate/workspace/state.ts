@@ -303,15 +303,19 @@ export async function readLocalBindingScoped(
 }
 
 /** `readLocalBindingScoped` for the engine overlay, which must not mistake an
- * unreadable link for an unlinked directory. Absent credentials or an absent
- * cache file still read as unbound; a credentials or cache file that is
- * present and cannot be read or parsed throws instead. */
+ * unreadable link for an unlinked directory. Absent credentials, credentials
+ * with a blank required field (signed out) or an absent cache file still read
+ * as unbound; a credentials or cache file that is present and cannot be read
+ * or parsed throws instead. */
 export async function readLocalBindingScopedStrict(
   directory: string,
 ): Promise<{ binding: CachedBinding | null; scope: string | null }> {
   if (!(await AltimateApi.isConfigured())) return { binding: null, scope: null }
-  const c = await AltimateApi.getCredentials()
-  if (!c.altimateApiKey) return { binding: null, scope: null }
+  const c = await AltimateApi.getCredentials().catch((err) => {
+    if (err instanceof AltimateApi.IncompleteCredentials) return null
+    throw err
+  })
+  if (!c?.altimateApiKey) return { binding: null, scope: null }
   const key = {
     tenant: c.altimateInstanceName,
     apiUrl: c.altimateUrl,
