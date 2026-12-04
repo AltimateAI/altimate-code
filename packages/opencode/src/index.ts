@@ -3,6 +3,9 @@ import { hideBin } from "yargs/helpers"
 // altimate_change start - stdin tool arguments
 import { foldStdinArgs } from "./altimate/tool-cli/argv"
 // altimate_change end
+// altimate_change start — core's models loader reads the catalogue this build already ships
+import "./altimate/models-snapshot-host"
+// altimate_change end
 import { RunCommand } from "./cli/cmd/run"
 import { GenerateCommand } from "./cli/cmd/generate"
 import { ConsoleCommand } from "./cli/cmd/account"
