@@ -83,6 +83,7 @@ import {
   newSideDiff,
   LANE_DEADLINE_REASON,
   maskForAi,
+  maskSourceLine,
   mayHoldCredentials,
   selectAiFiles,
   selectAiFilesByQuota,
@@ -245,6 +246,11 @@ export interface ReviewRunner {
   /** Checks that could not parse their input, in call order (method per call, and
    *  the SQL it was asked about when the call is not made inside one file's lanes). */
   abstentions?(): Array<{ method: string; sql?: string[] }>
+  /** Run `fn` as advisory AI work: every engine call made inside it, also one that settles after
+   *  `fn` returns, is counted in `advisoryFailures`, never in `failures` or `abstentions`. */
+  advisory?<T>(fn: () => Promise<T>): Promise<T>
+  /** Engine calls made by advisory AI work that threw, by method. */
+  advisoryFailures?(): Map<string, number>
   /**
    * Lexical scan (reserved-word aliases + dialect operators) — the curated lists
    * and detection live in the compiled core; this passes raw added diff lines.
@@ -1879,6 +1885,17 @@ function aiLaneFiles(files: AiReviewFile[], switches?: Partial<AiSwitches>): AiR
 /** Engine failures recorded so far, by method. */
 function engineFailureCounts(runner: ReviewRunner): Map<string, number> {
   return new Map((runner.failures?.() ?? []).map((f) => [f.method, f.count]))
+}
+
+/** Engine failures of advisory AI work so far (a runner without `advisory` records them in
+ *  `failures`, where the snapshots around the lane find them). */
+function advisoryFailureCounts(runner: ReviewRunner): Map<string, number> {
+  return new Map(runner.advisoryFailures?.() ?? [])
+}
+
+/** `fn` as advisory AI work (`ReviewRunner.advisory`), or as it is when the runner cannot tell. */
+function asAdvisory<T>(runner: ReviewRunner, fn: () => Promise<T>): Promise<T> {
+  return runner.advisory ? runner.advisory(fn) : fn()
 }
 
 /** Failures recorded between two snapshots, by method. */
@@ -3548,8 +3565,11 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
             read(file.path, "new"),
             file.status === "added" ? Promise.resolve(undefined) : read(file.oldPath ?? file.path, "old"),
           ])
-          // Snapshots and a modified dbt_project.yml already report an unreadable side below this lane.
-          const reportedElsewhere = file.kind === "snapshot" || (file.status === "modified" && /(^|\/)dbt_project\.ya?ml$/.test(file.path))
+          // An existing snapshot and a modified dbt_project.yml already report an unreadable side in
+          // their own lanes; an added snapshot is read only here, so its failure is reported here.
+          const reportedElsewhere =
+            (file.kind === "snapshot" && file.status !== "added") ||
+            (file.status === "modified" && /(^|\/)dbt_project\.ya?ml$/.test(file.path))
           if (newContent === undefined) {
             if (getContent && !reportedElsewhere) failedFile(file, undefined, "head")
             return []
@@ -4170,7 +4190,7 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
         // posted text or the envelope (`publicEvidence`).
         const line = (f.evidence?.result as { line?: unknown } | undefined)?.line
         if (typeof line !== "string") return f
-        return { ...f, evidence: { ...f.evidence!, result: { ...(f.evidence!.result as object), line: maskForAi(line)! } } }
+        return { ...f, evidence: { ...f.evidence!, result: { ...(f.evidence!.result as object), line: maskSourceLine(line)! } } }
       })
     // Per-rule posting policy: `off` rules are dropped from what is shown (and
     // so never ground the AI lane), unless `keepOff` asks for them (the verdict
@@ -4300,6 +4320,7 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     // review, so it cannot make the run unapprovable. Counted here and taken
     // out of `engineErrors` below.
     const failuresBefore = engineFailureCounts(input.runner)
+    const advisoryBefore = advisoryFailureCounts(input.runner)
     // Cards only for the files the lane will send (its file cap, or the
     // per-kind quotas in coverage mode); coverage is marked after it answers.
     const laneFiles = aiLaneFiles(aiFiles, input.aiSwitches)
@@ -4308,9 +4329,11 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     const cardOk = async (path: string) => screen.pathOk(path, await getContent?.(path, "new")?.catch(() => undefined))
     const cardsFailed =
       input.aiContextCard && anyManifest
-        ? await attachContextCards(laneFiles, input.runner, { root: input.layout?.root, ok: cardOk })
+        ? await asAdvisory(input.runner, () => attachContextCards(laneFiles, input.runner, { root: input.layout?.root, ok: cardOk }))
         : 0
-    const context = input.aiGraphContext ? await aiGraphContext(aiFiles.map((f) => f.path), input.runner, getContent, screen) : undefined
+    const context = input.aiGraphContext
+      ? await asAdvisory(input.runner, () => aiGraphContext(aiFiles.map((f) => f.path), input.runner, getContent, screen))
+      : undefined
     // Paths of the files the PR changes, for the test-gap list and the verifier's test files:
     // never the user's exclusions or a credential-named file.
     const prFiles = (input.prFiles ?? input.changedFiles.map((f) => f.path)).filter(
@@ -4372,7 +4395,8 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     try {
       const res = await untilAborted(
         () =>
-          input.aiReview!({
+          asAdvisory(input.runner, () =>
+            input.aiReview!({
             files: aiFiles,
             context,
             grounding,
@@ -4385,7 +4409,8 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
             ...(otherChecked.size ? { checkedPaths: [...otherChecked] } : {}),
             ...(input.reviewDir ? { reviewDir: input.reviewDir } : {}),
             ...(input.conventions?.length ? { conventions: input.conventions } : {}),
-          }),
+            }),
+          ),
         laneGuard.signal,
       )
       const aiFindings = Array.isArray(res) ? res : res.findings
@@ -4430,7 +4455,9 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     // Every convention file found at the base commit, loaded or skipped, whatever the lane did.
     if (input.conventionRecords?.length && aiStatus) aiStatus = { ...aiStatus, conventions: input.conventionRecords }
     aiEngineFailures = engineFailureDelta(failuresBefore, engineFailureCounts(input.runner))
-    const lost = [...aiEngineFailures.values()].reduce((n, c) => n + c, 0)
+    const lost =
+      [...aiEngineFailures.values()].reduce((n, c) => n + c, 0) +
+      [...engineFailureDelta(advisoryBefore, advisoryFailureCounts(input.runner)).values()].reduce((n, c) => n + c, 0)
     if (lost && aiStatus?.verifier) aiStatus = { ...aiStatus, verifier: { ...aiStatus.verifier, toolErrors: (aiStatus.verifier.toolErrors ?? 0) + lost } }
   }
 
@@ -4483,11 +4510,15 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
       // Advisory like the lane: its engine calls (verifier tools) are the lane's failures, never
       // engine errors of the review.
       const before = engineFailureCounts(input.runner)
+      const advisoryAt = advisoryFailureCounts(input.runner)
       const guard = new AbortController()
       const timer = setTimeout(() => guard.abort(), Math.max(0, laneDeadlineAt - Date.now()))
       try {
         ruleVerifier = await untilAborted(
-          () => input.aiRuleVerify!({ findings: ruleCandidates, grounding: [], evidence: ruleEvidence!, model: input.aiModel }, { abort: guard.signal }),
+          () =>
+            asAdvisory(input.runner, () =>
+              input.aiRuleVerify!({ findings: ruleCandidates, grounding: [], evidence: ruleEvidence!, model: input.aiModel }, { abort: guard.signal }),
+            ),
           guard.signal,
         )
       } catch (err) {
@@ -4505,6 +4536,7 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
         aiEngineFailures.set(method, (aiEngineFailures.get(method) ?? 0) + n)
         lost += n
       }
+      for (const n of engineFailureDelta(advisoryAt, advisoryFailureCounts(input.runner)).values()) lost += n
       ruleVerifier = publicRuleVerifier(ruleVerifier, ruleCandidates.length, lost)
       // Only ids that were sent, and only a grounded refutation.
       const sentIds = new Set(ruleCandidates.map((f) => f.id))

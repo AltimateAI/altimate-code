@@ -1180,7 +1180,8 @@ describe("engine error reasons never carry secret text", () => {
     // An engine error shows its check and count only; a reason is a code span.
     expect(summary).toContain("Engine checks that failed and did not run: `check` ×1. See the job log for details.")
     expect(summary).not.toContain("failed near")
-    expect(summary).toContain("not fully verified — `` boom `@octocat` ``")
+    // One code span; the reason's own backticks are dropped, so nothing in it can close the span.
+    expect(summary).toContain("not fully verified — `boom @octocat`")
   })
 })
 

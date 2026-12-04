@@ -28,7 +28,7 @@ export function isAiOtherFile(f: { path: string; status: string; kind?: string }
  *  secrets in env blocks, so neither opt-in switch ever sends them. Credential-named files
  *  (`mayHoldCredentials`) are refused as well. */
 const NEVER_SENT =
-  /(^|\/)(\.github|\.gitlab|\.circleci|\.buildkite)\/|(^|\/)(\.gitlab-ci\.ya?ml|bitbucket-pipelines\.ya?ml|azure-pipelines\.ya?ml|docker-compose[^/]*|compose\.ya?ml|\.env[^/]*)$/i
+  /(^|\/)(\.github|\.gitlab|\.circleci|\.buildkite)\/|(^|\/)(\.gitlab-ci\.ya?ml|bitbucket-pipelines\.ya?ml|azure-pipelines\.ya?ml|\.travis\.ya?ml|\.drone\.ya?ml|cloudbuild\.ya?ml|appveyor\.ya?ml|buildspec\.ya?ml|docker-compose[^/]*|compose(\.[^/]*)?\.ya?ml|\.env[^/]*)$/i
 
 /** Whether a path is a CI, compose or env file, which neither opt-in switch sends. */
 export function isCiOrEnvFile(path: string): boolean {

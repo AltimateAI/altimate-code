@@ -1190,3 +1190,20 @@ describe("differing per-project posting policies", () => {
     })
   })
 })
+
+describe("one merge-base for every project", () => {
+  test("each project's review gets the base resolved once by the run", async () => {
+    const { root, base } = await fixture()
+    await write(root, "proj_a/models/orders.sql", STAR_MODEL)
+    await write(root, "proj_b/models/orders.sql", STAR_MODEL)
+    await commitAll(root, "head")
+    const seen: Array<ReviewPullRequestOptions["resolvedBase"]> = []
+    const reviewProject = async (o: ReviewPullRequestOptions) => {
+      seen.push(o.resolvedBase)
+      return signEnvelope(buildEnvelope({ findings: [], tier: "lite", mode: "comment", scope: { projectRoot: path.basename(o.cwd), notReviewed: [] } }))
+    }
+    await reviewAllProjects({ cwd: root, base, head: "HEAD", noAi: true }, { reviewProject })
+    expect(seen).toHaveLength(2)
+    for (const r of seen) expect(r).toMatchObject({ sha: base, source: "flag" })
+  }, 60_000)
+})

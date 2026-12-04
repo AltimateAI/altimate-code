@@ -62,10 +62,9 @@ describe("fixed reasons that hold code spans", () => {
         scope: { unverified: [{ path: "p/models/x.sql", reason, kind: "failed" }], notReviewed: [] },
       })
       const md = renderSummary(env, { allowSilent: false })
-      const span = reason.match(/`[^`]+`/)![0]
-      expect(md).toContain(span)
-      expect(md).not.toContain("`` ")
-      expect(md).not.toContain("``" + reason.slice(0, 10))
+      // One code span holding the reason without literal backticks.
+      expect(md).toContain("`" + reason.replace(/`/g, "").slice(0, 60))
+      expect(md).not.toContain("``")
     }
   })
 })
@@ -120,5 +119,38 @@ describe("uncapped output", () => {
     const md = renderSummary(buildEnvelope({ findings, tier: "lite", mode: "comment" }), { maxChars: Infinity, inline: false, terminal: true })
     expect(md.length).toBeGreaterThan(60_000)
     expect(md).not.toContain("cut to fit GitHub's comment limit")
+  })
+})
+
+describe("merged repeats and the verifier's demotion", () => {
+  test("an AI finding moved to the summary never merges into a kept one's inline comment", async () => {
+    const { mergeRepeats } = await import("../../src/altimate/review/finding")
+    const ai = (line: number, decision?: string) =>
+      finding({
+        title: "m: possible fan-out",
+        body: `body ${line}`,
+        startLine: line,
+        endLine: line,
+        ruleKey: `ai:${line}`,
+        evidence: { tool: "ai-review", result: decision ? { verification: { decision } } : {} },
+        origin: "ai",
+      } as Partial<Finding>)
+    const merged = mergeRepeats([ai(3), ai(5, "summary")])
+    expect(merged).toHaveLength(2)
+    const env = buildEnvelope({ findings: merged, tier: "lite", mode: "comment" })
+    const bodies = inlineComments(env).comments.map((c) => c.body).join("\n")
+    expect(bodies).not.toContain("body 5")
+  })
+})
+
+describe("bidirectional controls", () => {
+  test("never reach posted or printed text", async () => {
+    const { stripControl } = await import("../../src/altimate/tools/dbt-pr-review")
+    const rlo = "‮"
+    const f = finding({ title: `m: price${rlo}gnp.exe`, body: `see${rlo} here`, ruleKey: "x:bidi" })
+    const env = buildEnvelope({ findings: [f], tier: "lite", mode: "comment" })
+    for (const md of [renderSummary(env, { inline: false }), renderSummary(env, { terminal: true, maxChars: Infinity, inline: false }), inlineComments(env).comments[0].body])
+      expect(md).not.toMatch(/[؜‎‏‪-‮⁦-⁩]/)
+    expect(stripControl(`a${rlo}b⁦c`)).toBe("abc")
   })
 })

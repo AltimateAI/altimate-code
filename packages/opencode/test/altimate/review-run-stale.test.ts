@@ -4,6 +4,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { execFileSync } from "node:child_process"
 import { isManifestAffecting, projectAdapters, projectResourceNames } from "../../src/altimate/review/run"
+import { DEFAULT_DBT_DIRS } from "../../src/altimate/review/diff-filter"
 import { grepMatchesAt } from "../../src/altimate/review/git"
 
 // Every temp repo this file creates, removed once the file's tests are done.
@@ -137,6 +138,18 @@ describe("projectResourceNames", () => {
       "p/snapshots/snap_orders.sql": "{% snapshot orders_snapshot %}\nselect 1\n{% endsnapshot %}\n{%- snapshot  second_snap -%}select 2{% endsnapshot %}",
     })
     expect(sorted(await projectResourceNames(dir, "HEAD", "p", join(dir, "p")))).toEqual(["orders_snapshot", "second_snap", "snap_orders", "stg_a"])
+  })
+
+  test("resource directories outside the project root are refable too", async () => {
+    const dir = tempRepo("names-outside-", {
+      "proj/models/a.sql": "select 1",
+      "shared/models/shared_m.sql": "select 2",
+      "shared/snapshots/s.sql": "{% snapshot shared_snap %}\nselect 1\n{% endsnapshot %}",
+      "unrelated/models/other.sql": "select 3",
+    })
+    const layout = { root: "proj", dirs: { ...DEFAULT_DBT_DIRS, model: ["models", "../shared/models"], snapshot: ["../shared/snapshots"] } }
+    expect(sorted(await projectResourceNames(dir, "HEAD", "proj", join(dir, "proj"), layout))).toEqual(["a", "s", "shared_m", "shared_snap"])
+    expect(sorted(await projectResourceNames(dir, "HEAD", "proj", join(dir, "proj")))).toEqual(["a"])
   })
 
   test("an unparseable YAML snapshot file makes the names unknown, not missing", async () => {

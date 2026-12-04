@@ -936,6 +936,29 @@ describe("GROUP BY a position over a SELECT list that Jinja builds, in macro SQL
   })
 })
 
+describe("macro signatures: nested calls and quoted defaults stay inside one parameter", () => {
+  const macroFindings = (old: string, head: string) =>
+    jinjaFindings({ path: "macros/m.sql", status: "modified", diff: "@@ -1 +1 @@\n-" + old.split("\n")[0] + "\n+" + head.split("\n")[0] + "\n" }, old, head).filter(
+      (f) => f.rule === "dbt-project-rules:macro-param-shifted" || f.rule === "dbt-project-rules:macro-param-no-default",
+    )
+  test("a default holding a call with its own parentheses does not shift the later parameters", () => {
+    const old = "{% macro f(x=dateadd(day, -1, d), y) %}\nselect 1\n{% endmacro %}"
+    const head = "{% macro f(x=dateadd(day, d), y) %}\nselect 1\n{% endmacro %}"
+    expect(macroFindings(old, head)).toEqual([])
+  })
+  test("a comma or parenthesis inside a quoted default is not a new parameter", () => {
+    for (const [a, b] of [
+      ["cols='a'", "cols='a,b'"],
+      ["sep=','", "sep=', '"],
+      ["close=')'", "close='))'"],
+    ]) {
+      const old = `{% macro m(${a}) %}\nselect 1\n{% endmacro %}`
+      const head = `{% macro m(${b}) %}\nselect 1\n{% endmacro %}`
+      expect({ a, b, found: macroFindings(old, head) }).toEqual({ a, b, found: [] })
+    }
+  })
+})
+
 describe("parameter added to an existing macro without a default", () => {
   const noDefault = (diff: string, old: string, head: string, path = "macros/tests/anomalies.sql") =>
     jinjaFindings({ path, status: "modified", diff }, old, head).filter((f) => f.rule === "dbt-project-rules:macro-param-no-default")
@@ -1207,6 +1230,14 @@ describe("YAML that stops parsing", () => {
   test("a file that already failed at base, or whose base could not be read, is not this change", async () => {
     expect(await check(f(), bad, bad)).toHaveLength(0)
     expect(await check(f(), bad, undefined)).toHaveLength(0)
+  })
+  test("a base that could not be read is listed as undecided, never silent; a base that failed too stays silent", async () => {
+    const reasons: string[] = []
+    expect(await check(f(), bad, undefined, (r) => reasons.push(r))).toHaveLength(0)
+    expect(reasons).toEqual([expect.stringContaining("its base could not be read")])
+    const none: string[] = []
+    await check(f(), bad, bad, (r) => none.push(r))
+    expect(none).toEqual([])
   })
   test("the base is read only when the head fails", async () => {
     let reads = 0

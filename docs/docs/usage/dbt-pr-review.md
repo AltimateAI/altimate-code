@@ -752,10 +752,14 @@ JSON keys); `_auth`, `_authToken` and `_password` assignments; the word after
 `Bearer`, `Basic` or `token`, and the rest of an `Authorization:` line; tokens with
 the prefixes `ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`, `glpat-`,
 `npm_`, `sk-` and `xoxb-`/`xoxa-`/`xoxp-`/`xoxr-`/`xoxs-`; hex strings of 32 or
-more characters and base64-like strings of 40 or more. It does not recognise
-other shapes: an AWS key id (`AKIA…`), a Stripe key (`sk_live_…`), a key word
-followed by a space instead of `:`/`=` (`key X`, `secret X`), a word such as
-`key:` that is not in the list, or any shorter opaque string literal. Opt-in
+more characters and base64-like strings of 40 or more; a value after a key whose
+name contains `secret`, `credential(s)`, `access_key`, `access_key_id`,
+`private_key`, `api_key`/`apikey` or `password`/`passwd`, also inside a longer
+name (`aws_secret_access_key: …`, `client_secret = …`), never a dbt key such as
+`unique_key`; and AWS key ids (`AKIA…`, `ASIA…`). It does not recognise other
+shapes: a Stripe key (`sk_live_…`), a key word followed by a space instead of
+`:`/`=` (`key X`, `secret X`), a word such as `key:` that is not in the list, or
+any shorter opaque string literal. Opt-in
 files (`otherFiles`, `pythonFiles`) are masked more strictly: also the value after
 any word ending in `key`, `secret`, `token`, `password`, `pwd` or `credential`
 followed by `:` or `=`, and any word of 20 or more characters that has a digit

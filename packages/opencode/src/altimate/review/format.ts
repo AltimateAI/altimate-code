@@ -662,10 +662,10 @@ export function coverageNotes(env: VerdictEnvelope, maxChars = Infinity): string
   const notes: string[] = []
   // Diagnostic reasons are clipped only in a budgeted comment; local output is whole.
   const clipReason = (text: string) => (maxChars === Infinity ? text : clipTitle(text, 200))
-  // Engine and unverified reasons quote engine error text: shown as code spans. A reason that
-  // already holds code spans (fixed text naming a flag or a setting) is made inert as it is,
-  // so its spans are not shown with literal backticks inside another span.
-  const reasonOf = (text: string) => (text.includes("`") ? inert(oneLine(clipReason(text))) : codeSpan(clipReason(text)))
+  // Engine and unverified reasons quote engine error text: shown as code spans. The backticks
+  // of a reason that marks its own spans (fixed text naming a flag or a setting) are dropped,
+  // so they do not show literally inside the span.
+  const reasonOf = (text: string) => codeSpan(clipReason(text).replace(/`/g, ""))
   const undecided = env.findings.filter((f) => f.degraded).length
   if (undecided) notes.push(`${undecided} finding(s) could not be decided by the engine and are marked _unverified_.`)
   // The banner is outside the budget: a failed check must always be visible.
@@ -1561,8 +1561,9 @@ function oneLine(s: string): string {
 export function postable(text: string): string {
   return text.replace(/\r\n?/g, "\n").replace(CONTROL_CHARS, "")
 }
-/** C0 and C1 control characters except tab, LF and CR. */
-const CONTROL_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g
+/** C0 and C1 control characters except tab, LF and CR, and bidirectional controls (they can
+ *  make posted text read in another order than it is). */
+const CONTROL_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g
 /** What `codeSpan` shows for a value with nothing visible in it. */
 export const EMPTY_SPAN = "`(empty)`"
 

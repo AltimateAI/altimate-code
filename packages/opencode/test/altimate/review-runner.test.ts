@@ -500,3 +500,33 @@ describe("modelConsumers: which manifest node a changed file is", () => {
     expect((await runner.modelConsumers!("stg_orders", "models/stg_orders.sql"))?.contractEnforced).toBe(true)
   })
 })
+
+describe("advisory AI work and engine failures", () => {
+  test("a failure of an engine call started by advisory work is the lane's, even when it settles after the work returned", async () => {
+    const stderr = spyOn(process.stderr, "write").mockImplementation(() => true)
+    const call = spyOn(Dispatcher, "call").mockImplementation(
+      (async () => {
+        await new Promise((r) => setTimeout(r, 30))
+        throw new Error("engine went away")
+      }) as any,
+    )
+    try {
+      const r = createDispatcherRunner({ manifestPath: path.join(path.sep, "nonexistent", "manifest.json") })
+      let late: Promise<unknown> | undefined
+      await r.advisory!(async () => {
+        late = r.equivalence("select 1", "select 2", "postgres")
+      })
+      // The work has returned; the call fails afterwards.
+      expect(r.advisoryFailures!().size).toBe(0)
+      await late
+      expect(r.failures!()).toEqual([])
+      expect(r.advisoryFailures!().get("equivalence")).toBe(1)
+      // Outside advisory work the same failure is an engine error of the review.
+      await r.equivalence("select 1", "select 2", "postgres")
+      expect(r.failures!().map((f) => f.method)).toEqual(["equivalence"])
+    } finally {
+      call.mockRestore()
+      stderr.mockRestore()
+    }
+  })
+})

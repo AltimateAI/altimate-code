@@ -292,7 +292,8 @@ export async function reviewAllProjects(
   // Every project is reviewed at one head commit, resolved once.
   const head = opts.head ? await resolveHeadRef(opts.head, opts.cwd) : undefined
   const resolved = await resolveReviewBase({ cwd: opts.cwd, base: opts.base, head })
-  const shared: ReviewPullRequestOptions = { ...opts, head }
+  // Every project compares against this one merge-base: resolved once, never per project.
+  const shared: ReviewPullRequestOptions = { ...opts, head, resolvedBase: resolved }
   // Reviewed from the invocation directory: its own policy, else the nearest one above it.
   const inPlace: ReviewPullRequestOptions = { ...shared, policyFallbackDirs: ancestorsUpToRoot(gitRootReal, cwdReal) }
 

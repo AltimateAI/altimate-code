@@ -248,19 +248,35 @@ export function jinjaBalance(sql: string): string | undefined {
  *  (a multi-line signature changes on a parameter line, not the `{% macro`
  *  line), with its text; undefined when the PR added none of those lines. */
 function signatureAnchor(file: ChangedFile, sql: string, name: string): { line: number; text: string } | undefined {
-  const m = new RegExp(`\\{%-?\\s*macro\\s+${escapeRe(name)}\\s*\\([^)]*\\)`).exec(sql)
+  const m = new RegExp(`\\{%-?\\s*macro\\s+${escapeRe(name)}\\s*\\(`).exec(sql)
   if (!m) return undefined
   const first = sql.slice(0, m.index).split("\n").length
-  const last = first + m[0].split("\n").length - 1
+  const last = first + (m[0] + signatureBody(sql, m.index + m[0].length - 1)).split("\n").length - 1
   const hit = [...walkDiffLines(file.diff)].find((r) => r.kind === "+" && r.line >= first && r.line <= last)
   return hit && { line: hit.line, text: hit.text }
 }
 
-const macroSignatures = (sql: string | undefined) => {
-  const out = new Map<string, string[]>()
-  for (const m of (sql ?? "").matchAll(/\{%-?\s*macro\s+([\w.]+)\s*\(([^)]*)\)/g))
-    out.set(m[1], m[2].split(",").map((p) => p.split("=")[0].trim()).filter(Boolean))
-  return out
+/** Each macro's parameter names, in order (from `signatures`: nested calls and quoted defaults kept whole). */
+const macroSignatures = (sql: string | undefined) =>
+  new Map([...signatures(sql)].filter(([, s]) => !s.test).map(([name, s]) => [name, s.params.map((p) => p.name)]))
+
+/** The text inside the parentheses that open at `open`: nesting and quoted strings respected,
+ *  so a default such as `sep=')'` or `cols='a,b'` stays inside. */
+function signatureBody(text: string, open: number): string {
+  let depth = 0
+  let quote: string | undefined
+  for (let i = open; i < text.length; i++) {
+    const ch = text[i]
+    if (quote) {
+      if (ch === "\\") i++
+      else if (ch === quote) quote = undefined
+      continue
+    }
+    if (ch === "'" || ch === '"') quote = ch
+    else if (ch === "(") depth++
+    else if (ch === ")" && --depth === 0) return text.slice(open + 1, i)
+  }
+  return text.slice(open + 1)
 }
 
 /** Each `{% macro name(…) %}` / `{% test name(…) %}` with its parameters (name and whether it has a default)
@@ -270,12 +286,20 @@ function signatures(sql: string | undefined) {
   const text = sql ?? ""
   for (const m of text.matchAll(/\{%-?\s*(macro|test)\s+([\w.]+)\s*\(/g)) {
     const open = m.index! + m[0].length - 1
-    const body = parenBody(text, open)
+    const body = signatureBody(text, open)
     const params: { name: string; hasDefault: boolean }[] = []
     let depth = 0
+    let quote: string | undefined
     let cur = ""
     for (const ch of body + ",") {
-      if ("([{".includes(ch)) depth++
+      // A comma or bracket inside a quoted default is part of that default.
+      if (quote) {
+        if (ch === quote) quote = undefined
+        cur += ch
+        continue
+      }
+      if (ch === "'" || ch === '"') quote = ch
+      else if ("([{".includes(ch)) depth++
       else if (")]}".includes(ch)) depth--
       if (ch === "," && depth === 0) {
         const name = /^\s*(\w+)/.exec(cur)?.[1]
@@ -519,7 +543,8 @@ export function yamlError(text: string): YamlCheck {
  * A dbt YAML file that no longer parses (a mis-indented key often becomes a duplicate key of the
  * entry above it). Reports the parser's position and a fixed sentence, never the file's text: a
  * YAML file can hold secrets. A modified file is reported only when its base parsed, and the
- * base is read only when the head fails. A file too large to check is listed through `abstain`.
+ * base is read only when the head fails. A file too large to check, or whose base cannot be read,
+ * is listed through `abstain`.
  */
 export async function yamlParseFindings(
   file: ChangedFile,
@@ -539,7 +564,11 @@ export async function yamlParseFindings(
   if (file.status !== "added") {
     // A base that could not be read, failed too, or was too large to check: nothing is established.
     const base = await readBase()
-    if (base === undefined) return []
+    if (base === undefined) {
+      // Undecided, and listed as such: the head does not parse, but whether the base did is unknown.
+      abstain?.("the file no longer parses as YAML, but its base could not be read, so whether this change broke it was not decided")
+      return []
+    }
     const baseErr = yamlError(base)
     if (baseErr?.tooLarge) tooLarge()
     if (baseErr) return []

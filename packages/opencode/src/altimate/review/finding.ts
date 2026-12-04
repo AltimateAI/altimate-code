@@ -315,7 +315,9 @@ function repeatKey(f: Finding): string {
   // An AI finding never merges with a deterministic one (it could lead, or be folded into,
   // an engine finding's comment); deterministic keys are unchanged.
   const key = [f.file, f.category, f.severity, !!f.degraded, !!f.preExisting, groupKeyTitle(f)].join("|")
-  return findingOrigin(f) === "ai" ? `${key}|ai` : key
+  // An AI finding the verifier moved to the summary never merges with one it kept: merged, it
+  // would ride in the kept one's inline comment.
+  return findingOrigin(f) === "ai" ? `${key}|ai${verifierDemoted(f) ? "|summary" : ""}` : key
 }
 
 /** The id `mergeRepeats` gives the merged finding of `f`'s group (when the group has more than one). */

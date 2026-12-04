@@ -156,8 +156,14 @@ const PROMPT_PATH_CHARS = 300
 /** A repository path as one prompt line: control and line-separator characters become a space,
  *  so a file name cannot start a line of its own (a heading, an instruction) in the message. */
 export function promptPath(p: string): string {
-  const flat = p.replace(/[\u0000-\u001f\u007f\u0085\u2028\u2029]+/g, " ")
+  const flat = oneLinePath(p)
   return flat.length > PROMPT_PATH_CHARS ? flat.slice(0, PROMPT_PATH_CHARS) + "…" : flat
+}
+
+/** A path on one line, whole (a heading the model's answer names the file by): a line break or
+ *  other control character in it cannot start a heading or an instruction of its own. */
+export function oneLinePath(p: string): string {
+  return p.replace(/[\u0000-\u001f\u007f\u0085\u2028\u2029]+/g, " ")
 }
 
 /** Paths as list lines (`- path`), at most `max`, then a count of the rest. */
@@ -275,7 +281,13 @@ export function changedLineCount(diff: string | undefined): number {
   if (!diff) return 0
   const lines = diff.split("\n")
   const first = lines.findIndex((l) => l.startsWith("@@"))
-  const squash = (l: string) => l.slice(1).replace(/\s+/g, "")
+  // Whitespace inside a quoted literal is content (`'New York'` vs `'NewYork'`): kept.
+  const squash = (l: string) =>
+    l
+      .slice(1)
+      .split(/('(?:[^']|'')*')/)
+      .map((part, i) => (i % 2 ? part : part.replace(/\s+/g, "")))
+      .join("")
   // Hunk by hunk: lines re-wrapped or re-indented without other edits count for nothing.
   const hunks: string[][] = [[]]
   for (const l of lines.slice(Math.max(first, 0))) {
@@ -414,8 +426,12 @@ export function seedDiffExcerpt(diff: string): { text: string } & Omit<SectionSt
     }
     if (!isRow(l)) continue
     const kind = l[0]
-    // Line 1 of the CSV, on either side, is the header; without hunk headers no line is known to be it.
-    const header = first >= 0 && ((kind !== "-" && newLn === 1) || (kind !== "+" && oldLn === 1))
+    // Line 1 of the CSV is the header, on the side the row is on: an added row by its head line,
+    // a removed one by its base line, a context row only when it is line 1 on both sides (a row
+    // that becomes line 1 because the header was removed or added is data). Without hunk headers
+    // no line is known to be it.
+    const header =
+      first >= 0 && (kind === "+" ? newLn === 1 : kind === "-" ? oldLn === 1 : newLn === 1 && oldLn === 1)
     rows.push({ text: l, header, changed: kind !== " ", hunk: hunkHeaders.length - 1 })
     if (kind !== "-") newLn++
     if (kind !== "+") oldLn++
@@ -479,7 +495,19 @@ export function excerptDiff(diff: string, maxChars: number): { text: string } & 
   const omitted = hunks.slice(sent)
   if (omitted.length) {
     const ranges = omitted.map((h) => (h.start === undefined ? "?" : lineRange(h.start, h.end!).replace(/^lines? /, "")))
-    out.push(`… (${omitted.length} more hunk${omitted.length === 1 ? "" : "s"} omitted, at lines ${ranges.join(", ")})`)
+    // The ranges that fit the budget left (at least the first); the rest are counted.
+    const room = Math.max(0, maxChars - used - 80)
+    const shown: string[] = []
+    let len = 0
+    for (const r of ranges) {
+      if (shown.length && len + r.length + 2 > room) break
+      shown.push(r)
+      len += r.length + 2
+    }
+    const more = ranges.length - shown.length
+    out.push(
+      `… (${omitted.length} more hunk${omitted.length === 1 ? "" : "s"} omitted, at lines ${shown.join(", ")}${more ? ` and ${more} more` : ""})`,
+    )
   }
   return { text: out.join("\n"), truncated: cut || omitted.length > 0, hunksSent: sent, hunksTotal: hunks.length }
 }
@@ -624,7 +652,7 @@ function renderFile(f: AiReviewFile, maxChars: number, coverageArg: CoverageArg,
   const isModel = !f.kind || f.kind === "model_sql" || f.kind === "python_model"
   // Supporting files are masked here too, whoever built the input (the orchestrator already does).
   const text = (t: string) => (isModel ? t : maskForAi(t)!)
-  const parts = [`\n### ${f.path} (${f.status}${label ? `, ${label}` : ""})`]
+  const parts = [`\n### ${oneLinePath(f.path)} (${f.status}${label ? `, ${label}` : ""})`]
   if (withCard && f.card) parts.push(`dbt context (from manifest):\n${maskForAi(f.card)}`)
   // What the provider gets is the masked text, so sizes and cuts are measured on it.
   const diff = f.diff ? text(f.diff) : undefined
@@ -962,12 +990,28 @@ export function aiTimeoutMs(promptChars: number): number {
  *  to the AI provider: URL userinfo removed and credential-shaped values masked. */
 export function maskForAi(text: string | undefined): string | undefined {
   if (text === undefined) return undefined
+  return maskSourceLine(text)!
+    .replace(SECRET_NAMED_VALUE, (whole, key: string, sep: string, q: string, value: string) =>
+      value.startsWith("[REDACTED") ? whole : `${key}${sep}${q}[REDACTED]`,
+    )
+    .replace(AWS_KEY_ID, "[REDACTED]")
+}
+
+/** The shapes every masked text loses (URL userinfo, `redactSecrets`, passphrases, ODBC
+ *  passwords): the mask of a rule's matched source line, which must still be found in the diff
+ *  to anchor the finding (`anchorByEvidence`). Text for the provider gets `maskForAi`. */
+export function maskSourceLine(text: string | undefined): string | undefined {
+  if (text === undefined) return undefined
   return redactSecrets(stripUrlUserinfo(text))
     .replace(PASSPHRASE_VALUE, (whole, key: string, sep: string, q: string, value: string) =>
       value.startsWith("[REDACTED") ? whole : `${key}${sep}${q}[REDACTED]`,
     )
     .replace(ODBC_PWD, "$1$2[REDACTED]")
 }
+/** A value after a key named for a secret, also inside a longer name (`aws_secret_access_key: …`,
+ *  `client_secret = …`, `credential: …`); never a dbt key such as `unique_key` or `sort_key`. */
+const SECRET_NAMED_VALUE =
+  /\b([A-Za-z0-9_.-]*(?:secret|credentials?|access_key(?:_id)?|private_key|api_?key|passw(?:or)?d))(["']?[ \t]*[:=][ \t]*)(["']?)([^\s"',}\]]+)/gi
 /** A value after a `*passphrase` key (`private_key_passphrase: …`). */
 const PASSPHRASE_VALUE = /\b([A-Za-z0-9_.-]*passphrase)(["']?\s*[:=]\s*)(["']?)([^\s"',}\]]+)/gi
 /** An ODBC connection-string password (`PWD=…;`, braced or bare). */
@@ -1129,7 +1173,7 @@ function relatedContext(input: AiReviewInput): string[] {
     if (paths.has(c.path) || !c.forPaths.some((p) => paths.has(p))) continue
     // Anything but a model's SQL is masked like the changed supporting files.
     const content = c.kind === "model" ? c.content : maskForAi(c.content)!
-    const section = `\n### ${c.path} (${c.kind} \`${c.name}\`, used by ${c.forPaths.filter((p) => paths.has(p)).join(", ")})\n\`\`\`${c.kind === "source" || c.path.endsWith(".yml") ? "yaml" : c.path.endsWith(".csv") ? "csv" : "sql"}\n${truncate(content, CONTEXT_FILE_CHARS)}\n\`\`\``
+    const section = `\n### ${oneLinePath(c.path)} (${c.kind} \`${oneLinePath(c.name)}\`, used by ${c.forPaths.filter((p) => paths.has(p)).map(oneLinePath).join(", ")})\n\`\`\`${c.kind === "source" || c.path.endsWith(".yml") ? "yaml" : c.path.endsWith(".csv") ? "csv" : "sql"}\n${truncate(content, CONTEXT_FILE_CHARS)}\n\`\`\``
     if (used + section.length > CONTEXT_TOTAL_CHARS) break
     out.push(section)
     used += section.length

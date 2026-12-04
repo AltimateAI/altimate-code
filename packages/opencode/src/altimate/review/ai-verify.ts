@@ -28,6 +28,7 @@ import {
   maskForAi,
   maskOptInFile,
   mayHoldCredentials,
+  oneLinePath,
   promptPathList,
   seedDiffExcerpt,
   streamUsage,
@@ -172,7 +173,8 @@ export interface RuleVerdict {
 /** One rule-verifier batch's outcome (`rulesOnly`). */
 export interface RuleBatchRecord {
   findings: number
-  /** `not_sent`: the budget left no tool round, so no model call was made. */
+  /** `not_sent`: no model call was made (the budget left no tool round, or the deadline fired
+   *  before the batch started). */
   state: "ok" | "timeout" | "error" | "budget" | "not_sent"
   turns: number
   toolCalls: number
@@ -505,7 +507,7 @@ export function buildVerifyMessage(
     parts.push(
       "",
       `id: ${id}`,
-      `file: ${f.file}`,
+      `file: ${oneLinePath(f.file)}`,
       `line: ${f.startLine ?? "none"}`,
       `category: ${f.category}`,
       `severity: ${f.severity}`,
@@ -1389,6 +1391,8 @@ interface BatchOutcome {
   usage?: BatchUsage
   turns: number
   toolCalls: number
+  /** False for a batch the deadline kept from starting: nothing of it reached the model. */
+  started?: false
   /** Tools whose call returned a result (not "not available") in this batch. */
   evidenceTools?: Set<string>
   /** Each such call: its tool, and its input and result as text (what it touched). */
@@ -1541,7 +1545,13 @@ function ruleRecords(
       }
     })
   })
-  const records = outcomes.map((o, k) => ({ findings: batches[k].idx.length, state: o.state, turns: o.turns, toolCalls: o.toolCalls }))
+  // A batch the deadline kept from starting was not sent, like one the budget left out.
+  const records = outcomes.map((o, k) => ({
+    findings: batches[k].idx.length,
+    state: o.started === false ? ("not_sent" as const) : o.state,
+    turns: o.turns,
+    toolCalls: o.toolCalls,
+  }))
   return { verdicts, batches: records }
 }
 
@@ -1718,7 +1728,9 @@ export async function runAiVerify(
       const slice = batches.slice(i, i + BATCH_CONCURRENCY)
       // Once the deadline fires no new batch starts; its findings stay unreviewed.
       if (controller.signal.aborted) {
-        outcomes.push(...slice.map((): BatchOutcome => ({ verdicts: new Map(), state: "timeout", reason: VERIFIER_TIMEOUT, turns: 0, toolCalls: 0 })))
+        outcomes.push(
+          ...slice.map((): BatchOutcome => ({ verdicts: new Map(), state: "timeout", reason: VERIFIER_TIMEOUT, turns: 0, toolCalls: 0, started: false })),
+        )
         continue
       }
       outcomes.push(...(await Promise.all(slice.map((b) => verifyBatch(b.message, new Set(b.ids), ctx)))))

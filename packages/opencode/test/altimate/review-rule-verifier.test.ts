@@ -171,6 +171,20 @@ describe("rulesOnly: only a refutation grounded in a tool result of its batch ma
     expect(JSON.stringify(one.seen[0].messages)).not.toContain(ANSWER_DIRECT)
   })
 
+  test("`sent` counts only batches that reached the model: one the deadline kept from starting is not sent", async () => {
+    // A budget large enough for every batch; the first two batches outlive the deadline.
+    const llm: VerifierLlm = (req) =>
+      new Promise((resolve) => setTimeout(() => resolve(answer(JSON.stringify(idsOf(req).map((id) => verdict(id, "confirmed"))))), 200))
+    const s = await verify(
+      Array.from({ length: 24 }, (_, i) => rule(i)),
+      llm,
+      { env: { ALTIMATE_REVIEW_AI_VERIFY_MAX_TOKENS: "2000000" }, timeoutMs: 50 },
+    )
+    expect(s.state).toBe("timeout")
+    expect(s.batches?.map((b) => b.state)).toEqual(["timeout", "timeout", "not_sent"])
+    expect(s.sent).toBe(16)
+  })
+
   test("calls per run: 1, 10 and 50 findings (a model that answers at once; at most 4 calls per batch)", async () => {
     const counts: number[] = []
     for (const n of [1, 10, 50]) {

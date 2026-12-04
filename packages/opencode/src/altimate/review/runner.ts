@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks"
 import { Dispatcher } from "../native"
 import { EngineCoerce } from "../native/engine-coerce"
 import { parseManifest } from "../native/dbt/manifest"
@@ -318,7 +319,18 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
   // recorded while a file's lanes ran to that file, and the others (calls made
   // before or across the files' lanes) by the SQL they were asked about.
   const abstentions: Array<{ method: string; sql?: string[] }> = []
+  // Advisory AI work (`advisory`): its engine calls are the AI lane's, whenever they settle, so
+  // they never become engine errors or abstentions of the review.
+  const advisoryScope = new AsyncLocalStorage<true>()
+  const advisoryFailures = new Map<string, number>()
   function fail(method: string, err: unknown, sql?: string[], facts: FailureFacts = {}) {
+    if (advisoryScope.getStore()) {
+      if (!(err instanceof CoreParseError)) {
+        reportFailure("engine_error", { check: method, ...facts }, err)
+        advisoryFailures.set(method, (advisoryFailures.get(method) ?? 0) + 1)
+      }
+      return
+    }
     // The engine could not parse this SQL (dialect syntax it does not support):
     // the check abstains on that model, it did not fail. Each method still
     // returns its "unknown" result (`check` reports ran:false, so PII abstains).
@@ -1120,6 +1132,14 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
 
     failures() {
       return [...failures].map(([method, f]) => ({ method, reason: f.reason, count: f.count, category: "engine_error" as const }))
+    },
+
+    advisory<T>(fn: () => Promise<T>): Promise<T> {
+      return advisoryScope.run(true, fn)
+    },
+
+    advisoryFailures() {
+      return new Map(advisoryFailures)
     },
 
     abstentions() {

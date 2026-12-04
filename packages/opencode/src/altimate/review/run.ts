@@ -23,7 +23,7 @@ import {
   workingTreeMatchesCommit,
 } from "./git"
 import { makeCompiledResolver, dbtProjectName, dbtProjectLayout, compiledHeadDirs, disabledModelPaths, projectCompiledDir } from "./compiled"
-import { scopeToProject } from "./diff-filter"
+import { type DbtProjectLayout, resolvedLayoutDirs, scopeToProject } from "./diff-filter"
 import { buildCatalogSchemaContext } from "./schema-context"
 import { createDispatcherRunner } from "./runner"
 import { runReview } from "./orchestrate"
@@ -57,6 +57,9 @@ export interface ReviewPullRequestOptions {
   base?: string
   /** Head ref; omit to diff against the working tree. */
   head?: string
+  /** The base already resolved for this run (`--all-projects` resolves it once, so every
+   *  project compares against the same merge-base even if the target branch moves mid-run). */
+  resolvedBase?: ResolvedBase
   /** Override the manifest path from config. */
   manifestPath?: string
   /** Directories whose `.altimate/review` policy applies, in order, when `cwd` has none
@@ -230,10 +233,10 @@ async function detectStaleManifest(
   return false
 }
 
-/** Why the manifest predates changed file `f`, or undefined when it does not. */
 /** A PR path for a job-log line: one line, no control characters, no workflow command. */
 const logPath = (p: string) => workflowInert(codeSpan(p))
 
+/** Why the manifest predates changed file `f`, or undefined when it does not. */
 async function staleFor(
   manifestMtime: number,
   f: ChangedFile,
@@ -322,7 +325,7 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
   // cannot be is reported as such.
   const head = needGit && opts.head ? await resolveHeadRef(opts.head, opts.cwd) : opts.head
   const resolved: ResolvedBase | undefined = needGit
-    ? await resolveReviewBase({ cwd: opts.cwd, base: opts.base, head })
+    ? (opts.resolvedBase ?? (await resolveReviewBase({ cwd: opts.cwd, base: opts.base, head })))
     : undefined
 
   // The policy (.altimate/review.yml) comes from the BASE commit, so the PR
@@ -626,7 +629,7 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
   }
 
   return runReview({
-    resourceNames: () => projectResourceNames(opts.cwd, head, projectRootRel, dbtRoot),
+    resourceNames: () => projectResourceNames(opts.cwd, head, projectRootRel, dbtRoot, layout),
     changedFiles,
     config,
     rubric,
@@ -841,6 +844,9 @@ export async function projectResourceNames(
   head: string | undefined,
   projectRootRel: string | undefined,
   dbtRoot: string,
+  /** The project's layout: resource directories outside the project root (`model-paths:
+   *  ["../shared/models"]`) hold refable resources too. */
+  layout?: DbtProjectLayout,
 ): Promise<Set<string> | undefined> {
   if (projectRootRel === undefined) return undefined
   const files = await listFilesAt(cwd, head)
@@ -848,16 +854,30 @@ export async function projectResourceNames(
   // Working-tree review: models added but not yet committed are refable too.
   if (head === undefined) files.push(...((await listWorkingTreeFiles(cwd)) ?? []))
   const prefix = projectRootRel ? projectRootRel + "/" : ""
+  const outside = prefix
+    ? [...new Set((layout ? resolvedLayoutDirs(layout) : []).map((d) => d.dir + "/"))].filter((d) => !d.startsWith(prefix))
+    : []
+  const roots = [prefix, ...outside]
   const names = new Set<string>()
-  for (const f of files) if (f.startsWith(prefix) && RESOURCE_FILE.test(f)) names.add(resourceName(f))
+  for (const f of files) if (roots.some((r) => f.startsWith(r)) && RESOURCE_FILE.test(f)) names.add(resourceName(f))
+  /** Matches of `pattern` under every root; undefined when any search failed. */
+  const grepRoots = async (pattern: string, glob: string) => {
+    const all: string[] = []
+    for (const r of roots) {
+      const lines = await grepMatchesAt(cwd, head, pattern, `${r}${glob}`)
+      if (!lines) return undefined
+      all.push(...lines)
+    }
+    return all
+  }
   // A snapshot is refed by its block name, which need not match its file name.
-  const blocks = await grepMatchesAt(cwd, head, SNAPSHOT_BLOCK_GREP, `${prefix}*.sql`)
+  const blocks = await grepRoots(SNAPSHOT_BLOCK_GREP, "*.sql")
   if (!blocks) return undefined
   for (const line of blocks) for (const n of snapshotBlockNames(line)) names.add(n)
   // Working-tree review reads the files on disk, from the repository root.
   const repoRoot = head ? undefined : await gitRepoRoot(cwd)
   // dbt 1.9+ snapshots can be YAML-only (`snapshots: - name: x  relation: ...`), with no .sql file.
-  const yamlSnapshots = await grepMatchesAt(cwd, head, "^snapshots:", `${prefix}*.yml`)
+  const yamlSnapshots = await grepRoots("^snapshots:", "*.yml")
   if (!yamlSnapshots) return undefined
   for (const line of yamlSnapshots) {
     const rel = line.slice(line.indexOf(":") + 1, line.lastIndexOf(":snapshots:"))

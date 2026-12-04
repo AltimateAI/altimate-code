@@ -11,8 +11,9 @@ import { tmpdir } from "../fixture/fixture"
  * Text printed to a CI job log (the terminal summary, the review's own log lines) can never be
  * read as a GitHub Actions workflow command: no line whose trimmed start is `::`, no `##[`.
  */
+// As the runner reads lines: split at LF or CR, any Unicode white space trimmed.
 const forged = (text: string) =>
-  text.split("\n").filter((l) => /^\s*::/.test(l) || l.includes("##[")).map((l) => l.slice(0, 120))
+  text.split(/\r\n|\r|\n/).filter((l) => /^\s*::/.test(l) || l.includes("##[")).map((l) => l.slice(0, 120))
 
 afterEach(() => mock.restore())
 
@@ -20,6 +21,10 @@ test("workflowInert breaks line-leading `::` and every `##[`, and reads the same
   const out = workflowInert("ok\n  ::error file=a.sql::x\n::add-mask::v\nmid ##[warning]y ::kept")
   expect(forged(out)).toEqual([])
   expect(out.replace(/​/g, "")).toBe("ok\n  ::error file=a.sql::x\n::add-mask::v\nmid ##[warning]y ::kept")
+  // A CR ends a line too, and the trim takes form feed, vertical tab, no-break space and BOM.
+  const odd = "a\r::error::x\n\f::error::y\n\v::warning::z\n\u00a0::notice::w\n\ufeff::add-mask::v"
+  expect(forged(workflowInert(odd))).toEqual([])
+  expect(workflowInert(odd).replace(/​/g, "")).toBe(odd)
 })
 
 test("the terminal summary prints model and rule text without workflow commands", () => {
@@ -74,8 +79,13 @@ test("job-log lines and the stale-manifest warning never start a workflow comman
   await w(name, "name: y\n")
   git("add", "-A")
   git("commit", "-q", "-m", "pr")
-  for (const k of Object.keys(process.env)) if (k.startsWith("ALTIMATE_REVIEW_") || k.startsWith("GITHUB_")) delete process.env[k]
-  await reviewPullRequest({ cwd: root, base: "main", noAi: true } as any)
+  const saved = Object.fromEntries(Object.entries(process.env).filter(([k]) => k.startsWith("ALTIMATE_REVIEW_") || k.startsWith("GITHUB_")))
+  for (const k of Object.keys(saved)) delete process.env[k]
+  try {
+    await reviewPullRequest({ cwd: root, base: "main", noAi: true } as any)
+  } finally {
+    Object.assign(process.env, saved)
+  }
   const log = lines.join("")
   expect(log).toContain("appears stale")
   expect(forged(log)).toEqual([])

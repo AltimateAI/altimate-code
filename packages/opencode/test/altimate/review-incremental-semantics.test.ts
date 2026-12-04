@@ -978,6 +978,22 @@ describe("no error text from these checks reaches the comment, the envelope or t
     expect(log).toContain("altimate review: file_unreadable file=snapshots/s.sql side=head")
   })
 
+  test("an added snapshot whose head cannot be read holds back approval too", async () => {
+    const { env, log } = await captured(() =>
+      runReview({
+        changedFiles: [{ path: "snapshots/s.sql", status: "added", diff: "+{% snapshot s %}\n+select 1\n+{% endsnapshot %}\n" }],
+        config: { ...DEFAULT_REVIEW_CONFIG, reviewers: ["dbt_patterns"] },
+        rubric: DEFAULT_RUBRIC,
+        mode: "gate",
+        runner: base as ReviewRunner,
+        getContent: async () => undefined,
+      }),
+    )
+    expect(env.scope?.unverified).toEqual([expect.objectContaining({ path: "snapshots/s.sql", kind: "failed", category: "file_unreadable" })])
+    expect(env.verdict).not.toBe("APPROVE")
+    expect(log).toContain("altimate review: file_unreadable file=snapshots/s.sql side=head")
+  })
+
   test("a snapshot base read that throws (a git error) is an unreadable file, not an internal error: exit 0/2, not 3", async () => {
     const { env, log } = await captured(() =>
       snapshotReview({}, async (_f, side) => {
