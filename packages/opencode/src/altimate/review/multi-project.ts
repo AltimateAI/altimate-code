@@ -52,7 +52,7 @@ import { relativeToRoot, resolvedLayoutDirs, type ChangedFile } from "./diff-fil
  */
 
 const PROJECT_FILE = /(^|\/)dbt_project\.ya?ml$/
-const IGNORED_DIR = /(^|\/)(dbt_packages|target|node_modules|\.venv|venv|site-packages)\//
+const IGNORED_DIR = /(^|\/)(dbt_packages|dbt_modules|target|node_modules|\.venv|venv|site-packages)\//
 
 const VERDICT_RANK: Record<Verdict, number> = { APPROVE: 0, COMMENT: 1, REQUEST_CHANGES: 2 }
 const TIER_RANK: Record<RiskTier, number> = { trivial: 0, lite: 1, full: 2 }

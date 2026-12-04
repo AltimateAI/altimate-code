@@ -125,8 +125,8 @@ Other rows gain workspace fields in a linked project:
 ### Notes on the review events
 
 - `degraded` is a fidelity flag, not a warehouse flag. It is set when a review found no reviewable
-  files, had no usable manifest for the changed models, or surfaced a finding whose analysis was
-  undecidable. It does not mean "no warehouse was connected".
+  files or had no usable manifest for the changed models; an undecidable finding alone does not set
+  it (`undecided` counts those). It does not mean "no warehouse was connected".
 - The category breakdown counts findings that were actually surfaced — after de-duplication, rubric
   exclusion, and the severity threshold. It is not a count of raw rule detections, and it is grouped
   by category rather than by individual rule.

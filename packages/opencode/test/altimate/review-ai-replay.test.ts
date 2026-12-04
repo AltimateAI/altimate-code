@@ -256,6 +256,20 @@ describe("runAiReview with ALTIMATE_REVIEW_AI_REPLAY", () => {
     }
   })
 
+  test("only the files this run sends: a finding on a deleted (unsent) file and a stored unreviewed path of another run are left out", async () => {
+    const { envelope } = await storedEnvelope()
+    const stderr = spyOn(process.stderr, "write").mockImplementation(() => true)
+    // The same file, deleted in this run: the lane would not send it.
+    const deleted = { ...FILE, status: "deleted" as const }
+    process.env.ALTIMATE_REVIEW_AI_REPLAY = write(JSON.stringify({ ...envelope, ai: { ...envelope.ai, unreviewed: ["models/elsewhere.sql", FILE.path] } }))
+    delete process.env.ALTIMATE_REVIEW_AI_VERIFY
+    const res = await runAiReview({ files: [deleted], grounding: [] })
+    expect(res.findings).toEqual([])
+    const kept = await runAiReview({ files: [FILE], grounding: [] })
+    expect(kept.status.unreviewed).toEqual([FILE.path])
+    stderr.mockRestore()
+  })
+
   test("a missing or unparsable file is an error on stderr, never a generator call", async () => {
     const stream = spyOn(LLM, "stream")
     const stderr = spyOn(process.stderr, "write").mockImplementation(() => true)

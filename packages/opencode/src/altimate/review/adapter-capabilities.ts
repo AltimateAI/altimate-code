@@ -110,6 +110,3 @@ export const ADAPTER_CAPABILITIES: Record<string, AdapterCapability> = {
 export function capabilityFor(dialect: string | undefined): AdapterCapability | undefined {
   return dialect ? ADAPTER_CAPABILITIES[dialect.toLowerCase()] : undefined
 }
-
-/** Display names of the engines where `int / int` truncates. */
-export const TRUNCATING_DIVISION_ENGINES = "Postgres, Redshift, Trino/Athena and SQL Server"

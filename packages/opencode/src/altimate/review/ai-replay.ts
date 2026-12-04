@@ -206,6 +206,11 @@ export async function runAiReplay(input: AiReviewInput, path: string, verifyDeps
   const given = new Set(input.files.map((f) => f.path))
   const foreign = lane.findings.filter((f) => !given.has(f.file)).length
   if (foreign) lane = { ...lane, findings: lane.findings.filter((f) => given.has(f.file)), warnings: [...lane.warnings, `${foreign} finding(s) on files this run's AI lane was not given were left out`] }
+  // The stored list of files the AI did not review names this run's files only.
+  if (lane.status.unreviewed) {
+    const unreviewed = lane.status.unreviewed.filter((p) => given.has(p))
+    lane = { ...lane, status: { ...lane.status, unreviewed: unreviewed.length ? unreviewed : undefined } }
+  }
   for (const w of lane.warnings) process.stderr.write(`altimate review: ALTIMATE_REVIEW_AI_REPLAY: ${w}\n`)
   log.info("ai replay", { findings: lane.findings.length, warnings: lane.warnings.length })
   if (lane.status.state !== "ok") return done([], lane.status)

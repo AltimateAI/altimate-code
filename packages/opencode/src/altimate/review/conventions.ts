@@ -72,8 +72,9 @@ export const CONVENTIONS_TOTAL_CHARS = 40_000
 export const GLOB_ALTERNATIVES_MAX = 64
 /** Expanded globs over all conventions; conventions past it are not used. */
 export const GLOBS_TOTAL_MAX = 1_024
-/** Time one call's convention selection may take; past it, the conventions ranked so far are used. */
-export const SELECTION_DEADLINE_MS = 1_000
+/** Convention × file pairs one call's selection checks at most; past it, the conventions ranked
+ *  so far are used. A count, not a clock, so the same input always selects the same conventions. */
+export const SELECTION_PAIRS_MAX = 200_000
 /** Paths per `git ls-tree` probe, well within any command-line limit. */
 export const PROBE_CHUNK = 500
 
@@ -644,13 +645,13 @@ function withinBudget(ordered: Convention[], budget: number): Convention[] {
 }
 
 /** The conventions that apply to any of `files`, by their best specificity, most specific first
- *  (ties keep load order). Stops at `deadlineMs` and ranks what it reached. */
-function rankConventions(all: Convention[], files: string[], deadlineMs = SELECTION_DEADLINE_MS): Convention[] {
-  const stopAt = Date.now() + deadlineMs
+ *  (ties keep load order). Stops after `maxPairs` convention × file checks and ranks what it reached. */
+function rankConventions(all: Convention[], files: string[], maxPairs = SELECTION_PAIRS_MAX): Convention[] {
+  let pairs = 0
   const best = new Map<Convention, { s: number; i: number }>()
   scan: for (const [i, c] of all.entries()) {
     for (const f of files) {
-      if (Date.now() > stopAt) break scan
+      if (++pairs > maxPairs) break scan
       const s = conventionSpecificity(c, f)
       if (s === undefined) continue
       const prev = best.get(c)
@@ -684,10 +685,10 @@ export function renderConventions(
   all: Convention[],
   files: string[],
   budget = CONVENTIONS_CALL_BUDGET,
-  deadlineMs = SELECTION_DEADLINE_MS,
+  maxPairs = SELECTION_PAIRS_MAX,
 ): { text: string; paths: string[] } {
   if (!all.length) return { text: "", paths: [] }
-  const picked = withinBudget(rankConventions(all, files, deadlineMs), budget - CONVENTIONS_HEADING.length)
+  const picked = withinBudget(rankConventions(all, files, maxPairs), budget - CONVENTIONS_HEADING.length)
   if (!picked.length) return { text: "", paths: [] }
   const entries = picked.map((c) => `\n### ${c.path} (applies to ${appliesTo(c)})\n${c.text}`)
   return { text: [CONVENTIONS_HEADING, ...entries].join("\n"), paths: [...new Set(picked.map((c) => c.path))] }

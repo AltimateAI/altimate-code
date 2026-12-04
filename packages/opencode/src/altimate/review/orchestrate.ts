@@ -1893,6 +1893,8 @@ function advisoryFailureCounts(runner: ReviewRunner): Map<string, number> {
   return new Map(runner.advisoryFailures?.() ?? [])
 }
 
+const sumCounts = (m: Map<string, number>) => [...m.values()].reduce((n, c) => n + c, 0)
+
 /** `fn` as advisory AI work (`ReviewRunner.advisory`), or as it is when the runner cannot tell. */
 function asAdvisory<T>(runner: ReviewRunner, fn: () => Promise<T>): Promise<T> {
   return runner.advisory ? runner.advisory(fn) : fn()
@@ -4320,17 +4322,21 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     // review, so it cannot make the run unapprovable. Counted here and taken
     // out of `engineErrors` below.
     const failuresBefore = engineFailureCounts(input.runner)
-    const advisoryBefore = advisoryFailureCounts(input.runner)
+    const cardsBefore = advisoryFailureCounts(input.runner)
     // Cards only for the files the lane will send (its file cap, or the
     // per-kind quotas in coverage mode); coverage is marked after it answers.
     const laneFiles = aiLaneFiles(aiFiles, input.aiSwitches)
     // A card describes a model only when that model's file passes the screen: not withheld, not
     // excluded, no credential name, not a symlink, no key material.
     const cardOk = async (path: string) => screen.pathOk(path, await getContent?.(path, "new")?.catch(() => undefined))
-    const cardsFailed =
+    // A card whose manifest lookup failed inside the runner (it records the failure and returns
+    // nothing) is a card that could not be built too, not a verifier tool error.
+    const cardsUnbuilt =
       input.aiContextCard && anyManifest
         ? await asAdvisory(input.runner, () => attachContextCards(laneFiles, input.runner, { root: input.layout?.root, ok: cardOk }))
         : 0
+    const advisoryBefore = advisoryFailureCounts(input.runner)
+    const cardsFailed = cardsUnbuilt + sumCounts(engineFailureDelta(cardsBefore, advisoryBefore))
     const context = input.aiGraphContext
       ? await asAdvisory(input.runner, () => aiGraphContext(aiFiles.map((f) => f.path), input.runner, getContent, screen))
       : undefined

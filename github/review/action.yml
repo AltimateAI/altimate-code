@@ -145,7 +145,10 @@ runs:
         EVENT_BASE: ${{ github.event.pull_request.base.ref }}
       run: |
         set -euo pipefail
-        PROJECT="$(cd "${IN_PROJECT_DIR:-.}" && pwd -P)"
+        PROJECT="$(cd "${IN_PROJECT_DIR:-.}" 2>/dev/null && pwd -P)" || {
+          echo "::error::project_dir ($IN_PROJECT_DIR) does not exist."
+          exit 1
+        }
         # Only a project inside this checkout is prepared (and cleaned).
         WORKSPACE="$(cd "${GITHUB_WORKSPACE:-.}" && pwd -P)"
         if ! git -C "$PROJECT" rev-parse --show-toplevel >/dev/null 2>&1 || [[ "$PROJECT/" != "$WORKSPACE/"* ]]; then
@@ -174,7 +177,13 @@ runs:
         fi
         REL="$(git -C "$PROJECT" rev-parse --show-prefix)"
         PROFILES=()
-        [[ -n "${IN_PROFILES:-}" ]] && PROFILES=(--profiles-dir "$(cd "$PROJECT" && cd "$IN_PROFILES" && pwd)")
+        if [[ -n "${IN_PROFILES:-}" ]]; then
+          PROFILES_DIR="$(cd "$PROJECT" && cd "$IN_PROFILES" 2>/dev/null && pwd)" || {
+            echo "::error::dbt_profiles_dir ($IN_PROFILES) does not exist under project_dir."
+            exit 1
+          }
+          PROFILES=(--profiles-dir "$PROFILES_DIR")
+        fi
         # Called only as `build … || …`, where bash turns `set -e` off: every step is chained
         # explicitly. Exit 2: `dbt deps` failed (compile not attempted); 1: the compile failed.
         build() { # $1 = project dir, $2 = target path

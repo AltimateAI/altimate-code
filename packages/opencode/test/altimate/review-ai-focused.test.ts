@@ -383,7 +383,7 @@ describe("bounds", () => {
 
   test("400 random plans: every sent file is in exactly one batch, no batch is empty", () => {
     let seed = 7
-    const rnd = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff
+    const rnd = () => (seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff) / 0x7fffffff
     const pick = <T,>(a: T[]) => a[Math.floor(rnd() * a.length)]
     for (let iter = 0; iter < 400; iter++) {
       const n = 7 + Math.floor(rnd() * 25)

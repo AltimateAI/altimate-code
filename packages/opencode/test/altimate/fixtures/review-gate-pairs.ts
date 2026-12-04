@@ -102,7 +102,7 @@ export const GATE_PAIRS: GatePair[] = [
     head: { "models/marts/fct.sql": FCT("o.order_id,\n    o.customer_id,\n    c.country as customer_country,\n    o.amount") },
     main: "APPROVE",
     branch: "COMMENT",
-    why: "new suggestion `dbt.manifest:removed-final-layer-columns` (round1/unlisted-changes.md)",
+    why: "new suggestion `dbt.manifest:removed-final-layer-columns`: a column the mart no longer selects is reported",
   },
   {
     id: "column typo, upstream columns undocumented",
@@ -111,7 +111,7 @@ export const GATE_PAIRS: GatePair[] = [
     head: { "models/marts/r0.sql": MART(0).replace("max(status)", "max(statsu)") },
     main: "COMMENT",
     branch: "APPROVE",
-    why: "manifest-only \"table not found\" dropped; the model is listed as not fully verified (round1/unlisted-changes.md)",
+    why: "manifest-only \"table not found\" dropped; the model is listed as not fully verified (its upstream columns are undocumented)",
   },
   { id: "column missing from GROUP BY, one model", ...groupBy(1, YML), main: "COMMENT", branch: "COMMENT" },
   { id: "column missing from GROUP BY, three models", ...groupBy(3, YML), main: "REQUEST_CHANGES", branch: "REQUEST_CHANGES" },

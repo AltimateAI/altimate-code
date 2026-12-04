@@ -898,7 +898,11 @@ export function ledgerBlock(env: VerdictEnvelope, maxChars = Infinity): string[]
   const ledger = notReviewedLedger(env)
   if (!ledger.length) return []
   const byReason = new Map<string, string[]>()
-  for (const e of ledger) byReason.set(e.reason, [...(byReason.get(e.reason) ?? []), e.path])
+  for (const e of ledger) {
+    const paths = byReason.get(e.reason)
+    if (paths) paths.push(e.path)
+    else byReason.set(e.reason, [e.path])
+  }
   const lines = [`<details><summary>Not reviewed: ${ledger.length} file(s)</summary>`, ""]
   const closing = ["</details>", ""]
   // Room for the closing tag and the "… and N more" line.

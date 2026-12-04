@@ -182,3 +182,45 @@ describe("verifier tool answers that cannot be evidence", () => {
     expect(await tools.grep_project.run({ pattern: "amount" })).toBe("models/m.sql:1: select amount")
   })
 })
+
+describe("context cards the runner could not build", () => {
+  test("a manifest lookup that failed inside the runner counts as a card not built, not as a verifier tool error", async () => {
+    const failed = new Map<string, number>()
+    let scoped = false
+    const r = {
+      ...(runner as object),
+      async advisory<T>(fn: () => Promise<T>) {
+        scoped = true
+        try {
+          return await fn()
+        } finally {
+          scoped = false
+        }
+      },
+      advisoryFailures: () => new Map(failed),
+      // The real runner catches its own error, records it and returns nothing.
+      async modelCard() {
+        if (scoped) failed.set("modelCard", (failed.get("modelCard") ?? 0) + 1)
+        return undefined
+      },
+      async patchedModels() {
+        return []
+      },
+    } as unknown as ReviewRunner
+    const env = await runReview({
+      changedFiles: [mod("models/m.sql")],
+      config: { ...DEFAULT_REVIEW_CONFIG },
+      rubric: DEFAULT_RUBRIC,
+      mode: "comment",
+      runner: r,
+      forceTier: "full",
+      aiContextCard: true,
+      getContent: async (p, side) => (side === "old" ? undefined : FILES[p]),
+      generatedAt: "2026-12-04T00:00:00Z",
+      aiReview: async () => ({ findings: [], status: { state: "ok", verifier: { state: "ok", durationMs: 0, turns: 0, toolCalls: 0, reviewed: 0, kept: 0, discarded: 0, summary: 0, unreviewed: 0 } } }),
+    })
+    expect(env.ai?.cardsFailed).toBe(1)
+    expect(env.ai?.verifier?.toolErrors ?? 0).toBe(0)
+    expect(env.engineErrors ?? []).toEqual([])
+  })
+})

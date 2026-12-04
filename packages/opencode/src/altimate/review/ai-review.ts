@@ -1377,7 +1377,9 @@ async function runAiLane(input: AiReviewInput, deps: AiReviewDeps, laneSignal: A
   if (dryRun) return done([], { state: "skipped", reason: "dry run (ALTIMATE_REVIEW_AI_DRYRUN=1): no model call" })
   if (replay) {
     // The replayed findings get the same convention record and grouping as a live run.
-    const r = await runAiReplay(input, replay, verifyDeps)
+    // Only the files this run would send: a replayed finding on a file over the quotas, or not
+    // sent at all, is left out like one from another PR.
+    const r = await runAiReplay({ ...input, files }, replay, verifyDeps)
     if (!input.conventions?.length) return r
     return { ...r, findings: groupConventionFindings(r.findings, input.conventions), status: { ...r.status, conventions: conventionRecords(input.conventions) } }
   }

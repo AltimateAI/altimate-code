@@ -346,3 +346,27 @@ describe("action: the review step keeps the model credentials to itself", () => 
     expect(await fs.readFile(conf, "utf8")).toBe('{"mine":true}')
   })
 })
+
+describe("action: dbt_prepare input errors name the input", () => {
+  test("a missing project_dir or dbt_profiles_dir fails with an error naming it", async () => {
+    const action = YAML.parse(await fs.readFile(actionPath, "utf8"))
+    const script = (action.runs.steps as Array<{ name: string; run?: string }>).find((s) => s.name === "Prepare dbt artifacts")!.run!
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "review-prepare-inputs-"))
+    try {
+      Bun.spawnSync(["git", "init", "-q"], { cwd: dir })
+      const run = (env: Record<string, string>) =>
+        Bun.spawnSync(["bash", "-c", script], {
+          cwd: dir,
+          env: { PATH: process.env.PATH, HOME: dir, IN_PREPARE: "compile", IN_DBT: "dbt", IN_PROFILES: "", IN_PROJECT_DIR: ".", IN_MANIFEST: "", IN_BASE: "", IN_HEAD: "", EVENT_BASE: "", GITHUB_WORKSPACE: dir, ...env },
+        })
+      const noProject = run({ IN_PROJECT_DIR: "nope" })
+      expect(noProject.exitCode).toBe(1)
+      expect(noProject.stdout.toString()).toContain("::error::project_dir (nope) does not exist.")
+      const noProfiles = run({ IN_PROFILES: "missing" })
+      expect(noProfiles.exitCode).toBe(1)
+      expect(noProfiles.stdout.toString()).toContain("::error::dbt_profiles_dir (missing) does not exist under project_dir.")
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true })
+    }
+  })
+})

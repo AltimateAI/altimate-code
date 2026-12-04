@@ -66,7 +66,15 @@ describe("the AI lane under the `--all-projects` time budget", () => {
 describe("the CLI line after posting", () => {
   test("nothing posted says so; a failed summary update is reported", () => {
     expect(postOutcomeLine({ inlineFellBack: false, silent: true, reviewSkipped: true }, "o/r#1")).toBe("Nothing posted to o/r#1 (clean run)")
-    expect(postOutcomeLine({ inlineFellBack: false, silent: true, reviewSkipped: true, summaryWritten: true }, "o/r#1")).toContain("earlier summary updated")
+    expect(postOutcomeLine({ inlineFellBack: false, silent: true, reviewSkipped: true, summaryWritten: true }, "o/r#1")).toBe(
+      "Updated the summary on o/r#1 (clean run; no review posted)",
+    )
+    // No review event was attempted on a silent or skipped-review run: a failure is a later summary update.
+    for (const r of [{ silent: true }, { reviewSkipped: true }])
+      expect(postOutcomeLine({ inlineFellBack: false, ...r, postError: "fixed" }, "o/r#1")).toBe(
+        "⚠️  Updated the summary comment on o/r#1, but a later summary update failed: fixed",
+      )
+    expect(postOutcomeLine({ inlineFellBack: false, postError: "fixed" }, "o/r#1")).toContain("but the review event failed")
     expect(postOutcomeLine({ inlineFellBack: false, reviewId: 3, postError: "fixed" }, "o/r#1")).toContain("part of the post failed")
   })
 })

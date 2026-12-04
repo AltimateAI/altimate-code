@@ -566,11 +566,18 @@ describe("globs are bounded: brace expansion capped, matching linear, selection 
     for (const [glob, file, want] of cases) expect({ glob, file, got: globMatch(glob, file) }).toEqual({ glob, file, got: want })
   })
 
-  test("convention selection stops at its time bound", () => {
+  test("convention selection stops at its pair bound, the same way every time", () => {
     const many: Convention[] = Array.from({ length: 2_000 }, (_, i) => ({ path: `.cursor/rules/r${i}.mdc`, source: "cursor", scope: "", globs: [`dir${i}/**/*.sql`], text: "x" }))
     const files = Array.from({ length: 2_000 }, (_, i) => `other${i}/a.sql`)
     const [, ms] = timed(() => renderConventions(many, files, 3_000, 50))
     expect(ms).toBeLessThan(500)
+    // A count, not a clock: the selection does not depend on how fast the machine is.
+    const matching = [...many.slice(0, 3), ...many]
+    const filesHit = ["dir0/a.sql", "dir1/a.sql", "dir2/a.sql"]
+    const a = renderConventions(matching, filesHit, 3_000, 6)
+    const b = renderConventions(matching, filesHit, 3_000, 6)
+    expect(a).toEqual(b)
+    expect(a.paths).toEqual([".cursor/rules/r0.mdc", ".cursor/rules/r1.mdc"])
   })
 
   test("conventions past the total glob cap are skipped and recorded", async () => {

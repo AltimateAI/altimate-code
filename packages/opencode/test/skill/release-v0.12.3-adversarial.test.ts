@@ -55,7 +55,8 @@ describe("v0.12.3: agent.ts / review.ts auto-register ordering", () => {
     const source = read("review.ts")
     const registerIdx = source.indexOf("autoRegisterWithin(")
     // `review` is `reviewPullRequest`, or `reviewAllProjects` under `--all-projects`.
-    const reviewCallIdx = source.includes("reviewPullRequest") ? source.indexOf("env = await review({") : -1
+    expect(source).toMatch(/const review = [^\n]*reviewPullRequest/)
+    const reviewCallIdx = source.indexOf("env = await review({")
     const timerIdx = source.indexOf("const startedAt = Date.now()")
     expect(registerIdx, "review.ts must call autoRegisterWithin()").toBeGreaterThan(-1)
     expect(reviewCallIdx, "review.ts must call reviewPullRequest()").toBeGreaterThan(-1)
