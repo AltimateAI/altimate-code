@@ -1386,6 +1386,10 @@ describe.skipIf(process.platform === "win32")("network fetches of the target bra
       execFileSync("ps", ["-axo", "command"]).toString().split("\n").filter((l) => l.trim() === `sleep ${marker}`).length
     // The host's own handler keeps the process alive, so the fetch must settle by itself.
     const host = () => {}
+    // Other modules loaded in the same test process may have their own SIGINT handlers (one
+    // exits the process): set them aside so the emitted signal reaches only this test's.
+    const others = process.listeners("SIGINT")
+    for (const l of others) process.removeListener("SIGINT", l)
     process.on("SIGINT", host)
     const savedPath = process.env.PATH
     process.env.PATH = `${bin.path}${path.delimiter}${savedPath}`
@@ -1413,6 +1417,7 @@ describe.skipIf(process.platform === "win32")("network fetches of the target bra
       }
       process.env.PATH = savedPath
       process.removeListener("SIGINT", host)
+      for (const l of others) process.on("SIGINT", l)
     }
   }, 20000)
 
@@ -1474,6 +1479,10 @@ describe.skipIf(process.platform === "win32")("network fetches of the target bra
       execFileSync("ps", ["-axo", "command"]).toString().split("\n").filter((l) => l.trim() === `sleep ${marker}`).length
     // The host's own handler keeps the process alive, so only the rejection can stop the loop.
     const host = () => {}
+    // Other modules loaded in the same test process may have their own SIGINT handlers (one
+    // exits the process): set them aside so the emitted signal reaches only this test's.
+    const others = process.listeners("SIGINT")
+    for (const l of others) process.removeListener("SIGINT", l)
     process.on("SIGINT", host)
     const savedPath = process.env.PATH
     process.env.PATH = `${bin.path}${path.delimiter}${savedPath}`
@@ -1503,6 +1512,7 @@ describe.skipIf(process.platform === "win32")("network fetches of the target bra
       }
       process.env.PATH = savedPath
       process.removeListener("SIGINT", host)
+      for (const l of others) process.on("SIGINT", l)
     }
   }, 20000)
 
