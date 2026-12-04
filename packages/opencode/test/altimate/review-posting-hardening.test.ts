@@ -222,6 +222,98 @@ describe("a rules tier never removes a finding from the verdict", () => {
   })
 })
 
+describe("inline budget across pushes", () => {
+  test("this tool's outdated comments still count toward the per-PR budget", async () => {
+    const env = buildEnvelope({
+      findings: [warn("m: a"), warn("m: b", { startLine: 4, endLine: 4 }), warn("m: c", { startLine: 5, endLine: 5 })],
+      tier: "lite",
+      mode: "comment",
+      policy: { source: "base", hash: "h", posting: { inlineBudget: 2, inlineSeverityFloor: "warning", silentWhenClean: false } },
+    } as any)
+    const [a, b] = env.findings
+    expect(inlineComments(env).comments).toHaveLength(2)
+    expect(inlineComments(env, new Set(), undefined, new Set([a.id, b.id])).comments).toHaveLength(0)
+    expect(inlineComments(env, new Set(), undefined, new Set([a.id])).comments).toHaveLength(1)
+    // Through the poster: GitHub reports the two earlier comments without a line (outdated).
+    const c = fakeClient({
+      files: [{ filename: "models/m.sql", patch: DIFF }],
+      reviewComments: [a, b].map((f) => ({ body: `x ${findingMarker(f.id)}`, user: { login: BOT }, line: null })),
+    })
+    await postGitHubReview(env, target, c.octo)
+    expect(c.reviews().flatMap((r) => r.comments ?? [])).toHaveLength(0)
+  })
+})
+
+describe("AI notes", () => {
+  test("dropped findings on files outside their call are noted", () => {
+    const env = buildEnvelope({ findings: [], tier: "lite", mode: "comment", ai: { state: "ok", foreignDropped: 2 } } as any)
+    expect(renderSummary(env, { allowSilent: false })).toContain("named a file outside its call in 2 finding(s)")
+  })
+})
+
+describe("summary size", () => {
+  test("pointer titles and paths, banner rule lists are clipped; the body never passes the hard cap and keeps the top finding", () => {
+    const long = (n: number, c = "x") => c.repeat(n)
+    const huge = Array.from({ length: 10 }, (_, i) =>
+      warn(`H${i} ${long(20_000)}`, { file: `models/${long(3_000, "q")}${i}.sql`, startLine: 2, endLine: 2 }),
+    )
+    const top = makeFinding({ ...warn("TOP: critical finding"), severity: "critical", category: "pii_exposure", evidence: { tool: "altimate_core.check", result: {} } })
+    const posted = new Set(huge.map((f) => f.id))
+    const commentable = new Map(huge.map((f) => [f.file, new Set([2])]))
+    const env = buildEnvelope({ findings: [top, ...huge], tier: "lite", mode: "gate" })
+    const md = renderSummary(env, { alreadyPosted: posted, commentable })
+    expect(md.length).toBeLessThan(20_000)
+    expect(md).toContain("TOP: critical finding")
+    const withheld = Array.from({ length: 400 }, (_, i) => ({
+      rule: `rule-catalog:${long(200, "w")}${i}`,
+      reason: "rule_off" as const,
+      count: 3,
+      verdict: 1,
+      findings: [{ id: `f${i}`, file: `models/${long(400)}.sql`, line: 1, severity: "warning" as const, verdict: true }],
+    }))
+    const banner = renderSummary(buildEnvelope({ findings: [top], tier: "lite", mode: "gate", withheld, withheldDecides: true } as any))
+    expect(banner.length).toBeLessThan(20_000)
+    expect(banner).toContain("more rule(s)")
+    expect(banner).toContain("TOP: critical finding")
+  })
+
+  test("a body over the hard cap is cut at a line, open details closed, and the cut counted", async () => {
+    const { SUMMARY_HARD_MAX } = await import("../../src/altimate/review/format")
+    const many = Array.from({ length: 3_000 }, (_, i) => warn(`W${i} ${"y".repeat(150)}`, { file: `models/m${i}.sql` }))
+    const env = buildEnvelope({ findings: many, tier: "lite", mode: "gate" })
+    const md = renderSummary(env, { maxChars: 10_000_000 })
+    expect(md.length).toBeLessThanOrEqual(SUMMARY_HARD_MAX)
+    expect(md).toContain("was cut to fit GitHub's comment limit")
+    expect((md.match(/<details>/g) ?? []).length).toBe((md.match(/<\/details>/g) ?? []).length)
+  })
+})
+
+describe("withheldDecides", () => {
+  test("is true when hidden findings that cannot block alone turn COMMENT into APPROVE", async () => {
+    // `case-no-else` is `off` in the default tiers and never counts toward a block.
+    const oldSql = "select o.id\nfrom orders o\n"
+    const newSql = "select o.id,\n  case when o.id > 1 then 'big' end as size\nfrom orders o\n"
+    const env = await runReview({
+      changedFiles: [{ path: "models/m.sql", status: "modified", diff: "@@ -1,2 +1,3 @@\n select o.id\n+  , case when o.id > 1 then 'big' end as size\n from orders o\n" }],
+      config: { ...DEFAULT_REVIEW_CONFIG, dialect: "postgres" },
+      rubric: DEFAULT_RUBRIC,
+      mode: "gate",
+      runner: runner({
+        async equivalence() {
+          return { decided: true, equivalent: true }
+        },
+      } as Partial<ReviewRunner>),
+      getContent: async (_p: string, side: string) => (side === "old" ? oldSql : newSql),
+      forceTier: "full",
+    })
+    const hidden = env.withheld?.find((w) => w.rule.endsWith("case-no-else"))
+    expect(hidden?.verdict).toBe(0)
+    expect(env.findings).toEqual([])
+    expect(env.verdict).toBe("APPROVE")
+    expect(env.withheldDecides).toBe(true)
+  })
+})
+
 describe("pre-existing is for whole-file scanning lanes only", () => {
   test("a new engine check issue on an unchanged context line blocks", async () => {
     const r = runner({
@@ -841,6 +933,59 @@ describe("posting when the account or GitHub is unsure", () => {
     expect(summaryOf(c.calls)).toContain("from an account this run cannot confirm as its own")
     expect(c.reviews().every((x) => x.event !== "APPROVE")).toBe(true)
     expect(c.calls.some((x) => /dismiss/i.test(x[0]))).toBe(false)
+  })
+
+  /** A client whose token posts as an app that cannot read `/user`. */
+  const appClient = (app: string, opts: Parameters<typeof fakeClient>[0]) => {
+    const c = fakeClient(opts)
+    c.octo.rest.users.getAuthenticated = async () => {
+      throw Object.assign(new Error("Resource not accessible by integration"), { status: 403 })
+    }
+    const create = c.octo.rest.issues.createComment
+    c.octo.rest.issues.createComment = async (p: any) => ({ data: { ...(await create(p)).data, user: { login: app } } })
+    const update = c.octo.rest.issues.updateComment
+    c.octo.rest.issues.updateComment = async (p: any) => ({ data: { ...(await update(p)).data, user: { login: app } } })
+    return c
+  }
+
+  test("a guessed Actions login is corrected from the summary's author: no duplicate inline comment", async () => {
+    const app = "my-app[bot]"
+    const env = buildEnvelope({ findings: [warn("m: a")], tier: "lite", mode: "comment" })
+    const c = appClient(app, {
+      files: [{ filename: "models/m.sql", patch: DIFF }],
+      comments: [{ id: 5, body: `${REVIEW_MARKER}\nold`, user: { login: app } }],
+      reviewComments: [{ body: `m: a ${findingMarker(env.findings[0].id)}`, user: { login: app }, line: 3 }],
+    })
+    await postGitHubReview(env, { token: "placeholder", owner: "o", repo: "r", prNumber: 7, actions: true } as any, c.octo)
+    const inline = c.reviews().flatMap((r) => r.comments ?? [])
+    expect(inline).toEqual([])
+  })
+
+  test("a guessed Actions login that owns no marked summary: a clean run writes a new summary instead of going silent", async () => {
+    const app = "my-app[bot]"
+    const env = buildEnvelope({ findings: [], tier: "lite", mode: "gate", ai: { state: "ok" }, policy: posting(true) })
+    const c = appClient(app, { comments: [{ id: 5, body: `${REVIEW_MARKER}\nReviewed with comments — 2 warning`, user: { login: app } }] })
+    const r = await postGitHubReview(env, { token: "placeholder", owner: "o", repo: "r", prNumber: 7, actions: true } as any, c.octo)
+    expect(r.silent).toBeFalsy()
+    expect(c.calls.some((x) => x[0] === "createComment")).toBe(true)
+    expect(c.reviews().every((x) => x.event !== "APPROVE")).toBe(true)
+  })
+
+  test("the second summary write after the account is learned can fail: the review is still posted", async () => {
+    const app = "my-app[bot]"
+    const env = buildEnvelope({ findings: [warn("m: a"), warn("m: b", { startLine: 4, endLine: 4 })], tier: "lite", mode: "comment" })
+    const c = appClient(app, {
+      files: [{ filename: "models/m.sql", patch: DIFF }],
+      // Already on the PR from this app: the learned account turns its full text into a pointer.
+      reviewComments: [{ body: `m: a ${findingMarker(env.findings[0].id)}`, user: { login: app }, line: 3 }],
+      fail: { updateComment: Object.assign(new Error("Server Error"), { status: 500 }) },
+    })
+    const stderr = spyOn(process.stderr, "write").mockImplementation((() => true) as any)
+    const r = await postGitHubReview(env, { token: "placeholder", owner: "o", repo: "r", prNumber: 7 } as any, c.octo).finally(() =>
+      stderr.mockRestore(),
+    )
+    expect(c.reviews().length).toBe(1)
+    expect(r.postError).toBeTruthy()
   })
 
   test("the summary keeps every finding in full until the inline review lands, then points to it", async () => {

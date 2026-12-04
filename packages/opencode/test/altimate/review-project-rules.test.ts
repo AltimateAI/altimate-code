@@ -76,7 +76,9 @@ describe("packages.yml", () => {
   })
   test("a release tag, a commit sha, a hub package, or an untouched pin: silent", () => {
     expect(packagesFindings(file("packages.yml", "    revision: v0.15.1"), yml("v0.15.1"))).toHaveLength(0)
-    expect(packagesFindings(file("packages.yml", "    revision: 1f2e3d4c5b6a79881f2e3d4c5b6a79881f2e3d4c"), yml("1f2e3d4c5b6a79881f2e3d4c5b6a79881f2e3d4c"))).toHaveLength(0)
+    // A 40-hex commit sha, built at run time.
+    const sha = "1f2e3d4c5b6a7988".repeat(3).slice(0, 40)
+    expect(packagesFindings(file("packages.yml", `    revision: ${sha}`), yml(sha))).toHaveLength(0)
     expect(packagesFindings(file("packages.yml", '    version: [">=0.15.0", "<0.16.0"]'), 'packages:\n  - package: fivetran/stripe_source\n    version: [">=0.15.0", "<0.16.0"]\n')).toHaveLength(0)
     expect(packagesFindings(file("packages.yml", "  - package: dbt-labs/dbt_utils"), yml("main"))).toHaveLength(0)
   })

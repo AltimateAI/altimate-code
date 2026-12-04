@@ -143,6 +143,21 @@ describe("resolveReviewBase: the PR's real target branch, as a merge-base", () =
 })
 
 describe("collectChangedFiles: only the PR's own changes", () => {
+  test("a file named like a glob or pathspec magic gets only its own hunk", async () => {
+    const root = await newRepo()
+    await write(root, "models/a.sql", "select 1\n")
+    const base = await commitAll(root, "seed")
+    await write(root, "models/a.sql", "select secret_col from t\n")
+    await write(root, "models/*.sql", "select 1 as star\n")
+    await write(root, "models/:(exclude)x.sql", "select 2 as magic\n")
+    await commitAll(root, "pr")
+    const files = await collectChangedFiles({ base, head: "HEAD", cwd: root })
+    const added = (p: string) => (files.find((f) => f.path === p)?.diff ?? "").split("\n").filter((l) => /^\+(?!\+\+)/.test(l))
+    expect(added("models/*.sql")).toEqual(["+select 1 as star"])
+    expect(added("models/:(exclude)x.sql")).toEqual(["+select 2 as magic"])
+    expect(added("models/a.sql")).toEqual(["+select secret_col from t"])
+  })
+
   test("commits the base gains after branching do not leak in (working-tree and head diffs)", async () => {
     const root = await newRepo()
     await write(root, "models/a.sql", "select 1\n")

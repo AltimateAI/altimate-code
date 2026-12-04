@@ -234,6 +234,11 @@ runs:
         MANIFEST="${IN_MANIFEST:-target/manifest.json}"
         [[ "$MANIFEST" == /* ]] || MANIFEST="$PROJECT/$MANIFEST"
         TARGET="$(dirname "$MANIFEST")"
+        # Compiled SQL the PR committed (or an earlier run left) must not read as this run's
+        # compile when the head compile fails: removed first, inside the project only.
+        if [[ -d "$TARGET/compiled" && "$(cd "$TARGET" && pwd -P)/" == "$PROJECT/"* ]]; then
+          rm -rf "$TARGET/compiled"
+        fi
         echo "Compiling the head…"
         if ! build "$PROJECT" "$TARGET"; then
           echo "::warning::The head compile failed (dbt may need a warehouse connection to compile); the review runs without compiled artifacts."

@@ -9,7 +9,7 @@ import { promises as fs } from "node:fs"
 import { execFileSync } from "node:child_process"
 import * as Orch from "../../src/altimate/review/orchestrate"
 import { reviewPullRequest } from "../../src/altimate/review/run"
-import { maskOptInFile, newSideDiff, planAiInput, runAiReview, type AiReviewInput } from "../../src/altimate/review/ai-review"
+import { holdsCredentials, maskForAi, maskOptInFile, newSideDiff, planAiInput, runAiReview, type AiReviewInput } from "../../src/altimate/review/ai-review"
 import { verifierTools, type AiVerifyEvidence } from "../../src/altimate/review/ai-verify"
 import { makeFinding, ruleId, type Finding } from "../../src/altimate/review/finding"
 import { buildEnvelope, type VerdictEnvelope } from "../../src/altimate/review/verdict"
@@ -345,6 +345,35 @@ function laneRun(over: Partial<Orch.OrchestrateInput> = {}, extraModels = 0) {
     ...over,
   })
 }
+
+describe("key material and credential values", () => {
+  // Built at run time; no literal here is secret-shaped.
+  const v = "Kq" + "z9" + "Pa55" + "w0rd" + "x"
+  test("maskForAi masks passphrase keys and ODBC PWD=; the opt-in mask also AWS key ids", () => {
+    expect(maskForAi(`private_key_passphrase: ${v}\nkeyfile_passphrase="${v}"`)).not.toContain(v)
+    expect(maskForAi(`Driver={x};UID=svc;PWD=${v};Server=h`)).toBe("Driver={x};UID=svc;PWD=[REDACTED];Server=h")
+    expect(maskForAi(`pwd={${v}}`)).not.toContain(v)
+    const keyId = "AK" + "IA" + "QWERTYUIOPASDFGH"
+    expect(maskOptInFile(`aws_id = ${keyId}`)).not.toContain(keyId)
+    expect(maskForAi("select passphrase_hint, pwd_length from users")).toBe("select passphrase_hint, pwd_length from users")
+  })
+  test("holdsCredentials: PGP blocks, PuTTY keys and service-account JSON in every quoting; ordinary SQL is not", () => {
+    const B = "-----" + "BEGIN"
+    // Service-account-shaped values, built at run time.
+    const SA = "service" + "_account"
+    const PK = "private" + "_key"
+    for (const text of [
+      `${B} PGP PRIVATE KEY BLOCK-----\nabc`,
+      "PuTTY-User-Key-File-3: ssh-ed25519\nPrivate-Lines: 1",
+      `{\\"type\\": \\"${SA}\\", \\"${PK}\\": \\"x\\"}`,
+      `{'type': '${SA}', '${PK}': 'x'}`,
+      `keyfile_json:\n  type: ${SA}\n  ${PK}: x`,
+    ])
+      expect([text, holdsCredentials(text)]).toEqual([text, true])
+    for (const text of [`select type, ${PK}_id from accounts where type = '${SA}'`, `${B} PGP PUBLIC KEY BLOCK-----`])
+      expect([text, holdsCredentials(text)]).toEqual([text, false])
+  })
+})
 
 describe("a refusal, prose or truncated answer leaves every file it carried not reviewed", () => {
   for (const extra of [0, 19])

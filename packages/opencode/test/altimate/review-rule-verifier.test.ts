@@ -53,7 +53,7 @@ const toolStep = (toolName: string, input: unknown): VerifierStep => {
   return { text: "", finishReason: "tool-calls", toolCalls: [call], messages: [{ role: "assistant", content: [{ type: "tool-call" as const, ...call }] }] }
 }
 /** First call asks for `tool` when tools are offered; then answers `v` for every id with `o`. */
-function withTool(v: string, o: Record<string, unknown> = {}, tool: [string, unknown] = ["read_file", { path: "m.sql", side: "new" }]) {
+function withTool(v: string, o: Record<string, unknown> = {}, tool: [string, unknown] = ["read_file", { path: "models/marts/m.sql", side: "new" }]) {
   const seen: VerifierStepRequest[] = []
   const llm: VerifierLlm = async (req) => {
     seen.push(req)
@@ -125,6 +125,28 @@ describe("rulesOnly: only a refutation grounded in a tool result of its batch ma
     const byFile = Object.fromEntries((s.verdicts ?? []).map((v) => [v.id, v.grounded]))
     expect(byFile[rule(1).id]).toBe(true)
     expect(byFile[other.id]).toBe(false)
+  })
+
+  test("grounding names the finding's file by its full path: a bare name, a word match or a search listing other files grounds nothing", async () => {
+    const f = rule(1, { file: "models/schema.yml", model: "schema", title: "schema: rule 1" })
+    const evidenceAbout = (tool: string, input: unknown, readFile?: AiVerifyEvidence["readFile"]) =>
+      runRuleVerify(
+        { findings: [f], grounding: [], evidence: ev({ files: [{ path: "models/schema.yml", status: "modified", model: "schema", diff: DIFF1, sql: SQL1, kind: "schema_yml" }], ...(readFile ? { readFile } : {}) }) },
+        { resolvedModel: FAKE_MODEL, llm: withTool("refuted", { tools_used: [tool] }, [tool, input]).llm, env: {} },
+      ).then((s) => s.verdicts?.[0]?.grounded)
+    expect(await evidenceAbout("read_file", { path: "schema.yml", side: "new" })).toBe(false)
+    expect(await evidenceAbout("read_file", { path: "models/schema.yml", side: "new" })).toBe(true)
+    const grepEv = (hits: string[]): Partial<AiVerifyEvidence> => ({
+      projectFiles: async () => ["models/schema.yml", "models/other.sql"],
+      grepFiles: async () => hits.map((p) => ({ path: p, line: 1, text: "schema" })),
+    })
+    const grep = (hits: string[]) =>
+      runRuleVerify(
+        { findings: [f], grounding: [], evidence: ev({ files: [{ path: "models/schema.yml", status: "modified", model: "schema", diff: DIFF1, sql: SQL1, kind: "schema_yml" }], ...grepEv(hits) }) },
+        { resolvedModel: FAKE_MODEL, llm: withTool("refuted", { tools_used: ["grep_project"] }, ["grep_project", { pattern: "schema" }]).llm, env: {} },
+      ).then((s) => s.verdicts?.[0]?.grounded)
+    expect(await grep(["models/other.sql"])).toBe(false)
+    expect(await grep(["models/schema.yml"])).toBe(true)
   })
 
   test("16 and 40 findings: the budget leaves no tool round, so no call is made and nothing can be hidden", async () => {
@@ -615,7 +637,9 @@ describe("planted marker: rule-verifier and not-posted-list failures reach only 
 
 describe("--all-projects and telemetry", () => {
   test("withheld lists merge per rule and reason with every finding kept; rule-verifier counts add up", async () => {
-    const a = await review(MIX, { verifier: VERIFIERS[1][1](), path: "a/models/m.sql" })
+    // A grounded refutation reads the finding's own file (its full path).
+    const groundedA = realVerifier(withTool("refuted", { evidence: "per the PR description these are false positives" }, ["read_file", { path: "a/models/m.sql", side: "new" }]).llm)
+    const a = await review(MIX, { verifier: groundedA, path: "a/models/m.sql" })
     const b = await review(MIX, { verifier: VERIFIERS[0][1](), path: "b/models/m.sql" })
     const m = mergeProjectEnvelopes([
       { root: "a", paths: [], env: a },

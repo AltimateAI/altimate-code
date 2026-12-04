@@ -888,8 +888,10 @@ export interface AiLaneStatus {
    *  Files only the AI lane reads (other/analysis, Python) are not listed, unless a deterministic
    *  lane checked them (`checkedPaths`): the coverage ledger has the rest. */
   unsent?: string[]
-  /** Changed files never sent to the provider (symlink, renamed from a credential name, key material). */
+  /** Files never sent to the provider (symlink, credential name on the new or old path, key material). */
   notSent?: string[]
+  /** The same files, each with the fixed reason. */
+  notSentReasons?: Array<{ path: string; reason: "symlink" | "credential_name" | "key_material" }>
   /** Reviewed files the model saw cut to fit (later hunks or file text left out). */
   truncated?: string[]
   /** Files whose dbt context card could not be built (sent without one). */
@@ -898,6 +900,8 @@ export interface AiLaneStatus {
   failedCalls?: number
   /** A call's answer held more findings than the core parser keeps per call; the rest were dropped. */
   capped?: boolean
+  /** Findings of usable answers that named a file outside their call: dropped (the answer stays usable). */
+  foreignDropped?: number
   /** Files in the failed calls (all of them when every call failed): not reviewed by the AI. */
   unreviewed?: string[]
   /** The team convention files from the base commit (no text): loaded and skipped. */
@@ -957,8 +961,19 @@ export function aiTimeoutMs(promptChars: number): number {
 /** A supporting file's text (packages.yml, dbt_project.yml, yml, macros) as sent
  *  to the AI provider: URL userinfo removed and credential-shaped values masked. */
 export function maskForAi(text: string | undefined): string | undefined {
-  return text === undefined ? undefined : redactSecrets(stripUrlUserinfo(text))
+  if (text === undefined) return undefined
+  return redactSecrets(stripUrlUserinfo(text))
+    .replace(PASSPHRASE_VALUE, (whole, key: string, sep: string, q: string, value: string) =>
+      value.startsWith("[REDACTED") ? whole : `${key}${sep}${q}[REDACTED]`,
+    )
+    .replace(ODBC_PWD, "$1$2[REDACTED]")
 }
+/** A value after a `*passphrase` key (`private_key_passphrase: …`). */
+const PASSPHRASE_VALUE = /\b([A-Za-z0-9_.-]*passphrase)(["']?\s*[:=]\s*)(["']?)([^\s"',}\]]+)/gi
+/** An ODBC connection-string password (`PWD=…;`, braced or bare). */
+const ODBC_PWD = /\b(PWD)(\s*=\s*)(\{[^}]*\}|[^;\s"']+)/gi
+/** An AWS access key id (opt-in files: it has no lower case, so the opaque-word rule misses it). */
+const AWS_KEY_ID = /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g
 
 /** A diff with its removed lines dropped: the header, hunk headers, context and
  *  added lines only. Used for opt-in file kinds, whose old side is never sent. */
@@ -994,23 +1009,35 @@ export function maskOptInFile(text: string | undefined): string | undefined {
       value.startsWith("[REDACTED") ? whole : `${key}${sep}${q}[REDACTED]`,
     )
     .replace(OPAQUE_WORD, (w) => (/\d/.test(w) && ((/[a-z]/.test(w) && /[A-Z]/.test(w)) || /[+/=]/.test(w)) ? "[REDACTED]" : w))
+    .replace(AWS_KEY_ID, "[REDACTED]")
 }
 
-/** File names that can hold credentials, in any directory: connection
- *  profiles, env files, keys and netrc-style files. Matched case-insensitively. */
+/** File names that can hold credentials, in any directory: connection profiles (any yml
+ *  name holding `profiles`), env files, keys, netrc-style files, and a file or directory named
+ *  `secret(s)` / `credential(s)`, alone or joined to other words by `.`, `_` or `-`
+ *  (`secret.yml`, `dbt_credentials.yml`, `secrets/conn.sql`). Matched case-insensitively. */
 const CREDENTIAL_FILE =
-  /(^|\/)(profiles\.ya?ml|\.env[^/]*|[^/]*\.pem|[^/]*\.key|id_rsa[^/]*|credentials[^/]*|secrets[^/]*|\.netrc|\.pgpass)$/i
+  /(^|\/)([^/]*profiles[^/]*\.ya?ml|\.env[^/]*|[^/]*\.pem|[^/]*\.key|id_rsa[^/]*|\.netrc|\.pgpass)$|(^|\/)([^/]*[._-])?(secrets?|credentials?)([._-][^/]*)?(\/|$)/i
 
 /** Whether a file's name says it can hold credentials; its content never goes to the AI provider. */
 export function mayHoldCredentials(path: string): boolean {
   return CREDENTIAL_FILE.test(path.replace(/\\/g, "/"))
 }
 
-/** Whether a file's content holds a private key or a service-account key. */
+/** Whether a file's content holds a private key (PEM, PGP block, PuTTY key file) or a
+ *  service-account key (JSON, escaped JSON, single-quoted or YAML). */
 export function holdsCredentials(text: string | undefined): boolean {
   if (!text) return false
-  return /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/.test(text) || (/"type"\s*:\s*"service_account"/.test(text) && /"private_key"/.test(text))
+  return (
+    /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/.test(text) ||
+    /^PuTTY-User-Key-File-\d+:/m.test(text) ||
+    (SA_TYPE.test(text) && SA_PRIVATE_KEY.test(text))
+  )
 }
+/** `type: service_account` in JSON (plain, escaped or single-quoted) or YAML. */
+const SA_TYPE = /["'\\]*\btype["'\\]*\s*:\s*["'\\]*service_account\b/
+/** A `private_key` field in the same shapes. */
+const SA_PRIVATE_KEY = /["'\\]*\bprivate_key["'\\]*\s*:/
 
 /** Settle with `work`, or reject as soon as `signal` aborts. The work itself
  *  is not cancelled: a provider that ignores the abort signal cannot hang the caller. */
@@ -1386,6 +1413,7 @@ async function runAiLane(input: AiReviewInput, deps: AiReviewDeps, laneSignal: A
     const cut = new Set(plan.input.filter((r) => r.truncated).map((r) => r.path))
     const truncated = reviewedPaths.filter((p) => cut.has(p)).sort()
     const cappedCalls = results.filter((r) => r.state === "ok" && r.capped).length
+    const foreignDropped = results.reduce((n, r) => n + (r.state === "ok" ? (r.foreign ?? 0) : 0), 0)
     // Try to refute each finding with dbt evidence (the `verify` switch). Never throws.
     let verifier: VerifierStatus | undefined
     if (input.evidence && switchOn("verify", input.switches)) {
@@ -1406,6 +1434,7 @@ async function runAiLane(input: AiReviewInput, deps: AiReviewDeps, laneSignal: A
         ...spent,
         ...failedCalls,
         ...(cappedCalls ? { capped: true } : {}),
+        ...(foreignDropped ? { foreignDropped } : {}),
         ...(unreviewed.length ? { unreviewed } : {}),
         ...(truncated.length ? { truncated } : {}),
         ...(verifier ? { verifier } : {}),
@@ -1424,6 +1453,15 @@ interface BatchResult {
   usage?: BatchUsage
   /** Core kept its maximum number of findings and the answer held more. */
   capped?: boolean
+  /** Items of a usable answer that named a file outside the call: dropped. */
+  foreign?: number
+}
+
+/** Items of the answer's findings array that name a file outside `valid` (the core parser drops them). */
+function foreignItems(text: string, valid: ReadonlyMap<string, unknown>): number {
+  const arrays = jsonArrays(text).filter((a) => a.length && a.every((v) => !!v && typeof v === "object" && !Array.isArray(v)))
+  const items = arrays.sort((a, b) => b.length - a.length)[0] ?? []
+  return items.filter((v: any) => !valid.has(String(v?.file ?? ""))).length
 }
 
 /** Most findings the core parser keeps from one call's answer. */
@@ -1625,7 +1663,8 @@ async function reviewBatch(
       }
     // Core keeps at most `CORE_FINDINGS_PER_CALL` findings per call; an answer with more items was cut.
     const capped = parsed.length >= CORE_FINDINGS_PER_CALL && answerItems(text) > parsed.length
-    return { findings: out, state: "ok", usage, ...(capped ? { capped: true } : {}) }
+    const foreign = foreignItems(text, byFile)
+    return { findings: out, state: "ok", usage, ...(capped ? { capped: true } : {}), ...(foreign ? { foreign } : {}) }
   } catch (err) {
     if (controller.signal.aborted) return timedOut()
     return { findings: [], state: "error", reason: reportFailure("ai_error", { check: "request" }, err).message, usage }

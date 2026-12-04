@@ -153,12 +153,16 @@ type ListedComment = { body?: string | null; user?: { login?: string } | null; l
 
 /** What this tool already has on the PR, read from content its own account posted. */
 function ownState(login: string | undefined, reviewComments: ListedComment[], reviews: ListedReview[]) {
-  if (!login) return { posted: new Set<string>(), lastHeadline: undefined, blockStands: false }
+  if (!login) return { posted: new Set<string>(), outdated: new Set<string>(), lastHeadline: undefined, blockStands: false }
   // Only this bot's own comments count: a marker anyone else posts (or quotes)
   // must not suppress a finding. An outdated comment (GitHub reports no `line` once a later
   // commit moved or removed it) no longer shows on the diff: its finding is posted again.
   const posted = postedFindingIds(
     reviewComments.filter((c) => c.user?.login === login && c.line !== null).map((c) => c.body),
+  )
+  // Still on the PR, so still counted toward the inline budget.
+  const outdated = postedFindingIds(
+    reviewComments.filter((c) => c.user?.login === login && c.line === null).map((c) => c.body),
   )
   // Reviews are listed oldest first; only this bot's own marked reviews count.
   const mine = reviews.filter((r) => r.user?.login === login && BOT_REVIEW_RE.test(r.body ?? ""))
@@ -167,6 +171,7 @@ function ownState(login: string | undefined, reviewComments: ListedComment[], re
   const decisive = mine.filter((r) => r.state === "APPROVED" || r.state === "CHANGES_REQUESTED" || r.state === "DISMISSED")
   return {
     posted,
+    outdated,
     lastHeadline: mine.at(-1)?.body?.trim(),
     blockStands: decisive.at(-1)?.state === "CHANGES_REQUESTED",
   }
@@ -278,6 +283,7 @@ export async function postGitHubReview(
   ) =>
     renderSummary(env, {
       alreadyPosted: own.posted,
+      outdated: own.outdated,
       commentable: extra.commentable ?? commentable,
       inline: extra.inline,
       onPr: extra.onPr,
@@ -287,11 +293,14 @@ export async function postGitHubReview(
   // Silent only when nothing of ours can be standing: with an unknown account
   // and a marked review on the PR, the run posts so the account becomes known.
   const ownUnknown = !selfLogin && reviews.some((r) => BOT_REVIEW_RE.test(r.body ?? ""))
-  const silent = render(true) === "" && !own.blockStands && !ownUnknown && !reviewsUnread && !blockMayStand
-
   // 3. Upsert the summary comment. A silent clean run still overwrites an
   //    earlier summary so it does not keep showing findings that are gone.
   const candidates = selfLogin ? markers.filter((c) => c.user?.login === selfLogin) : []
+  // A guessed account that owns none of the marked summaries: one of them may be this tool's
+  // under its real account, so a clean run writes a new summary instead of leaving it standing.
+  const guessMissed = loginGuessed && markers.length > 0 && candidates.length === 0
+  const silent =
+    render(true) === "" && !own.blockStands && !ownUnknown && !reviewsUnread && !blockMayStand && !guessMissed
   // Until this run's inline comments have landed, the summary carries their findings in full:
   // pointers only for comments already on the PR. Switched to pointers once the review lands.
   const firstPass = () => render(false, { onPr: new Set(own.posted) })
@@ -321,17 +330,23 @@ export async function postGitHubReview(
     }
     result.summaryCommentId = upserted.data.id
     result.summaryWritten = true
-    botLogin ??= upserted.data.user?.login
+    // An unknown or guessed account is replaced by the author of the summary this run wrote.
+    if (!selfLogin || loginGuessed) botLogin = upserted.data.user?.login ?? botLogin
   }
   if (!silent || candidates.length) await writeSummary(summary)
-  if (!selfLogin && botLogin) {
-    // The account became known from the comment this run wrote: read what it
-    // already has on the PR, and re-render the summary if that changes it.
+  if (botLogin && botLogin !== selfLogin) {
+    // The account became known (or the guess was corrected) from the comment this run wrote:
+    // read what it already has on the PR, and re-render the summary if that changes it. That
+    // second write failing does not stop the review: the first summary stands.
     own = ownState(botLogin, reviewComments, reviews)
     const again = firstPass()
     if (again !== summary) {
-      summary = again
-      await writeSummary(summary)
+      try {
+        await writeSummary(again)
+        summary = again
+      } catch (e) {
+        result.postError = e instanceof Error ? e.message : String(e)
+      }
     }
   }
 
@@ -350,7 +365,7 @@ export async function postGitHubReview(
   if (own.blockStands) result.ownBlockStands = true
   if (reviewsUnread) result.reviewsUnread = true
 
-  const { comments, posted: postedNow } = inlineComments(env, own.posted, commentable)
+  const { comments, posted: postedNow } = inlineComments(env, own.posted, commentable, own.outdated)
   const posting = postingPolicy(env)
   result.inlineSkippedAsPosted = env.findings.filter(
     (f) => inlineEligible(f, posting, commentable) && own.posted.has(f.id),

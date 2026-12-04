@@ -421,6 +421,10 @@ export const VerdictEnvelope = z.object({
       /** Changed files never sent to the AI provider: a symlink (working tree), a file renamed from a
        *  credential name, or content holding key material. The deterministic lanes are unaffected. */
       notSent: z.array(z.string()).optional(),
+      /** The same files, each with the fixed reason it was withheld. */
+      notSentReasons: z
+        .array(z.object({ path: z.string(), reason: z.enum(["symlink", "credential_name", "key_material"]) }))
+        .optional(),
       /** Reviewed files the model saw cut to fit: the not-posted list does not apply to them. */
       truncated: z.array(z.string()).optional(),
       /** Files whose dbt context card could not be built: sent without one. */
@@ -429,6 +433,8 @@ export const VerdictEnvelope = z.object({
       failedCalls: z.number().int().nonnegative().optional(),
       /** A call's answer held more findings than the core parser keeps (8 per call); the rest were dropped. */
       capped: z.boolean().optional(),
+      /** Findings of usable answers that named a file outside their call: dropped. */
+      foreignDropped: z.number().int().nonnegative().optional(),
       /** Files in the failed calls (all of them when every call failed): not reviewed by the AI. */
       unreviewed: z.array(z.string()).optional(),
       /** Team convention files from the base commit (no text): those given to the finder, and

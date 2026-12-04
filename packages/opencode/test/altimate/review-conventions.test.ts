@@ -964,7 +964,8 @@ describe("loadConventions hardening (round 2)", () => {
   test("a document holding a private key or a service-account key is never loaded", async () => {
     const files: Record<string, string> = {
       "CLAUDE.md": `Deploy with this key:\n${PEM_BEGIN}\nMIIE...\n${PEM_END}\n`,
-      "AGENTS.md": 'Use {"type": "service_account", "project_id": "x", "private_key": "x"} for tests.',
+      // A service-account-shaped object, built at run time.
+      "AGENTS.md": `Use {"type": "${"service" + "_account"}", "project_id": "x", "${"private" + "_key"}": "x"} for tests.`,
       "REVIEW.md": "Snake case.",
     }
     const base = baseOf(files)

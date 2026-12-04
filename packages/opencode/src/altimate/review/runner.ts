@@ -6,8 +6,7 @@ import { columnReach } from "../native/dbt/column-reach"
 import { isRootPackage } from "../native/dbt/graph"
 import { isExistenceError } from "../native/existence-error"
 import type { CheckResult, EquivalenceResult, GradeResult, ImpactResult, ReviewRunner } from "./orchestrate"
-import { isTypeError, isUntypedTypeError } from "./orchestrate"
-import { buildReviewSchemaContext, untypedColumnsRead, type SchemaContext } from "./schema-context"
+import { buildReviewSchemaContext, type SchemaContext } from "./schema-context"
 import { logDetail, reportFailure, type FailureFacts } from "./failure"
 import type { MacroCard, ModelCard } from "./ai-context-card"
 import { maskForAi } from "./ai-review"
@@ -308,22 +307,6 @@ export interface DispatcherRunnerOptions {
   schemaContext?: Record<string, any>
 }
 
-/** The type the re-check gives yml columns without `data_type` (the engine reports it as `Float64`). */
-const RETYPE_AS = "double"
-const RETYPED_TYPE = /\bfloat64\b/i
-
-/** `schema` with the untyped columns named in `columns` given `type`. */
-function retypeColumns(schema: SchemaContext, columns: string[], type: string): SchemaContext {
-  const names = new Set(columns)
-  const tables = Object.fromEntries(
-    Object.entries(schema.tables).map(([k, t]) => [
-      k,
-      { ...t, columns: t.columns.map((c) => (!c.type && names.has(c.name.toLowerCase()) ? { ...c, type } : c)) },
-    ]),
-  )
-  return { ...schema, tables }
-}
-
 export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRunner {
   const checkCache = new Map<string, CheckResult>()
   // Engine calls that threw, by method → first reason. Each method still
@@ -475,35 +458,10 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
       // every relation resolved, i.e. against documented columns: that error is
       // kept. With an unresolved relation the column references were not
       // checked at all: the check abstains on them (`unresolvedColumns`).
-      let validationErrors = hasTables ? asArray(data.validation?.errors) : []
+      const validationErrors = hasTables ? asArray(data.validation?.errors) : []
       const manifestSchema = !opts.schemaContext
       const tableMissing = validationErrors.some((e: any) => existenceKind(e) === "table")
       const unresolvedColumns = manifestSchema && tableMissing
-      // A manifest-derived schema types a yml column without `data_type` as text, so the
-      // engine's planner can reject valid SQL over it (`sum` of a text column), and it stops
-      // there, before any other error in the query. Only columns of relations THIS SQL reads,
-      // and that it names, count. The SQL is checked again with those columns typed as numbers:
-      // an error that survives is about the query and is kept (a missing GROUP BY column, say);
-      // when none survives, or the new typing causes its own type error, the type error is a gap
-      // in what the review knows: dropped, and `untypedColumns` lets the lane list it.
-      const untypedRead = manifestSchema ? untypedColumnsRead(sql, schema as SchemaContext | undefined) : []
-      const typeErrors = validationErrors.filter((e: any) => isUntypedTypeError(String(e?.message ?? "")))
-      let untypedColumns = false
-      if (untypedRead.length && typeErrors.length) {
-        // A re-check that fails leaves the engine's first answer standing, as on main.
-        const again = await callCore("altimate_core.check", {
-          sql,
-          schema_context: { ...retypeColumns(schema as SchemaContext, untypedRead, RETYPE_AS), dialect },
-          base_sql: baseSql,
-        }).catch(() => undefined)
-        const againErrors = again ? asArray<any>((again.data as any)?.validation?.errors) : typeErrors
-        const artefact = (e: any) => isTypeError(String(e?.message ?? "")) && RETYPED_TYPE.test(String(e?.message ?? ""))
-        const kept = againErrors.filter((e) => !artefact(e))
-        const rest = validationErrors.filter((e) => !typeErrors.includes(e))
-        const seen = new Set(rest.map((e: any) => String(e?.message ?? "")))
-        validationErrors = rest.concat(kept.filter((e) => !seen.has(String(e?.message ?? ""))))
-        untypedColumns = kept.length === 0 || kept.length < againErrors.length
-      }
       const rawIssues = asArray(data.lint?.findings)
         .concat(
           validationErrors
@@ -557,8 +515,8 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
       // also an engine fault. The rest of the composite result still stands.
       const piiError = (data.pii as any)?.parse_error
       const piiAbstained = !!piiError
-      if (piiError && !isParseFailure(String(piiError)) && !(untypedRead.length && isUntypedTypeError(String(piiError))))
-        fail("check", new Error(String(piiError)))
+      const piiFaulted = !!piiError && !isParseFailure(String(piiError))
+      if (piiFaulted) fail("check", new Error(String(piiError)))
       // ran=true: the core parsed and analyzed the SQL (even if zero issues).
       // This lets the orchestrator defer structural checks to the AST lint.
       out = {
@@ -566,12 +524,13 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
         piiColumns: [...new Set(piiColumns)],
         ran: true,
         piiAbstained,
+        ...(piiFaulted ? { faulted: true } : {}),
         ...(unresolvedColumns ? { unresolvedColumns } : {}),
-        ...(untypedColumns ? { untypedColumns } : {}),
       }
     } catch (err) {
       fail("check", err)
-      out = { issues: [], piiColumns: [], ran: false }
+      // A parse failure is an abstention; anything else is an engine fault (`faulted`).
+      out = { issues: [], piiColumns: [], ran: false, ...(err instanceof CoreParseError ? {} : { faulted: true }) }
     }
     checkCache.set(cacheKey, out)
     return out
@@ -1126,7 +1085,7 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
       }
     },
 
-    async detectPii(sql: string, dialect?: string): Promise<{ columns: string[]; abstained?: boolean }> {
+    async detectPii(sql: string, dialect?: string): Promise<{ columns: string[]; abstained?: boolean; faulted?: boolean }> {
       // Text-based PII comes from altimate_core.check (schema.detect_pii is
       // warehouse-based and unavailable in CI). Reuses the memoized check.
       // When core could not analyse the SQL (check did not run, or its PII
@@ -1134,7 +1093,11 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
       // "no PII": say so.
       // The dialect matters: `v:customer.email::string` parses only as Snowflake.
       const result = await runCheck(sql, dialect)
-      return { columns: result.piiColumns ?? [], abstained: !result.ran || result.piiAbstained === true }
+      return {
+        columns: result.piiColumns ?? [],
+        abstained: !result.ran || result.piiAbstained === true,
+        ...(result.faulted ? { faulted: true } : {}),
+      }
     },
 
     failures() {

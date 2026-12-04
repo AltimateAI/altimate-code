@@ -818,6 +818,7 @@ describe("a provider that ignores the abort signal cannot hang the lane", () => 
     expect(env.ai).toMatchObject({
       state: "timeout",
       reason: "the AI review ran out of time; the remaining files were not reviewed",
+      unreviewed: ["models/a.sql"],
     })
     expect(env.engineErrors).toBeUndefined()
   })

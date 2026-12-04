@@ -1,3 +1,4 @@
+import { workflowInert } from "./failure"
 import { type Confidence, type Finding, type Severity, CODE_SPAN, SEVERITY_ORDER, blankNames, findingOrigin, verifierDemoted } from "./finding"
 import {
   type PostingPolicy,
@@ -75,6 +76,8 @@ export interface RenderOptions {
   maxChars?: number
   /** Finding ids already commented inline on the PR by this tool (see postedFindingIds). */
   alreadyPosted?: Set<string>
+  /** Finding ids of this tool's inline comments GitHub reports outdated: they still count toward the budget. */
+  outdated?: Set<string>
   /** False when the summary is the only output (local CLI, agent tool, or the
    *  inline comments could not be posted): every finding is then rendered in
    *  full instead of as an inline one-line pointer. */
@@ -129,7 +132,8 @@ export function renderSummary(env: VerdictEnvelope, opts: RenderOptions = {}): s
   const previous = terminal
   terminal = !!opts.terminal
   try {
-    return renderSummaryWith(env, opts)
+    // Printed to a CI job log: no line may read as a workflow command.
+    return terminal ? workflowInert(renderSummaryWith(env, opts)) : renderSummaryWith(env, opts)
   } finally {
     terminal = previous
   }
@@ -159,8 +163,8 @@ function renderSummaryWith(env: VerdictEnvelope, opts: RenderOptions): string {
   const projects = env.scope?.projects ?? []
   lines.push(...projectLines(projects))
   // In a multi-project review the banner names the lint-only projects when not every project is.
-  const lintOnly = projects.filter((p) => p.lintOnly)
-  if (env.summary.degraded && lintOnly.length && lintOnly.length < projects.filter((p) => !p.status).length) {
+  const lintOnly = projects.filter((p) => p.lintOnly && !p.removed)
+  if (env.summary.degraded && lintOnly.length && lintOnly.length < projects.filter((p) => !p.status && !p.removed).length) {
     lines.push(
       `> ⚙️ **Lint-only** for ${listProjects(lintOnly)} — no changed model there resolved against a dbt manifest, so`,
       "> lineage, equivalence and data-impact checks were skipped for it. The other projects were reviewed with their manifest.",
@@ -244,7 +248,7 @@ function renderSummaryWith(env: VerdictEnvelope, opts: RenderOptions): string {
       ? []
       : (opts.onPr
           ? eligibleInOrder(env, opts.commentable).filter((f) => opts.onPr!.has(f.id))
-          : inlinePointers(env, opts.alreadyPosted ?? new Set(), opts.commentable)
+          : inlinePointers(env, opts.alreadyPosted ?? new Set(), opts.commentable, opts.outdated)
         ).filter((f) => !foldedWithOwnText(f, env.findings))
   const inlineIds = new Set(inline.map((f) => f.id))
   const preExisting = env.findings.filter((f) => f.preExisting && !inlineIds.has(f.id))
@@ -253,7 +257,7 @@ function renderSummaryWith(env: VerdictEnvelope, opts: RenderOptions): string {
     lines.push(
       `### Inline (${inline.length})`,
       "",
-      ...inline.map((f) => `- ${codeSpan(`${f.file}:${f.startLine}`)} — ${findingText(f, f.title, true)}`),
+      ...inline.map((f) => `- ${codeSpan(`${ledgerPath(f.file)}:${f.startLine}`)} — ${clipTitle(findingText(f, f.title, true), BULLET_TITLE_MAX)}`),
       "",
     )
   }
@@ -317,7 +321,31 @@ function renderSummaryWith(env: VerdictEnvelope, opts: RenderOptions): string {
     )
   }
   lines.push(...ledgerBlock(env, Math.max(ledgerReserve, maxChars - used + ledgerReserve)))
-  return [...lines, ...tail].join("\n")
+  return hardCap([...lines, ...tail].join("\n"))
+}
+
+/** Largest summary posted, below GitHub's 65,536-character comment limit. */
+export const SUMMARY_HARD_MAX = 60_000
+
+/** The summary within `SUMMARY_HARD_MAX`: whole lines from the top (the headline, banners and the
+ *  most severe findings come first), open `<details>` closed, and a line counting what was cut. */
+function hardCap(body: string): string {
+  if (body.length <= SUMMARY_HARD_MAX) return body
+  const kept: string[] = []
+  let used = 0
+  for (const line of body.split("\n")) {
+    if (used + line.length + 1 > SUMMARY_HARD_MAX - 400) break
+    kept.push(line)
+    used += line.length + 1
+  }
+  const text = kept.join("\n")
+  const open = (text.match(/<details>/g) ?? []).length - (text.match(/<\/details>/g) ?? []).length
+  return [
+    text,
+    ...Array.from({ length: Math.max(0, open) }, () => "</details>"),
+    "",
+    `> ℹ️ The rest of this summary (${body.length - used} characters) was cut to fit GitHub's comment limit; the verdict envelope (\`altimate review --json\`) has every finding.`,
+  ].join("\n")
 }
 
 /** Most project names listed on one line; the rest are counted. */
@@ -445,8 +473,12 @@ export function stripUrlUserinfo(text: string): string {
  *  is padded with a space so it isn't glued to the fence. */
 export function codeSpan(raw: string): string {
   // A code span cannot hold a blank line: one would end the paragraph and let
-  // the rest of a path render as markdown.
-  const text = postable(raw).replace(/\n/g, " ")
+  // the rest of a path render as markdown. A control character shows as U+FFFD
+  // rather than vanishing, and a value with nothing visible left is a fixed
+  // placeholder: an empty span ("``") would pair with the next span's opener and
+  // turn that span inside out.
+  const text = postable(raw.replace(CONTROL_CHARS, "\uFFFD")).replace(/\n/g, " ")
+  if (!text.trim()) return EMPTY_SPAN
   const runs = text.match(/`+/g)
   const fence = "`".repeat((runs ? Math.max(...runs.map((run) => run.length)) : 0) + 1)
   const pad = /^`|`$/.test(text) ? " " : ""
@@ -752,12 +784,19 @@ export function coverageNotes(env: VerdictEnvelope, maxChars = Infinity): string
       `The advisory AI saw ${aiCut.length} file(s) cut to fit its input (later hunks or file text left out); rules on the not-posted list are still posted there: ` +
         `${aiCut.slice(0, 5).map(codeSpan).join(", ")}${aiCut.length > 5 ? ` and ${aiCut.length - 5} more` : ""}.`,
     )
+  // Files withheld from the AI provider: a banner line outside the notes budget, so it is never
+  // folded into the "more notes" count. Each path carries its fixed reason.
   const aiNotSent = env.ai?.notSent ?? []
-  if (aiNotSent.length)
-    notes.push(
-      `${aiNotSent.length} changed file(s) were never sent to the advisory AI review (a symlink, a file renamed from a credential file, or key material in the file); the deterministic checks still ran on them: ` +
-        `${aiNotSent.slice(0, 5).map(codeSpan).join(", ")}${aiNotSent.length > 5 ? ` and ${aiNotSent.length - 5} more` : ""}.`,
-    )
+  const notSentWhy = new Map((env.ai?.notSentReasons ?? []).map((r) => [r.path, NOT_SENT_REASON[r.reason]]))
+  const notSentBanner = aiNotSent.length
+    ? `> ℹ️ ${aiNotSent.length} file(s) were never sent to the advisory AI review; the deterministic checks still ran on the changed ones: ` +
+      `${aiNotSent
+        .slice(0, 5)
+        .map((p) => codeSpan(ledgerPath(p)) + (notSentWhy.has(p) ? ` (${notSentWhy.get(p)})` : ""))
+        .join(", ")}${aiNotSent.length > 5 ? ` and ${aiNotSent.length - 5} more` : ""}.`
+    : undefined
+  if (env.ai?.foreignDropped)
+    notes.push(`The advisory AI named a file outside its call in ${env.ai.foreignDropped} finding(s); those were dropped.`)
   if (env.ai?.state === "ok" && env.ai.capped)
     notes.push("The advisory AI answered with more findings than one call keeps (8); the rest of that call's findings were dropped.")
   if (env.ai?.cardsFailed)
@@ -783,7 +822,7 @@ export function coverageNotes(env: VerdictEnvelope, maxChars = Infinity): string
   // Whole notes within the budget; one that does not fit is skipped, not the
   // end of the list, so a long note cannot push out every later one. The
   // skipped ones are counted.
-  const banners = [banner, incompleteBanner, withheldBanner].filter((b): b is string => !!b)
+  const banners = [banner, incompleteBanner, withheldBanner, notSentBanner].filter((b): b is string => !!b)
   const budgetLeft = maxChars - 80 - banners.reduce((n, b) => n + b.length + 1, 0)
   const lines: string[] = []
   let used = 0
@@ -814,6 +853,12 @@ const MOVED_HINT =
 
 /** Longest path shown in the ledger; a longer one keeps its start and its file name. */
 const LEDGER_PATH_MAX = 100
+/** Fixed text for why a file was never sent to the AI provider (`ai.notSentReasons`). */
+const NOT_SENT_REASON = {
+  symlink: "a symlink",
+  credential_name: "a credential file name",
+  key_material: "key material in the file",
+} as const
 const ledgerPath = (p: string) => (p.length > LEDGER_PATH_MAX ? `${p.slice(0, 40)}…${p.slice(-(LEDGER_PATH_MAX - 41))}` : p)
 
 /** Collapsed "Not reviewed: n file(s)" block, grouped by reason, within `maxChars`: the
@@ -922,6 +967,9 @@ const WITHHELD_HOW: Record<Reason, string> = {
 }
 /** Locations named in the withheld banner at most; the rest are counted (all are in the envelope). */
 export const WITHHELD_LIST_MAX = 50
+/** Rules the banner names per reason (the rest are counted), and the longest rule name shown. */
+const WITHHELD_RULES_MAX = 20
+const RULE_NAME_MAX = 120
 
 const reasonOf = (w: WithheldEntry): Reason => w.reason ?? "rule_off"
 
@@ -937,7 +985,7 @@ function decisiveBanner(decisive: WithheldEntry[], policyFrom: string, decides: 
   )
   for (const { reason, byDefault, entries } of groups) {
     if (!entries.length) continue
-    const items = entries.map((w) => {
+    const items = entries.slice(0, WITHHELD_RULES_MAX).map((w) => {
       // Envelopes from older releases carry up to five `at` locations instead of the full list.
       const locs = w.findings
         ? w.findings.filter((f) => f.verdict).map((f) => f.file + (f.line ? `:${f.line}` : ""))
@@ -945,8 +993,9 @@ function decisiveBanner(decisive: WithheldEntry[], policyFrom: string, decides: 
       const shown = locs.slice(0, Math.max(0, WITHHELD_LIST_MAX - named))
       named += shown.length
       const more = w.verdict - shown.length
-      return `${codeSpan(w.rule)} ×${w.verdict}${shown.length ? ` at ${shown.map(codeSpan).join(", ")}` : ""}${more > 0 ? ` and ${more} more` : ""}`
+      return `${codeSpan(clip(w.rule, RULE_NAME_MAX))} ×${w.verdict}${shown.length ? ` at ${shown.map((l) => codeSpan(ledgerPath(l))).join(", ")}` : ""}${more > 0 ? ` and ${more} more` : ""}`
     })
+    if (entries.length > WITHHELD_RULES_MAX) items.push(`and ${entries.length - WITHHELD_RULES_MAX} more rule(s)`)
     const n = entries.reduce((k, w) => k + w.verdict, 0)
     parts.push(`${decisiveWhy(HIDDEN_BY[reason](n, policyFrom, byDefault), decides)}: ${items.join("; ")}.`)
     if (!how.includes(WITHHELD_HOW[reason])) how.push(WITHHELD_HOW[reason])
@@ -1044,7 +1093,9 @@ export function safeText(text: string): string {
     plain = []
   }
   for (let i = 0; i < lines.length; i++) {
-    const open = /^ {0,3}(`{3,})[^`]*$/.exec(lines[i]) ?? /^ {0,3}(~{3,}).*$/.exec(lines[i])
+    // Kept raw only at the top level (no indent, so no list item or quote can hold it) and
+    // only when closed; anything else is escaped like plain text.
+    const open = /^(`{3,})[^`]*$/.exec(lines[i]) ?? /^(~{3,}).*$/.exec(lines[i])
     if (open) {
       const fence = open[1]
       const close = new RegExp(`^ {0,3}${fence[0] === "`" ? "`" : "~"}{${fence.length},}[ \\t]*$`)
@@ -1108,6 +1159,9 @@ function codeSpanRanges(text: string): Array<[number, number]> {
   return out
 }
 
+/** What may precede a block's first character on its line: indentation, then list markers
+ *  (`-`, `+`, `*`, `1.`, `1)`) and quote markers (`>`), each followed by whitespace. */
+const CONTAINER_PREFIX = /^[ \t]*(?:(?:[-+*]|\d{1,9}[.)])[ \t]+|>[ \t]*)*$/
 /** Escapes this module writes, kept as they are on a second pass. */
 const OWN_ENTITY = /^&(?:lt|amp|#8203|#91|#96|#46|#47);/
 /** Characters escaped whatever precedes them. */
@@ -1122,6 +1176,8 @@ function safeInline(text: string): string {
       const esc = escapedAt(t, i)
       const nl = i > 0 ? t.lastIndexOf("\n", i - 1) : -1
       const atLineStart = /^[ \t]*$/.test(t.slice(nl + 1, i)) && (nl >= 0 || lineStart)
+      // At the start of a block: the line start, or right after list markers and quote markers.
+      const atBlockStart = CONTAINER_PREFIX.test(t.slice(nl + 1, i)) && (nl >= 0 || lineStart)
       if (c === "@" && /[\w-]/.test(t[i + 1] ?? "")) out += "@&#8203;"
       else if (ALWAYS_ESCAPED.has(c)) {
         // An author's backslash is never trusted here: a GFM bare-URL autolink
@@ -1133,7 +1189,8 @@ function safeInline(text: string): string {
         else if (c === "[") out += "&#91;"
         else out += OWN_ENTITY.test(t.slice(i)) ? "&" : "&amp;"
       } else if (esc) out += c
-      else if (c === "#" && atLineStart) out += "\\#"
+      else if ((c === "#" || c === ">") && atBlockStart) out += "\\" + c
+      else if (c === "~" && atBlockStart && t.startsWith("~~~", i)) out += "\\~"
       else out += c
     }
     return inertUrls(out)
@@ -1145,10 +1202,10 @@ function safeInline(text: string): string {
     at = end
   }
   out += plain(text.slice(at), at === 0 || text[at - 1] === "\n")
-  // A `===` or `---` line under a text line would turn it into a heading; a `--- | ---` line
-  // would turn the lines around it into a table.
+  // A line of only `=` or `-` would make the line above it a heading (or be a rule): always
+  // escaped. A `--- | ---` line would turn the lines around it into a table.
   return out
-    .replace(/(^|\n)([^\n]*\S[^\n]*\n)([ ]{0,3})([=-])(?=\4*[ \t]*(\n|$))/g, "$1$2$3\\$4")
+    .replace(/(^|\n)([ ]{0,3})([=-])(?=\3*[ \t]*(\n|$))/g, "$1$2\\$3")
     .replace(/(^|\n)([ \t]*\|?[ \t]*:?)(-)(?=[-: \t|]*\|[-: \t|]*(\n|$))/g, "$1$2\\$3")
 }
 
@@ -1318,8 +1375,9 @@ function inlinePointers(
   env: VerdictEnvelope,
   alreadyPosted: Set<string>,
   commentable?: Map<string, Set<number> | undefined>,
+  outdated?: Set<string>,
 ): Finding[] {
-  const plan = inlineComments(env, alreadyPosted, commentable)
+  const plan = inlineComments(env, alreadyPosted, commentable, outdated)
   const fresh = new Set(plan.posted.map((f) => f.id))
   const folded = new Set(plan.folded.map((f) => f.id))
   const posting = postingPolicy(env)
@@ -1362,13 +1420,15 @@ function inlineBody(f: Finding, folded: Finding[] = []): string {
  * Inline comments for this run: eligible findings not already on the PR, most
  * severe and most confident first. The per-PR budget (`inlineBudget`) counts
  * the eligible findings this tool already posted, so findings deferred on one
- * push do not trickle in on the next. Findings over the budget are `deferred`
- * and render in full in the summary.
+ * push do not trickle in on the next. This tool's outdated comments (`outdated`: GitHub no
+ * longer shows them on the diff, so their findings are posted again) still count. Findings
+ * over the budget are `deferred` and render in full in the summary.
  */
 export function inlineComments(
   env: VerdictEnvelope,
   alreadyPosted: Set<string> = new Set(),
   commentable?: Map<string, Set<number> | undefined>,
+  outdated: Set<string> = new Set(),
 ): { comments: InlineComment[]; posted: Finding[]; deferred: Finding[]; folded: Finding[] } {
   const posting = postingPolicy(env)
   const byId = new Map(env.findings.map((f) => [f.id, f]))
@@ -1384,7 +1444,8 @@ export function inlineComments(
   const budget = posting.inlineBudget
   // A folded finding listed in a lead comment already on the PR is covered by that comment.
   const onPr = eligible.filter((f) => alreadyPosted.has(f.id) && !(f.groupedInto && alreadyPosted.has(f.groupedInto)))
-  let room = Math.max(0, budget - onPr.length)
+  const stale = [...outdated].filter((id) => !alreadyPosted.has(id)).length
+  let room = Math.max(0, budget - onPr.length - stale)
   // Advisory AI comments take at most half the budget, counting those already on the PR.
   let aiRoom = Math.max(0, Math.floor(budget / 2) - onPr.filter(isAi).length)
   const fresh = eligible.filter((f) => !alreadyPosted.has(f.id))
@@ -1444,8 +1505,12 @@ function oneLine(s: string): string {
 /** Text with every line break as `\n` (a lone CR ends a line in CommonMark, so code that
  *  reasons about lines must see it) and no other control character (`\t` kept). */
 export function postable(text: string): string {
-  return text.replace(/\r\n?/g, "\n").replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g, "")
+  return text.replace(/\r\n?/g, "\n").replace(CONTROL_CHARS, "")
 }
+/** C0 and C1 control characters except tab, LF and CR. */
+const CONTROL_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g
+/** What `codeSpan` shows for a value with nothing visible in it. */
+export const EMPTY_SPAN = "`(empty)`"
 
 /** Text outside code with bare URLs made inert: `://` and `www.` hold an entity, so they
  *  render as written but a GFM autolink, which can run across backticks and swallow the

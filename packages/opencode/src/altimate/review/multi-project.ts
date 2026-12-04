@@ -660,7 +660,7 @@ const projectReason = (root: string, reason: string) => `${projectLabel(root)}: 
 
 function withheldDecidesMerged(envs: VerdictEnvelope[]): boolean {
   const top = envs.map((e) => e.idealVerdict).reduce((a, b) => (VERDICT_RANK[b] > VERDICT_RANK[a] ? b : a))
-  const decides = (e: VerdictEnvelope) => e.withheldDecides !== false && (e.withheld ?? []).some((w) => w.verdict > 0)
+  const decides = (e: VerdictEnvelope) => e.withheldDecides === true
   return envs.filter((e) => e.idealVerdict === top).every(decides)
 }
 
@@ -688,6 +688,8 @@ function mergeAi(runs: ProjectRun[]): VerdictEnvelope["ai"] {
   const input = ais.some((a) => a.input) ? ais.flatMap((a) => a.input ?? []) : undefined
   const unsent = ais.flatMap((a) => a.unsent ?? [])
   const notSent = ais.flatMap((a) => a.notSent ?? []).sort()
+  const foreignDropped = ais.reduce((n, a) => n + (a.foreignDropped ?? 0), 0)
+  const notSentReasons = ais.flatMap((a) => a.notSentReasons ?? []).sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
   const truncated = ais.flatMap((a) => a.truncated ?? []).sort()
   const unreviewed = ais.flatMap((a) => a.unreviewed ?? [])
   // Each project loads the conventions above its own files: the union, once per record.
@@ -711,6 +713,8 @@ function mergeAi(runs: ProjectRun[]): VerdictEnvelope["ai"] {
     input,
     unsent: unsent.length ? unsent : undefined,
     notSent: notSent.length ? notSent : undefined,
+    foreignDropped: foreignDropped || undefined,
+    notSentReasons: notSentReasons.length ? notSentReasons : undefined,
     truncated: truncated.length ? truncated : undefined,
     cardsFailed: sumOf(ais.map((a) => a.cardsFailed)),
     unreviewed: unreviewed.length ? unreviewed : undefined,

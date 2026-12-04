@@ -67,9 +67,12 @@ export interface AiVerifyEvidence {
   /** Fixed-string search of exactly these repo-relative files at head (≤50 hits);
    *  undefined when the search failed (git error, timeout). */
   grepFiles?(pattern: string, files: string[]): Promise<Array<{ path: string; line: number; text: string }> | undefined>
-  /** Working-tree reviews only: whether a repo-relative path is a symlink or
-   *  resolves through one (a symlink is never read). */
+  /** Whether a repo-relative path is a symlink or sits under one (working tree, or tree mode
+   *  120000 at the head commit): a symlink is never read. */
   isSymlink?(path: string): Promise<boolean>
+  /** Paths whose content may never reach the provider (the orchestrator's `aiScreen`: withheld
+   *  files and the old path of a withheld rename). No tool reads, searches or describes them. */
+  withheld?: ReadonlySet<string>
   prTitle?: string
   prBody?: string
   /** Head-side line numbers each changed file adds (see `addedLinesByFile`). */
@@ -942,13 +945,13 @@ export function isTestPath(p: string): boolean {
 /** The PR's test files the verifier may read (head side): inside the dbt project, named like a test, not
  *  credential-named, and dbt files only (`.sql`, `.yml`, `.yaml`); a `.py` test only with `pythonFiles` on
  *  (its text then masked as an opt-in file). Never data files or scripts. */
-export function readableTestFiles(ev: Pick<AiVerifyEvidence, "prTestFiles" | "projectRoot" | "pythonTests">): string[] {
+export function readableTestFiles(ev: Pick<AiVerifyEvidence, "prTestFiles" | "projectRoot" | "pythonTests" | "withheld">): string[] {
   const root = ev.projectRoot ? ev.projectRoot.replace(/^\.?\/+/, "").replace(/\/+$/, "") + "/" : ""
   const out = new Set<string>()
   const typeOk = (p: string) => /\.(sql|ya?ml)$/i.test(p) || (!!ev.pythonTests && /\.py$/i.test(p))
   for (const p of ev.prTestFiles ?? []) {
     const clean = cleanPath(p)
-    if (clean && (!root || clean.startsWith(root)) && isTestPath(clean.slice(root.length)) && typeOk(clean) && !mayHoldCredentials(clean))
+    if (clean && (!root || clean.startsWith(root)) && isTestPath(clean.slice(root.length)) && typeOk(clean) && !mayHoldCredentials(clean) && !ev.withheld?.has(clean))
       out.add(clean)
   }
   return [...out]
@@ -992,6 +995,7 @@ export function verifierPaths(ev: AiVerifyEvidence, graph: Graph = { parents: []
   const dbtDirs = [...dirs.model, ...dirs.macro, ...dirs.snapshot, ...dirs.test, ...dirs.seed, ...(dirs.analysis ?? [])]
   const inProject = (p: string) => !root || p.startsWith(root)
   const kindOf = new Map<string, string | undefined>(ev.files.map((f) => [f.path, f.kind]))
+  const withheld = ev.withheld ?? new Set<string>()
   const readable = new Set<string>()
   for (const f of ev.files) if (inProject(f.path) && !mayHoldCredentials(f.path) && !isSeedData(f.path, f.kind)) readable.add(f.path)
   for (const p of [...graph.parents.map((x) => x.path), ...graph.downstream.map((x) => x.path)]) {
@@ -1001,21 +1005,23 @@ export function verifierPaths(ev: AiVerifyEvidence, graph: Graph = { parents: []
   // The PR's other test files: head side only (`oldSideOk` is false for them).
   const headOnly = new Set(readableTestFiles(ev).filter((p) => !readable.has(p) && !isSeedData(p)))
   for (const p of headOnly) readable.add(p)
+  for (const p of withheld) readable.delete(p)
   const list = [...readable]
   /** The allowed path a tool argument names (repo- or project-relative), or undefined. */
   const resolve = (p: unknown): string | undefined => {
     const want = cleanPath(p)
-    if (!want) return undefined
+    if (!want || withheld.has(want)) return undefined
     if (readable.has(want)) return want
     const hits = list.filter((a) => a.endsWith("/" + want))
     return hits.length === 1 ? hits[0] : undefined
   }
   const oldSideOk = (p: string) =>
-    !headOnly.has(p) && (kindOf.has(p) ? OLD_SIDE_KINDS.has(kindOf.get(p)) : /\.(sql|py|ya?ml)$/i.test(p))
+    !headOnly.has(p) &&
+    !withheld.has(p) && (kindOf.has(p) ? OLD_SIDE_KINDS.has(kindOf.get(p)) : /\.(sql|py|ya?ml)$/i.test(p))
   // Analyses are not built and often hold ad-hoc literals: the project search skips them.
   const grepDirs = [...dirs.model, ...dirs.macro, ...dirs.snapshot, ...dirs.test, ...dirs.seed]
   const grepOk = (p: string) =>
-    !mayHoldCredentials(p) && (GREP_EXT.test(p) ? under(p, grepDirs) : /\.py$/i.test(p) && under(p, dirs.model))
+    !mayHoldCredentials(p) && !withheld.has(p) && (GREP_EXT.test(p) ? under(p, grepDirs) : /\.py$/i.test(p) && under(p, dirs.model))
   return {
     resolve,
     oldSideOk,
@@ -1028,6 +1034,8 @@ export function verifierPaths(ev: AiVerifyEvidence, graph: Graph = { parents: []
     },
     root,
     headOnly,
+    /** A model name that belongs to a withheld file: no tool describes it. */
+    withheldModel: (name: string) => [...withheld].some((p) => /\.(sql|py)$/i.test(p) && p.replace(/^.*\//, "").replace(/\.(sql|py)$/i, "") === name),
   }
 }
 
@@ -1045,6 +1053,15 @@ export function verifierTools(
     if (side === "old" && !paths.oldSideOk(path)) return { refusal: NA("the old side is readable for dbt models, macros, tests and yml only") }
     if (ev.isSymlink && (await ev.isSymlink(path))) return { refusal: scope }
     return { path }
+  }
+  /** A refusal when a model name belongs to a withheld file or resolves to a symlink. */
+  const modelRefusal = async (name: string): Promise<string | undefined> => {
+    if (paths.withheldModel(name)) return scope
+    const p =
+      ev.files.find((f) => f.model === name)?.path ??
+      graph.parents.find((x) => x.name === name)?.path ??
+      graph.downstream.find((d) => d.name === name)?.path
+    return p && ev.isSymlink && (await ev.isSymlink(p)) ? scope : undefined
   }
   const modelPath = (name: string): string | undefined => {
     const p =
@@ -1102,6 +1119,8 @@ export function verifierTools(
       input: z.object({ model: z.string() }),
       async run({ model }) {
         const name = String(model)
+        const refused = await modelRefusal(name)
+        if (refused) return refused
         const source = graph.parents.find(
           (p) => p.kind === "source" && (p.name === name || p.name.endsWith("." + name)),
         )
@@ -1120,6 +1139,8 @@ export function verifierTools(
       description: "Downstream models and exposures that read a column of a model.",
       input: z.object({ model: z.string(), column: z.string() }),
       async run({ model, column }) {
+        const refused = await modelRefusal(String(model))
+        if (refused) return refused
         if (!ev.runner.columnReach) return NA("no dbt manifest")
         const r = await ev.runner.columnReach(String(model), String(column), ev.dialect)
         if (!r) return NA(`${model} is not in the manifest`)
@@ -1138,6 +1159,8 @@ export function verifierTools(
       input: z.object({ model: z.string() }),
       async run({ model }) {
         const name = String(model)
+        const refused = await modelRefusal(name)
+        if (refused) return refused
         const [config, uniqueKeys, primaryKey] = await Promise.all([
           ev.runner.modelConfig?.(name),
           ev.runner.declaredUniqueKeys?.(name),
@@ -1152,6 +1175,8 @@ export function verifierTools(
       input: z.object({ model: z.string() }),
       async run({ model }) {
         const name = String(model)
+        const refused = await modelRefusal(name)
+        if (refused) return refused
         if (!ev.runner.downstreamModels && !ev.runner.modelConsumers) return NA("no dbt manifest")
         const [models, consumers] = await Promise.all([
           ev.runner.downstreamModels?.(name),
@@ -1204,7 +1229,13 @@ export function verifierTools(
         if (!files.length) return "no matches (no dbt file matches the glob)"
         const hits = await ev.grepFiles(String(pattern), files)
         if (!hits) return NA("the search failed (git error or timeout); this is not evidence of absence")
-        const shown = hits.filter((h) => files.includes(h.path) && !/PRIVATE KEY|^\s*[A-Za-z0-9+/=]{48,}\s*$/.test(h.text))
+        // A file whose text holds key material is left out whole, not line by line.
+        const hitFiles = [...new Set(hits.map((h) => h.path))].filter((p) => files.includes(p))
+        const keyed = new Set<string>()
+        for (const p of hitFiles) if (holdsCredentials(await ev.readFile(p, "new").catch(() => undefined))) keyed.add(p)
+        const shown = hits.filter(
+          (h) => files.includes(h.path) && !keyed.has(h.path) && !/PRIVATE KEY|^\s*[A-Za-z0-9+/=]{48,}\s*$/.test(h.text),
+        )
         return shown.length ? shown.map((h) => `${h.path}:${h.line}: ${h.text}`).join("\n") : "no matches"
       },
     },
@@ -1279,7 +1310,7 @@ interface BatchOutcome {
   /** Tools whose call returned a result (not "not available") in this batch. */
   evidenceTools?: Set<string>
   /** Each such call: its tool, and its input and result as text (what it touched). */
-  evidenceCalls?: Array<{ tool: string; text: string }>
+  evidenceCalls?: Array<{ tool: string; input: unknown; result: string }>
 }
 
 /**
@@ -1377,7 +1408,7 @@ async function verifyBatch(
         // The PR description is the author's text, not evidence about the code.
         if (!result.startsWith(NA("")) && result !== TOOL_FAILED && result.trim() && call.toolName !== "pr_description") {
           out.evidenceTools!.add(call.toolName)
-          out.evidenceCalls!.push({ tool: call.toolName, text: `${JSON.stringify(call.input ?? {})}\n${result}` })
+          out.evidenceCalls!.push({ tool: call.toolName, input: call.input, result })
         }
         toolChars += result.length
         results.push(result)
@@ -1405,6 +1436,7 @@ function ruleRecords(
   findings: Finding[],
   batches: Array<{ idx: number[]; ids: string[] }>,
   outcomes: BatchOutcome[],
+  projectRoot?: string,
 ): RuleVerifyRecords {
   const verdicts: RuleVerdict[] = findings.map((f) => ({ id: f.id, verdict: null, evidence: "", toolsUsed: [], batch: -1, grounded: false }))
   batches.forEach((b, k) => {
@@ -1414,9 +1446,9 @@ function ruleRecords(
     b.idx.forEach((i, j) => {
       const m = answered ? o.verdicts.get(b.ids[j]) : undefined
       const tools = (m?.toolsUsed ?? []).filter((t) => o.evidenceTools?.has(t))
-      // Grounded per finding: a call of a tool the answer cites returned a result and touched
-      // this finding's file (its path, or its model name in the call or the result).
-      const touched = (o.evidenceCalls ?? []).some((c) => tools.includes(c.tool) && touchesFile(c.text, findings[i].file))
+      // Grounded per finding: a call of a tool the answer cites returned a result about this
+      // finding (`concernsFinding`), not a result that merely lists many files.
+      const touched = (o.evidenceCalls ?? []).some((c) => tools.includes(c.tool) && concernsFinding(c, findings[i], projectRoot))
       verdicts[i] = {
         id: findings[i].id,
         verdict: m?.verdict ?? null,
@@ -1431,11 +1463,24 @@ function ruleRecords(
   return { verdicts, batches: records }
 }
 
-/** Whether a tool call's input or result names `file`: its path, or its model name as a word. */
-function touchesFile(text: string, file: string): boolean {
-  if (text.includes(file)) return true
-  const model = (file.split("/").pop() ?? "").replace(/\.[^.]+$/, "")
-  return !!model && new RegExp(`(^|[^\\w])${model.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}([^\\w]|$)`, "i").test(text)
+/** Tools that read one file by path. */
+const FILE_TOOLS = new Set(["read_file", "compiled_sql", "equivalence", "grain"])
+/** Tools that describe one model by name. */
+const MODEL_TOOLS = new Set(["model_columns", "model_config", "downstream", "column_reach"])
+
+/** Whether a tool call that returned a result is about `f`: a file tool on its file (the full
+ *  repo path, or the path relative to the dbt project), a model tool on its model by exact name,
+ *  or a project search with a hit in its file. */
+function concernsFinding(c: { tool: string; input: unknown; result: string }, f: Finding, projectRoot?: string): boolean {
+  const input = (c.input ?? {}) as Record<string, unknown>
+  const root = projectRoot ? projectRoot.replace(/^\.?\/+/, "").replace(/\/+$/, "") + "/" : ""
+  if (FILE_TOOLS.has(c.tool)) {
+    const p = String(input.path ?? "").replace(/^(\.\/)+/, "")
+    return !!p && (p === f.file || root + p === f.file)
+  }
+  if (MODEL_TOOLS.has(c.tool)) return !!f.model && String(input.model ?? "") === f.model
+  if (c.tool === "grep_project") return c.result.split("\n").some((line) => line.startsWith(`${f.file}:`))
+  return false
 }
 
 /** Why a verifier batch got no verdicts in time (fixed text). */
@@ -1597,7 +1642,7 @@ export async function runAiVerify(
       outcomes.push(...(await Promise.all(slice.map((b) => verifyBatch(b.message, new Set(b.ids), ctx)))))
     }
 
-    if (input.rulesOnly) return ruleRun(input.findings, batches, outcomes, toolErrors, status)
+    if (input.rulesOnly) return ruleRun(input.findings, batches, outcomes, toolErrors, status, ev.projectRoot)
     const model: Array<ModelFeatures | undefined> = input.findings.map(() => undefined)
     batches.forEach((b, k) => b.idx.forEach((i, j) => (model[i] = outcomes[k].verdicts.get(b.ids[j]))))
     const stopped: boolean[] = input.findings.map(() => false)
@@ -1700,8 +1745,9 @@ function ruleRun(
   outcomes: BatchOutcome[],
   toolErrors: number,
   status: (s: Pick<VerifierStatus, "state"> & Partial<VerifierStatus>) => VerifierStatus,
+  projectRoot?: string,
 ): { findings: Finding[]; status: VerifierStatus; rules: RuleVerifyRecords } {
-  const rules = ruleRecords(findings, batches, outcomes)
+  const rules = ruleRecords(findings, batches, outcomes, projectRoot)
   const usage = outcomes.flatMap((o) => (o.usage ? [o.usage] : []))
   const spent = usage.length ? usage.reduce(addUsage) : undefined
   const sent = outcomes.filter((o) => o.state !== "not_sent")

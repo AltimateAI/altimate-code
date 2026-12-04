@@ -193,7 +193,7 @@ export async function collectChangedFiles(opts: CollectOptions): Promise<Changed
       // `--name-status` paths are repo-root relative while git resolves a
       // pathspec against the cwd (the dbt project, often a subdirectory), so
       // anchor them at the top or the hunk diff comes back empty.
-      const pathspec = (oldPath ? [oldPath, newPath] : [newPath]).map((p) => `:(top)${p}`)
+      const pathspec = (oldPath ? [oldPath, newPath] : [newPath]).map((p) => `:(top,literal)${p}`)
       let diff = ""
       try {
         diff = await git(["diff", "-M", ...range, "--", ...pathspec], opts.cwd)
@@ -408,14 +408,40 @@ export async function grepFixedInFiles(
   return failed ? undefined : hits
 }
 
-/** Whether a repo-relative path is a symlink or resolves through one (working tree). */
+/** Whether a repo-relative path is a symlink or resolves through one (working tree). Names are
+ *  compared in Unicode NFC: macOS can return a decomposed (NFD) name for a file git records composed. */
 export async function isSymlinkInside(root: string, rel: string): Promise<boolean> {
   try {
     const rootReal = await fs.realpath(root)
-    return (await fs.realpath(path.join(root, rel))) !== path.join(rootReal, rel)
+    const real = await fs.realpath(path.join(root, rel))
+    return real.normalize("NFC") !== path.join(rootReal, rel).normalize("NFC")
   } catch {
     // A path that cannot be resolved is not read either way.
     return false
+  }
+}
+
+/** Whether a repo-relative path is a symlink, or sits under one, in the tree of `ref` (mode
+ *  120000 on the path or any parent directory). A git failure counts as a symlink: the caller
+ *  then withholds the file. */
+export function symlinkAtRef(gitRoot: string, ref: string): (rel: string) => Promise<boolean> {
+  const cache = new Map<string, Promise<boolean>>()
+  return (rel) => {
+    let hit = cache.get(rel)
+    if (!hit) {
+      const parts = rel.split("/").filter(Boolean)
+      const prefixes = parts.map((_, i) => parts.slice(0, i + 1).join("/"))
+      hit = git(["--literal-pathspecs", "ls-tree", "-z", "--full-tree", ref, "--", ...prefixes], gitRoot).then(
+        (out) =>
+          out
+            .split("\0")
+            .filter(Boolean)
+            .some((e) => e.startsWith("120000 ") && prefixes.includes(e.slice(e.indexOf("\t") + 1))),
+        () => true,
+      )
+      cache.set(rel, hit)
+    }
+    return hit
   }
 }
 

@@ -96,6 +96,13 @@ const WITHHELD = " (rest withheld after a masked value)"
  * followed by a quoted one with spaces), and the rest of the message is not
  * needed to find the failure.
  */
+/** Text for the job log or a terminal with CI workflow commands made inert: the runner reads a
+ *  line whose trimmed start is `::` (`::error …::`, `::add-mask::`) and `##[` anywhere as a
+ *  command. A zero-width space after the first `:` / the `##` breaks both; the text reads the same. */
+export function workflowInert(text: string): string {
+  return text.replace(/(^|\n)([ \t]*):(?=:)/g, "$1$2:\u200b").replace(/##\[/g, "##\u200b[")
+}
+
 export function logDetail(err: unknown): string {
   const masked = errorReason(err, 2000)
   const at = masked.indexOf(REDACTED)
@@ -127,7 +134,7 @@ export function reportFailure(category: FailureCategory, facts: FailureFacts, er
     : err === undefined
       ? "no further detail"
       : logDetail(err)
-  process.stderr.write(`altimate review: ${category}${where ? ` ${where}` : ""}: ${detail}\n`)
+  process.stderr.write(workflowInert(`altimate review: ${category}${where ? ` ${where}` : ""}: ${detail}`) + "\n")
   return { category, ...all, message: sentence(category, all) }
 }
 

@@ -201,6 +201,22 @@ describe("action: dbt_prepare, run with a stub dbt", () => {
     }
   })
 
+  test("compiled SQL the PR committed is removed before the head compile, so a failed compile leaves none", async () => {
+    const dir = await repo("committed")
+    await fs.mkdir(path.join(dir, "target", "compiled", "shop", "models"), { recursive: true })
+    await fs.writeFile(path.join(dir, "target", "compiled", "shop", "models", "a.sql"), "COMMITTED\n")
+    await fs.writeFile(path.join(dir, "target", "manifest.json"), "{}")
+    expect(prepare(dir, { DBT_FAIL: "1", IN_BASE: "main" }).exitCode).toBe(0)
+    expect((await resolve(dir, "target/manifest.json")).head).toBeUndefined()
+    // A manifest_path outside the project: nothing there is touched.
+    const outside = path.join(tmp, "outside-target")
+    await fs.mkdir(path.join(outside, "compiled"), { recursive: true })
+    await fs.writeFile(path.join(outside, "compiled", "keep"), "keep\n")
+    const other = await repo("committed-outside")
+    expect(prepare(other, { DBT_FAIL: "1", IN_MANIFEST: path.join(outside, "manifest.json") }).exitCode).toBe(0)
+    expect(await fs.readFile(path.join(outside, "compiled", "keep"), "utf8")).toBe("keep\n")
+  })
+
   test("a stale target-base/ is removed even when the step exits early", async () => {
     // No base branch known: the base compile is skipped.
     const noBase = await repo("nobase")

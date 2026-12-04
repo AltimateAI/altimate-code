@@ -47,6 +47,22 @@ const UNTYPED_ELSEWHERE = YML + "  - name: misc\n    columns:\n      - name: cod
 const MISC = "select 'a' as code, 'b' as label\n"
 // `stg_orders.amount` documented without `data_type`.
 const AMOUNT_UNTYPED = YML.replace("      - name: amount\n        data_type: numeric\n", "      - name: amount\n")
+// `stg_orders.status` and `amount` documented without `data_type`.
+const STATUS_AMOUNT_UNTYPED = AMOUNT_UNTYPED.replace("      - name: status\n        data_type: varchar\n", "      - name: status\n")
+// `stg_customers.first_name` documented without `data_type`.
+const FIRST_NAME_UNTYPED = YML.replace("      - name: first_name\n        data_type: varchar\n", "      - name: first_name\n")
+/** `k` models whose head is `head(i)`, over the given yml. */
+const models = (k: number, yml: string, base: (i: number) => string, head: (i: number) => string) => {
+  const b: Record<string, string> = { ...common, "models/schema.yml": yml }
+  const h: Record<string, string> = {}
+  for (let i = 0; i < k; i++) {
+    b[`models/marts/r${i}.sql`] = base(i)
+    h[`models/marts/r${i}.sql`] = head(i)
+  }
+  return { base: b, head: h }
+}
+const SEL = (i: number, cols: string, from: string, tail = "") =>
+  `{{ config(materialized='table') }}\n\nselect\n    ${cols}\nfrom {{ ref('${from}') }}${tail}\n-- ${i}\n`
 const groupBy = (k: number, yml: string) => {
   const base: Record<string, string> = { ...common, "models/schema.yml": yml, "models/marts/misc.sql": MISC }
   const head: Record<string, string> = {}
@@ -113,8 +129,40 @@ export const GATE_PAIRS: GatePair[] = [
     base: { ...common, "models/schema.yml": AMOUNT_UNTYPED, "models/marts/rev.sql": REV() },
     head: { "models/marts/rev.sql": REV().replace("    sum(amount) as revenue\n", "    sum(amount) as revenue,\n    count(*) as orders\n") },
     main: "COMMENT",
-    branch: "APPROVE",
-    why: "a planner type error over a yml column without `data_type` is listed as not fully verified (round1/unlisted-changes.md)",
+    branch: "COMMENT",
+  },
+  {
+    id: "three models: column missing from GROUP BY next to text functions and a sum over untyped columns",
+    ...models(
+      3,
+      STATUS_AMOUNT_UNTYPED,
+      (i) => SEL(i, "customer_id,\n    upper(status) as s,\n    sum(amount) as r", "stg_orders", "\ngroup by customer_id, upper(status)"),
+      (i) => SEL(i, "customer_id,\n    upper(status) as s,\n    sum(amount) as r,\n    order_id", "stg_orders", "\ngroup by customer_id, upper(status)"),
+    ),
+    main: "REQUEST_CHANGES",
+    branch: "REQUEST_CHANGES",
+  },
+  {
+    id: "three models: a type error over a typed text column next to an untyped column",
+    ...models(
+      3,
+      FIRST_NAME_UNTYPED,
+      (i) => SEL(i, "customer_id,\n    first_name", "stg_customers"),
+      (i) => SEL(i, "customer_id,\n    first_name,\n    round(country, 2) as rounded", "stg_customers"),
+    ),
+    main: "REQUEST_CHANGES",
+    branch: "REQUEST_CHANGES",
+  },
+  {
+    id: "three models: a sum of a column documented without data_type",
+    ...models(
+      3,
+      AMOUNT_UNTYPED,
+      (i) => SEL(i, "customer_id,\n    count(*) as n", "stg_orders", "\ngroup by customer_id"),
+      (i) => SEL(i, "customer_id,\n    count(*) as n,\n    sum(amount) as r", "stg_orders", "\ngroup by customer_id"),
+    ),
+    main: "REQUEST_CHANGES",
+    branch: "REQUEST_CHANGES",
   },
 ]
 
@@ -184,11 +232,17 @@ const plusDiff = (a: string | undefined, b: string | undefined): string => {
 }
 
 /** The review's verdict on one pair, with the tree at `root`. */
-export async function reviewPair(root: string, pair: GatePair): Promise<{ verdict: string; env: any }> {
+export async function reviewPair(
+  root: string,
+  pair: Pick<GatePair, "base" | "head">,
+  /** Runs after the engine is registered (to replace a handler, say). */
+  afterRegister?: () => void | Promise<void>,
+): Promise<{ verdict: string; env: any }> {
   const { registerAll } = await import(root + "/src/altimate/native/altimate-core")
   registerAll()
   const { registerAllSql } = await import(root + "/src/altimate/native/sql/register")
   registerAllSql()
+  await afterRegister?.()
   const { runReview } = await import(root + "/src/altimate/review/orchestrate")
   const { DEFAULT_REVIEW_CONFIG } = await import(root + "/src/altimate/review/config")
   const { DEFAULT_RUBRIC } = await import(root + "/src/altimate/review/rubric")

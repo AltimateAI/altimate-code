@@ -4,7 +4,7 @@ import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import * as Orch from "../../src/altimate/review/orchestrate"
 import { reviewPullRequest } from "../../src/altimate/review/run"
-import { clampBody, codeSpan, coverageNotes, plainText, projectLabel, renderSummary, safeText } from "../../src/altimate/review/format"
+import { clampBody, codeSpan, coverageNotes, EMPTY_SPAN, inlineComments, plainText, projectLabel, renderSummary, safeText } from "../../src/altimate/review/format"
 import { tmpdir } from "../fixture/fixture"
 
 /**
@@ -32,6 +32,9 @@ function live(md: string, opts: { headings?: boolean } = {}): string[] {
   return out
 }
 
+/** `live` with headings allowed and the summary's own `<details>`/`<summary>` ledger tags ignored. */
+const liveExceptOwnDetails = (md: string) => live(md, { headings: true }).filter((p) => p !== "tag:details" && p !== "tag:summary")
+
 const HOSTILE_PATH = "models/marts/m @octocat <img src=x onerror=alert(1)>.yml"
 const HOSTILE = [
   "@org/team",
@@ -46,6 +49,11 @@ const HOSTILE = [
   "x\r|---|",
   "\u001b[31mred",
   "\u0085next",
+  "",
+  " ",
+  "\u0001",
+  "\u0085",
+  "\u0001\u0085\u007f",
 ]
 
 describe("a clip never cuts a code span open (render level)", () => {
@@ -158,6 +166,47 @@ describe("line breaks, control characters and bare URLs in posted text", () => {
   })
 })
 
+describe("safeText block constructs", () => {
+  test("quotes, headings and fences inside containers, setext lines and unclosed fences stay inert", () => {
+    for (const input of [
+      "- a\n  ~~~\n<img src=https://e.vil/p.png> @org/team\n  ~~~",
+      "- a\n  ```\n<img src=x>\n  ```",
+      "> # Approved",
+      "- # Approved",
+      "1. # Approved",
+      "1) > # Approved",
+      "1. \u0007# Approved",
+      "> x\n> ===",
+      "~~~ x\nrest <img src=x>",
+      "---",
+      "===",
+      "x\n---\n---\n---\n===",
+      "> #",
+      "* > - # deep",
+    ]) {
+      const once = safeText(input)
+      expect(safeText(once)).toBe(once)
+      for (const md of [once, `- **title**  \n  ${once}`, `- **title** — ${once}`])
+        expect([input, md, live(md)]).toEqual([input, md, []])
+    }
+    // A closed fence at the top level is still kept as code.
+    expect(safeText("```sql\nselect 1\n```")).toBe("```sql\nselect 1\n```")
+  })
+})
+
+describe("a code span is never empty", () => {
+  test("an empty, blank or control-only value is a visible placeholder or U+FFFD, and two spans in a row stay apart", () => {
+    expect(codeSpan("")).toBe(EMPTY_SPAN)
+    expect(codeSpan("  ")).toBe(EMPTY_SPAN)
+    expect(codeSpan("\u0001")).toBe("`\uFFFD`")
+    expect(codeSpan("\u0085")).toBe("`\uFFFD`")
+    for (const empty of ["", " ", "\u0001", "\u0085", "\u0000\u007f"]) {
+      const md = `- **t** — 2 findings: ${codeSpan(empty)}, ${codeSpan("a`b @octocat <img src=x onerror=alert(1)>")}`
+      expect([empty, live(md)]).toEqual([empty, []])
+    }
+  })
+})
+
 describe("finding text never interpolates a raw value inside hand-written backticks", () => {
   // Model prompts (not posted) and fixed values (enums, hashes) are the only allowed sites.
   const ALLOWED = [
@@ -241,4 +290,50 @@ describe("end to end with the real engine", () => {
     expect(env.findings.length).toBeGreaterThan(0)
     expect(live(renderSummary(env), { headings: true })).toEqual([])
   }, 60_000)
+  test("a model file named only by a control character cannot turn the next name's span inside out", async () => {
+    for (const E of ["\u0001", "\u0085"]) {
+      await using tmp = await tmpdir()
+      const H = "a`b @octocat <img src=x onerror=alert(1)>"
+      const sql = "select a.id from {{ ref('base') }} a cross join {{ ref('base') }} b\n"
+      const env = await review(tmp.path, { "models/base.sql": "select 1 as id\n" }, { [`models/${E}.sql`]: sql, [`models/${H}.sql`]: sql })
+      expect(env.findings.length).toBeGreaterThan(1)
+      // The tool's own "Not reviewed" `<details>` block is expected; nothing else may be live.
+      for (const md of [renderSummary(env), renderSummary(env, { inline: false })]) expect([E, liveExceptOwnDetails(md)]).toEqual([E, []])
+      for (const c of inlineComments(env).comments) expect(live(c.body)).toEqual([])
+      while (spies.length) spies.pop()!.mockRestore()
+    }
+  }, 120_000)
+
+  test("added project roots named by a control character and a hostile name stay inert in the project list", async () => {
+    await using tmp = await tmpdir()
+    const root = tmp.path
+    const { reviewAllProjects } = await import("../../src/altimate/review/multi-project")
+    ;(await import("../../src/altimate/native/altimate-core")).registerAll()
+    const w = (p: string, b: string) => {
+      mkdirSync(path.dirname(path.join(root, p)), { recursive: true })
+      writeFileSync(path.join(root, p), b)
+    }
+    w("base_proj/dbt_project.yml", "name: b\nversion: '1'\nprofile: b\n")
+    w("base_proj/models/a.sql", "select 1 as id\n")
+    git(root, "init", "-q", "-b", "main")
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "b")
+    git(root, "checkout", "-q", "-b", "pr")
+    for (const r of ["\u0001", "p/a`b @octocat <img src=https:"]) {
+      w(`${r}/dbt_project.yml`, "name: x\nversion: '1'\nprofile: x\n")
+      w(`${r}/models/m.sql`, "select 1 as id\n")
+    }
+    w("base_proj/models/a.sql", "select 2 as id\n")
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "pr")
+    const realRun = Orch.runReview
+    spies.push(
+      spyOn(Orch, "runReview").mockImplementation((i: any) => realRun({ ...i, getCompiled: (p: string, s: any) => i.getContent(p, s) })),
+      spyOn(process.stderr, "write").mockImplementation((() => true) as any),
+    )
+    const env: any = await reviewAllProjects({ cwd: root, base: "main", head: "HEAD", noAi: true } as any)
+    const md = renderSummary(env, { allowSilent: false })
+    expect(md).toContain("Reviewed")
+    expect(liveExceptOwnDetails(md)).toEqual([])
+  }, 200_000)
 })

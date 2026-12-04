@@ -16,6 +16,7 @@ import {
   grepMatchesAt,
   grepFixedInFiles,
   isSymlinkInside,
+  symlinkAtRef,
   manifestHash,
   resolveHeadRef,
   showAtRef,
@@ -35,7 +36,7 @@ import { resolveRulesOff } from "./rules-off"
 import { runRuleVerify } from "./ai-verify-rules"
 import { isAiPythonFile } from "./ai-python-files"
 import { type LoadConventionsInput, type LoadedConventions, conventionLogLines, loadConventions } from "./conventions"
-import { reportFailure } from "./failure"
+import { reportFailure, workflowInert } from "./failure"
 import type { ReviewMode, VerdictEnvelope } from "./verdict"
 import type { ChangedFile } from "./diff-filter"
 import { codeSpan } from "./format"
@@ -225,6 +226,9 @@ async function detectStaleManifest(manifestAbs: string, changed: ChangedFile[], 
 }
 
 /** Why the manifest predates changed file `f`, or undefined when it does not. */
+/** A PR path for a job-log line: one line, no control characters, no workflow command. */
+const logPath = (p: string) => workflowInert(codeSpan(p))
+
 async function staleFor(manifestMtime: number, f: ChangedFile, fsRoot: string): Promise<string | undefined> {
   // For renamed files, the OLD path is what the manifest still knows about;
   // check both sides so both a rename-away and a rename-to a
@@ -236,7 +240,7 @@ async function staleFor(manifestMtime: number, f: ChangedFile, fsRoot: string): 
   // Deleted / renamed files no longer exist at their old path on disk, so
   // stat would fail. The manifest still references them though, so the
   // metadata is stale by definition — fire immediately.
-  if (f.status === "deleted" || f.status === "renamed") return `${f.status} ${codeSpan(f.path)} is a manifest-affecting path`
+  if (f.status === "deleted" || f.status === "renamed") return `${f.status} ${logPath(f.path)} is a manifest-affecting path`
 
   // `changed` paths are repo-root relative (from `git diff --name-status`),
   // so root at the git top-level rather than the caller's cwd. When the
@@ -244,7 +248,7 @@ async function staleFor(manifestMtime: number, f: ChangedFile, fsRoot: string): 
   // a non-existent path and the stale check silently no-ops.
   const abs = path.isAbsolute(f.path) ? f.path : path.join(fsRoot, f.path)
   try {
-    if ((await stat(abs)).mtimeMs > manifestMtime) return `${f.path} was modified after the manifest was written`
+    if ((await stat(abs)).mtimeMs > manifestMtime) return `${logPath(f.path)} was modified after the manifest was written`
   } catch {
     /* file not on disk for an added/modified entry — skip (rare race) */
   }
@@ -630,8 +634,9 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
     // its allowlist (`verifierPaths`), then searched by literal path.
     projectFiles: () => (head ? listFilesAt(gitRoot, head) : listWorkingTreeFiles(gitRoot)),
     grepFiles: (pattern, files) => grepFixedInFiles(gitRoot, head, pattern, files),
-    // A git object is never a symlink target; the working tree can hold one.
-    isSymlink: head ? undefined : (p) => isSymlinkInside(gitRoot, p),
+    // A symlink in the working tree (followed by a read, and by dbt when it compiled the model),
+    // or one recorded in the head commit's tree (mode 120000): its content is never sent to the AI.
+    isSymlink: head ? (needGit ? symlinkAtRef(gitRoot, head) : undefined) : (p) => isSymlinkInside(gitRoot, p),
     // Every changed path (filtered by the orchestrator): the AI's test-gap list and the verifier's test files.
     prFiles: opts.prFiles ?? collected.map((f) => f.path),
     prTitle: opts.prTitle,

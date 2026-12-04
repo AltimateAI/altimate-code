@@ -352,12 +352,13 @@ For a personal access token, the account is the `/user` login. For Actions' own
 read `/user`, so set `ALTIMATE_REVIEW_BOT_LOGIN` to the app's bot login (for example
 `my-app[bot]`). Without it, outside Actions, each run posts a new summary comment
 rather than risk editing another bot's comment. Inside Actions, an App token without
-the variable is treated as `github-actions[bot]`: it never finds the summary it
-posted earlier and adds a new one on every run, and if the PR already has a
-`github-actions[bot]` summary it updates that one and no longer recognises its own
-inline comments, so they are posted again. A request for changes carrying this
-tool's marker from another account then keeps a clean run from being silent, and
-the summary says it may still be in place. Set `ALTIMATE_REVIEW_BOT_LOGIN` whenever
+the variable is first treated as `github-actions[bot]`, then as the author of the
+summary the run writes: it never finds the summary it posted earlier, so it adds a
+new one on every run (a clean run too, rather than leave an older summary standing),
+but it recognises its own inline comments and does not post them again. If the PR
+already has a `github-actions[bot]` summary it updates that one. A request for
+changes carrying this tool's marker from another account keeps a clean run from
+being silent, and the summary says it may still be in place. Set `ALTIMATE_REVIEW_BOT_LOGIN` whenever
 the review posts with an App token.
 
 ### AI lane defaults, cost and opt-ins
@@ -484,9 +485,11 @@ What its tools can read:
   the dbt project sits in a subdirectory;
 - the base-commit text of the team convention files the finder was given, by
   exact path (see [Team conventions](#team-conventions)), never the PR's version;
-- never a credential-named file (`profiles.yml`, `.env*`, `*.pem`, `*.key`,
-  `id_rsa*`, `credentials*`, `secrets*`, `.netrc`, `.pgpass`, in any directory),
-  never a file holding a private key, and never a symlink in a working-tree review.
+- never a file the AI lane withholds (see *Never sent* below): a credential name
+  on the new or the old path, a symlink or a file under one (working tree or
+  head commit), or a file holding a private key; nor its compiled SQL, its
+  model's config, columns or downstream models. A project search leaves out a
+  whole file that holds a private key, not just the matching line.
 
 Every tool result is masked before it is sent: URL userinfo and credential-shaped
 values (`password: …`, `token=…`) are replaced. The diff hunks in its prompt are
@@ -544,9 +547,12 @@ shipped list is `NOISY_RULES_OFF` in `src/altimate/review/rules-off.ts`.
 **The rule verifier.** After the AI lane answered, the pattern-rule (`catalog`)
 findings the review would post go to the AI verifier, which tries to refute each
 one. A finding is hidden **only** when the verifier refutes it with evidence that
-cites a tool whose call in the same batch returned a result and touched that
-finding's file (its path, or its model name, in the call or the result); the PR
-description does not count.
+cites a tool whose call in the same batch returned a result about that finding:
+`read_file`, `compiled_sql`, `equivalence` or `grain` on its file (the full
+repository path, or the path relative to the dbt project), `model_columns`,
+`model_config`, `downstream` or `column_reach` on its model by exact name, or a
+`grep_project` hit in its file. A bare file name, or a search whose hits are in
+other files, does not count; nor does the PR description.
 Confirmed, unverifiable, no verdict, a refutation without evidence, a batch that
 made no tool call, a failed, garbage or timed-out answer: the finding is posted as
 before. Engine findings, critical findings and AI findings are never sent and
@@ -675,7 +681,11 @@ another JSON shape, paths that do not match the call's files (such as paths
 relative to the dbt project in a monorepo) or findings that were all dropped are
 failures, and the not-posted rule list does not apply to those files. The core
 parser keeps at most 8 findings per call; when an answer held more, the envelope
-sets `ai.capped` and the comment says the rest were dropped. When some calls fail and others answer,
+sets `ai.capped` and the comment says the rest were dropped. A usable answer may
+also hold findings on files outside its call: those are dropped, counted in
+`ai.foreignDropped` and noted in the comment; the answer stays usable. When the
+whole lane stops at its outer deadline (a provider that ignores the inner one),
+`ai.unreviewed` lists every file the lane was given. When some calls fail and others answer,
 the lane is still `ok`; the envelope sets `ai.failedCalls` and lists the failed
 calls' files in `ai.unreviewed` (and `failed: true` on their `ai.input` entries),
 and those files stay in "Not reviewed" unless a deterministic check covered them.
@@ -726,16 +736,24 @@ any word ending in `key`, `secret`, `token`, `password`, `pwd` or `credential`
 followed by `:` or `=`, and any word of 20 or more characters that has a digit
 and either both letter cases or a `+`, `/` or `=`.
 
-**Never sent:** credential-named files (`profiles.yml`, `.env*`, `*.pem`,
-`*.key`, `id_rsa*`, `credentials*`, `secrets*`, `.netrc`, `.pgpass`); in a
-working-tree review, a changed file that is a symlink or sits under a symlinked
-directory (its content could be another file's, such as a `profiles.yml` a CI
-step writes); a file renamed from a credential-named file; any changed file,
-model SQL included, whose diff or content holds a private key or a
-service-account key. Those files are listed in the comment as never sent to the
-AI (`ai.notSent` in the envelope); the deterministic checks still read them. Also
-never sent: the other rows of a changed seed, git metadata (commit messages, authors), environment
-variable values, and error text. An unchanged seed that a changed model reads is
+**Never sent:** one decision covers every lane, related file, verifier tool and
+replay. Withheld: a credential-named file, by its new or its old (renamed-from)
+path (any yml name holding `profiles`, `.env*`, `*.pem`, `*.key`, `id_rsa*`,
+`.netrc`, `.pgpass`, and a file or directory named `secret(s)` or
+`credential(s)`, alone or joined to other words by `.`, `_` or `-`); a file
+that is a symlink or sits under a symlinked directory, in a working-tree review
+(its content could be another file's, such as a `profiles.yml` a CI step
+writes) and in a review of a commit (`--head`: a symlink recorded in the
+commit, whose compiled SQL dbt built by following it); and any file, model SQL
+included, whose diff or content holds a private or service-account key. A
+withheld file's compiled SQL is not sent either. Each withheld changed file
+(and, with `ALTIMATE_REVIEW_AI_GRAPH=1`, each withheld parent) is listed in the
+comment with its reason (*a symlink*, *a credential file name*, *key material in
+the file*) and in the envelope (`ai.notSent`, `ai.notSentReasons`); the
+deterministic checks still read them. Also never sent: the other rows of a
+changed seed, git metadata (commit messages, authors) and error text. A model's
+compiled SQL is sent as dbt wrote it: a value `env_var()` resolved at compile
+time is in it, unmasked like the rest of model SQL. An unchanged seed that a changed model reads is
 sent as its CSV header and row count only when `ALTIMATE_REVIEW_AI_GRAPH=1` is
 set; its rows are never sent.
 
@@ -946,9 +964,12 @@ Both are read from the base branch, like the rest of the policy.
   in the summary. The summary lists inline findings as one-line pointers once
   the inline review has landed; until then, and if it fails, they are listed in
   full. A failed summary update is reported. An inline comment GitHub marks
-  outdated (a later commit moved its line) is posted again on the current line.
+  outdated (a later commit moved its line) is posted again on the current line
+  while the budget allows; the outdated comment still counts toward it.
   The "Not reviewed" list comes after the findings and gets the room they leave
-  in the comment; the most severe finding is always shown.
+  in the comment; the most severe finding is always shown. The summary never
+  passes 60,000 characters: past that it is cut at a line and says how much was
+  left out (the envelope keeps every finding).
 - **Clean runs post nothing** by default (`silentWhenClean: true`): an
   approval with no findings, no lint-only banner and no coverage note adds no
   comment and no review; the CI check records the run. A summary from an
@@ -980,15 +1001,10 @@ Notes on a few rules:
   columns is not reported as missing; the model is listed as not fully verified
   (*column references were not checked*). Planner errors that describe the query
   (a column missing from `GROUP BY`, `UNION` branches with different column
-  counts, a type mismatch) are warnings, as before. One exception: the model
-  names a yml column without `data_type` from a relation it reads (the review
-  has to type such a column as text), and the planner reports a type error over
-  text. The review then checks the SQL again with those columns typed as numbers.
-  An error that is still there is reported. If none is left, or the new typing
-  causes its own type error, the model is listed with the fix (*add `data_type`
-  to those columns in yml*). A yml column without `data_type` elsewhere in the
-  project changes nothing. A feature the engine does not implement is an engine
-  failure: it holds back approval and is not a finding.
+  counts, a type mismatch) are warnings, as before, including a type error over
+  a yml column documented without `data_type` (the review types such a column
+  as text; add `data_type` to avoid the warning). A feature the engine does not
+  implement is an engine failure: it holds back approval and is not a finding.
 - `dbt-project-rules:doc-block-missing` and
   `dbt-project-rules:dispatch-kwarg-not-in-variant`: when the repository search
   they need fails or times out, the file is listed as not fully verified, never
@@ -1421,8 +1437,9 @@ verified on every run until the entry is fixed or removed.
   without control characters.
 - **Names and values in code spans:** names, paths and values from the PR are
   printed as code spans. A line break inside one (a lone carriage return
-  included) is folded into a space, control characters are dropped, and a
-  shortened body or note is never cut inside a code span.
+  included) is folded into a space, a control character shows as `�`, a
+  value with nothing visible in it shows as `(empty)`, and a shortened body or
+  note is never cut inside a code span.
 - **Pre-existing findings:** a finding from a whole-file check (the rule
   catalog, regex patterns, the lexical scan) on a line the PR did not add is
   listed in a collapsed "Pre-existing" block. It does not count toward the

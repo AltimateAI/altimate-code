@@ -223,10 +223,10 @@ export interface CheckResult {
    * checks to the AST lint and suppresses the fragile regex twins.
    */
   ran?: boolean
+  /** The check failed in the engine (not a parse abstention): the failure is an engine error. */
+  faulted?: boolean
   /** A relation the SQL reads has no documented columns (manifest-derived schema): its column references were not verified. */
   unresolvedColumns?: boolean
-  /** A planner type error came only from yml columns without `data_type` that the SQL reads (typed as text for the engine); the runner dropped it. */
-  untypedColumns?: boolean
 }
 
 /** High-level engine surface the orchestrator depends on. */
@@ -238,7 +238,8 @@ export interface ReviewRunner {
   check(sql: string, dialect: string, baseSql?: string): Promise<CheckResult>
   equivalence(oldSql: string, newSql: string, dialect?: string): Promise<EquivalenceResult>
   /** `abstained`: the PII pass could not analyse the SQL, so `columns` is unknown. */
-  detectPii(sql: string, dialect: string): Promise<{ columns: string[]; abstained?: boolean }>
+  /** `abstained`: the PII columns are unknown; `faulted`: because the engine failed (not a parse abstention). */
+  detectPii(sql: string, dialect: string): Promise<{ columns: string[]; abstained?: boolean; faulted?: boolean }>
   /** Engine calls that threw during this review (method, first reason, count). */
   failures?(): Array<{ method: string; reason: string; count: number; category?: FailureCategory }>
   /** Checks that could not parse their input, in call order (method per call, and
@@ -807,9 +808,6 @@ async function qualityLane(
   // parsing comparison lives in the AST engine, not this plumbing layer.
   const check = await runner.check(sql, dialect, oldSql)
   if (check.unresolvedColumns) report?.abstain?.(UNRESOLVED_COLUMNS_REASON)
-  // A planner type error over yml columns with no `data_type` that this model reads is a gap
-  // in what the review knows (it typed them as text), not a fault: listed, with the fix.
-  if (check.untypedColumns) report?.abstain?.(UNTYPED_COLUMNS_REASON)
   for (const issue of check.issues ?? []) {
     // dbt-context tuning of the generic core lint ("what NOT to flag"):
     // dbt models are SELECT definitions, not standalone queries — a missing
@@ -902,25 +900,10 @@ function maskedAiFinding(f: Finding): Finding {
  */
 // `unbalanced_quote` is kept: an unterminated literal is certain, not a parser gap.
 const INJECTION_RULE = /injection/
-export const UNTYPED_COLUMNS_REASON =
-  "the SQL check could not type the columns this model reads: add `data_type` to those columns in yml"
 export const UNRESOLVED_COLUMNS_REASON =
   "column references were not checked: a relation this model reads has no columns documented in yml"
 const SYNTAX_MESSAGE = /^syntax error|\bsql parser error\b|\b(parse|syntax) error at line \d|\btokeni[sz]ation error\b|\bfailed to parse\b/i
 const ENGINE_GAP_MESSAGE = /^this feature is not implemented\b/i
-/** A planner type error the engine reports for a text (`Utf8`) value: what a yml column with
- *  no `data_type` becomes. Arity and other planner errors do not match. */
-export function isUntypedTypeError(message: string): boolean {
-  return isTypeError(message) && /\butf8\b/i.test(message)
-}
-/** A planner error about the types of the values a function or operator received. */
-export function isTypeError(message: string): boolean {
-  return (
-    /^error during planning\b/i.test(message) &&
-    /\b(cannot coerce|coercion failed|fail to find the coerced type|no function matches)\b/i.test(message)
-  )
-}
-
 async function lexicalLane(file: ChangedFile & { kind: string }, runner: ReviewRunner): Promise<Finding[]> {
   if (!runner.lexicalScan || file.status === "deleted") return []
   const added = splitDiff(file.diff).added
@@ -1916,10 +1899,71 @@ function seedSummary(content: string): string {
   return `${header}\n(${n} data row(s) not sent)`
 }
 
+/** Why a file's content never reaches the AI provider (`ai.notSentReasons`). */
+export type NotSentReason = "symlink" | "credential_name" | "key_material"
+
+export interface AiScreen {
+  /** Every path whose content may never be sent: each withheld file, and the old path of a withheld rename. */
+  readonly blocked: ReadonlySet<string>
+  /** Withheld files (changed files the lane would send, graph parents) by path, with the reason. */
+  readonly reasons: ReadonlyMap<string, NotSentReason>
+  /** Whether a path is a symlink or under one (cached; a failed check counts as one). */
+  symlink(path: string): Promise<boolean>
+  /** Whether a file may be sent: decided from its name and link first, then from its text
+   *  (read only when the name and link allow it). A withheld file is recorded. */
+  allow(f: { path: string; oldPath?: string }, texts?: () => Promise<Array<string | undefined>>): Promise<boolean>
+  /** The same decision for a path the lane does not send (a verifier read, a search hit); nothing is recorded. */
+  pathOk(path: string, text?: string): Promise<boolean>
+}
+
+/**
+ * The one decision on what may reach the AI provider, applied at every exit: the finder's files
+ * and focused batches, related files (graph context), compiled SQL, every verifier tool, the rule
+ * verifier and replay (which read the same evidence). Never sent: a path that is a symlink or sits
+ * under one (working tree: the read follows it, and dbt compiled through it; git ref: tree mode
+ * 120000), a credential name on the new or the old path, or text holding key material.
+ */
+export function aiScreen(isSymlink?: (path: string) => Promise<boolean>): AiScreen {
+  const blocked = new Set<string>()
+  const reasons = new Map<string, NotSentReason>()
+  const links = new Map<string, Promise<boolean>>()
+  const symlink = (path: string) => {
+    if (!isSymlink) return Promise.resolve(false)
+    let hit = links.get(path)
+    if (!hit) {
+      hit = isSymlink(path).catch(() => true)
+      links.set(path, hit)
+    }
+    return hit
+  }
+  const named = (f: { path: string; oldPath?: string }) =>
+    mayHoldCredentials(f.path) || (!!f.oldPath && mayHoldCredentials(f.oldPath))
+  return {
+    blocked,
+    reasons,
+    symlink,
+    async allow(f, texts) {
+      let reason: NotSentReason | undefined = reasons.get(f.path)
+      if (!reason && named(f)) reason = "credential_name"
+      if (!reason && (await symlink(f.path))) reason = "symlink"
+      if (!reason && texts && (await texts()).some((t) => holdsCredentials(t))) reason = "key_material"
+      if (!reason) return !blocked.has(f.path)
+      if (!reasons.has(f.path)) reasons.set(f.path, reason)
+      blocked.add(f.path)
+      if (f.oldPath) blocked.add(f.oldPath)
+      return false
+    },
+    async pathOk(path, text) {
+      return !blocked.has(path) && !mayHoldCredentials(path) && !(await symlink(path)) && !holdsCredentials(text)
+    },
+  }
+}
+
 async function aiGraphContext(
   paths: string[],
   runner: ReviewRunner,
   getContent: OrchestrateInput["getContent"],
+  screen: AiScreen,
 ): Promise<AiContextFile[] | undefined> {
   if (!runner.graphParents || !getContent || !paths.length) return undefined
   try {
@@ -1931,8 +1975,13 @@ async function aiGraphContext(
         out.push({ path: p.path, kind: p.kind, name: p.name, forPaths: p.forPaths, content: `columns: ${p.columns.join(", ")}` })
         continue
       }
-      const content = await getContent(p.path, "new").catch(() => undefined)
-      if (!content) continue
+      // A parent goes through the same screen as a changed file (name, link, then key material).
+      let content: string | undefined
+      const ok = await screen.allow({ path: p.path }, async () => {
+        content = await getContent(p.path, "new").catch(() => undefined)
+        return [content]
+      })
+      if (!ok || !content) continue
       // A seed's rows can be personal data: its header and row count only, as for a changed seed.
       const seed = p.kind === "seed" || /\.csv$/i.test(p.path)
       out.push({ path: p.path, kind: p.kind, name: p.name, forPaths: p.forPaths, content: seed ? seedSummary(content) : content })
@@ -3173,10 +3222,12 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
       (async () => {
         let basePii = new Set<string>()
         let baseAbstained = false
+        let baseFaulted = false
         if (hasOldSide(currentCtx.file) && currentCtx.engineOldSql) {
           try {
             const baseRes = await input.runner.detectPii(currentCtx.engineOldSql, dialect)
             baseAbstained = baseRes.abstained === true
+            baseFaulted = baseRes.faulted === true
             basePii = new Set(baseRes.columns.map((c) => c.toLowerCase()))
           } catch {
             /* unknown base exposure: report as if new */
@@ -3188,7 +3239,9 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
           input.runner,
           dialect,
           (col) => baseLacksOutput(currentCtx.file.path, col),
-          baseAbstained,
+          // An engine fault on the base is not an abstention: the column stays critical, as on
+          // main, and the fault is an engine error of the run.
+          baseAbstained && !baseFaulted,
         )
         if (diffScopedPii.completed) {
           diffScopedPiiCompletedFiles.add(currentCtx.file.path)
@@ -4137,24 +4190,16 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   let ruleEvidence: AiVerifyEvidence | undefined
   let laneDeadlineAt = 0
   const laneText = new Map<string, Array<string | undefined>>()
+  let aiBlocked: ReadonlySet<string> = new Set()
   if (!lanes.has("ai_review")) {
     aiStatus = { state: "skipped", reason: `not part of the ${tier} tier` }
   } else if (!input.aiReview) {
     aiStatus = { state: "skipped", reason: input.aiDisabledReason ?? "disabled" }
   } else {
-    // Never sent to the provider by any lane, whatever its kind: a file that is a symlink or
-    // resolves through one (a working-tree read follows it, so its content can be another file's:
-    // `profiles.yml`, a key), a file renamed from a credential name, and a file whose content
-    // holds key material. Listed in `ai.notSent`; the deterministic lanes read them as before.
-    const notSent = new Set<string>()
-    const sendable = async (f: { path: string; oldPath?: string }, texts: Array<string | undefined>) => {
-      const withheld =
-        (!!f.oldPath && mayHoldCredentials(f.oldPath)) ||
-        texts.some((t) => holdsCredentials(t)) ||
-        (!!input.isSymlink && (await input.isSymlink(f.path).catch(() => true)))
-      if (withheld) notSent.add(f.path)
-      return !withheld
-    }
+    // Never sent to the provider by any lane, whatever its kind (`aiScreen`): listed in
+    // `ai.notSent` with the reason; the deterministic lanes read these files as before.
+    const screen = aiScreen(input.isSymlink)
+    const sendable = (f: { path: string; oldPath?: string }, texts: Array<string | undefined>) => screen.allow(f, async () => texts)
     const aiFiles: AiReviewFile[] = []
     for (const ctx of ctxByPath.values()) {
       const sql = ctx.engineNewSql ?? ctx.newSql
@@ -4172,18 +4217,17 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     // Seeds go as a diff only: the full CSV is data, not logic. Their text is masked
     // (URL userinfo, credential-shaped values) before it leaves for the provider.
     const byPath = (a: { path: string }, b: { path: string }) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0)
-    const supporting = reviewable
-      .filter(
-        // A file whose name says it can hold credentials (connection profiles, env files, keys) is never sent.
-        (f) => AI_SUPPORTING_KINDS.has(f.kind) && f.status !== "deleted" && !mayHoldCredentials(f.path),
-      )
-      .sort(byPath)
-    const contents = await Promise.all(
-      supporting.map((f) => (f.kind === "seed" ? undefined : getContent?.(f.path, "new")?.catch(() => undefined))),
-    )
-    for (const [i, f] of supporting.entries())
-      if (await sendable(f, [f.diff, contents[i]]))
-        aiFiles.push({ path: f.path, status: f.status, model: modelNameFromPath(f.path), kind: f.kind, diff: maskForAi(f.diff), sql: maskForAi(contents[i]) })
+    // A file whose name says it can hold credentials (connection profiles, env files, keys) is
+    // withheld before its content is read, and listed.
+    const supporting = reviewable.filter((f) => AI_SUPPORTING_KINDS.has(f.kind) && f.status !== "deleted").sort(byPath)
+    for (const f of supporting) {
+      let content: string | undefined
+      const ok = await screen.allow(f, async () => {
+        content = f.kind === "seed" ? undefined : await getContent?.(f.path, "new")?.catch(() => undefined)
+        return [f.diff, content]
+      })
+      if (ok) aiFiles.push({ path: f.path, status: f.status, model: modelNameFromPath(f.path), kind: f.kind, diff: maskForAi(f.diff), sql: maskForAi(content) })
+    }
     // Opt-in kinds no rule lane reads (`otherFiles`, `pythonFiles`; both off by default): masked
     // (`maskOptInFile`, stricter than for dbt files) and new side only, the diff's added and
     // context lines and the head content, so a PR that removes a secret from such a file does
@@ -4196,7 +4240,6 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
       for (const f of reviewable)
         if (
           isAiOtherFile(f) &&
-          !mayHoldCredentials(f.path) &&
           !isCiOrEnvFile(f.path) &&
           // A team convention file is read from the base only; its PR version is never sent.
           !isConventionFile(f.path) &&
@@ -4210,7 +4253,6 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
       for (const f of [...reviewable, ...(input.aiOutsideFiles ?? [])])
         if (
           isAiPythonFile(f) &&
-          !mayHoldCredentials(f.path) &&
           !isCiOrEnvFile(f.path) &&
           !isExcludedPath(f.path, input.rubric.exclusions.excludeGlobs) &&
           !queued.has(f.path)
@@ -4220,18 +4262,17 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
         }
     }
     optIn.sort((a, b) => a.rank - b.rank || byPath(a.f, b.f))
-    const optInContents = await Promise.all(
-      optIn.map(({ f }) =>
-        getContent?.(f.path, "new")?.catch((err) => {
+    for (const { f, kind } of optIn) {
+      let sql: string | undefined
+      const ok = await screen.allow(f, async () => {
+        sql = await getContent?.(f.path, "new")?.catch((err) => {
           // The file is still sent with its diff; the error goes to the job log only.
           reportFailure("ai_error", { check: "input", path: f.path, side: "head" }, err)
           return undefined
-        }),
-      ),
-    )
-    for (const [i, { f, kind }] of optIn.entries()) {
-      const sql = optInContents[i]
-      if (!(await sendable(f, [f.diff, sql]))) continue
+        })
+        return [f.diff, sql]
+      })
+      if (!ok) continue
       aiFiles.push({
         path: f.path,
         status: f.status,
@@ -4250,11 +4291,11 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     // per-kind quotas in coverage mode); coverage is marked after it answers.
     const laneFiles = aiLaneFiles(aiFiles, input.aiSwitches)
     const cardsFailed = input.aiContextCard && anyManifest ? await attachContextCards(laneFiles, input.runner) : 0
-    const context = input.aiGraphContext ? await aiGraphContext(aiFiles.map((f) => f.path), input.runner, getContent) : undefined
+    const context = input.aiGraphContext ? await aiGraphContext(aiFiles.map((f) => f.path), input.runner, getContent, screen) : undefined
     // Paths of the files the PR changes, for the test-gap list and the verifier's test files:
     // never the user's exclusions or a credential-named file.
     const prFiles = (input.prFiles ?? input.changedFiles.map((f) => f.path)).filter(
-      (p) => !isExcludedPath(p, input.rubric.exclusions.excludeGlobs) && !mayHoldCredentials(p),
+      (p) => !isExcludedPath(p, input.rubric.exclusions.excludeGlobs) && !mayHoldCredentials(p) && !screen.blocked.has(p),
     )
     // The verifier reads engine SQL first (the same SQL the engine lanes saw), then compiled output.
     const evidence: AiVerifyEvidence | undefined = input.aiVerify
@@ -4268,13 +4309,16 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
           dirs: input.layout?.dirs,
           runner: input.runner,
           addedLines: addedLinesByFile(
-            [...input.changedFiles, ...(input.aiOutsideFiles ?? [])].filter((f) => !mayHoldCredentials(f.path)),
+            [...input.changedFiles, ...(input.aiOutsideFiles ?? [])].filter(
+              (f) => !mayHoldCredentials(f.path) && !screen.blocked.has(f.path),
+            ),
           ),
           prTitle: input.prTitle,
           prBody: input.prBody,
           projectFiles: input.projectFiles,
           grepFiles: input.grepFiles,
-          isSymlink: input.isSymlink,
+          isSymlink: screen.symlink,
+          withheld: screen.blocked,
           prTestFiles: prFiles,
           pythonTests: switchOn("pythonFiles", input.aiSwitches),
           readFile: async (p, side) => getContent?.(p, side),
@@ -4289,7 +4333,7 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     // What the reader will see of the engine's findings: the verifier treats
     // only these as already reported. Rule types on the not-posted list are
     // left out: on a file the lane reviews they will not be shown.
-    const grounding = cleanFindings(merged)
+    const grounding = cleanFindings(merged).filter((f) => !screen.blocked.has(f.file))
     const shownGrounding = grounding.filter(
       (f) =>
         SEVERITY_ORDER[f.severity] >= SEVERITY_ORDER[input.config.severityThreshold] &&
@@ -4348,13 +4392,19 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
       }
     } catch (err) {
       // A failed AI lane must never fail the review — but it must say so.
+      // Past the outer deadline the lane's files were not reviewed: named, as an inner timeout names them.
+      const unreviewed = laneFiles.map((f) => f.path)
       aiStatus = laneGuard.signal.aborted
-        ? { state: "timeout", reason: LANE_DEADLINE_REASON }
+        ? { state: "timeout", reason: LANE_DEADLINE_REASON, ...(unreviewed.length ? { unreviewed } : {}) }
         : { state: "error", reason: reportFailure("ai_error", { check: "request" }, err).message }
     } finally {
       clearTimeout(laneTimer)
     }
-    if (notSent.size && aiStatus) aiStatus = { ...aiStatus, notSent: [...notSent].sort() }
+    if (screen.reasons.size && aiStatus) {
+      const notSentReasons = [...screen.reasons].map(([path, reason]) => ({ path, reason })).sort((a, b) => byPath(a, b))
+      aiStatus = { ...aiStatus, notSent: notSentReasons.map((r) => r.path), notSentReasons }
+    }
+    aiBlocked = screen.blocked
     // Only for a lane that sent something: a skipped lane used no card.
     if (cardsFailed && aiStatus && aiStatus.state !== "skipped") aiStatus = { ...aiStatus, cardsFailed }
     // Every convention file found at the base commit, loaded or skipped, whatever the lane did.
@@ -4400,7 +4450,7 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   // `mergeRepeats`), nor a file whose name or text can hold credentials (the
   // AI lane's screen).
   const screenedOut = (p: string) =>
-    mayHoldCredentials(p) || !!aiStatus?.notSent?.includes(p) || (laneText.get(p) ?? []).some((t) => holdsCredentials(t))
+    mayHoldCredentials(p) || aiBlocked.has(p) || (laneText.get(p) ?? []).some((t) => holdsCredentials(t))
   const ruleCandidates = findings.filter(
     (f) => findingOrigin(f) === "catalog" && f.severity !== "critical" && !screenedOut(f.file),
   )
@@ -4470,11 +4520,12 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     if (reason === "rule_off" && !overrideTier(rule, input.config.rules)) w.byDefault = true
     withheldBy.set(key, w)
   }
-  // Whether the hidden findings decide anything: the verdict without them differs.
+  // Whether the hidden findings decide anything: the verdict with them all shown (an `off`
+  // suggestion included, which turns APPROVE into COMMENT) differs from the verdict without them.
   const withheldDecides =
     withheldBy.size > 0
       ? computeIdealVerdict(verdictFindings.filter((f) => !withheldReason(f)), input.rubric) !==
-        computeIdealVerdict(verdictFindings, input.rubric)
+        computeIdealVerdict(allInstances, input.rubric)
       : undefined
   const withheld: Withheld[] = [...withheldBy.values()]
     .map(({ at, ...w }) => ({ ...w, ...(at.length ? { at } : {}) }))

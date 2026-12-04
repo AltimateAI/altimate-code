@@ -324,6 +324,8 @@ describe("failure-mode table (focused, 20 files, 4 calls)", () => {
         expect(r.status.failedCalls).toBeUndefined()
         expect(r.findings.filter((f) => f.title.endsWith("foreign"))).toEqual([])
         expect(r.findings.filter((f) => calls[0].includes(f.file))).toHaveLength(1)
+        // The answer stays usable; the dropped item is counted for the note.
+        expect(r.status.foreignDropped).toBe(1)
       },
     ],
     ["every call answers []", ["none", "none", "none", "none"], (r) => expect([r.status.state, r.status.failedCalls, r.status.calls, r.findings.length]).toEqual(["ok", undefined, 4, 0])],

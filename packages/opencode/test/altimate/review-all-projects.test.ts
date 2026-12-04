@@ -560,8 +560,8 @@ describe("project names reach the comment only as code spans", () => {
     }
     const args = (await fs.readFile(log, "utf8")).split("\n").filter((a) => a.includes("upload-pack"))
     expect(args.length).toBeGreaterThan(0)
-    // Every argument naming the directory is a `<ref>:<path>` or a `:(top)` pathspec, never a bare option.
-    for (const a of args) expect(a.startsWith(":(top)") || /^[0-9a-f]{40}:/.test(a)).toBe(true)
+    // Every argument naming the directory is a `<ref>:<path>` or a `:(top…)` pathspec, never a bare option.
+    for (const a of args) expect(/^:\(top(,literal)?\)/.test(a) || /^[0-9a-f]{40}:/.test(a)).toBe(true)
     expect(await fs.access(path.join(root, "PWNED")).then(() => true, () => false)).toBe(false)
   }, 60_000)
 })
@@ -961,6 +961,10 @@ describe("mergeProjectEnvelopes: combining rules", () => {
       { root: "b", paths: [], env: env("b", { degraded: true }) },
     ])
     expect(render(both)).toContain("Lint-only run")
+    // A project the PR removes was not reviewed at all: it is not one of "the other projects".
+    const removed = render({ ...both, scope: { ...both.scope, projects: [{ ...both.scope!.projects![0] }, { ...both.scope!.projects![1], lintOnly: undefined, removed: true }] } } as any)
+    expect(removed).not.toContain("The other projects were reviewed with their manifest")
+    expect(removed).toContain("Lint-only run")
   })
 
   test("takes the highest tier, sums AI usage, merges withheld counts and disabled models", () => {

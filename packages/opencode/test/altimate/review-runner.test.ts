@@ -372,15 +372,14 @@ describe("validation against a partial schema", () => {
   })
 })
 
-describe("a planner type error over yml columns with no data_type", () => {
+describe("planner errors over yml columns with no data_type", () => {
   const SUM_UTF8 =
     "Error during planning: Execution error: Function 'sum' user-defined coercion failed with \"Sum not supported for Utf8\""
   const NONAGG = "Error during planning: Projection references non-aggregate values: Expression stg.status could not be resolved"
-  const FLOAT_ARG = "Error during planning: Function 'upper' expects NativeType::String but received NativeType::Float64 No function matches"
   const errors = (...messages: string[]) => ({ data: { validation: { errors: messages.map((message) => ({ code: "E099", message })) } } })
-  // `stg.amount` typed or not; `other.label` (a model the SQL never reads) always untyped.
-  const manifestWith = async (dir: string, amountType: string | undefined) => {
-    const manifestPath = path.join(dir, `manifest-${amountType ?? "untyped"}.json`)
+  // `stg.amount` documented without `data_type`.
+  const manifestAt = (dir: string) => {
+    const manifestPath = path.join(dir, "manifest.json")
     const model = (name: string, columns: Record<string, unknown>) => ({ resource_type: "model", name, depends_on: { nodes: [] }, columns })
     writeFileSync(
       manifestPath,
@@ -389,110 +388,74 @@ describe("a planner type error over yml columns with no data_type", () => {
           "model.d.stg": model("stg", {
             id: { name: "id", data_type: "int" },
             status: { name: "status", data_type: "varchar" },
-            amount: { name: "amount", ...(amountType ? { data_type: amountType } : {}) },
+            amount: { name: "amount" },
           }),
-          "model.d.other": model("other", { label: { name: "label" } }),
         },
         sources: {},
       }),
     )
     return manifestPath
   }
-  /** The engine's first answer, then its answer once the untyped columns are typed as numbers. */
-  const engine = (first: unknown, retyped: unknown) => {
+  const engine = (answer: unknown) => {
     const calls: any[] = []
     dispatcherSpy = spyOn(Dispatcher, "call").mockImplementation((async (_m: string, params: any) => {
       calls.push(params)
-      return calls.length === 1 ? first : retyped
+      return answer
     }) as any)
     return calls
   }
-  const amountTypeIn = (params: any) =>
-    params.schema_context.tables.stg.columns.find((c: any) => c.name === "amount").type
 
-  test("an error that goes away once the untyped column is a number: dropped and marked untyped", async () => {
+  test("every planner message is the engine's validate error, as on main: one check call, nothing abstains", async () => {
     await using tmp = await tmpdir()
-    const calls = engine(errors(SUM_UTF8), errors())
-    const res = await createDispatcherRunner({ manifestPath: await manifestWith(tmp.path, undefined) }).check("select sum(amount) from stg", "snowflake")
-    expect(res.untypedColumns).toBe(true)
-    expect(res.issues?.filter((i) => i.rule === "validate")).toEqual([])
-    expect(calls.map(amountTypeIn)).toEqual(["", "double"])
-  })
-
-  test("an error the retyped check still finds is about the query: kept, not marked untyped", async () => {
-    await using tmp = await tmpdir()
-    engine(errors(SUM_UTF8), errors(NONAGG))
-    const res = await createDispatcherRunner({ manifestPath: await manifestWith(tmp.path, undefined) }).check(
-      "select status, sum(amount) from stg group by id",
-      "snowflake",
-    )
-    expect(res.untypedColumns).toBeUndefined()
-    expect(res.issues?.filter((i) => i.rule === "validate").map((i) => i.message)).toEqual([NONAGG])
-  })
-
-  test("a type error the new typing causes (the column is used as text too): dropped and marked untyped", async () => {
-    await using tmp = await tmpdir()
-    engine(errors(SUM_UTF8), errors(FLOAT_ARG))
-    const res = await createDispatcherRunner({ manifestPath: await manifestWith(tmp.path, undefined) }).check(
-      "select upper(amount), sum(amount) from stg",
-      "snowflake",
-    )
-    expect(res.untypedColumns).toBe(true)
-    expect(res.issues?.filter((i) => i.rule === "validate")).toEqual([])
-  })
-
-  test("a failing re-check leaves the engine's first answer standing", async () => {
-    await using tmp = await tmpdir()
-    engine(errors(SUM_UTF8), { success: false, error: "boom" })
-    const res = await createDispatcherRunner({ manifestPath: await manifestWith(tmp.path, undefined) }).check("select sum(amount) from stg", "snowflake")
-    expect(res.untypedColumns).toBeUndefined()
-    expect(res.issues?.filter((i) => i.rule === "validate").map((i) => i.message)).toEqual([SUM_UTF8])
-  })
-
-  test("an untyped column elsewhere in the manifest, or a typed one here, changes nothing", async () => {
-    await using tmp = await tmpdir()
-    for (const [sql, amountType] of [
-      ["select sum(status) from stg", "numeric"],
-      ["select status, count(*) from stg group by id", "numeric"],
-      // `amount` is untyped but the SQL never names it.
-      ["select sum(status) from stg", undefined],
+    for (const [sql, message] of [
+      ["select sum(amount) from stg", SUM_UTF8],
+      ["select status, sum(amount) from stg group by id", NONAGG],
+      ["select upper(status), sum(amount) from stg group by upper(status)", SUM_UTF8],
     ] as const) {
-      const calls = engine(errors(sql.includes("group by") ? NONAGG : SUM_UTF8), errors())
-      const res = await createDispatcherRunner({ manifestPath: await manifestWith(tmp.path, amountType) }).check(sql, "snowflake")
-      expect(res.untypedColumns).toBeUndefined()
-      expect(res.issues?.filter((i) => i.rule === "validate")).toHaveLength(1)
+      const calls = engine(errors(message))
+      const runner = createDispatcherRunner({ manifestPath: manifestAt(tmp.path) })
+      const res = await runner.check(sql, "snowflake")
+      expect(res.issues?.filter((i) => i.rule === "validate").map((i) => i.message)).toEqual([message])
+      expect(Object.keys(res).sort()).toEqual(["issues", "piiAbstained", "piiColumns", "ran"])
       expect(calls).toHaveLength(1)
+      expect(runner.failures?.()).toEqual([])
       dispatcherSpy?.mockRestore()
     }
   })
 
-  test("the review lists a marked model with the fix and approves; a planner error stays a warning", async () => {
-    const { runReview, UNTYPED_COLUMNS_REASON } = await import("../../src/altimate/review/orchestrate")
+  test("a PII pass that fails with a planner type error is an engine fault, as on main", async () => {
+    await using tmp = await tmpdir()
+    const calls = engine({ data: { pii: { parse_error: SUM_UTF8 } } })
+    const runner = createDispatcherRunner({ manifestPath: manifestAt(tmp.path) })
+    const res = await runner.check("select sum(amount) from stg", "snowflake")
+    expect(res.piiAbstained).toBe(true)
+    expect(calls).toHaveLength(1)
+    expect(runner.failures?.().map((f) => f.method)).toEqual(["check"])
+  })
+
+  test("the review keeps a type error over an untyped column as main's warning and lists nothing", async () => {
+    const { runReview } = await import("../../src/altimate/review/orchestrate")
     const { DEFAULT_REVIEW_CONFIG } = await import("../../src/altimate/review/config")
     const { DEFAULT_RUBRIC } = await import("../../src/altimate/review/rubric")
     const sql = "select customer_id, sum(amount) as revenue from stg group by customer_id"
-    const review = (check: Record<string, unknown>) =>
-      runReview({
+    for (const message of [NONAGG, SUM_UTF8]) {
+      const warned = await runReview({
         changedFiles: [{ path: "models/rpt.sql", status: "modified", diff: "@@ -1 +1,2 @@\n+-- revenue\n " + sql }],
         config: { ...DEFAULT_REVIEW_CONFIG, dialect: "snowflake" },
         rubric: DEFAULT_RUBRIC,
         mode: "gate",
         runner: {
           grade: async () => ({ score: 1, issues: [] }),
-          check: async () => ({ ran: true, piiColumns: [], issues: [], ...check }),
+          check: async () => ({ ran: true, piiColumns: [], issues: [{ rule: "validate", message, severity: "error" }] }),
           equivalence: async () => ({ decided: true, equivalent: true }),
           impact: async () => ({ hasManifest: true, severity: "SAFE", directCount: 0, transitiveCount: 0, testCount: 0 }),
           detectPii: async () => ({ columns: [] }),
         } as any,
         getContent: async (_f: string, side: "old" | "new") => (side === "old" ? sql : "-- revenue\n" + sql),
       } as any)
-    const listed = await review({ untypedColumns: true })
-    expect(listed.engineErrors ?? []).toEqual([])
-    expect(listed.scope?.unverified?.filter((u) => u.reason === UNTYPED_COLUMNS_REASON).map((u) => u.path)).toEqual(["models/rpt.sql"])
-    expect(listed.verdict).toBe("APPROVE")
-    for (const message of [NONAGG, SUM_UTF8]) {
-      const warned = await review({ issues: [{ rule: "validate", message, severity: "error" }] })
       expect(warned.engineErrors ?? []).toEqual([])
+      expect(warned.scope?.unverified ?? []).toEqual([])
+      expect(warned.verdict).toBe("COMMENT")
       expect(warned.findings.filter((f) => f.title === "rpt: validate").map((f) => [f.severity, f.body])).toEqual([["warning", message]])
     }
   })
