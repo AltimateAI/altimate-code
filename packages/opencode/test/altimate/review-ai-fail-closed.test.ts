@@ -309,12 +309,82 @@ describe("the lane fails closed through runReview: graph context, cards, changed
       const { env, sent } = await lane(fault)
       expect(sent).not.toContain(CANARY)
       expect(sent).not.toContain(TARGET)
-      // An absent read only sends nothing; a failed read or link check is listed with the fixed reason.
-      if (fault !== "read_undefined")
-        expect(env.ai?.notSentReasons).toContainEqual({ path: FAULTY, reason: "not_screened" })
+      // A read that returns nothing or fails, or a failed link check, is listed with the fixed reason.
+      expect(env.ai?.notSentReasons).toContainEqual({ path: FAULTY, reason: "not_screened" })
+      // A graph parent whose read fails or returns nothing is listed the same way.
+      if (fault.startsWith("read_")) expect(env.ai?.notSentReasons).toContainEqual({ path: TARGET_PATH, reason: "not_screened" })
       // The refusal is the AI lane's only: the verdict is that of the same run without the lane.
       expect(env.verdict).toBe((await lane(fault, false)).env.verdict)
     })
+})
+
+describe("a supporting or opt-in file whose head read returns nothing is withheld whole", () => {
+  const kinds: Array<[string, string]> = [
+    ["macro", "macros/unread.sql"],
+    ["data test", "tests/unread.sql"],
+    ["snapshot", "snapshots/unread.sql"],
+    ["yml", "models/unread.yml"],
+    ["opt-in analysis", "analyses/unread.sql"],
+  ]
+  for (const [kind, file] of kinds)
+    test(`${kind}: the diff holding the canary is not sent, and the file is listed as not screened`, async () => {
+      let seen: AiReviewInput | undefined
+      const env = await runReview({
+        changedFiles: [{ path: file, status: "modified", diff: `@@ -1 +1 @@\n-a\n+'${CANARY}'\n` }],
+        config: { ...DEFAULT_REVIEW_CONFIG },
+        rubric: DEFAULT_RUBRIC,
+        mode: "comment",
+        runner: runner("none"),
+        forceTier: "full",
+        aiSwitches: { otherFiles: true },
+        getContent: async () => undefined,
+        isSymlink: async () => false,
+        generatedAt: "2026-12-04T00:00:00Z",
+        aiReview: async (input: AiReviewInput) => {
+          seen = input
+          return { findings: [], status: { state: "ok" as const } }
+        },
+      })
+      expect(JSON.stringify(seen?.files ?? [])).not.toContain(CANARY)
+      expect(env.ai?.notSentReasons).toContainEqual({ path: file, reason: "not_screened" })
+    })
+})
+
+describe("a model is sent only with its head text read, unless it was deleted", () => {
+  async function laneFor(file: ChangedFile) {
+    let seen: AiReviewInput | undefined
+    const env = await runReview({
+      changedFiles: [file],
+      config: { ...DEFAULT_REVIEW_CONFIG },
+      rubric: DEFAULT_RUBRIC,
+      mode: "comment",
+      runner: runner("none"),
+      forceTier: "full",
+      getContent: async () => undefined,
+      getCompiled: async () => "select 1 as id\n",
+      isSymlink: async () => false,
+      generatedAt: "2026-12-04T00:00:00Z",
+      aiReview: async (input: AiReviewInput) => {
+        seen = input
+        return { findings: [], status: { state: "ok" as const } }
+      },
+    })
+    return { env, sent: JSON.stringify(seen?.files ?? []) }
+  }
+
+  test("a changed model whose head read returns nothing is withheld, compiled SQL and diff included", async () => {
+    const path = "models/unread_model.sql"
+    const { env, sent } = await laneFor({ path, status: "modified", diff: `@@ -1 +1 @@\n-a\n+'${CANARY}'\n` })
+    expect(sent).not.toContain(CANARY)
+    expect(env.ai?.notSentReasons).toContainEqual({ path, reason: "not_screened" })
+  })
+
+  test("control: a deleted model has no head to read and its diff is still sent", async () => {
+    const path = "models/gone_model.sql"
+    const { env, sent } = await laneFor({ path, status: "deleted", diff: `@@ -1 +0,0 @@\n-'${CANARY}'\n` })
+    expect(sent).toContain(CANARY)
+    expect(env.ai?.notSent ?? []).not.toContain(path)
+  })
 })
 
 describe("structured macro variants and the model_config allow-list", () => {

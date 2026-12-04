@@ -806,8 +806,9 @@ writes) and in a review of a commit (`--head`: a symlink recorded in the
 commit, whose compiled SQL dbt built by following it); and any file, model SQL
 included, whose diff or content holds a private or service-account key. The screen fails
 closed: a file whose symlink check fails or answers anything but "no", or whose
-head read fails, is withheld too (`not_screened`); a file whose content is
-simply absent sends nothing beyond its diff. A withheld file's compiled SQL is
+head read fails or returns nothing, is withheld too (`not_screened`), diff
+included. Only a side that is absent on purpose (a deleted file's head, a seed's
+rows) is not read. A withheld file's compiled SQL is
 not sent either. Each withheld changed file (and, with
 `ALTIMATE_REVIEW_AI_GRAPH=1`, each withheld parent) is listed in the comment
 with its reason (*a symlink*, *a credential file name*, *key material in the

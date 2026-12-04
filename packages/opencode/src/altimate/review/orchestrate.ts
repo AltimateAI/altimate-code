@@ -1929,6 +1929,10 @@ function seedSummary(content: string): string {
  *  link check or a read of its text failed, or no link checker was given, so it could not be screened. */
 export type NotSentReason = "symlink" | "credential_name" | "key_material" | "not_screened"
 
+/** A text deliberately absent from what `AiScreen.allow` screens (a deleted side, a seed's rows,
+ *  a file with no diff text). `undefined` is never read as absence: it is a failed read. */
+export const NO_TEXT: unique symbol = Symbol("no text")
+
 export interface AiScreen {
   /** Every path whose content may never be sent: each withheld file, and the old path of a withheld rename. */
   readonly blocked: ReadonlySet<string>
@@ -1938,9 +1942,9 @@ export interface AiScreen {
    *  check that throws or answers anything but `false` counts as one). */
   symlink(path: string): Promise<boolean>
   /** Whether a file may be sent: decided from its name and link first, then from its text
-   *  (read only when the name and link allow it). Each text is what will be sent: an absent one
-   *  (`undefined`) sends nothing, any other non-string value or a read that throws refuses the
-   *  file. A withheld file is recorded. */
+   *  (read only when the name and link allow it). Each text is what will be sent: a string, or
+   *  `NO_TEXT` for a side deliberately absent; anything else (`undefined` from a failed read
+   *  included) or a read that throws refuses the file. A withheld file is recorded. */
   allow(f: { path: string; oldPath?: string }, texts?: () => Promise<unknown[]>): Promise<boolean>
   /** The same decision for a path the lane does not send but describes (a context card's model,
    *  a graph parent's columns), plus the review's exclusions; nothing is recorded. `text` is the
@@ -1982,8 +1986,8 @@ export function aiScreen(isSymlink: ((path: string) => Promise<boolean>) | undef
   const symlink = async (path: string) => (await linkState(path)) !== "file"
   const named = (f: { path: string; oldPath?: string }) =>
     mayHoldCredentials(f.path) || (!!f.oldPath && mayHoldCredentials(f.oldPath))
-  /** The reason the texts refuse the file, if any: a value that is neither absent nor a string,
-   *  a read that throws, or key material. */
+  /** The reason the texts refuse the file, if any: a value that is neither `NO_TEXT` nor a
+   *  string, a read that throws, or key material. */
   const textReason = async (texts: () => Promise<unknown[]>): Promise<NotSentReason | undefined> => {
     let values: unknown[]
     try {
@@ -1991,7 +1995,7 @@ export function aiScreen(isSymlink: ((path: string) => Promise<boolean>) | undef
     } catch {
       return "not_screened"
     }
-    if (!Array.isArray(values) || values.some((t) => t !== undefined && typeof t !== "string")) return "not_screened"
+    if (!Array.isArray(values) || values.some((t) => t !== NO_TEXT && typeof t !== "string")) return "not_screened"
     return values.some((t) => typeof t === "string" && holdsCredentials(t)) ? "key_material" : undefined
   }
   return {
@@ -2043,7 +2047,7 @@ async function aiGraphContext(
         continue
       }
       // A parent goes through the same screen as a changed file (name, link, then key material).
-      // A read that throws refuses the parent (`not_screened`); an absent one sends nothing.
+      // A read that throws or returns anything but text refuses the parent (`not_screened`).
       let content: string | undefined
       const ok = await screen.allow({ path: p.path }, async () => {
         content = await getContent(p.path, "new")
@@ -4274,7 +4278,9 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     const aiFiles: AiReviewFile[] = []
     for (const ctx of ctxByPath.values()) {
       const sql = ctx.engineNewSql ?? ctx.newSql
-      if (!(await sendable(ctx.file, [ctx.file.diff, sql, ctx.newSql]))) continue
+      // A deleted model has no head; any other model's head text must have been read.
+      const head = ctx.file.status === "deleted" ? [NO_TEXT, NO_TEXT] : [sql, ctx.newSql]
+      if (!(await sendable(ctx.file, [ctx.file.diff ?? NO_TEXT, ...head]))) continue
       aiFiles.push({
         path: ctx.file.path,
         status: ctx.file.status,
@@ -4291,12 +4297,14 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     // A file whose name says it can hold credentials (connection profiles, env files, keys) is
     // withheld before its content is read, and listed.
     const supporting = reviewable.filter((f) => AI_SUPPORTING_KINDS.has(f.kind) && f.status !== "deleted").sort(byPath)
-    // A head read that throws refuses the file (`not_screened`): its diff is not sent either.
+    // A head read that throws or returns anything but text refuses the file (`not_screened`): its
+    // diff is not sent either. Only a seed's content is left out on purpose.
     for (const f of supporting) {
       let content: string | undefined
       const ok = await screen.allow(f, async () => {
-        content = f.kind === "seed" ? undefined : await getContent?.(f.path, "new")
-        return [f.diff, content]
+        if (f.kind === "seed") return [f.diff ?? NO_TEXT, NO_TEXT]
+        content = await getContent?.(f.path, "new")
+        return [f.diff ?? NO_TEXT, content]
       })
       if (ok) aiFiles.push({ path: f.path, status: f.status, model: modelNameFromPath(f.path), kind: f.kind, diff: maskForAi(f.diff), sql: maskForAi(content) })
     }
@@ -4344,7 +4352,7 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
           reportFailure("ai_error", { check: "input", path: f.path, side: "head" }, err)
           throw err
         }
-        return [f.diff, sql]
+        return [f.diff ?? NO_TEXT, sql]
       })
       if (!ok) continue
       aiFiles.push({

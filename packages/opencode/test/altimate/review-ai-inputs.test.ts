@@ -62,6 +62,8 @@ const FILES: Record<string, string> = {
   "models/marts/_marts.yml": "models:\n  - name: m\n    columns:\n      - name: id\n",
   "tests/assert_positive.sql": "select * from {{ ref('m') }} where id < 0",
   "seeds/country_codes.csv": "code,name\nUS,United States\n",
+  // A head that is read: one that is not is withheld (`not_screened`).
+  "dbt_project.yml": "name: shop\n",
 }
 
 async function aiInputFor(changed: ChangedFile[]): Promise<AiReviewInput | undefined> {
