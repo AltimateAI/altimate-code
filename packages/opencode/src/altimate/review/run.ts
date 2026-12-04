@@ -295,7 +295,10 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
   }
   if (policy.changedInPr.length) {
     process.stderr.write(
-      `ℹ️  this PR changes .altimate/review (${policy.changedInPr.join(", ")}); the base branch's policy was applied.\n`,
+      `ℹ️  this PR changes .altimate/review (${policy.changedInPr.join(", ")}); ` +
+        (policy.source === "default"
+          ? `the merge-base has no policy, so the default policy was applied.\n`
+          : `the base branch's policy was applied.\n`),
     )
   }
   if (opts.forceTier && config.allowForceTier === false) {

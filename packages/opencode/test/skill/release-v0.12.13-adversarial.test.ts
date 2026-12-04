@@ -1,4 +1,4 @@
-import { describe, test, expect, afterEach, spyOn } from "bun:test"
+import { describe, test, expect, afterAll, afterEach, spyOn } from "bun:test"
 import { promises as fs } from "node:fs"
 import path from "node:path"
 import { tmpdir } from "node:os"
@@ -9,7 +9,7 @@ import { buildEnvelope } from "../../src/altimate/review/verdict"
 import { renderSummary, REVIEW_MARKER } from "../../src/altimate/review/format"
 import { postGitHubReview } from "../../src/altimate/review/post-github"
 import { reviewPullRequest } from "../../src/altimate/review/run"
-import { showAtRef } from "../../src/altimate/review/git"
+import { resolveHeadRef, showAtRef } from "../../src/altimate/review/git"
 import { clientMessage } from "../../src/altimate/server/error-response"
 import { classifyAndCheck } from "../../src/altimate/tools/sql-classify"
 
@@ -20,6 +20,15 @@ import { classifyAndCheck } from "../../src/altimate/tools/sql-classify"
  */
 
 const exec = promisify(execFile)
+
+/** A temporary folder, removed when the file's tests finish. */
+const made: string[] = []
+async function tmp(prefix: string) {
+  const dir = await fs.mkdtemp(path.join(tmpdir(), prefix))
+  made.push(dir)
+  return dir
+}
+afterAll(() => Promise.all(made.map((d) => fs.rm(d, { recursive: true, force: true }))))
 const g = (cwd: string, ...args: string[]) => exec("git", args, { cwd }).then((r) => r.stdout.trim())
 
 /** Everything written to stderr while `fn` runs. */
@@ -38,7 +47,7 @@ async function stderrOf(fn: () => Promise<unknown>): Promise<string> {
 }
 
 describe("review: git runs in the C locale", () => {
-  const saved = { LANG: process.env.LANG, LANGUAGE: process.env.LANGUAGE, LC_ALL: process.env.LC_ALL }
+  const saved = { LANG: process.env.LANG, LANGUAGE: process.env.LANGUAGE, LC_ALL: process.env.LC_ALL, PATH: process.env.PATH }
   afterEach(() => {
     for (const [k, v] of Object.entries(saved)) {
       if (v === undefined) delete process.env[k]
@@ -47,7 +56,7 @@ describe("review: git runs in the C locale", () => {
   })
 
   async function oneCommit() {
-    const root = await fs.realpath(await fs.mkdtemp(path.join(tmpdir(), "rel-locale-")))
+    const root = await fs.realpath(await tmp("rel-locale-"))
     await g(root, "init", "-q", "-b", "main")
     await g(root, "config", "user.email", "t@test")
     await g(root, "config", "user.name", "t")
@@ -71,6 +80,34 @@ describe("review: git runs in the C locale", () => {
       expect(await showAtRef(root, "HEAD", ".altimate/review.yml")).toBeUndefined()
       expect(await showAtRef(root, "HEAD", "a.txt")).toBe("a\n")
     }
+  }, 30_000)
+
+  // The runner may not have a translated locale installed, in which case git prints English
+  // whatever the env says. A `git` on PATH that records `LC_ALL` checks what git is given.
+  test.skipIf(process.platform === "win32")("every git call, the fetch included, gets LC_ALL=C", async () => {
+    const realGit = Bun.which("git")!
+    const origin = await oneCommit()
+    await g(origin, "branch", "other")
+    const otherSha = await g(origin, "rev-parse", "other")
+    const clone = await fs.realpath(await tmp("rel-locale-clone-"))
+    await g(clone, "clone", "-q", "--single-branch", "-b", "main", origin, ".")
+    const bin = await tmp("rel-locale-bin-")
+    const log = path.join(bin, "calls.log")
+    await fs.writeFile(
+      path.join(bin, "git"),
+      `#!/bin/sh\nprintf '%s %s\\n' "\${LC_ALL-unset}" "$1" >> '${log}'\nexec '${realGit}' "$@"\n`,
+      { mode: 0o755 },
+    )
+    process.env.PATH = `${bin}${path.delimiter}${process.env.PATH}`
+    process.env.LC_ALL = "de_DE.UTF-8"
+    process.env.LANGUAGE = "de"
+    expect(await showAtRef(clone, "HEAD", ".altimate/review.yml")).toBeUndefined()
+    // `other` exists only on origin, so this fetches.
+    expect(await resolveHeadRef("other", clone)).toBe(otherSha)
+    const calls = (await fs.readFile(log, "utf8")).trim().split("\n")
+    expect(calls.some((c) => c.endsWith(" show"))).toBe(true)
+    expect(calls.some((c) => c.endsWith(" fetch"))).toBe(true)
+    expect(calls.filter((c) => !c.startsWith("C "))).toEqual([])
   }, 30_000)
 
   test("a bad ref still fails closed, whatever the locale", async () => {
@@ -100,7 +137,7 @@ describe("review: a PR branched before the target gained its policy", () => {
 
   /** main → feature; then main gains `policyFile` (unless undefined) after feature branched. */
   async function repo(policyFile: string | undefined, prAdds?: string) {
-    const root = await fs.realpath(await fs.mkdtemp(path.join(tmpdir(), "rel-policy-")))
+    const root = await fs.realpath(await tmp("rel-policy-"))
     await g(root, "init", "-q", "-b", "main")
     await g(root, "config", "user.email", "t@test")
     await g(root, "config", "user.name", "t")
@@ -158,6 +195,8 @@ describe("review: a PR branched before the target gained its policy", () => {
     const err = await stderrOf(() => reviewPullRequest({ cwd: root, head: "HEAD", noAi: true }))
     expect(err).not.toContain("Rebase onto")
     expect(err).toContain("this PR changes .altimate/review")
+    expect(err).toContain("the merge-base has no policy, so the default policy was applied")
+    expect(err).not.toContain("the base branch's policy was applied")
   }, 60_000)
 })
 
@@ -212,6 +251,14 @@ describe("review: the summary comment under an app token", () => {
     const err = await stderrOf(() => postGitHubReview(env, { ...target, actions: true, botLogin: "myapp[bot]" }, o))
     expect(calls).toEqual(["update 5"])
     expect(err).not.toContain("ALTIMATE_REVIEW_BOT_LOGIN")
+  })
+
+  test("an override that names another account is named, with the value to set", async () => {
+    const { octo: o, calls } = octo("myapp[bot]", [{ id: 5, body: `${REVIEW_MARKER}\nold`, user: { login: "myapp[bot]" } }])
+    const err = await stderrOf(() => postGitHubReview(env, { ...target, actions: true, botLogin: "MyApp[bot]" }, o))
+    expect(calls).toEqual(["create"])
+    expect(err).toContain("ALTIMATE_REVIEW_BOT_LOGIN is MyApp[bot], not myapp[bot]")
+    expect(err).toContain("ALTIMATE_REVIEW_BOT_LOGIN=myapp[bot]")
   })
 
   test("a marker planted by another account is neither adopted nor named", async () => {

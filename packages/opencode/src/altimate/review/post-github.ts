@@ -167,12 +167,16 @@ export async function postGitHubReview(
     upserted = await octo.rest.issues.createComment({ owner, repo, issue_number: prNumber, body: summary })
     // The new comment's author is the token's real account. When an earlier summary
     // by that account was skipped because the account was guessed (an app token in
-    // Actions reads as `github-actions[bot]`), say how to update it in place.
+    // Actions reads as `github-actions[bot]`) or the override names another account,
+    // say how to update it in place.
     const author = upserted.data.user?.login
-    if (!target.botLogin && author && author !== selfLogin && markers.some((c) => c.user?.login === author))
+    if (author && author !== selfLogin && markers.some((c) => c.user?.login === author))
       process.stderr.write(
-        `ℹ️  posted a new summary: the earlier one by ${author} was not updated because this token's account ` +
-          `could not be read. Set ALTIMATE_REVIEW_BOT_LOGIN=${author} to update it in place on later runs.\n`,
+        `ℹ️  posted a new summary: the earlier one by ${author} was not updated because ` +
+          (target.botLogin
+            ? `ALTIMATE_REVIEW_BOT_LOGIN is ${target.botLogin}, not ${author}. `
+            : `this token's account could not be read. `) +
+          `Set ALTIMATE_REVIEW_BOT_LOGIN=${author} to update it in place on later runs.\n`,
       )
   }
   result.summaryCommentId = upserted.data.id
