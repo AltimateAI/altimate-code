@@ -110,6 +110,7 @@ interface CardSource {
   patchedModels?(path: string): Promise<string[]>
   macroCard?(name: string, opts?: { path?: string; changedModels?: string[] }): Promise<MacroCard | undefined>
   graphParents?(paths: string[]): Promise<Array<{ kind: string; name: string }>>
+  modelFiles?(name: string): Promise<string[] | undefined>
 }
 
 /** The screen a model card passes before it is sent: the project root (repo-relative) and the
@@ -137,16 +138,53 @@ export async function attachContextCards(files: AiReviewFile[], runner: CardSour
     const p = model.path ? prefix + model.path.replace(/\\/g, "/").replace(/^\.?\/+/, "") : own
     return !!p && (await screen.ok(p))
   }
+  /** A repo-relative path for a manifest (project-relative) one. */
+  const repoPath = (p: string) => prefix + p.replace(/\\/g, "/").replace(/^\.?\/+/, "")
+  // Names a card lists (parents, children, siblings, callers) only when none of their files is
+  // withheld: a model the screen refuses is not named either. A name without a manifest file
+  // (a source) stays.
+  const nameOkCache = new Map<string, Promise<boolean>>()
+  const nameOk = (name: string) => {
+    if (!screen || !runner.modelFiles) return Promise.resolve(true)
+    let hit = nameOkCache.get(name)
+    if (!hit) {
+      hit = (async () => {
+        for (const p of (await runner.modelFiles!(name)) ?? []) if (!(await screen.ok(repoPath(p)))) return false
+        return true
+      })()
+      nameOkCache.set(name, hit)
+    }
+    return hit
+  }
+  const shown = async (names: string[]) => {
+    const ok = await Promise.all(names.map(nameOk))
+    return names.filter((_, i) => ok[i])
+  }
+  const screenModel = async (m: ModelCard): Promise<ModelCard> => ({
+    ...m,
+    parents: await shown(m.parents),
+    children: await shown(m.children),
+    siblings: await shown(m.siblings),
+  })
+  // A variant is listed as `name (path)`: its file passes the screen.
+  const variantOk = async (v: string) => {
+    const path = /\(([^()]+)\)$/.exec(v)?.[1]
+    return !screen || !path || (await screen.ok(repoPath(path)))
+  }
+  const screenMacro = async (m: MacroCard): Promise<MacroCard> => {
+    const variants = await Promise.all(m.variants.map(variantOk))
+    return { ...m, callers: await shown(m.callers), variants: m.variants.filter((_, i) => variants[i]) }
+  }
   const changedModels = files.filter((f) => MODEL_KINDS.has(f.kind ?? "model_sql")).map((f) => f.model)
   const cardsFor = async (f: AiReviewFile): Promise<ContextCard[]> => {
     const kind = f.kind ?? "model_sql"
     if (MODEL_KINDS.has(kind)) {
       const model = await runner.modelCard?.(f.model, { path: f.path })
-      return model && (await cardOk(model, f.path)) ? [{ name: model.name ?? f.model, model }] : []
+      return model && (await cardOk(model, f.path)) ? [{ name: model.name ?? f.model, model: await screenModel(model) }] : []
     }
     if (kind === "macro") {
       const macro = await runner.macroCard?.(f.model, { path: f.path, changedModels })
-      return macro ? [{ name: macro.name, macro }] : []
+      return macro ? [{ name: macro.name, macro: await screenMacro(macro) }] : []
     }
     if (!DECLARING_KINDS.has(kind)) return []
     const [declared, parents] = await Promise.all([
@@ -158,7 +196,7 @@ export async function attachContextCards(files: AiReviewFile[], runner: CardSour
     const cards = await Promise.all(
       names.map(async (name) => {
         const model = await runner.modelCard?.(name)
-        return { name, model: model && (await cardOk(model)) ? model : undefined }
+        return { name, model: model && (await cardOk(model)) ? await screenModel(model) : undefined }
       }),
     )
     return cards.flatMap((c) => (c.model ? [{ name: c.model.name ?? c.name, model: c.model }] : []))

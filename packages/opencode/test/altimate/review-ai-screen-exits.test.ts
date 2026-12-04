@@ -67,7 +67,7 @@ const runner = {
   async modelCard(name: string) {
     if (name === "billing") return card("billing", "models/private/billing.sql", C("EXCLCARD"))
     if (name === "vault") return card("vault", "models/credentials/vault.sql", C("CREDCARD"))
-    if (name === "m") return card("m", "models/m.sql", "id")
+    if (name === "m") return { ...card("m", "models/m.sql", "id"), parents: ["billing", "vault", "raw.pay"], children: ["vault"], siblings: ["billing"] }
     return undefined
   },
   async modelFiles(name: string) {
@@ -136,7 +136,11 @@ describe("exclusions and the screen at every AI exit", () => {
     expect(leaked(sent)).toEqual([])
     expect(leaked(outputs.join("\n"))).toEqual([])
     // A model the screen allows still gets its card and its (allow-listed) config.
-    expect(seen.files.find((f) => f.path === "models/schema.yml")?.card).toContain("model `m`")
+    const mCard = seen.files.find((f) => f.path === "models/schema.yml")?.card ?? ""
+    expect(mCard).toContain("model `m`")
+    // A withheld or excluded model is not named in another model's card either; a source stays.
+    expect(mCard).toContain("parents: raw.pay")
+    expect(mCard).not.toMatch(/billing|vault/)
     expect(JSON.parse(outputs[9].slice("model_config: ".length)).config).toEqual({ materialized: "table" })
     // A clean model outside the files under review and their graph, and a name the manifest does not have: refused.
     expect(outputs[10]).toContain("outside review scope")

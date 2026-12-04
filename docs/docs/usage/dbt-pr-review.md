@@ -659,8 +659,10 @@ macro it lists callers and adapter variants (name and file path). For a yml file
 or singular test it lists the cards of the models it declares or tests. A model
 gets a card only when its own file (the manifest's `original_file_path`) passes
 the same screen as a sent file: not withheld, not excluded by `exclude` globs,
-no credential name in any directory, not a symlink, no key material. A card
-whose text holds key material is not sent. A call
+no credential name in any directory, not a symlink, no key material; such a
+model is not named in another card's parents, children, siblings or callers
+either, and a macro variant whose file fails it is left out. A card whose text
+holds key material is not sent. A call
 carries at most 6,000 characters of cards, or 400 per file in the call if that
 is more. A card left out for that budget is marked `cardOmitted` in `ai.input`,
 and the comment counts such cards. A card that cannot be built is left out; the
