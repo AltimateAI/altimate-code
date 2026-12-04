@@ -30,7 +30,7 @@ import { ADAPTERS } from "./dbt-patterns"
 import { runAiReview } from "./ai-review"
 import { knownReviewers, TIER_LANES } from "./risk-tier"
 import { droppedLists, loadConsumerLists } from "./consumer-lists"
-import { resolveAiSwitches } from "./ai-switches"
+import { envFlag, resolveAiSwitches } from "./ai-switches"
 import { resolveRulesOff } from "./rules-off"
 import { runRuleVerify } from "./ai-verify-rules"
 import { isAiPythonFile } from "./ai-python-files"
@@ -75,6 +75,8 @@ export interface ReviewPullRequestOptions {
   cliVersion?: string
   /** Disable the LLM reviewer lane (default: enabled; self-degrades if no model). */
   noAi?: boolean
+  /** Fixed reason recorded when `noAi` is set by the caller rather than by `--no-ai` (default "disabled by --no-ai"). */
+  noAiReason?: string
   /** PR metadata for the AI reviewer's intent check. */
   prTitle?: string
   prBody?: string
@@ -410,7 +412,7 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
   const scoped = scopeToProject(collected, projectRootRel, layout)
   const changedFiles = scoped.inScope
   let aiDisabledReason: string | undefined
-  if (opts.noAi) aiDisabledReason = "disabled by --no-ai"
+  if (opts.noAi) aiDisabledReason = opts.noAiReason ?? "disabled by --no-ai"
   else if (!aiLaneEnabled(config))
     aiDisabledReason =
       config.ai === false ? "disabled by `ai: false` in .altimate/review.yml" : "disabled by `ai.enabled` in .altimate/review.yml"
@@ -577,10 +579,16 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
     consumerLists.dropped = atBase.errors.length
       ? [{ path: ".altimate/review.yml", reason: "consumerColumnLists: the base's lists could not be read, so a list this PR removes would go unnoticed" }]
       : droppedLists(atBase.lists, consumerLists.lists)
+  } else if (consumerLists) {
+    // No base to read (a CI provider supplied the files): the comparison did not run. Listed,
+    // never read as "no list dropped".
+    consumerLists.dropped = [
+      { path: ".altimate/review.yml", reason: "consumerColumnLists: no base to compare with, so a list this PR removes would go unnoticed" },
+    ]
   }
 
   return runReview({
-    resourceNames: () => projectResourceNames(opts.cwd, opts.head, projectRootRel, dbtRoot),
+    resourceNames: () => projectResourceNames(opts.cwd, head, projectRootRel, dbtRoot),
     changedFiles,
     config,
     rubric,
@@ -609,7 +617,7 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
     ...(aiOn && aiSwitches.verifyRules ? { aiRuleVerify: (input, deps) => runRuleVerify(input, deps) } : {}),
     aiDisabledReason,
     aiModel: opts.aiModel,
-    aiGraphContext: process.env.ALTIMATE_REVIEW_AI_GRAPH === "1",
+    aiGraphContext: envFlag("ALTIMATE_REVIEW_AI_GRAPH", { fallback: false }),
     aiContextCard: aiSwitches.contextCard,
     aiVerify: aiSwitches.verify,
     aiSwitches,
@@ -619,10 +627,10 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
     ...(conventions.records.length ? { conventionRecords: conventions.records } : {}),
     // The verifier's project search: the files are listed here and filtered by
     // its allowlist (`verifierPaths`), then searched by literal path.
-    projectFiles: () => (opts.head ? listFilesAt(gitRoot, opts.head) : listWorkingTreeFiles(gitRoot)),
-    grepFiles: (pattern, files) => grepFixedInFiles(gitRoot, opts.head, pattern, files),
+    projectFiles: () => (head ? listFilesAt(gitRoot, head) : listWorkingTreeFiles(gitRoot)),
+    grepFiles: (pattern, files) => grepFixedInFiles(gitRoot, head, pattern, files),
     // A git object is never a symlink target; the working tree can hold one.
-    isSymlink: opts.head ? undefined : (p) => isSymlinkInside(gitRoot, p),
+    isSymlink: head ? undefined : (p) => isSymlinkInside(gitRoot, p),
     // Every changed path (filtered by the orchestrator): the AI's test-gap list and the verifier's test files.
     prFiles: opts.prFiles ?? collected.map((f) => f.path),
     prTitle: opts.prTitle,
@@ -632,7 +640,7 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
     staleManifest,
     layout,
     suppressPortability: shouldSuppressPortability(config.portability, dialectKnown),
-    portabilityTargets: await projectAdapters(opts.cwd, opts.head, projectRootRel),
+    portabilityTargets: await projectAdapters(opts.cwd, head, projectRootRel),
     dialectKnown,
     consumerLists,
     policy: {

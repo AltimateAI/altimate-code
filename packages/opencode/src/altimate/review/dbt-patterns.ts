@@ -3,7 +3,6 @@ import YAML from "yaml"
 import { Log } from "@/altimate/util/log"
 import { type Finding, type Severity, type ReviewCategory, makeFinding } from "./finding"
 import { type ChangedFile, fileKind, walkDiffLines } from "./diff-filter"
-import { codeSpan } from "./format"
 import { type Rubric, clampSeverity, exclusionReason } from "./rubric"
 import { evaluateCatalog, selectItemColumns, stripLiterals, type CatalogContext } from "./rule-catalog"
 
@@ -1096,7 +1095,7 @@ const detectRedundantJoinPredicate: Detector = (c) => {
       "suggestion",
       "redundant-join-predicate",
       "join repeats a predicate an earlier join already applies",
-      `${codeSpan(pred.text)} doesn't involve the relation this join adds and is already in an earlier join's ON clause, so it filters nothing. Remove it, or compare the joined relation's own column if that was the intent.`,
+      `This predicate doesn't involve the relation this join adds and is already in an earlier join's ON clause, so it filters nothing. Remove it, or compare the joined relation's own column if that was the intent.`,
       hit.text,
     )
     return hit.line === undefined ? f : { ...f, startLine: hit.line, endLine: hit.line }
@@ -1702,6 +1701,14 @@ export interface SchemaYmlDetectContent {
   newContent?: string
 }
 
+/** What the job log may say about a YAML parse error: its code and position, never its
+ *  message (which quotes the source line). */
+function yamlErrorFacts(err: unknown): Record<string, unknown> | undefined {
+  if (!(err instanceof Error)) return undefined
+  const e = err as Error & { code?: unknown; linePos?: Array<{ line?: number; col?: number }> }
+  return { error: typeof e.code === "string" ? e.code : e.name, line: e.linePos?.[0]?.line, col: e.linePos?.[0]?.col }
+}
+
 /**
  * Detect removed data tests in a schema.yml diff.
  *
@@ -1776,10 +1783,12 @@ export function detectSchemaYmlPatterns(
       } catch (err) {
         // Debug telemetry: YAML parsers can trip on Jinja injected into a
         // schema.yml or on non-ASCII quirks; log so failures are diagnosable
-        // rather than silently demoting to the fallback path.
+        // rather than silently demoting to the fallback path. The parser's
+        // message quotes the offending source line, so only its code and
+        // position are logged.
         Log.create({ service: "review", tag: "detectSchemaYmlPatterns" }).warn(
           `YAML.parse failed on new content of ${file.path}; falling back to diff-only detection`,
-          err instanceof Error ? { error: err.message } : undefined,
+          yamlErrorFacts(err),
         )
         newDoc = undefined
       }
@@ -1790,7 +1799,7 @@ export function detectSchemaYmlPatterns(
       } catch (err) {
         Log.create({ service: "review", tag: "detectSchemaYmlPatterns" }).warn(
           `YAML.parse failed on old content of ${file.path}; falling back to diff-only detection`,
-          err instanceof Error ? { error: err.message } : undefined,
+          yamlErrorFacts(err),
         )
         oldDoc = undefined
       }

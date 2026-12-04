@@ -29,6 +29,9 @@ const INLINE = [
   "dbt-patterns:macro-var-no-default",
   "dbt.manifest:removed-columns-declared-consumers",
   "rule-catalog:ignore-nulls-inside-call",
+  // A removed column a downstream model still reads: critical, it decides the verdict, so it
+  // is the comment posted on the line (a declared-consumer duplicate folds into it).
+  "altimate-core.column-lineage:removed-columns",
 ]
 
 const OFF = [
@@ -43,7 +46,6 @@ const OFF = [
   "rule-catalog:join-without-schema-prefix",
   "rule-catalog:bq-generate-array-large",
   "rule-catalog:intersect-perf",
-  "altimate-core.lexical:op-pg-regex-match",
   "altimate-core.grain:conflicts-declared-uniqueness",
   "rule-catalog:distinct-with-window",
   "rule-catalog:lag-lead-no-default",
@@ -56,8 +58,6 @@ const OFF = [
   "altimate-core.structural-diff:coalesce-removed",
   "dbt-patterns:window-no-partition",
   "rule-catalog:inequality-join",
-  "rule-catalog:running-total-no-order",
-  "dbt-patterns:float-equality",
   "altimate-core.structural-diff:group-by-change",
   "rule-catalog:bq-array-no-offset",
   "rule-catalog:large-in-list",
@@ -133,7 +133,22 @@ const SUMMARY = [
   "dbt-project-rules:merge-no-incremental-predicates",
   "dbt-patterns:redundant-join-predicate",
   "rule-catalog:jinja-concat-missing-space",
+  // Real catches that were hidden by default (a running total without ORDER BY is
+  // nondeterministic; float equality misses rows): shown in the summary, never inline.
+  "rule-catalog:running-total-no-order",
+  "dbt-patterns:float-equality",
+  // Off only on the dialects where the operator is valid (`DIALECT_OFF`).
+  "altimate-core.lexical:op-pg-regex-match",
 ]
+
+/** Rules whose default is `off` only on the listed dialects (elsewhere their table tier):
+ *  `~` is Postgres regex match, an error on other warehouses. */
+export const DIALECT_OFF: Record<string, readonly string[]> = {
+  "altimate-core.lexical:op-pg-regex-match": ["postgres", "redshift"],
+}
+
+const dialectOff = (rule: string, dialect: string | undefined) =>
+  !!dialect && (DIALECT_OFF[rule] ?? []).includes(dialect.toLowerCase() === "postgresql" ? "postgres" : dialect.toLowerCase())
 
 export const DEFAULT_RULE_TIERS: Record<string, RuleTier> = {
   ...Object.fromEntries(SUMMARY.map((r) => [r, "summary" as const])),
@@ -171,13 +186,9 @@ function normRuleKey(key: string): string {
 
 const isFloor = (rule: string) => ENGINE_FLOOR.some((p) => rule.startsWith(p))
 
-/**
- * Resolve a rule's tier: exact override, then the most specific glob override
- * (`tool:*`, longest prefix wins), then the default table, then `summary`.
- * An engine-floor rule can be turned off only by an exact override.
- */
-export function ruleTier(rule: string | undefined, rawOverrides: Record<string, RuleTier> = {}): RuleTier {
-  if (!rule) return "summary"
+/** The tier a `rules:` override gives the rule (exact, then the longest glob), or undefined
+ *  when no override applies and the default table decides. */
+export function overrideTier(rule: string, rawOverrides: Record<string, RuleTier> = {}): RuleTier | undefined {
   rule = normRuleKey(rule)
   const overrides = Object.fromEntries(Object.entries(rawOverrides).map(([k, v]) => [normRuleKey(k), v]))
   const exact = overrides[rule]
@@ -190,9 +201,24 @@ export function ruleTier(rule: string | undefined, rawOverrides: Record<string, 
     if (floor && tier === "off") continue
     return tier
   }
+  return undefined
+}
+
+/**
+ * Resolve a rule's tier: exact override, then the most specific glob override
+ * (`tool:*`, longest prefix wins), then the default table, then `summary`.
+ * An engine-floor rule can be turned off only by an exact override. `dialect` applies the
+ * per-dialect defaults (`DIALECT_OFF`); an override wins over them.
+ */
+export function ruleTier(rule: string | undefined, rawOverrides: Record<string, RuleTier> = {}, dialect?: string): RuleTier {
+  if (!rule) return "summary"
+  const overridden = overrideTier(rule, rawOverrides)
+  if (overridden) return overridden
+  rule = normRuleKey(rule)
+  const floor = isFloor(rule)
   // AI reviewer findings were judged per finding by the verifier, not per rule:
   // they default to inline, and an explicit override still wins above.
   if (rule.startsWith("ai-review:")) return "inline"
-  const tier = DEFAULT_RULE_TIERS[rule] ?? "summary"
+  const tier = dialectOff(rule, dialect) ? "off" : (DEFAULT_RULE_TIERS[rule] ?? "summary")
   return floor && tier === "off" ? "summary" : tier
 }

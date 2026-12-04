@@ -85,8 +85,17 @@ export const PROJECT_FILE_REASON = {
 } as const
 /** Fixed reason for the files of a project whose directory the PR removes. */
 export const PROJECT_GONE_REASON = "the dbt project's directory is removed by this PR; its changed files were not reviewed"
-/** Fixed reason for the files of a project the time budget left unreviewed. */
+/** Fixed reason for the files of a project the time budget left unreviewed: the deterministic
+ *  reviews alone used the whole budget. */
 export const BUDGET_REASON = "not reviewed: the `--all-projects` time budget ran out before this project's review started"
+/** Fixed reason for a project reviewed with its AI lane off because AI work used the budget. */
+export const BUDGET_AI_REASON =
+  "skipped: the `--all-projects` time budget left no time for this project's AI lane; the deterministic review ran in full"
+/** Least AI lane time worth starting under `--all-projects`: a quarter of the lane deadline (or of the
+ *  budget, when smaller), at most one minute. */
+export function minAiLaneMs(laneMs: number = aiLaneTimeoutMs()): number {
+  return Math.min(60_000, laneMs / 4)
+}
 /** Fixed reason for the files of a project whose review threw. */
 export const PROJECT_FAILED_REASON = "The review of this dbt project hit an internal error. See the job log for details."
 
@@ -247,7 +256,7 @@ function withNotes(env: VerdictEnvelope, notes: Note[], projects?: ProjectEntry[
       scope: {
         ...scope,
         unverified: unverified.length ? unverified : undefined,
-        notReviewed: [...scope.notReviewed, ...fresh.map((n) => ({ path: n.path, reason: n.reason }))],
+        notReviewed: [...(scope.notReviewed ?? []), ...fresh.map((n) => ({ path: n.path, reason: n.reason }))],
         projects: projects ?? scope.projects,
       },
       signature: undefined,
@@ -357,11 +366,15 @@ export async function reviewAllProjects(
     }
   }
 
-  // Projects run one after another within one budget: each AI lane gets at most what is
-  // left, and a project not started when it runs out is listed as not reviewed.
+  // Projects run one after another within one budget. The budget bounds AI work: each AI
+  // lane gets at most what is left, and once too little is left the remaining projects are
+  // reviewed with the AI lane off. AI time never skips a project's deterministic review: a
+  // project is listed as not reviewed only when the deterministic reviews run with the AI
+  // lane off have, by themselves, used the whole budget.
   const prFiles = collected.map((f) => f.path)
   const runs: ProjectRun[] = []
   const startedAt = Date.now()
+  let deterministicMs = 0
   // Python files outside every project go to one project's AI lane only (`pythonFiles`, off by
   // default): each is offered to project after project until a lane reviews it.
   const pendingOutside = new Set(unassigned.map((f) => f.path))
@@ -370,27 +383,41 @@ export async function reviewAllProjects(
     const received = [...own, ...unassigned]
     const run = { root, paths: own.map((f) => f.path), received: received.map((f) => f.path), added: addedRoots.has(root) || undefined }
     const remaining = budgetMs - (Date.now() - startedAt)
-    if (remaining <= 0) {
+    if (deterministicMs >= budgetMs) {
       runs.push({ ...run, ...placeholder(root, own, "budget", opts.mode) })
       continue
     }
+    const aiOff = !opts.noAi && remaining < minAiLaneMs(Math.min(aiLaneTimeoutMs(), budgetMs))
     if (!(await stat(path.join(gitRootReal, root)).then((s) => s.isDirectory(), () => false))) {
       // The PR removes the project's directory: there is nothing left to run its review in.
       const env = signEnvelope(
         buildEnvelope({ findings: [], tier: "trivial", mode: opts.mode ?? "comment", scope: { projectRoot: root, notReviewed: [] } }),
       )
-      runs.push({ ...run, env: withNotes(env, own.map((f) => ({ path: f.path, reason: PROJECT_GONE_REASON, kind: "abstained" }))) })
+      // A file moved out of the removed directory is listed by its old path, the one in this project.
+      const inRoot = (p: string | undefined) => !!p && (root === "" || p.startsWith(root + "/"))
+      const gonePaths = own.map((f) => (inRoot(f.oldPath) ? f.oldPath! : f.path))
+      runs.push({
+        ...run,
+        removed: true,
+        env: withNotes(env, gonePaths.map((p) => ({ path: p, reason: PROJECT_GONE_REASON, kind: "abstained" }))),
+      })
       continue
     }
     process.stderr.write(`ℹ️  reviewing dbt project ${logName(root)} (${own.length} changed file(s))\n`)
+    const projectStart = Date.now()
     try {
       const env = await review({
         ...optsFor(root),
         changedFiles: received,
         prFiles,
         aiOutsidePaths: [...pendingOutside],
-        ...(remaining < aiLaneTimeoutMs() ? { aiLaneTimeoutMs: remaining } : {}),
+        ...(aiOff
+          ? { noAi: true, noAiReason: BUDGET_AI_REASON }
+          : remaining < aiLaneTimeoutMs()
+            ? { aiLaneTimeoutMs: remaining }
+            : {}),
       })
+      if (aiOff || opts.noAi) deterministicMs += Date.now() - projectStart
       for (const p of outsideTaken(env)) pendingOutside.delete(p)
       runs.push({ ...run, env })
     } catch (err) {
@@ -451,6 +478,8 @@ export interface ProjectRun {
   status?: "budget" | "failed"
   /** The project does not exist at the base commit. */
   added?: true
+  /** The PR removes the project's directory; nothing was reviewed in it. */
+  removed?: true
 }
 
 function projectEntry(r: ProjectRun): ProjectEntry {
@@ -463,6 +492,7 @@ function projectEntry(r: ProjectRun): ProjectEntry {
     policyHash: r.env.policy?.hash,
     status: r.status,
     added: r.added,
+    removed: r.removed,
     lintOnly: r.env.summary.degraded && !r.status ? true : undefined,
   }
 }
@@ -528,7 +558,8 @@ export function mergeProjectEnvelopes(runs: ProjectRun[]): VerdictEnvelope {
   // Per rule and reason, as on one project's; every project's full list is kept.
   const withheld = new Map<string, NonNullable<VerdictEnvelope["withheld"]>[number]>()
   for (const w of envs.flatMap((e) => e.withheld ?? [])) {
-    const key = `${w.rule}\0${w.reason ?? ""}`
+    // Off by default in one project and by its policy in another: two entries, two wordings.
+    const key = `${w.rule}\0${w.reason ?? ""}\0${w.byDefault ? "default" : ""}`
     const prev = withheld.get(key)
     if (!prev) {
       withheld.set(key, { ...w })
@@ -542,6 +573,7 @@ export function mergeProjectEnvelopes(runs: ProjectRun[]): VerdictEnvelope {
       count: prev.count + w.count,
       verdict: prev.verdict + w.verdict,
       at: at.length ? at : undefined,
+      ...(w.byDefault ? { byDefault: true as const } : {}),
       ...(list ? { findings: list } : {}),
     })
   }
@@ -580,6 +612,9 @@ export function mergeProjectEnvelopes(runs: ProjectRun[]): VerdictEnvelope {
     engineErrors: engineErrors.size ? [...engineErrors.values()] : undefined,
     internalFailure: internalFailure ? true : undefined,
     withheld: withheld.size ? [...withheld.values()] : undefined,
+    // A project whose hidden findings decide its verdict may decide the merged one: said so
+    // unless no project reports a decisive hidden finding.
+    withheldDecides: withheld.size ? envs.some((e) => e.withheldDecides !== false && (e.withheld ?? []).some((w) => w.verdict > 0)) : undefined,
     policy: mergePolicy(envs),
     scope: {
       baseRef: lead.scope?.baseRef,
@@ -636,7 +671,14 @@ function mergeAi(runs: ProjectRun[]): VerdictEnvelope["ai"] {
   const base = ok ?? first
   // An `ok` lane with a reason is a partial failure: the first such project's reason.
   const reasonLane = state === "ok" ? lanes.find((r) => r.env.ai!.state === "ok" && r.env.ai!.reason) : worstLane
-  const reason = reasonLane?.env.ai!.reason
+  const laneReason = reasonLane?.env.ai!.reason
+  // Projects whose AI lane the time budget turned off are named, whichever lane's reason leads.
+  const budgetOff = lanes.filter((r) => r.env.ai!.state === "skipped" && r.env.ai!.reason === BUDGET_AI_REASON)
+  const budgetNote =
+    lanes.length > 1 && budgetOff.length && budgetOff.length < lanes.length
+      ? `the \`--all-projects\` time budget left no time for the AI lane of ${budgetOff.map((r) => projectLabel(r.root)).join(", ")}; their deterministic review ran in full`
+      : undefined
+  const reason = laneReason && lanes.length > 1 ? projectReason(reasonLane!.root, laneReason) : laneReason
   const input = ais.some((a) => a.input) ? ais.flatMap((a) => a.input ?? []) : undefined
   const unsent = ais.flatMap((a) => a.unsent ?? [])
   const unreviewed = ais.flatMap((a) => a.unreviewed ?? [])
@@ -651,7 +693,7 @@ function mergeAi(runs: ProjectRun[]): VerdictEnvelope["ai"] {
   return {
     ...base,
     state,
-    reason: reason && lanes.length > 1 ? projectReason(reasonLane!.root, reason) : reason,
+    reason: [reason, budgetNote].filter(Boolean).join("; ") || undefined,
     model: base.model ?? first.model,
     calls: sumOf(ais.map((a) => a.calls)),
     failedCalls: sumOf(ais.map((a) => a.failedCalls)),

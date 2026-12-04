@@ -117,6 +117,17 @@ function join(scope: string, rel: string): string {
 }
 
 /**
+ * Whether a path is a team convention file of any of the sources above, in any directory
+ * (also a file under a `.cursor/rules` folder). Conventions are read from the base commit
+ * only, so no other lane sends such a file's PR version (`otherFiles`).
+ */
+export function isConventionFile(path: string): boolean {
+  const p = path.replace(/\\/g, "/")
+  const named = [...SCOPED_FILES.map(([n]) => n), ...ALTIMATE_FILES, ...CODERABBIT_FILES, CURSORRULES_FILE, COPILOT_FILE, ...CONTRIBUTING_FILES]
+  return named.some((n) => p === n || p.endsWith(`/${n}`)) || /(^|\/)\.cursor\/rules\//.test(p)
+}
+
+/**
  * Every path the loader may read for these reviewed paths: the named files at the root and
  * in each ancestor directory, and each such directory's rules folder (listed recursively).
  * Nothing else in the repository is probed or read.

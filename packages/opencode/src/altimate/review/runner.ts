@@ -3,8 +3,10 @@ import { EngineCoerce } from "../native/engine-coerce"
 import { parseManifest } from "../native/dbt/manifest"
 import { findModel, loadRawManifest } from "../native/dbt/helpers"
 import { columnReach } from "../native/dbt/column-reach"
+import { isRootPackage } from "../native/dbt/graph"
 import { isExistenceError } from "../native/existence-error"
 import type { CheckResult, EquivalenceResult, GradeResult, ImpactResult, ReviewRunner } from "./orchestrate"
+import { PLANNING_ERROR } from "./orchestrate"
 import { buildReviewSchemaContext, type SchemaContext } from "./schema-context"
 import { logDetail, reportFailure, type FailureFacts } from "./failure"
 import type { MacroCard, ModelCard } from "./ai-context-card"
@@ -39,6 +41,15 @@ interface CachedManifest {
 }
 
 const NOT_FOUND_MESSAGE = /^(table|column) .+ not found/i
+
+/** Which relation part an engine existence error names, or undefined for any other validation error. */
+function existenceKind(e: any): "table" | "column" | undefined {
+  if (!isExistenceError(e) && !NOT_FOUND_MESSAGE.test(String(e?.message ?? ""))) return undefined
+  const type = String(e?.kind?.type ?? "")
+  if (String(e?.code) === "E002" || type === "ColumnNotFound") return "column"
+  if (String(e?.code) === "E001" || type === "TableNotFound") return "table"
+  return /^column/i.test(String(e?.message ?? "")) ? "column" : "table"
+}
 
 function asArray<T = any>(v: unknown): T[] {
   return Array.isArray(v) ? (v as T[]) : []
@@ -439,19 +450,35 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
       // LintFinding: { code, rule, severity, message, line }). Validation
       // failures surface as data.validation.errors. We also keep the legacy
       // top-level keys as a fallback for older core builds.
+      // Only surface validation errors when a REAL schema was supplied —
+      // in lint-only mode the throwaway `_altimate_lint_` schema makes
+      // every real table "unknown" and would flood the review.
+      // A manifest-derived schema lists only the relations whose columns are
+      // documented in yml, so "table not found" there means "undocumented", not
+      // "missing": it is dropped. The engine reports a missing column only once
+      // every relation resolved, i.e. against documented columns: that error is
+      // kept. With an unresolved relation the column references were not
+      // checked at all: the check abstains on them (`unresolvedColumns`).
+      const validationErrors = hasTables ? asArray(data.validation?.errors) : []
+      const manifestSchema = !opts.schemaContext
+      const tableMissing = validationErrors.some((e: any) => existenceKind(e) === "table")
+      const unresolvedColumns = manifestSchema && tableMissing
+      // A manifest-derived schema types a yml column without `data_type` as text, so the
+      // engine's planner can reject valid SQL over it (`sum` of a text column). That is a gap
+      // in what the review knows, not an engine fault: `untypedColumns` lets the lane abstain.
+      const untypedColumns =
+        manifestSchema &&
+        Object.values((schema?.tables ?? {}) as Record<string, { columns?: Array<{ type?: unknown }> }>).some((t) =>
+          (t?.columns ?? []).some((c) => !c?.type),
+        )
       const rawIssues = asArray(data.lint?.findings)
         .concat(
-          // Only surface validation errors when a REAL schema was supplied —
-          // in lint-only mode the throwaway `_altimate_lint_` schema makes
-          // every real table "unknown" and would flood the review.
-          // A manifest-derived schema lists only the models and columns documented
-          // in yml, so "table/column not found" there means "undocumented", not
-          // "missing": drop both unless the schema came from a complete catalog.json.
-          hasTables
-            ? asArray(data.validation?.errors)
-                .filter((e: any) => opts.schemaContext || !(isExistenceError(e) || NOT_FOUND_MESSAGE.test(String(e?.message ?? ""))))
-                .map((e: any) => ({ ...e, rule: "validate", severity: "error" }))
-            : [],
+          validationErrors
+            .filter((e: any) => {
+              const kind = existenceKind(e)
+              return !manifestSchema || kind === undefined || (kind === "column" && !tableMissing)
+            })
+            .map((e: any) => ({ ...e, rule: "validate", severity: "error" })),
         )
         .concat(
           // ThreatFinding severity is low|medium|high|critical and its location
@@ -497,7 +524,8 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
       // also an engine fault. The rest of the composite result still stands.
       const piiError = (data.pii as any)?.parse_error
       const piiAbstained = !!piiError
-      if (piiError && !isParseFailure(String(piiError))) fail("check", new Error(String(piiError)))
+      if (piiError && !isParseFailure(String(piiError)) && !(untypedColumns && PLANNING_ERROR.test(String(piiError))))
+        fail("check", new Error(String(piiError)))
       // ran=true: the core parsed and analyzed the SQL (even if zero issues).
       // This lets the orchestrator defer structural checks to the AST lint.
       out = {
@@ -505,6 +533,8 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
         piiColumns: [...new Set(piiColumns)],
         ran: true,
         piiAbstained,
+        ...(unresolvedColumns ? { unresolvedColumns } : {}),
+        ...(untypedColumns ? { untypedColumns } : {}),
       }
     } catch (err) {
       fail("check", err)
@@ -716,9 +746,10 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
         // file under a local package is that package's model, whatever the
         // root project names. Manifest paths are project-relative, the changed
         // file repository-relative: an exact path wins over a suffix, and the
-        // root project's model breaks a tie. Then by name, root project first.
-        const project = typeof raw.metadata?.project_name === "string" ? raw.metadata.project_name : undefined
-        const isRoot = (n: any) => !!project && n?.package_name === project
+        // root project's model breaks a tie between exact paths. Then by name,
+        // root project first.
+        // The root project by `project_name`, else by `project_id` (the MD5 of that name).
+        const isRoot = (n: any) => typeof n?.package_name === "string" && isRootPackage(n.package_name, raw.metadata)
         const pathOf = (n: any) => (typeof n?.original_file_path === "string" ? n.original_file_path.replace(/\\/g, "/") : "")
         const narrow = (pool: Array<[string, any]>) => {
           if (pool.length < 2) return pool
@@ -729,7 +760,12 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
         if (file) {
           const exact = nodes.filter(([, n]) => pathOf(n) === file)
           const suffix = nodes.filter(([, n]) => !!pathOf(n) && file.endsWith(`/${pathOf(n)}`))
-          candidates = narrow(exact.length ? exact : suffix)
+          // A suffix match: `packages/pkg/models/x.sql` suffix-matches the root's `models/x.sql`
+          // and the package's alike. A file under a directory named after one candidate's
+          // package is that package's (a local package); otherwise the root project's.
+          const dirOf = (n: any) => file.slice(0, file.length - pathOf(n).length - 1).split("/").pop()
+          const inOwnDir = suffix.filter(([, n]) => typeof n?.package_name === "string" && dirOf(n) === n.package_name)
+          candidates = exact.length ? narrow(exact) : inOwnDir.length ? inOwnDir : narrow(suffix)
         }
         for (const test of [(n: any) => n?.name === model, (n: any) => n?.version != null && `${n.name}_v${n.version}` === model]) {
           if (candidates.length) break

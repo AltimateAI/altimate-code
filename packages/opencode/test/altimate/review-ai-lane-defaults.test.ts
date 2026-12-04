@@ -658,3 +658,74 @@ describe("gate invariance with the defaults: every AI outcome, four PR sizes", (
       }
     }, 60_000)
 })
+
+describe("the same commit gives the same review (P12)", () => {
+  /** Volatile parts of an envelope (durations, signature, the clock) left out of the comparison. */
+  const stable = (env: VerdictEnvelope) =>
+    JSON.stringify(env, (k, v) => (k === "durationMs" || k === "signature" || k === "generatedAt" ? undefined : v))
+  test("files in another order, settling in another order: the same files sent, the same envelope", async () => {
+    process.env.ALTIMATE_REVIEW_AI_DRYRUN = "1"
+    const n = 50
+    const files: ChangedFile[] = Array.from({ length: n }, (_, i) => ({
+      path: `models/m${String(i).padStart(2, "0")}.sql`,
+      status: "modified" as const,
+      kind: "model_sql",
+      diff: `@@ -1 +1 @@\n-select ${i} as id\n+select ${i + 1} as id, now() as t\n`,
+    }))
+    // A seeded shuffle and seeded per-file delays, so each run settles in a different order.
+    const shuffled = (seed: number) => {
+      const out = [...files]
+      for (let i = out.length - 1; i > 0; i--) {
+        seed = (seed * 1103515245 + 12345) % 2 ** 31
+        const j = seed % (i + 1)
+        ;[out[i], out[j]] = [out[j], out[i]]
+      }
+      return out
+    }
+    const run = async (seed: number) => {
+      const delay = new Map(shuffled(seed).map((f, i) => [f.path, (i * 7) % 11]))
+      return realRunReview({
+        changedFiles: shuffled(seed + 1),
+        config: { ...DEFAULT_REVIEW_CONFIG },
+        rubric: DEFAULT_RUBRIC,
+        mode: "comment",
+        forceTier: "full",
+        generatedAt: "2026-12-01T00:00:00Z",
+        runner: {
+          async impact() {
+            return { hasManifest: true, severity: "SAFE", directCount: 0, transitiveCount: 0, testCount: 0 }
+          },
+          async grade() {
+            return { grade: "B" }
+          },
+          async check() {
+            return { issues: [], ran: true }
+          },
+          async equivalence() {
+            return { decided: true, equivalent: true }
+          },
+          async detectPii() {
+            return { columns: [] }
+          },
+        } as Orch.ReviewRunner,
+        getContent: async (p, side) => {
+          await new Promise((r) => setTimeout(r, delay.get(p) ?? 0))
+          const i = Number(/m(\d+)\.sql$/.exec(p)?.[1] ?? 0)
+          return side === "old" ? `select ${i} as id` : `select ${i + 1} as id, now() as t`
+        },
+        aiReview: runAiReview,
+      })
+    }
+    const first = await run(1)
+    const sent = (env: VerdictEnvelope) => (env.ai?.input ?? []).map((r) => r.path)
+    // The quotas send some of the 50 files: which ones must not depend on the order.
+    expect(sent(first).length).toBeGreaterThan(0)
+    expect(sent(first).length).toBeLessThan(n)
+    for (const seed of [2, 3]) {
+      const again = await run(seed)
+      expect(sent(again)).toEqual(sent(first))
+      expect(again.ai?.unsent).toEqual(first.ai?.unsent)
+      expect(stable(again)).toBe(stable(first))
+    }
+  }, 60_000)
+})

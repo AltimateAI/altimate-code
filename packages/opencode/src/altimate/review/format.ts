@@ -122,17 +122,30 @@ export function isSilentClean(env: VerdictEnvelope): boolean {
 /** Full PR/MR summary comment body (markdown), prefixed with the dedup marker.
  *  Returns `""` for a clean run under `silentWhenClean` (see isSilentClean). */
 export function renderSummary(env: VerdictEnvelope, opts: RenderOptions = {}): string {
-  const previous = inert
-  inert = opts.terminal ? (t) => t : safeText
+  const previous = terminal
+  terminal = !!opts.terminal
   try {
     return renderSummaryWith(env, opts)
   } finally {
-    inert = previous
+    terminal = previous
   }
 }
 
-/** How finding text is made inert while a summary renders (`safeText` for GitHub). */
-let inert: (text: string) => string = safeText
+/** True while a summary renders for a terminal or an agent: finding text is printed as written. */
+let terminal = false
+
+/** Our own free text (reasons, engine and rule text) made inert for a GitHub comment (`safeText`). */
+function inert(text: string): string {
+  return terminal ? text : safeText(text)
+}
+
+/** A finding's title or body made inert: model-written text (an AI finding) is plain text
+ *  (`plainText`), anything else goes through `safeText`. `line` joins the text into one line. */
+function findingText(f: Pick<Finding, "evidence" | "origin">, text: string, line = false): string {
+  const t = line ? oneLine(text) : text
+  if (terminal) return t
+  return findingOrigin(f) === "ai" ? plainText(t, line) : safeText(t)
+}
 
 function renderSummaryWith(env: VerdictEnvelope, opts: RenderOptions): string {
   const maxChars = opts.maxChars ?? SUMMARY_BUDGET_CHARS
@@ -199,11 +212,14 @@ function renderSummaryWith(env: VerdictEnvelope, opts: RenderOptions): string {
     // With a broken run, no findings means not checked, not clean; with files
     // left unverified it is clean only as far as the checks reached.
     const unverified = unverifiedFiles(env)
+    const hiddenBehind = (env.withheld ?? []).some((w) => w.verdict > 0 || (w.reason !== undefined && w.reason !== "rule_off"))
     lines.push(
       reviewIncomplete(env)
-        ? "No issues were reported, but the review did not complete (see above)."
-        : (env.withheld ?? []).some((w) => w.verdict > 0 || (w.reason !== undefined && w.reason !== "rule_off"))
-          ? "No findings are listed: the findings behind this verdict are hidden by the review policy (see above)."
+        ? hiddenBehind
+          ? "No findings are listed: the findings this run produced are hidden (see above), and the review did not complete (see above)."
+          : "No issues were reported, but the review did not complete (see above)."
+        : hiddenBehind
+          ? "No findings are listed: the findings behind this verdict are hidden (see above)."
           : unverified
           ? `No issues found; ${unverified} file(s) not fully verified (see above).`
           : "No issues found in the changed dbt models. 🎉",
@@ -232,7 +248,7 @@ function renderSummaryWith(env: VerdictEnvelope, opts: RenderOptions): string {
     lines.push(
       `### Inline (${inline.length})`,
       "",
-      ...inline.map((f) => `- ${codeSpan(`${f.file}:${f.startLine}`)} — ${inert(oneLine(f.title))}`),
+      ...inline.map((f) => `- ${codeSpan(`${f.file}:${f.startLine}`)} — ${findingText(f, f.title, true)}`),
       "",
     )
   }
@@ -313,13 +329,15 @@ function listProjects(projects: ProjectEntry[]): string {
 
 /** The `--all-projects` header: the projects reviewed, and those not reviewed or whose review failed (fixed text). */
 function projectLines(projects: ProjectEntry[]): string[] {
-  const reviewed = projects.filter((p) => !p.status)
+  const reviewed = projects.filter((p) => !p.status && !p.removed)
+  const removed = projects.filter((p) => p.removed)
   const budget = projects.filter((p) => p.status === "budget")
   const failed = projects.filter((p) => p.status === "failed")
   if (projects.length < 2 && !budget.length && !failed.length && !projects.some((p) => p.added)) return []
   const out: string[] = []
   if (reviewed.length)
     out.push(`Reviewed ${reviewed.length} dbt project${reviewed.length === 1 ? "" : "s"}: ${listProjects(reviewed)}`, "")
+  if (removed.length) out.push(`Removed by this PR (not reviewed): ${listProjects(removed)}`, "")
   if (budget.length)
     out.push(
       `> ℹ️ Not reviewed: the \`--all-projects\` time budget ran out before ${listProjects(budget)} started; this verdict is not a clean approval.`,
@@ -443,9 +461,20 @@ function clipTitle(text: string, max: number): string {
  *  GROUP_MIN_MODELS or more distinct models collapse into one bullet. */
 function bulletsFor(items: Finding[], group: boolean): Array<{ text: string; count: number; members: Finding[] }> {
   // Budgeted (grouped) output clips bodies; local output keeps them whole.
-  // Titles and bodies can quote PR text or model output: `safeText` first.
-  const bodyOf = (text: string) => (group ? clampBody(inert(text), BULLET_BODY_MAX) : inert(text))
-  const titleOf = (text: string) => (group ? clipTitle(inert(oneLine(text)), BULLET_TITLE_MAX) : inert(oneLine(text)))
+  // Titles and bodies can quote PR text or model output: `findingText` first. Model text is
+  // clipped before it is escaped, so a cut never splits an escape.
+  const bodyOf = (f: Finding, text: string) =>
+    findingOrigin(f) === "ai"
+      ? findingText(f, group ? clampBody(text, BULLET_BODY_MAX) : text, true)
+      : group
+        ? clampBody(findingText(f, text), BULLET_BODY_MAX)
+        : findingText(f, text)
+  const titleOf = (f: Finding, text: string) =>
+    findingOrigin(f) === "ai"
+      ? findingText(f, group ? clip(oneLine(text), BULLET_TITLE_MAX) : text, true)
+      : group
+        ? clipTitle(findingText(f, text, true), BULLET_TITLE_MAX)
+        : findingText(f, text, true)
   const groups = new Map<string, Finding[]>()
   for (const f of items) {
     // The body is part of the key: one rule with different messages (e.g. a
@@ -483,7 +512,14 @@ function bulletsFor(items: Finding[], group: boolean): Array<{ text: string; cou
       // a per-model detail the body takes half the budget and the detail the rest.
       const same = g.every((f) => f.body === g[0].body)
       const bodyText = same ? oneLine(g[0].body) : blankNames(oneLine(g[0].body))
-      const body = hasDetail ? clipTitle(inert(bodyText), BULLET_BODY_MAX / 2) : bodyOf(bodyText)
+      // A group with a model-written member is rendered as model text.
+      const lead = g.find((f) => findingOrigin(f) === "ai") ?? g[0]
+      const body =
+        hasDetail && findingOrigin(lead) !== "ai"
+          ? clipTitle(findingText(lead, bodyText), BULLET_BODY_MAX / 2)
+          : hasDetail
+            ? findingText(lead, clip(bodyText, BULLET_BODY_MAX / 2), true)
+            : bodyOf(lead, bodyText)
       // Whole entries that fit, so a cut never lands inside a code span or drops
       // the count of the rest.
       const entries = values
@@ -495,7 +531,7 @@ function bulletsFor(items: Finding[], group: boolean): Array<{ text: string; cou
       const unverified = g.some((f) => f.degraded) ? " · _unverified_" : ""
       out.push({
         text:
-          `- **${titleOf(groupKeyTitle(g[0]))}** — ${g.length} findings across ${names.length} model(s): ${shown}${more}  \n` +
+          `- **${titleOf(lead, groupKeyTitle(g[0]))}** — ${g.length} findings across ${names.length} model(s): ${shown}${more}  \n` +
           `  ${body}  \n${detail}  <sub>${g[0].category}${unverified}</sub>`,
         count: g.length,
         members: g,
@@ -506,9 +542,8 @@ function bulletsFor(items: Finding[], group: boolean): Array<{ text: string; cou
       const loc = f.file + (f.startLine ? `:${f.startLine}` : "")
       out.push({
         text:
-          `- **${titleOf(f.title)}**  \n` +
-          (f.evidenceLine ? `  ${evidenceText(f)}  \n` : "") +
-          `  ${bodyOf(oneLine(f.body))}  \n  <sub>${codeSpan(loc)}${f.degraded ? " · _unverified_" : ""} · ${f.category}</sub>`,
+          `- **${titleOf(f, f.title)}**  \n` +
+          `  ${bodyOf(f, oneLine(f.body))}  \n  <sub>${codeSpan(loc)}${f.degraded ? " · _unverified_" : ""} · ${f.category}</sub>`,
         count: 1,
         members: [f],
       })
@@ -598,7 +633,7 @@ export function coverageNotes(env: VerdictEnvelope, maxChars = Infinity): string
     // The PII sentence only when such a warning exists: the notes share a
     // budget, and a longer note crowds out the ones after it.
     notes.push(
-      "A check that could not parse a model is listed here; it does not hold back approval by itself." +
+      "A check that could not reach a decision on a model is listed here; it does not hold back approval by itself." +
         (env.findings.some((f) => f.category === "pii_exposure" && f.confidence === "unknown")
           ? " A PII column whose newness it leaves undecided is shown as a warning."
           : ""),
@@ -607,7 +642,8 @@ export function coverageNotes(env: VerdictEnvelope, maxChars = Infinity): string
     const paths = env.scope.disabledModels
     notes.push(
       `${paths.length} model(s) disabled in this manifest: dbt does not build them, so no compiled SQL is expected; ` +
-        "the catalog and dbt-pattern checks still ran; the PII and engine checks need compiled SQL: " +
+        // Lane-neutral: which checks ran depends on the configured lanes and on whether the raw SQL is plain SQL.
+        "checks that read the raw SQL may still have run; checks that need compiled SQL may have been skipped: " +
         `${paths.slice(0, 5).map(codeSpan).join(", ")}${paths.length > 5 ? ` and ${paths.length - 5} more` : ""}.`,
     )
   }
@@ -633,17 +669,19 @@ export function coverageNotes(env: VerdictEnvelope, maxChars = Infinity): string
         "The base branch's policy was applied; the change takes effect after merge.",
     )
   }
+  // The files the advisory AI did not review (failed calls, or calls the lane deadline stopped), named.
+  const aiLost = (lost: string[]) =>
+    lost.length
+      ? ` The advisory AI did not review ${lost.length} file(s): ${lost.slice(0, 5).map(codeSpan).join(", ")}${lost.length > 5 ? ` +${lost.length - 5} more` : ""}.`
+      : ""
   if (env.ai && env.ai.state !== "ok") {
     const what = { skipped: "skipped", timeout: "timed out", error: "failed" }[env.ai.state]
     // The reason is fixed text (`failure.ts`), never the model's or provider's message.
-    notes.push(`Advisory AI review ${what}${env.ai.reason ? `: ${clipReason(env.ai.reason).replace(/\.$/, "")}` : ""}.`)
+    const lost = env.ai.state === "skipped" ? [] : (env.ai.unreviewed ?? (env.ai.input ?? []).filter((r) => r.failed).map((r) => r.path))
+    notes.push(`Advisory AI review ${what}${env.ai.reason ? `: ${clipReason(env.ai.reason).replace(/\.$/, "")}` : ""}.${aiLost(lost)}`)
   } else if (env.ai?.reason) {
     // Some calls answered and some failed: the files in the failed calls were not reviewed by the AI.
-    const lost = env.ai.unreviewed ?? []
-    const files = lost.length
-      ? ` The advisory AI did not review ${lost.length} file(s): ${lost.slice(0, 5).map(codeSpan).join(", ")}${lost.length > 5 ? ` +${lost.length - 5} more` : ""}.`
-      : ""
-    notes.push(`Advisory AI review partly failed: ${clipReason(env.ai.reason).replace(/\.$/, "")}.${files}`)
+    notes.push(`Advisory AI review partly failed: ${clipReason(env.ai.reason).replace(/\.$/, "")}.${aiLost(env.ai.unreviewed ?? [])}`)
   }
   // Files over the AI coverage quotas: a note on the AI lane. Only files the
   // deterministic checks reached are said to be checked; the others are in
@@ -662,6 +700,8 @@ export function coverageNotes(env: VerdictEnvelope, maxChars = Infinity): string
           : `: ${list(aiUnsent)}`
     notes.push(`${aiUnsent.length} file(s) were not sent to the advisory AI review (file quota)${tail}.`)
   }
+  if (env.ai?.state === "ok" && env.ai.capped)
+    notes.push("The advisory AI answered with more findings than one call keeps (8); the rest of that call's findings were dropped.")
   const cardsOmitted = (env.ai?.input ?? []).filter((r) => r.cardOmitted).length
   if (cardsOmitted)
     notes.push(`${cardsOmitted} dbt context card(s) were left out of the advisory AI review for the per-call card budget.`)
@@ -678,7 +718,7 @@ export function coverageNotes(env: VerdictEnvelope, maxChars = Infinity): string
   const withheld = env.withheld ?? []
   const policyFrom = env.policy?.source === "base" ? "the base branch's review policy" : "the review policy"
   const decisive = withheld.filter((w) => w.verdict > 0)
-  const withheldBanner = decisive.length ? decisiveBanner(decisive, policyFrom) : undefined
+  const withheldBanner = decisive.length ? decisiveBanner(decisive, policyFrom, env.withheldDecides !== false) : undefined
   notes.push(...quietWithheldNotes(withheld))
   // Whole notes within the budget; one that does not fit is skipped, not the
   // end of the list, so a long note cannot push out every later one. The
@@ -769,12 +809,19 @@ export function aiVerifierNote(env: Pick<VerdictEnvelope, "ai">): string | undef
 type WithheldEntry = NonNullable<VerdictEnvelope["withheld"]>[number]
 const WITHHELD_REASONS = ["rule_off", "not_posted", "refuted"] as const
 type Reason = (typeof WITHHELD_REASONS)[number]
-/** Hidden findings that count toward the verdict, by reason (fixed text). */
-const DECISIVE_WHY: Record<Reason, (n: number, policyFrom: string) => string> = {
-  rule_off: (n, policyFrom) => `This verdict counts ${n} finding(s) that ${policyFrom} hides (\`rules:\` sets the rule to \`off\`)`,
-  not_posted: (n) => `This verdict counts ${n} finding(s) on the not-posted rule list, not posted on files the advisory AI review covered`,
-  refuted: (n) => `This verdict counts ${n} finding(s) the rule verifier refuted with a tool result, not posted`,
+/** What hides a reason's findings (fixed text). `rule_off` names the default tier table or the
+ *  `rules:` policy, whichever turned the rule off. */
+const HIDDEN_BY: Record<Reason, (n: number, policyFrom: string, byDefault: boolean) => string> = {
+  rule_off: (n, policyFrom, byDefault) =>
+    byDefault
+      ? `${n} finding(s) hidden by the default rule tiers (the rule is \`off\` by default)`
+      : `${n} finding(s) that ${policyFrom} hides (\`rules:\` sets the rule to \`off\`)`,
+  not_posted: (n) => `${n} finding(s) on the not-posted rule list, not posted on files the advisory AI review covered`,
+  refuted: (n) => `${n} finding(s) the rule verifier refuted with a tool result, not posted`,
 }
+/** Hidden verdict-eligible findings: "This verdict counts …" only when they change the verdict. */
+const decisiveWhy = (hidden: string, decides: boolean) =>
+  decides ? `This verdict counts ${hidden}` : `The verdict is the same without ${hidden}`
 /** Hidden findings that do not count toward the verdict, by reason (fixed text). */
 const QUIET_WHY: Record<Reason, string> = {
   rule_off: "not posted under the `rules:` policy (`off`)",
@@ -783,7 +830,7 @@ const QUIET_WHY: Record<Reason, string> = {
 }
 /** What a reader can do to see them in the comment (fixed text). */
 const WITHHELD_HOW: Record<Reason, string> = {
-  rule_off: "set the rule to `summary` to list them here",
+  rule_off: "set the rule to `summary` under `rules:` in `.altimate/review.yml` to list them here",
   not_posted: "add the rule to `ai.rulesOn` to post it",
   refuted: "set `ai.verifyRules: false` to post them unverified",
 }
@@ -793,12 +840,16 @@ export const WITHHELD_LIST_MAX = 50
 const reasonOf = (w: WithheldEntry): Reason => w.reason ?? "rule_off"
 
 /** The banner for hidden findings that count toward the verdict: each one by rule and `file:line`. */
-function decisiveBanner(decisive: WithheldEntry[], policyFrom: string): string {
+function decisiveBanner(decisive: WithheldEntry[], policyFrom: string, decides: boolean): string {
   let named = 0
   const parts: string[] = []
   const how: string[] = []
-  for (const reason of WITHHELD_REASONS) {
-    const entries = decisive.filter((w) => reasonOf(w) === reason)
+  const groups: Array<{ reason: Reason; byDefault: boolean; entries: WithheldEntry[] }> = WITHHELD_REASONS.flatMap((reason) =>
+    reason === "rule_off"
+      ? [true, false].map((byDefault) => ({ reason: reason as Reason, byDefault, entries: decisive.filter((w) => reasonOf(w) === reason && !!w.byDefault === byDefault) }))
+      : [{ reason: reason as Reason, byDefault: false, entries: decisive.filter((w) => reasonOf(w) === reason) }],
+  )
+  for (const { reason, byDefault, entries } of groups) {
     if (!entries.length) continue
     const items = entries.map((w) => {
       // Envelopes from older releases carry up to five `at` locations instead of the full list.
@@ -810,8 +861,9 @@ function decisiveBanner(decisive: WithheldEntry[], policyFrom: string): string {
       const more = w.verdict - shown.length
       return `${codeSpan(w.rule)} ×${w.verdict}${shown.length ? ` at ${shown.map(codeSpan).join(", ")}` : ""}${more > 0 ? ` and ${more} more` : ""}`
     })
-    parts.push(`${DECISIVE_WHY[reason](entries.reduce((n, w) => n + w.verdict, 0), policyFrom)}: ${items.join("; ")}.`)
-    how.push(WITHHELD_HOW[reason])
+    const n = entries.reduce((k, w) => k + w.verdict, 0)
+    parts.push(`${decisiveWhy(HIDDEN_BY[reason](n, policyFrom, byDefault), decides)}: ${items.join("; ")}.`)
+    if (!how.includes(WITHHELD_HOW[reason])) how.push(WITHHELD_HOW[reason])
   }
   return `> ℹ️ ${parts.join(" ")} The findings are in the verdict envelope (\`altimate review --json\`); ${how.join("; ")}.`
 }
@@ -827,11 +879,13 @@ function quietWithheldNotes(withheld: WithheldEntry[]): string[] {
   })
 }
 
-/** The rule verifier's note (fixed wording): what it did, or that it did not run. */
+/** The rule verifier's note (fixed wording): what it did, that it failed or timed out, or that it did not run. */
 export function ruleVerifierNote(env: Pick<VerdictEnvelope, "ai">): string | undefined {
   const rv = env.ai?.ruleVerifier
   if (!rv || !rv.candidates) return undefined
   const ran = rv.state === "ok" || rv.state === "budget" || rv.withheld > 0
+  if (!ran && rv.state === "error") return "The rule verifier failed; rule findings are shown unverified."
+  if (!ran && rv.state === "timeout") return "The rule verifier timed out; rule findings are shown unverified."
   if (!ran) return "The rule verifier did not run; rule findings are shown unverified."
   const posted = rv.candidates - rv.withheld
   const unverified = Math.max(0, rv.candidates - rv.reviewed)
@@ -997,10 +1051,53 @@ function safeInline(text: string): string {
   return out.replace(/(^|\n)([^\n]*\S[^\n]*\n)([ ]{0,3})([=-])(?=\4*[ \t]*(\n|$))/g, "$1$2$3\\$4")
 }
 
-/** `` `file:line` — `<source line>` ``: the line a finding quotes as evidence. */
-function evidenceText(f: Finding): string {
-  const loc = f.file + (f.startLine ? `:${f.startLine}` : "")
-  return `${codeSpan(loc)} — ${codeSpan(oneLine(f.evidenceLine ?? ""))}`
+/** Escapes `plainText` writes, kept as they are on a second pass. */
+const PLAIN_ENTITY = /^&(?:lt|gt|amp|#8203|#96|#91|#93|#42|#95|#126|#124|#92|#36|#35|#45|#43|#61|#46|#41);/
+/** Characters `plainText` escapes wherever they are. */
+const PLAIN_ESCAPES: Record<string, string> = {
+  "`": "&#96;",
+  "<": "&lt;",
+  ">": "&gt;",
+  "[": "&#91;",
+  "]": "&#93;",
+  "*": "&#42;",
+  _: "&#95;",
+  "~": "&#126;",
+  "|": "&#124;",
+  "\\": "&#92;",
+  $: "&#36;",
+}
+/** Characters that start a block at the start of a line (heading, list, setext underline). */
+const PLAIN_LINE_START: Record<string, string> = { "#": "&#35;", "-": "&#45;", "+": "&#43;", "=": "&#61;" }
+
+/**
+ * Model-written text (AI finding titles and bodies) for a GitHub comment, as plain text: no
+ * markdown or HTML of the model's survives. Each line is trimmed and becomes its own paragraph
+ * (`line`: the lines are joined into one); every markdown- or HTML-significant character is an
+ * HTML entity (backtick, `<`, `>`, `&`, `[`, `]`, `*`, `_`, `~`, `|`, backslash, `$`), as is a
+ * line-leading `#`, `-`, `+`, `=` and the `.`/`)` of a line-leading number; an `@` before a name
+ * gets a zero-width space. No code span or fenced block is kept. A bare URL may still autolink.
+ * Applying it twice gives the same text.
+ */
+export function plainText(text: string, line = false): string {
+  const lines = text
+    .split(/\r\n?|\n/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+  const escaped = lines.map((l) => {
+    let out = ""
+    for (let i = 0; i < l.length; i++) {
+      const c = l[i]
+      if (c === "@" && /[\w-]/.test(l[i + 1] ?? "")) out += "@&#8203;"
+      else if (c === "&") out += PLAIN_ENTITY.test(l.slice(i)) ? "&" : "&amp;"
+      else if (PLAIN_ESCAPES[c]) out += PLAIN_ESCAPES[c]
+      else if (i === 0 && PLAIN_LINE_START[c]) out += PLAIN_LINE_START[c]
+      else out += c
+    }
+    // `1.` / `1)` at the start of a line would open an ordered list.
+    return out.replace(/^(\d+)([.)])/, (_m, n: string, p: string) => `${n}${p === "." ? "&#46;" : "&#41;"}`)
+  })
+  return escaped.join(line ? " " : "\n\n")
 }
 
 /** A fenced code block whose fence is longer than any backtick run in `text`,
@@ -1145,13 +1242,13 @@ function sameAppliesLine(folded: Finding[]): string {
   return `The same applies to: ${locs.join(", ")}.`
 }
 
-/** One inline comment body. Titles and bodies go through `safeText`, so PR
- *  text or model output can neither ping, inject HTML, nor forge the marker
- *  appended last. */
+/** One inline comment body. Titles and bodies go through `safeText` (model text through
+ *  `plainText`), so PR text or model output can neither ping, inject HTML, nor forge the
+ *  marker appended last. The flagged source line is never quoted: the comment sits on it. */
 function inlineBody(f: Finding, folded: Finding[] = []): string {
-  const parts = [`${SEVERITY_EMOJI[f.severity]} **${safeText(oneLine(f.title))}**`]
-  if (f.evidenceLine) parts.push(evidenceText(f))
-  parts.push(safeText(clampBody(f.body)))
+  const ai = findingOrigin(f) === "ai"
+  const parts = [`${SEVERITY_EMOJI[f.severity]} **${ai ? plainText(oneLine(f.title), true) : safeText(oneLine(f.title))}**`]
+  parts.push(ai ? plainText(clampBody(f.body)) : safeText(clampBody(f.body)))
   // The folded findings' locations are their own part, after the clamp, so a long body cannot cut them.
   if (folded.length) parts.push(sameAppliesLine(folded))
   if (f.suggestion) parts.push(suggestionBlock(f.suggestion.replacement))

@@ -13,8 +13,12 @@ import { reportFailure } from "./failure"
 
 const exec = promisify(execFile)
 
+/** The environment git runs with here: its messages in English (`LC_ALL=C`), since some are
+ *  matched (`showAtRef`), and the rest of the caller's environment as it is now. */
+export const gitEnv = (): NodeJS.ProcessEnv => ({ ...process.env, LC_ALL: "C" })
+
 async function git(args: string[], cwd: string): Promise<string> {
-  const { stdout } = await exec("git", args, { cwd, maxBuffer: 64 * 1024 * 1024 })
+  const { stdout } = await exec("git", args, { cwd, maxBuffer: 64 * 1024 * 1024, env: gitEnv() })
   return stdout
 }
 
@@ -73,7 +77,7 @@ function gitFetch(args: string[], cwd: string, timeoutMs: number): Promise<void>
       detached: !WINDOWS,
       windowsHide: true,
       stdio: ["ignore", "ignore", "pipe"],
-      env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+      env: { ...gitEnv(), GIT_TERMINAL_PROMPT: "0" },
     })
     const killGroup = () => {
       try {
@@ -303,7 +307,8 @@ export async function lsTreePaths(
 ): Promise<Array<{ path: string; symlink: boolean }>> {
   const out: Array<{ path: string; symlink: boolean }> = []
   for (let i = 0; i < paths.length; i += chunk) {
-    const entries = (await git(["ls-tree", "-r", "-z", "--full-tree", ref, "--", ...paths.slice(i, i + chunk)], cwd))
+    // Literal pathspecs: a path from the PR named like pathspec magic (`:(icase)x/…`) is a path, not an option.
+    const entries = (await git(["--literal-pathspecs", "ls-tree", "-r", "-z", "--full-tree", ref, "--", ...paths.slice(i, i + chunk)], cwd))
       .split("\0")
       .filter(Boolean)
     for (const e of entries) out.push({ path: e.slice(e.indexOf("\t") + 1), symlink: e.startsWith("120000 ") })
@@ -362,7 +367,7 @@ export async function grepFixedAt(
   let out: string
   let failed = false
   try {
-    out = (await exec("git", args, { cwd: gitRoot, timeout: opts.timeoutMs ?? 5_000, maxBuffer: 4 * 1024 * 1024 })).stdout
+    out = (await exec("git", args, { cwd: gitRoot, timeout: opts.timeoutMs ?? 5_000, maxBuffer: 4 * 1024 * 1024, env: gitEnv() })).stdout
   } catch (e) {
     // git grep exits 1 when nothing matches; anything else (timeout, bad ref) is a failed search.
     const err = e as { stdout?: string; code?: number | string }

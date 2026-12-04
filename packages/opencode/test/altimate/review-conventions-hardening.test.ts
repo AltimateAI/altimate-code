@@ -229,6 +229,17 @@ describe("a large repository: only candidate paths are probed; a load failure ne
     ])
   })
 
+  test.skipIf(process.platform === "win32")("a directory named like pathspec magic is a literal path, not an option", async () => {
+    const root = await tempDir("magic")
+    await write(root, "AGENTS.md", "Use snake_case.")
+    await write(root, ":(icase)z/CLAUDE.md", "z")
+    git(root, "init", "-q", "-b", "main")
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "base")
+    const got = await lsTreePaths(root, "HEAD", ["AGENTS.md", ":(icase)z/CLAUDE.md", ":(icase)z/b.sql"])
+    expect(got.map((e) => e.path).sort()).toEqual([":(icase)z/CLAUDE.md", "AGENTS.md"])
+  })
+
   test("a synthetic 200,000-file tree: conventions load within a time bound, and no probe asks for the whole tree", async () => {
     const root = await tempDir("big")
     git(root, "init", "-q", "-b", "main")

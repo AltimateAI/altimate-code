@@ -3,9 +3,10 @@ import path from "node:path"
 import os from "node:os"
 import { promises as fs } from "node:fs"
 import { execFileSync } from "node:child_process"
-import { AI_SWITCH_DEFAULTS, AI_SWITCH_ENV, envSwitch, resolveAiSwitches, switchOn } from "../../src/altimate/review/ai-switches"
+import { AI_SWITCH_DEFAULTS, AI_SWITCH_ENV, envFlag, envSwitch, resolveAiSwitches, switchOn } from "../../src/altimate/review/ai-switches"
 import { DEFAULT_REVIEW_CONFIG, aiLaneEnabled, parseReviewConfig, policyHash } from "../../src/altimate/review/config"
-import { aiInputBudget } from "../../src/altimate/review/ai-review"
+import { aiDryRunEnabled, aiInputBudget, aiTestGapEnabled } from "../../src/altimate/review/ai-review"
+import { triageKnobs } from "../../src/altimate/review/ai-verify"
 
 /** What `fn` writes to stderr. */
 function captureStderr(fn: () => void): string {
@@ -192,4 +193,40 @@ describe("unrecognised env values", () => {
       await fs.rm(root, { recursive: true, force: true })
     }
   }, 60_000)
+})
+
+describe("the other boolean env switches read like every switch", () => {
+  test("DRYRUN, TEST_GAP and the triage knobs accept 1/true/on/yes and 0/false/off/no", () => {
+    for (const v of ["1", "true", "On", " yes "]) {
+      expect(aiDryRunEnabled({ ALTIMATE_REVIEW_AI_DRYRUN: v })).toBe(true)
+      expect(aiTestGapEnabled({ ALTIMATE_REVIEW_AI_TEST_GAP: v })).toBe(true)
+      expect(envFlag("ALTIMATE_REVIEW_AI_GRAPH", { fallback: false }, { ALTIMATE_REVIEW_AI_GRAPH: v })).toBe(true)
+    }
+    for (const v of ["0", "false", "OFF", "no"]) {
+      expect(aiDryRunEnabled({ ALTIMATE_REVIEW_AI_DRYRUN: v })).toBe(false)
+      expect(aiTestGapEnabled({ ALTIMATE_REVIEW_AI_TEST_GAP: v })).toBe(false)
+      expect(triageKnobs({ ALTIMATE_REVIEW_AI_VERIFY_DROP_NITS: v, ALTIMATE_REVIEW_AI_VERIFY_KEEP_LOCAL: v })).toMatchObject({ dropNits: false, keepUnverifiedLocal: false })
+    }
+    // Unset or empty: the default.
+    for (const env of [{}, { ALTIMATE_REVIEW_AI_DRYRUN: "", ALTIMATE_REVIEW_AI_TEST_GAP: " " }]) {
+      expect(aiDryRunEnabled(env)).toBe(false)
+      expect(aiTestGapEnabled(env)).toBe(false)
+      expect(triageKnobs(env)).toMatchObject({ dropNits: true, keepUnverifiedLocal: true })
+    }
+  })
+
+  test("an unrecognised value is off with a warning; for DRYRUN it fails safe: a dry run, no paid call", () => {
+    let dry = false
+    const dryErr = captureStderr(() => (dry = aiDryRunEnabled({ ALTIMATE_REVIEW_AI_DRYRUN: "enabled-dry" })))
+    expect(dry).toBe(true)
+    expect(dryErr).toContain("ALTIMATE_REVIEW_AI_DRYRUN has an unrecognised value, so it is on")
+    expect(dryErr).not.toContain("enabled-dry")
+    let gap = true
+    const gapErr = captureStderr(() => (gap = aiTestGapEnabled({ ALTIMATE_REVIEW_AI_TEST_GAP: "enabled-gap" })))
+    expect(gap).toBe(false)
+    expect(gapErr).toContain("ALTIMATE_REVIEW_AI_TEST_GAP has an unrecognised value, so it is off")
+    let knobs = triageKnobs({})
+    captureStderr(() => (knobs = triageKnobs({ ALTIMATE_REVIEW_AI_VERIFY_DROP_NITS: "maybe-nits" })))
+    expect(knobs.dropNits).toBe(false)
+  })
 })

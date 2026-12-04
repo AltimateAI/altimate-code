@@ -97,6 +97,14 @@ async function lane(changed: ChangedFile[], opts: { flag?: boolean; layoutRoot?:
 }
 
 describe("ALTIMATE_REVIEW_AI_OTHER_FILES: orchestrator file list", () => {
+  test("set: a team convention file's PR version is never sent (conventions are read from the base only)", async () => {
+    const conventions = [".coderabbit.yaml", ".coderabbit.yml", "sub/.coderabbit.yaml", ".cursor/rules/sql.yml", "proj/.cursor/rules/a/b.yaml"]
+    const { input } = await lane([...CHANGED, ...conventions.map((p) => mod(p))], { flag: true })
+    const paths = input.files.map((f) => f.path)
+    for (const p of conventions) expect(paths).not.toContain(p)
+    expect(paths).toContain("config/extra.yaml")
+  })
+
   test("unset: other and analysis files never reach the lane", async () => {
     const { input } = await lane(CHANGED)
     expect(input.files.map((f) => f.path)).toEqual(["models/marts/m.sql", "macros/to_cents.sql"])
@@ -109,8 +117,8 @@ describe("ALTIMATE_REVIEW_AI_OTHER_FILES: orchestrator file list", () => {
     expect(paths.slice(0, off.input.files.length)).toEqual(off.input.files.map((f) => f.path))
     expect(paths.slice(off.input.files.length)).toEqual([
       "analyses/revenue_check.sql",
-      "integration_tests/ci.yml",
       "config/extra.yaml",
+      "integration_tests/ci.yml",
     ])
     const byPath = new Map(on.input.files.map((f) => [f.path, f]))
     expect(byPath.get("analyses/revenue_check.sql")).toMatchObject({ kind: "analysis", sql: "-- head of analyses/revenue_check.sql\nchanged_analyses/revenue_check.sql\n" })

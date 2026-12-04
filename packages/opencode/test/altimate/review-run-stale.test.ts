@@ -24,7 +24,7 @@ function tempRepo(prefix: string, files: Record<string, string>, commit = true):
   git("init", "-q")
   if (commit) {
     git("add", "-A")
-    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init")
+    git("-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-qm", "init")
   }
   return dir
 }

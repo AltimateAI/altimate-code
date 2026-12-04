@@ -104,8 +104,6 @@ export const Finding = z.object({
    *  same way on another file; see `groupConventionFindings`). Kept in the envelope with its
    *  own line; the renderer shows it through that comment while it is posted in this run. */
   groupedInto: z.string().optional(),
-  /** The source line the finding points at, quoted as evidence. */
-  evidenceLine: z.string().max(200).optional(),
   /** A replacement for a line range, rendered as a suggestion block. */
   suggestion: z
     .object({
@@ -132,6 +130,29 @@ export function findingOrigin(f: Pick<Finding, "evidence" | "origin">): FindingO
   if (tool === "ai-review") return "ai"
   if (tool.startsWith("altimate_core.") || ENGINE_TOOLS.has(tool)) return "engine"
   return "catalog"
+}
+
+/** `evidence.result` keys that some lanes fill with matched source text (a line, a join, a
+ *  window clause). The text anchors a finding while the review runs; it is never published. */
+const SOURCE_TEXT_KEYS = new Set(["line", "lines", "joins", "window", "text", "snippet", "sql"])
+
+function withoutSourceText(v: unknown): unknown {
+  if (Array.isArray(v)) return v.map(withoutSourceText)
+  if (!v || typeof v !== "object") return v
+  const out: Record<string, unknown> = {}
+  for (const [k, x] of Object.entries(v)) {
+    const text = typeof x === "string" || (Array.isArray(x) && x.some((e) => typeof e === "string"))
+    if (SOURCE_TEXT_KEYS.has(k) && text) continue
+    out[k] = withoutSourceText(x)
+  }
+  return out
+}
+
+/** `f` as published in the envelope: `evidence.result` keeps structured facts (rule, kind,
+ *  line numbers, counts, names) and drops the source text fields (`SOURCE_TEXT_KEYS`). */
+export function publicEvidence(f: Finding): Finding {
+  if (!f.evidence?.result || typeof f.evidence.result !== "object") return f
+  return { ...f, evidence: { ...f.evidence, result: withoutSourceText(f.evidence.result) } }
 }
 
 /** A rule id in one spelling: catalog sources use `hardcoded-credential` and
@@ -291,7 +312,10 @@ function repeatLabel(f: Finding, first: Finding): string {
 
 /** The key `mergeRepeats` groups a finding by. */
 function repeatKey(f: Finding): string {
-  return [f.file, f.category, f.severity, !!f.degraded, !!f.preExisting, groupKeyTitle(f)].join("|")
+  // An AI finding never merges with a deterministic one (it could lead, or be folded into,
+  // an engine finding's comment); deterministic keys are unchanged.
+  const key = [f.file, f.category, f.severity, !!f.degraded, !!f.preExisting, groupKeyTitle(f)].join("|")
+  return findingOrigin(f) === "ai" ? `${key}|ai` : key
 }
 
 /** The id `mergeRepeats` gives the merged finding of `f`'s group (when the group has more than one). */

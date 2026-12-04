@@ -5,7 +5,10 @@
 // findings it kept (with what the verifier added undone) plus the ones the
 // verifier discarded (`ai.verifier.dropped`). The verifier then runs on them as
 // usual, so verifier settings can be compared without paying for generation
-// again. Ids are the stored ones; benchmark labels are keyed by them.
+// again. Ids are the stored ones; benchmark labels are keyed by them. The file is
+// operator input that must not come from the PR checkout (`trustedFilePath`); only
+// findings on files the lane was given are replayed, and the orchestrator drops an
+// AI finding whose id is a deterministic finding's.
 // Fidelity is approximate: discarded findings come back with bodies clamped to
 // 600 characters, and kept ones after the orchestrator's anchoring/cleaning.
 import { readFile } from "node:fs/promises"
@@ -18,6 +21,7 @@ import { runAiVerify, type VerifierStatus, type VerifyDeps } from "./ai-verify"
 import { switchOn } from "./ai-switches"
 import { modelNameFromPath } from "./orchestrate"
 import { reportFailure } from "./failure"
+import { trustedFilePath } from "./trusted-file"
 
 const log = Log.create({ service: "ai-replay" })
 
@@ -161,10 +165,11 @@ export function replayFindings(raw: unknown): ReplayedLane {
   return { findings: out, status: warnings.length ? { ...status, replayIncomplete: true } : status, warnings }
 }
 
-/** A kept finding close to how the generator returned it: no verification record, body suffix,
- *  tier, origin, or the orchestrator's `preExisting` / `evidenceLine` (re-derived on the next run). */
+/** A kept finding close to how the generator returned it: no verification record, body suffix
+ *  (envelopes from earlier builds), tier, origin, or the orchestrator's `preExisting` (re-derived
+ *  on the next run). */
 function unverify(f: Finding): Finding {
-  const { tier: _tier, origin: _origin, preExisting: _pre, evidenceLine: _line, groupedInto: _grouped, ...rest } = f
+  const { tier: _tier, origin: _origin, preExisting: _pre, groupedInto: _grouped, ...rest } = f
   // Convention grouping (`groupedInto`) runs again on replay, after the verifier.
   const prior = f.evidence?.result
   if (!prior || typeof prior !== "object") return rest
@@ -190,12 +195,17 @@ export async function runAiReplay(input: AiReviewInput, path: string, verifyDeps
   })
   let lane: ReplayedLane
   try {
-    lane = replayFindings(JSON.parse(await readFile(path, "utf8")))
+    const real = trustedFilePath("ALTIMATE_REVIEW_AI_REPLAY", path, [input.reviewDir])
+    lane = replayFindings(JSON.parse(await readFile(real, "utf8")))
   } catch (err) {
     // Fixed text in public output; the masked error goes to the job log.
     const reason = reportFailure("ai_error", { check: "replay" }, err).message
     return done([], { state: "error", reason, replayed: true })
   }
+  // Only findings on the files this run's lane was given: an envelope from another PR names others.
+  const given = new Set(input.files.map((f) => f.path))
+  const foreign = lane.findings.filter((f) => !given.has(f.file)).length
+  if (foreign) lane = { ...lane, findings: lane.findings.filter((f) => given.has(f.file)), warnings: [...lane.warnings, `${foreign} finding(s) on files this run's AI lane was not given were left out`] }
   for (const w of lane.warnings) process.stderr.write(`altimate review: ALTIMATE_REVIEW_AI_REPLAY: ${w}\n`)
   log.info("ai replay", { findings: lane.findings.length, warnings: lane.warnings.length })
   if (lane.status.state !== "ok") return done([], lane.status)

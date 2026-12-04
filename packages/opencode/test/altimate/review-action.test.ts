@@ -190,6 +190,17 @@ describe("action: dbt_prepare, run with a stub dbt", () => {
     }
   })
 
+  test("a base that becomes an option once `origin/` is stripped skips the base compile", async () => {
+    const dir = await repo("striporigin")
+    const envs: Array<Record<string, string>> = [{ IN_BASE: "origin/--output=x" }, { EVENT_BASE: "origin/-x" }]
+    for (const env of envs) {
+      const r = prepare(dir, env)
+      expect(r.exitCode).toBe(0)
+      expect(r.stdout.toString()).toContain("::warning::base must be a plain git ref")
+      expect(await fs.readdir(dir).then((e) => e.includes("target-base"))).toBe(false)
+    }
+  })
+
   test("a stale target-base/ is removed even when the step exits early", async () => {
     // No base branch known: the base compile is skipped.
     const noBase = await repo("nobase")

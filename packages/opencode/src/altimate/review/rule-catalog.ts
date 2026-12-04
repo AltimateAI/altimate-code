@@ -37,8 +37,9 @@ export interface Rule {
   severity: Severity
   title: string
   body: string
-  /** at least one match condition; all present conditions must hold (AND). */
-  added?: RegExp
+  /** at least one match condition; all present conditions must hold (AND). A line test
+   *  object stands in for a pattern a regex can only express with heavy backtracking. */
+  added?: Pick<RegExp, "test">
   removed?: RegExp
   newSql?: RegExp
   absentNewSql?: RegExp
@@ -99,8 +100,113 @@ export interface Rule {
   counter?: RuleExample
 }
 
+/**
+ * A word, then `and`, then `or`, then `and`, in one statement (no `;` between): the line test of
+ * `bool-and-or-mix-3`, in one pass over the words. The regex form
+ * (`\b\w+[^;]*\band\b[^;]*\bor\b[^;]*\band\b`) backtracks with the cube of the line length on a long `and` chain.
+ */
+export const AND_OR_AND: Pick<RegExp, "test"> = {
+  test(s: string): boolean {
+    for (const segment of s.split(";")) {
+      let state = 0
+      for (const m of segment.matchAll(/\w+/g)) {
+        const w = m[0].toLowerCase()
+        if (state === 0) state = 1
+        else if ((state === 1 || state === 3) && w === "and") {
+          if (state === 3) return true
+          state = 2
+        } else if (state === 2 && w === "or") state = 3
+      }
+    }
+    return false
+  },
+}
+
 function modelName(p: string): string {
   return path.basename(p).replace(/\.(sql|py)$/i, "")
+}
+
+/**
+ * SQL text with comments blanked and string-literal contents blanked (quotes kept), in one
+ * pass, so neither hides the other (`'--'` is a literal; a quote inside a block comment is
+ * comment text). Covers `'…'` (`''` escapes), `"…"`, Postgres/Snowflake `$$…$$` and
+ * `$tag$…$tag$`, `--` and block comments, and `{# #}`. Line breaks are kept, so the result
+ * has the input's lines.
+ */
+export function maskSqlCode(sql: string): string {
+  let out = ""
+  let i = 0
+  const blank = (text: string) => text.replace(/[^\n]/g, " ")
+  while (i < sql.length) {
+    const c = sql[i]
+    const two = sql.slice(i, i + 2)
+    let end = -1
+    let keepQuotes = false
+    if (two === "--") end = (sql.indexOf("\n", i) + 1 || sql.length + 1) - 1
+    else if (two === "/*") end = (sql.indexOf("*/", i + 2) + 1 || sql.length - 1) + 1
+    else if (two === "{#") end = (sql.indexOf("#}", i + 2) + 1 || sql.length - 1) + 1
+    else if (c === "'" || c === '"') {
+      keepQuotes = true
+      let j = i + 1
+      while (j < sql.length) {
+        if (sql[j] === c && sql[j + 1] === c) j += 2
+        else if (sql[j] === "\\" && c === '"') j += 2
+        else if (sql[j] === c) break
+        else j++
+      }
+      end = Math.min(j + 1, sql.length)
+    } else if (c === "$") {
+      const tag = /^\$(?:[A-Za-z_]\w*)?\$/.exec(sql.slice(i, i + 64))?.[0]
+      if (tag) {
+        keepQuotes = true
+        const close = sql.indexOf(tag, i + tag.length)
+        end = close < 0 ? sql.length : close + tag.length
+      }
+    }
+    if (end < 0) {
+      out += c
+      i++
+      continue
+    }
+    const text = sql.slice(i, end)
+    out += keepQuotes && text.length >= 2 ? text[0] + blank(text.slice(1, -1)) + text[text.length - 1] : blank(text)
+    i = end
+  }
+  return out
+}
+
+/** The new file's line numbers of a diff's added lines, in order; undefined when the diff has no hunks to place them. */
+function addedLinesInOrder(diff: string | undefined): number[] | undefined {
+  if (!diff) return undefined
+  const out: number[] = []
+  let line = 0
+  let inHunk = false
+  for (const l of diff.split("\n")) {
+    const h = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(l)
+    if (h) {
+      line = Number(h[1])
+      inHunk = true
+    } else if (!inHunk || l.startsWith("\\")) continue
+    else if (l.startsWith("+") && !l.startsWith("+++")) out.push(line++)
+    else if (!l.startsWith("-")) line++
+  }
+  return inHunk ? out : undefined
+}
+
+/**
+ * The added lines as code (comments and literal contents blanked by `maskSqlCode`), aligned
+ * with `input.added`. The whole new file is masked, so a line inside a multi-line literal or
+ * block comment is masked too; when the diff cannot place the lines in the file, the added
+ * lines are masked as one text.
+ */
+function maskedAddedLines(input: RuleInput): string[] {
+  const at = addedLinesInOrder(input.file.diff)
+  const fileLines = input.newSql.split("\n")
+  if (at && at.length === input.added.length && at.every((n, k) => fileLines[n - 1] === input.added[k])) {
+    const masked = maskSqlCode(input.newSql).split("\n")
+    return at.map((n) => masked[n - 1])
+  }
+  return maskSqlCode(input.added.join("\n")).split("\n")
 }
 
 /** Replace quoted string contents so text inside literals can't match. */
@@ -253,11 +359,16 @@ export function matchRule(rule: Rule, input: RuleInput): { line?: string } | nul
   const changed = rule.skipMoved ? withoutMovedLines(rule.skipMoved, input) : input.added
   let line: string | undefined
   if (rule.added) {
-    // Tested on the stripped line; the raw line is what gets recorded.
-    line = changed.find((l) => {
-      const s = rule.ignoreStrings ? stripStrings(stripComments(l)) : stripComments(l)
-      return rule.added!.test(s) && !(rule.unless && rule.unless.test(s))
-    })
+    // Tested on the stripped line; the raw line is what gets recorded. Outside strings, the
+    // comments and literals are masked together over the whole file (`maskedAddedLines`).
+    const masked = rule.ignoreStrings ? maskedAddedLines(input) : undefined
+    const kept = rule.skipMoved ? new Set(changed) : undefined
+    for (let k = 0; k < input.added.length && line === undefined; k++) {
+      const l = input.added[k]
+      if (kept && !kept.has(l)) continue
+      const s = masked ? masked[k] : stripComments(l)
+      if (rule.added.test(s) && !(rule.unless && rule.unless.test(s))) line = l
+    }
     if (line === undefined) return null
     relevant = true
   }
@@ -5515,7 +5626,7 @@ const MISC: Rule[] = [
       // `::float` cast on the divisor) does not truncate; an integer cast
       // (`::int`, `::bigint`) on either side still does.
       added:
-        /(?<![\w.])\d[\d_]*\s*\/\s*\d[\d_]*(?![\d.])|(?<!\d*\.\d*\s*\*\s*)\bcount\s*\([^()]*\)(?:\s*::\s*(?:big|small|tiny)?int(?:eger|\d)?\b)?\s*\/\s*(?:nullif\s*\(\s*count\s*\([^()]*\)\s*,[^()]*\)|count\s*\([^()]*\))(?!\s*::(?!\s*(?:big|small|tiny)?int(?:eger|\d)?\b))/i,
+        /(?<![\w.])\d[\d_]*\s*\/\s*\d[\d_]*(?![\d.])|(?<!\d*\.\d*\s*\*\s*)\bcount\s*\([^()]*\)(?:\s*::\s*(?:big|small|tiny)?int(?:eger|\d)?\b)?\s*\/\s*(?:nullif\s*\(\s*count\s*\([^()]*\)\s*,\s*\d+\s*\)|count\s*\([^()]*\))(?!\s*::(?!\s*(?:big|small|tiny)?int(?:eger|\d)?\b))/i,
       dialectGate: "integerDivisionTruncates",
       ignoreStrings: true,
       portabilityBody:
@@ -5687,7 +5798,7 @@ const MISC: Rule[] = [
     "suggestion",
     "three-way AND/OR mix needs parentheses",
     "Long `a and b or c and d` chains are precedence traps; parenthesize the intended grouping.",
-    { added: /\b\w+[^;]*\band\b[^;]*\bor\b[^;]*\band\b/i, unless: /\(/ },
+    { added: AND_OR_AND, unless: /\(/ },
     { add: "where a and b or c and d" },
     { add: "where (a and b) or (c and d)" },
   ),

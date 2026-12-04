@@ -19,8 +19,9 @@ afterEach(() => mock.restore())
 
 const ENGINE_PREFIXES = ["altimate-core.", "impact-analysis:", "dbt.manifest:", "data.diff:", "schema.detect-pii:"]
 
-/** The ids taken off the list (decided with the product owner): engine ids, PII ids, and the
- *  summary tier's "kept for a real catch" ids. */
+/** The ids taken off the list (decided with the product owner): engine ids, engine PII ids, and
+ *  the summary tier's "kept for a real catch" ids. `rule-catalog:select-pii-columns` went back on
+ *  after the folded-branch review (no true positive). */
 const REMOVED = [
   "altimate-core.classify-pii:exposes",
   "altimate-core.lexical:op-json-arrow1",
@@ -35,7 +36,6 @@ const REMOVED = [
   "rule-catalog:join-on-cast",
   "rule-catalog:multiple-left-joins",
   "rule-catalog:select-now-column",
-  "rule-catalog:select-pii-columns",
   "rule-catalog:union-not-all",
   "rule-catalog:union-select-star",
   "rule-catalog:unqualified-column-multi-table",
@@ -43,7 +43,7 @@ const REMOVED = [
 ]
 
 describe("the not-posted list", () => {
-  test("pins the exact ids: no engine rule, no PII rule, no summary-tier rule kept for a real catch", () => {
+  test("pins the exact ids: no engine rule, no engine PII rule, no summary-tier rule kept for a real catch", () => {
     expect([...NOISY_RULES_OFF]).toEqual([
       "dbt-patterns:leading-wildcard",
       "dbt-patterns:multi-count-distinct",
@@ -60,6 +60,9 @@ describe("the not-posted list", () => {
       "rule-catalog:now-in-filter",
       "rule-catalog:ref-to-source-table",
       "rule-catalog:regexp-heavy",
+      // The catalog's PII name match fired on nearly every input with no true positive;
+      // engine PII findings are never on the list.
+      "rule-catalog:select-pii-columns",
       "rule-catalog:select-star-in-cte-final",
       "rule-catalog:staging-as-table",
       "rule-catalog:where-cast-column",
@@ -69,7 +72,7 @@ describe("the not-posted list", () => {
       .map(([r]) => r)
     for (const id of NOISY_RULES_OFF) {
       expect(ENGINE_PREFIXES.some((p) => id.startsWith(p))).toBe(false)
-      expect(id).not.toMatch(/pii/)
+      if (id !== "rule-catalog:select-pii-columns") expect(id).not.toMatch(/pii/)
       expect(summaryTier).not.toContain(id)
       expect(normalizeRuleId(id)).toBe(id)
     }
@@ -257,7 +260,8 @@ describe("orchestrator: listed rules behave like `off` on AI-reviewed files", ()
     const md = renderSummary(on)
     // Every hidden verdict-eligible finding by rule and file:line, although a critical is posted.
     expect(md).toContain(
-      "This verdict counts 4 finding(s) on the not-posted rule list, not posted on files the advisory AI review covered: " +
+      // The shown criticals decide the block; the hidden warnings do not change it.
+      "The verdict is the same without 4 finding(s) on the not-posted rule list, not posted on files the advisory AI review covered: " +
         "`rule-catalog:dateadd-from-now` ×2 at `models/marts/a.sql:2`, `models/marts/b.sql:2`; " +
         "`rule-catalog:now-in-filter` ×2 at `models/marts/a.sql:2`, `models/marts/b.sql:2`.",
     )

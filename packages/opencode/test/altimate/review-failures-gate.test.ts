@@ -775,7 +775,7 @@ describe("a model the manifest marks disabled", () => {
     expect(env.findings).toEqual([])
     expect(env.verdict).toBe("APPROVE")
     expect(renderSummary(env)).toContain(
-      "1 model(s) disabled in this manifest: dbt does not build them, so no compiled SQL is expected; the catalog and dbt-pattern checks still ran; the PII and engine checks need compiled SQL: `models/marts/fct_customers.sql`.",
+      "1 model(s) disabled in this manifest: dbt does not build them, so no compiled SQL is expected; checks that read the raw SQL may still have run; checks that need compiled SQL may have been skipped: `models/marts/fct_customers.sql`.",
     )
   }, 30000)
 })
@@ -1050,5 +1050,64 @@ describe("posting: dedup and no repeat reviews", () => {
     const r = await postGitHubReview(env, target, client)
     expect(r.silent).toBe(true)
     expect(Object.values(calls).flat()).toHaveLength(0)
+  })
+})
+
+describe("an AI answer is usable or an error", () => {
+  const files = [
+    { path: "dbt/models/m0.sql", model: "m0", status: "modified" as const, kind: "model_sql", diff: "@@ -1 +1 @@\n-select 1 as id\n+select 2 as id\n", sql: "select 2 as id" },
+  ]
+  const item = (file: string, i = 0) => ({ file, line: 1, severity: "warning", category: "sql_quality", title: `t${i}`, body: "b", confidence: "high" })
+  async function lane(answer: string) {
+    ;(await import("../../src/altimate/native/altimate-core")).registerAll()
+    const spies = [
+      spyOn(Provider, "parseModel").mockImplementation((() => ({ providerID: "p", modelID: "m" })) as any),
+      spyOn(Provider, "getModel").mockImplementation((async () => ({ providerID: "p", id: "m" })) as any),
+      spyOn(LLM, "stream").mockImplementation((async () => ({ fullStream: (async function* () {})(), text: Promise.resolve(answer) })) as any),
+      spyOn(process.stderr, "write").mockImplementation((() => true) as any),
+    ]
+    try {
+      return await runAiReview({ files: files as any, grounding: [], model: "p/m", switches: { verify: false } as any })
+    } finally {
+      for (const s of spies) s.mockRestore()
+    }
+  }
+  test("exactly an empty array (also fenced or after <think>) is a clean answer", async () => {
+    for (const answer of ["[]", "```json\n[ ]\n```", "<think>nothing</think>\n[]"]) {
+      const res = await lane(answer)
+      expect(res.status.state).toBe("ok")
+      expect(res.reviewedPaths).toEqual(["dbt/models/m0.sql"])
+    }
+  })
+  test("prose with a bracket, another shape, project-relative paths or only foreign files are errors: the file is not reviewed", async () => {
+    const answers = {
+      prose: "I'm sorry, but I can't help with reviewing this code. See note [1].",
+      wrongshape: JSON.stringify([{ id: "c1", verdict: "refuted" }]),
+      relpath: JSON.stringify([item("models/m0.sql")]),
+      wrongids: JSON.stringify([item("dbt/models/other.sql")]),
+      emptyText: "Here is the list: []",
+    }
+    for (const [mode, answer] of Object.entries(answers)) {
+      const res = await lane(answer)
+      expect([mode, res.status.state]).toEqual([mode, "error"])
+      expect(res.status.reason).toBe("the model's answer could not be parsed. See the job log for details.")
+      expect(res.findings).toEqual([])
+      expect(res.reviewedPaths ?? []).toEqual([])
+      // The comment names the file the AI did not review.
+      const env = buildEnvelope({ findings: [], tier: "full", mode: "gate", ai: res.status })
+      expect(renderSummary(env)).toContain("The advisory AI did not review 1 file(s): `dbt/models/m0.sql`.")
+    }
+  })
+  test("one finding on a file of the call is ok; more than the core keeps is recorded as capped", async () => {
+    const one = await lane(JSON.stringify([item("dbt/models/m0.sql"), item("models/m0.sql", 1)]))
+    expect(one.status.state).toBe("ok")
+    expect(one.findings).toHaveLength(1)
+    expect(one.status.capped).toBeUndefined()
+    const many = await lane(JSON.stringify(Array.from({ length: 12 }, (_, i) => ({ ...item("dbt/models/m0.sql", i), line: i + 1 }))))
+    expect(many.status.state).toBe("ok")
+    expect(many.findings).toHaveLength(8)
+    expect(many.status.capped).toBe(true)
+    const env = buildEnvelope({ findings: many.findings, tier: "full", mode: "gate", ai: many.status })
+    expect(renderSummary(env)).toContain("more findings than one call keeps (8)")
   })
 })

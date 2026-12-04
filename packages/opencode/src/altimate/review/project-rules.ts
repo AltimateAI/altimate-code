@@ -64,14 +64,16 @@ function parseYaml(text: string | undefined): any {
 /** A release tag (`v1.2.3`, `1.2.3`, `0.9.0-b1`) or a full commit sha: both reproducible. */
 const PINNED_REVISION = /^(v?\d+(\.\d+){1,2}([-.+][\w.]+)?|[0-9a-f]{40})$/i
 
-/** A package `git:` location as host and path: no userinfo, query string or fragment
- *  (`https://user:token@host/org/repo.git?x=y` → `host/org/repo.git`, `git@host:org/repo.git` → `host:org/repo.git`). */
+/** A package `git:` location as its host only: no userinfo, path, query string or fragment
+ *  (`https://user:token@host/org/repo.git?x=y` → `host`, `git@host:org/repo.git` → `host`). A token
+ *  can sit in any of those parts; the host is what a reader needs to find the entry. */
 function packageLocation(git: string): string {
-  // Userinfo first: a raw password may hold `#` or `?`, which would otherwise end the cut early.
-  const bare = stripUrlUserinfo(git.trim()).replace(/[?#].*$/, "")
-  const url = /^[a-z][a-z0-9+.-]*:\/\/(?:.*@)?(.*)$/i.exec(bare)
+  // Userinfo first: a raw password may hold `#`, `?` or `/`, which would otherwise end the cut early.
+  const bare = stripUrlUserinfo(git.trim())
+  const url = /^[a-z][a-z0-9+.-]*:\/\/(?:[^/]*@)?([^/?#:]*)/i.exec(bare)
   // No scheme (`git@host:org/repo`, `user:token@host/org/repo`): everything up to the `@` is userinfo.
-  return url ? url[1] : bare.replace(/^[^/@]*@/, "")
+  const host = url ? url[1] : (/^(?:[^/@]*@)?([^/?#:]*)/.exec(bare)?.[1] ?? "")
+  return host || "unknown host"
 }
 
 /** packages.yml / dependencies.yml entries that track a git branch instead of a release. */
@@ -90,7 +92,7 @@ export function packagesFindings(file: ChangedFile, newContent: string | undefin
   // Only entries this PR touched: a long-standing branch pin is not this change's decision.
   const touched = branchPinned.filter((p) => added.includes(p.git) || (p.revision !== undefined && added.includes(String(p.revision))))
   if (!touched.length) return []
-  // Host and path only: a token in the userinfo or the query string must not reach the comment.
+  // Host only: a token in the userinfo, path or query string must not reach the comment.
   const list = touched
     .map((p) => `${codeSpan(packageLocation(p.git))} @ ${codeSpan(p.revision === undefined ? "default branch" : String(p.revision))}`)
     .join(", ")
@@ -224,7 +226,10 @@ export function jinjaBalance(sql: string): string | undefined {
       continue
     }
     if (BLOCK_OPEN.includes(tag)) {
-      if (tag === "macro" && !/^\s*[\w.]+\s*\(/.test(rest)) return `${code(`{% macro${rest.trimEnd()} %}`)} has no parameter list; Jinja requires \`()\` even when empty`
+      if (tag === "macro" && !/^\s*[\w.]+\s*\(/.test(rest)) {
+        const name = /^\s*([\w.]+)/.exec(rest)?.[1]
+        return `${name ? `macro ${code(name)}` : "a `{% macro %}` tag"} has no parameter list; Jinja requires \`()\` even when empty`
+      }
       stack.push(tag)
       continue
     }
@@ -430,7 +435,7 @@ export function jinjaFindings(
         "warning",
         "sql_correctness",
         "code marked temporary is part of the change",
-        `${code(marker.trim().slice(0, 160))} says it is temporary. If this merges, the temporary filter, date or sample ships to production. Revert it, or drop the comment if it is meant to stay.`,
+        `A comment on this line says the code is temporary. If this merges, the temporary filter, date or sample ships to production. Revert it, or drop the comment if it is meant to stay.`,
         marker,
       ),
     )
@@ -651,7 +656,7 @@ export async function docRefFindings(
   newContent: string | undefined,
   lookup: (name: string) => Promise<DocLookup>,
   abstain?: (reason: string) => void,
-  projectHasDocs?: () => Promise<boolean>,
+  projectHasDocs?: () => Promise<boolean | undefined>,
 ): Promise<Finding[]> {
   if (!newContent || file.status === "deleted") return []
   const before = new Set([...(oldContent ?? "").matchAll(DOC_REF)].map((m) => m[1]))
@@ -669,9 +674,27 @@ export async function docRefFindings(
     .filter((n) => !missing.includes(n) && !unknown.includes(n))
     .slice(0, 5)
   let resolves = false
-  for (const n of others) if ((resolves = (await lookup(n)) === "project")) break
-  if (!others.length && projectHasDocs) resolves = await projectHasDocs()
-  if (!resolves) return []
+  // A lookup that could not decide (a failed search) on the evidence the rule needs.
+  let undecided = false
+  for (const n of others) {
+    const where = await lookup(n)
+    if ((resolves = where === "project")) break
+    if (where === "unknown") undecided = true
+  }
+  if (!others.length && projectHasDocs) {
+    const has = await projectHasDocs()
+    resolves = has === true
+    undecided ||= has === undefined
+  }
+  if (!resolves) {
+    // Without a failed lookup the project simply has no docs blocks to compare with: silent.
+    const notChecked = unknown.length ? [...unknown, ...missing] : undecided ? missing : []
+    if (notChecked.length)
+      abstain?.(
+        `the project's docs blocks could not be searched, so ${notChecked.length === 1 ? "the \`doc()\` reference" : "the \`doc()\` references"} to ${codes(notChecked)} ${notChecked.length === 1 ? "was" : "were"} not checked`,
+      )
+    return []
+  }
   if (unknown.length)
     abstain?.(
       `${unknown.length === 1 ? "no docs block" : "no docs blocks"} for ${codes(unknown)} ${unknown.length === 1 ? "was" : "were"} found in the project, and the installed packages could not be searched, so ${unknown.length === 1 ? "this \`doc()\` reference was" : "these \`doc()\` references were"} not checked`,
@@ -1141,6 +1164,80 @@ export interface JoinTarget {
   join: string
   /** LEFT [OUTER] JOIN: a lookup that should keep each left row once. */
   left: boolean
+  /** The query block groups its rows on keys that never read the joined side: the joined rows
+   *  are aggregated back to the other side's grain (a date spine LEFT JOIN facts, then GROUP BY day). */
+  aggregated?: boolean
+}
+
+/** Start and end offsets of the query block (paren level) around `index`. */
+function enclosingBlock(sql: string, index: number): [number, number] {
+  let start = 0
+  for (let i = index - 1, depth = 0; i >= 0; i--) {
+    if (sql[i] === ")") depth++
+    else if (sql[i] === "(" && depth-- === 0) {
+      start = i + 1
+      break
+    }
+  }
+  let end = sql.length
+  for (let i = index, depth = 0; i < sql.length; i++) {
+    if (sql[i] === "(") depth++
+    else if (sql[i] === ")" && depth-- === 0) {
+      end = i
+      break
+    }
+  }
+  return [start, end]
+}
+
+/** `s` with nested parentheses blanked, same length (one character per code unit). */
+function blankNested(s: string): string {
+  let depth = 0
+  let out = ""
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i]
+    if (ch === "(") depth++
+    out += depth > 0 ? " " : ch
+    if (ch === ")") depth = Math.max(0, depth - 1)
+  }
+  return out
+}
+
+const AGGREGATE_CALL = /\b(?:count|count_if|sum|avg|min|max|median|any_value|array_agg|listagg|string_agg|group_concat)\s*\(/gi
+
+/** True when the block around `index` aggregates the joined rows back to the other side's
+ *  grain: a GROUP BY whose keys are named and none reads `alias`, and aggregates whose
+ *  arguments read only `alias` (a date spine `LEFT JOIN` facts: `count(orders.id)` per day).
+ *  An aggregate over the other side's columns (`sum(lines.quantity)`) would be multiplied by
+ *  the join, and keys or arguments that cannot be told (`group by all`, positions, unqualified
+ *  columns) keep the finding: false. */
+function aggregatedAway(sql: string, index: number, alias: string): boolean {
+  const [start, end] = enclosingBlock(sql, index)
+  const block = stripSqlComments(sql.slice(start, end))
+  const top = blankNested(block)
+  const g = /\bgroup\s+by\b/i.exec(top)
+  const sel = /\bselect\b/i.exec(top)
+  const from = /\bfrom\b/i.exec(top)
+  if (!g || !sel || !from || from.index < sel.index) return false
+  const afterBy = g.index + g[0].length
+  const stop = /\b(?:having|qualify|order\s+by|limit|window|union)\b/i.exec(top.slice(afterBy))
+  const keys = block.slice(afterBy, stop ? afterBy + stop.index : block.length)
+  if (/^\s*all\b/i.test(keys) || /^[\s\d,]*$/.test(keys)) return false
+  const own = new RegExp(String.raw`\b${alias}\s*\.`, "i")
+  if (own.test(keys)) return false
+  // Every aggregate in the select list reads only the joined side, and one does read it.
+  const list = block.slice(sel.index + sel[0].length, from.index)
+  let readsJoined = false
+  for (const m of list.matchAll(AGGREGATE_CALL)) {
+    const args = parenBody(list, m.index! + m[0].length - 1).replace(/'(?:[^']|'')*'/g, "''")
+    const refs = [...args.matchAll(/\b([A-Za-z_]\w*)\s*\.\s*[A-Za-z_"`]/g)].map((r) => r[1].toLowerCase())
+    const bare = args.replace(/\b[A-Za-z_]\w*\s*\.\s*[A-Za-z_]\w*/g, " ").replace(/\b(?:distinct|as|case|when|then|else|end|null|and|or|not|is|in|cast|int|integer|numeric|decimal|float|varchar|string|date|timestamp)\b/gi, " ")
+    // An unqualified column could be either side's.
+    if (/\b[A-Za-z_]\w*\b(?!\s*\()/.test(bare)) return false
+    if (refs.some((r) => r !== alias)) return false
+    if (refs.length) readsJoined = true
+  }
+  return readsJoined
 }
 
 /** `text` without `--`, `/* *\/` and `{# #}` comments (quoted strings kept whole): a join
@@ -1218,7 +1315,13 @@ export function joinTargets(sql: string, added: string[]): JoinTarget[] {
       }
     }
     if (keys.size)
-      out.push({ model, keys: [...keys], join: stripSqlComments(text).replace(/\s+/g, " ").trim().slice(0, 160), left: !!m[1] })
+      out.push({
+        model,
+        keys: [...keys],
+        join: stripSqlComments(text).replace(/\s+/g, " ").trim().slice(0, 160),
+        left: !!m[1],
+        ...(aggregatedAway(sql, m.index!, alias) ? { aggregated: true } : {}),
+      })
   }
   return out
 }

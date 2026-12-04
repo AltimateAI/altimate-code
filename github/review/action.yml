@@ -248,6 +248,11 @@ runs:
         BASE="${IN_BASE:-$EVENT_BASE}"
         BASE="${BASE#origin/}"
         if [[ -z "$BASE" ]]; then echo "::warning::No base branch known; skipping the base compile."; exit 0; fi
+        # The same ref rules again once `origin/` is stripped (`origin/-x` becomes `-x`).
+        if [[ "$BASE" == -* || "$BASE" == +* || "$BASE" == *:* ]]; then
+          echo "::warning::base must be a plain git ref (no leading - or +, no :); skipping the base compile."
+          exit 0
+        fi
         git fetch --no-tags origin "+refs/heads/$BASE:refs/remotes/origin/$BASE" >/dev/null 2>&1 || true
         MB="$(git merge-base "origin/$BASE" HEAD 2>/dev/null || git merge-base "$BASE" HEAD 2>/dev/null || true)"
         if [[ -z "$MB" && "$(git rev-parse --is-shallow-repository)" == "true" ]]; then

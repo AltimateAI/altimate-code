@@ -10,6 +10,7 @@ import {
   mergeRepeats,
   findingOrigin,
   repeatGroupId,
+  publicEvidence,
   SEVERITY_ORDER,
 } from "./finding"
 import {
@@ -38,6 +39,7 @@ import {
   type VerdictEnvelope,
   type FailureCategory,
   buildEnvelope,
+  computeIdealVerdict,
   signEnvelope,
   verdictEligible,
 } from "./verdict"
@@ -85,7 +87,7 @@ import {
   selectAiFilesByQuota,
   untilAborted,
 } from "./ai-review"
-import { ruleTier } from "./rule-tiers"
+import { overrideTier, ruleTier } from "./rule-tiers"
 import { type RulesOff, hiddenByRulesOff } from "./rules-off"
 import { type RuleVerifierStatus, type RuleVerifyInput, skippedRuleVerifier } from "./ai-verify-rules"
 import { hasInternalFailure, reportFailure } from "./failure"
@@ -97,6 +99,7 @@ import {
   isPackageProject,
   jinjaFindings,
   joinTargets,
+  type JoinTarget,
   missingRefFindings,
   modelConfigFindings,
   packageLockFindings,
@@ -120,7 +123,7 @@ import { type MacroCard, type ModelCard, attachContextCards } from "./ai-context
 import { type AiSwitches, switchOn } from "./ai-switches"
 import { isAiOtherFile, isCiOrEnvFile } from "./ai-other-files"
 import { AI_PYTHON_KIND, isAiPythonFile } from "./ai-python-files"
-import { type Convention, type ConventionRecord, conventionTexts } from "./conventions"
+import { type Convention, type ConventionRecord, conventionTexts, isConventionFile } from "./conventions"
 import type { ColumnReach } from "../native/dbt/column-reach"
 
 const AI_SUPPORTING_KINDS = new Set(["macro", "test", "snapshot", "schema_yml", "source_yml", "seed", "project_config"])
@@ -219,6 +222,10 @@ export interface CheckResult {
    * checks to the AST lint and suppresses the fragile regex twins.
    */
   ran?: boolean
+  /** A relation the SQL reads has no documented columns (manifest-derived schema): its column references were not verified. */
+  unresolvedColumns?: boolean
+  /** The manifest-derived schema has yml columns without `data_type` (typed as text for the engine). */
+  untypedColumns?: boolean
 }
 
 /** High-level engine surface the orchestrator depends on. */
@@ -786,7 +793,7 @@ async function qualityLane(
   /** True when `sql` is the raw file; compiled-SQL line numbers do not exist in the PR's file. */
   linesMatchFile = false,
   /** Where a validation the engine could not complete is recorded instead of read as clean. */
-  report?: { engineError: (message: string) => void },
+  report?: { engineError: (message: string) => void; abstain?: (reason: string) => void },
 ): Promise<Finding[]> {
   if (!sql || file.status === "deleted") return []
   const model = modelNameFromPath(file.path)
@@ -798,6 +805,8 @@ async function qualityLane(
   // and core returns only the findings new relative to it. The structural /
   // parsing comparison lives in the AST engine, not this plumbing layer.
   const check = await runner.check(sql, dialect, oldSql)
+  if (check.unresolvedColumns) report?.abstain?.(UNRESOLVED_COLUMNS_REASON)
+  let untypedListed = false
   for (const issue of check.issues ?? []) {
     // dbt-context tuning of the generic core lint ("what NOT to flag"):
     // dbt models are SELECT definitions, not standalone queries — a missing
@@ -819,7 +828,12 @@ async function qualityLane(
     // in public output. Unresolved columns and tables are kept.
     const msg = String(issue.message ?? "")
     if (rule === "validate" && ENGINE_LIMIT_MESSAGE.test(msg)) {
-      report?.engineError(msg)
+      // Over yml columns with no `data_type` the planner's type error is a gap in what the
+      // review knows (it typed them as text), not a fault: listed, with the fix.
+      if (check.untypedColumns && PLANNING_ERROR.test(msg)) {
+        if (!untypedListed) report?.abstain?.(UNTYPED_COLUMNS_REASON)
+        untypedListed = true
+      } else report?.engineError(msg)
       continue
     }
     // SQL that does not parse (syntax or tokenization) would fail in the warehouse too: a
@@ -872,8 +886,14 @@ async function qualityLane(
  */
 // `unbalanced_quote` is kept: an unterminated literal is certain, not a parser gap.
 const INJECTION_RULE = /injection/
+export const UNTYPED_COLUMNS_REASON =
+  "the SQL check could not type the columns this model reads: add `data_type` to those columns in yml"
+export const UNRESOLVED_COLUMNS_REASON =
+  "column references were not checked: a relation this model reads has no columns documented in yml"
 const SYNTAX_MESSAGE = /^syntax error|\bsql parser error\b|\b(parse|syntax) error at line \d|\btokeni[sz]ation error\b|\bfailed to parse\b/i
 const ENGINE_LIMIT_MESSAGE = /^(error during planning|execution error|this feature is not implemented)/i
+/** The engine's planner rejected the SQL (a type it could not coerce, say). */
+export const PLANNING_ERROR = /^error during planning\b/i
 
 async function lexicalLane(file: ChangedFile & { kind: string }, runner: ReviewRunner): Promise<Finding[]> {
   if (!runner.lexicalScan || file.status === "deleted") return []
@@ -1004,6 +1024,8 @@ async function columnBreakageLane(
       evidence: { tool: "altimate_core.column_lineage", result: { removed, brokenBy: Object.fromEntries([...brokenBy].map(([k, v]) => [k, [...v]])) } },
       ruleKey: `lineage_breakage:column-removed`,
       rule: "altimate-core.column-lineage:removed-columns",
+      // Anchored on the removed line, so the finding that decides the verdict is the one posted there.
+      ...removedColumnAnchor(file.diff, [...brokenBy.keys()]),
     }),
   ]
 }
@@ -1155,7 +1177,13 @@ const NOT_FINAL = /(^|\/)(intermediate|staging|base)\/|(^|\/)(int|stg|base)_[^/]
  *  the `models:` entry with that name (all its versions), or a versioned
  *  model's file name (`orders_v2` → `orders`, version 2). Unparsable files
  *  declare nothing. */
-export function ymlModelColumns(texts: string[], model: string): Set<string> {
+export function ymlModelColumns(
+  texts: string[],
+  model: string,
+  /** The manifest node's name and version, when known: matched as such, so a version's
+   *  `defined_in` file name never selects another version. */
+  identity?: { name: string; version?: string | number },
+): Set<string> {
   const out = new Set<string>()
   const target = model.toLowerCase()
   const names = (cols: unknown) => {
@@ -1173,13 +1201,17 @@ export function ymlModelColumns(texts: string[], model: string): Set<string> {
       const name = String(m?.name ?? "").toLowerCase()
       if (!name) continue
       const versions: any[] = Array.isArray(m.versions) ? m.versions : []
-      if (name === target) {
+      const wanted = identity?.version === undefined ? undefined : String(identity.version).toLowerCase()
+      if (identity ? name === identity.name.toLowerCase() && wanted === undefined : name === target) {
         names(m.columns)
         for (const v of versions) names(v?.columns)
         continue
       }
-      const v = versions.find(
-        (v) => `${name}_v${String(v?.v ?? "").toLowerCase()}` === target || String(v?.defined_in ?? "").toLowerCase() === target,
+      if (identity && name !== identity.name.toLowerCase()) continue
+      const v = versions.find((v) =>
+        identity
+          ? String(v?.v ?? "").toLowerCase() === wanted
+          : `${name}_v${String(v?.v ?? "").toLowerCase()}` === target || String(v?.defined_in ?? "").toLowerCase() === target,
       )
       if (v) {
         // A version inherits the model's columns through `include` (default
@@ -1213,7 +1245,7 @@ export function ymlModelColumns(texts: string[], model: string): Set<string> {
 async function consumerContractLane(
   ctx: ModelContext,
   runner: ReviewRunner,
-  opts: { checkContractColumns: boolean; changedYmlText: () => Promise<string[]>; abstain: (reason: string) => void },
+  opts: { checkContractColumns: boolean; changedYmlText: () => Promise<string[] | undefined>; abstain: (reason: string) => void },
 ): Promise<Finding[]> {
   if (!runner.modelConsumers) return []
   const model = modelNameFromPath(ctx.file.path)
@@ -1289,9 +1321,15 @@ async function consumerContractLane(
     // A column the PR declares for THIS model in a changed yml is declared even
     // when the manifest predates the PR; another model's columns never count.
     // Matched by the manifest node's own name and version: a version with
-    // `defined_in` lives in a file named otherwise.
-    const key = consumers.name ? (consumers.version ? `${consumers.name}_v${consumers.version}` : consumers.name) : model
-    const inChangedYml = ymlModelColumns(await opts.changedYmlText(), key)
+    // `defined_in` lives in a file named otherwise, and that name never selects another version.
+    const ymlTexts = await opts.changedYmlText()
+    if (ymlTexts === undefined) {
+      opts.abstain("a schema file this PR changes could not be read, so the new columns were not checked against the enforced contract")
+      return out
+    }
+    const inChangedYml = consumers.name
+      ? ymlModelColumns(ymlTexts, model, { name: consumers.name, version: consumers.version })
+      : ymlModelColumns(ymlTexts, model)
     const missing = added.filter((c) => !declared.has(c) && !inChangedYml.has(c))
     if (missing.length)
       out.push(
@@ -1312,6 +1350,48 @@ async function consumerContractLane(
       )
   }
   return out
+}
+
+const LINEAGE_REMOVED = "altimate-core.column-lineage:removed-columns"
+const CONSUMER_REMOVED = "dbt.manifest:removed-columns-declared-consumers"
+
+/**
+ * One removed column, one report: when a model's removal both breaks a downstream model
+ * (column lineage, critical) and drops a column from a model with declared consumers (a
+ * warning), the warning is folded into the critical finding, which names the declared
+ * consumers too. The critical one decides the verdict either way; it is the one posted.
+ */
+export function foldConsumerDuplicates(findings: Finding[]): Finding[] {
+  const removedOf = (f: Finding) => {
+    const r = (f.evidence?.result as { removed?: unknown } | undefined)?.removed
+    return Array.isArray(r) ? r.map(String) : []
+  }
+  const lineage = new Map(findings.filter((f) => f.rule === LINEAGE_REMOVED).map((f) => [f.file, f]))
+  if (!lineage.size) return findings
+  const folded = new Map<string, Finding>()
+  const out = findings.filter((f) => {
+    const l = f.rule === CONSUMER_REMOVED ? lineage.get(f.file) : undefined
+    if (!l || !removedOf(f).some((c) => removedOf(l).includes(c))) return true
+    folded.set(f.file, f)
+    return false
+  })
+  if (!folded.size) return findings
+  return out.map((f) => {
+    const c = f.rule === LINEAGE_REMOVED ? folded.get(f.file) : undefined
+    if (!c) return f
+    const cr = (c.evidence?.result ?? {}) as Record<string, unknown>
+    return {
+      ...f,
+      body: `${f.body} ${c.body}`,
+      evidence: {
+        ...f.evidence!,
+        result: {
+          ...(f.evidence!.result as object),
+          declaredConsumers: { removed: removedOf(c), exposures: cr.exposures, contractEnforced: cr.contractEnforced },
+        },
+      },
+    }
+  })
 }
 
 /**
@@ -1801,6 +1881,13 @@ function withoutAiFailures(all: RunnerFailure[], ai: Map<string, number>): Runne
   })
 }
 
+/** An unchanged seed as graph context: its header and how many data rows were left out. */
+function seedSummary(content: string): string {
+  const [header = "", ...rows] = content.replace(/\n$/, "").split("\n")
+  const n = rows.filter((r) => r.trim()).length
+  return `${header}\n(${n} data row(s) not sent)`
+}
+
 async function aiGraphContext(
   paths: string[],
   runner: ReviewRunner,
@@ -1817,7 +1904,10 @@ async function aiGraphContext(
         continue
       }
       const content = await getContent(p.path, "new").catch(() => undefined)
-      if (content) out.push({ path: p.path, kind: p.kind, name: p.name, forPaths: p.forPaths, content })
+      if (!content) continue
+      // A seed's rows can be personal data: its header and row count only, as for a changed seed.
+      const seed = p.kind === "seed" || /\.csv$/i.test(p.path)
+      out.push({ path: p.path, kind: p.kind, name: p.name, forPaths: p.forPaths, content: seed ? seedSummary(content) : content })
     }
     return out
   } catch {
@@ -1888,9 +1978,16 @@ async function joinKeyUniquenessLane(ctx: ModelContext, runner: ReviewRunner): P
   const added = (ctx.file.diff ?? "").split("\n").filter((l) => l.startsWith("+") && !l.startsWith("+++")).map((l) => l.slice(1))
   const out: Finding[] = []
   const model = modelNameFromPath(ctx.file.path)
+  // The base's joins, matched by joined model, LEFT-ness and key set: a join the PR only
+  // reformats or moves is not new.
+  const before = ctx.oldSql ? joinTargets(ctx.oldSql, ctx.oldSql.split("\n")) : []
+  const sameJoin = (a: JoinTarget, b: JoinTarget) =>
+    a.model === b.model && a.left === b.left && a.keys.length === b.keys.length && a.keys.every((k) => b.keys.includes(k))
   for (const t of joinTargets(ctx.newSql, added)) {
     // Unknown to the manifest (a package model, a typo): nothing to compare against.
     if (!t.left || !(await runner.modelConfig(t.model))) continue
+    // Joined rows aggregated back to the left side's grain: the fan-out is the intent.
+    if (t.aggregated || before.some((b) => sameJoin(b, t))) continue
     const declared = (await runner.declaredUniqueKeys(t.model)).filter((k) => k.length)
     if (!declared.length || declared.some((k) => k.every((c) => t.keys.includes(c.toLowerCase())))) continue
     out.push(
@@ -1899,7 +1996,7 @@ async function joinKeyUniquenessLane(ctx: ModelContext, runner: ReviewRunner): P
         category: "fanout",
         title: `${model}: LEFT JOIN key on ${inlineCode(t.model)} isn't its declared unique key`,
         body:
-          `${inlineCode(t.join)} matches ${inlineCode(t.model)} on [${ticks(t.keys)}], but its uniqueness tests cover ` +
+          `This LEFT JOIN matches ${inlineCode(t.model)} on [${ticks(t.keys)}], but its uniqueness tests cover ` +
           `${declared.map((k) => `[${ticks(k)}]`).join(", ")}, which the join doesn't fully constrain.` +
           ` If a key repeats there, this join multiplies rows. Add a \`unique\` / \`unique_combination_of_columns\` test on the join key, or join on the declared key.`,
         file: ctx.file.path,
@@ -2651,6 +2748,11 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
       }
     }),
   )
+  // The map filled in completion order: re-order it by path, so every later lane and the
+  // AI lane's file selection see the same order on every run of the same commit.
+  const settledCtx = [...ctxByPath.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+  ctxByPath.clear()
+  for (const [p, ctx] of settledCtx) ctxByPath.set(p, ctx)
 
   // A run is degraded when model files exist but none resolved against a manifest.
   // Nothing to resolve (yml-only, pure moves) is not a lint-only run.
@@ -2729,13 +2831,14 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   }
   const prText = [input.prTitle, input.prBody].filter(Boolean).join("\n")
   // New content of the PR's changed schema files, read once and only if a lane asks.
-  let ymlText: Promise<string[]> | undefined
+  // Undefined when a changed schema file could not be read: what it declares is unknown, not empty.
+  let ymlText: Promise<string[] | undefined> | undefined
   const changedYmlText = () =>
     (ymlText ??= Promise.all(
       reviewable
         .filter((f) => f.kind === "schema_yml" && f.status !== "deleted")
-        .map((f) => (getContent?.(f.path, "new") ?? Promise.resolve(undefined)).then((t) => t ?? "").catch(() => "")),
-    ))
+        .map((f) => (getContent ? Promise.resolve(getContent(f.path, "new")).catch(() => undefined) : Promise.resolve("" as string | undefined))),
+    ).then((texts) => (texts.some((t) => t === undefined) ? undefined : (texts as string[]))))
 
   const all: Finding[][] = []
   // Files where the diff-scoped PII classifier completed (looked at the change),
@@ -2983,6 +3086,7 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
             if (prev) prev.count++
             else validationErrors.push({ method: "check", reason: failure.message, count: 1, category: "engine_error" })
           },
+          abstain: (reason) => unverified.push({ path: ctx.file.path, reason, kind: "abstained" }),
         }),
       )
     if (lanes.has("semantic_change")) {
@@ -3249,12 +3353,20 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   }
 
   // An `adapter.dispatch` call that now passes a keyword some `<adapter>__` variant in the repo doesn't take.
-  // A failed search finds no variants, so the rule stays silent.
+  // A search that failed leaves the variants unknown: the call is listed as not checked.
   const dispatchVariantFindings = async (file: ChangedFile, newSql: string): Promise<Finding[]> => {
     if (!/\badapter\.dispatch\b/.test(newSql)) return []
     const texts = new Map<string, string>([[file.path, newSql]])
     for (const name of new Set([...newSql.matchAll(/\badapter\.dispatch\s*\(\s*['"](?:\w+\.)?(\w+)['"]/g)].map((m) => m[1]))) {
-      const hits = (await searchFiles(`__${name}(`, (p) => /\.sql$/i.test(p))) ?? []
+      const hits = input.grepFiles ? await searchFiles(`__${name}(`, (p) => /\.sql$/i.test(p)) : []
+      if (hits === undefined) {
+        unverified.push({
+          path: file.path,
+          reason: "the repository could not be searched for this macro's `adapter.dispatch` variants, so the keywords it passes were not checked",
+          kind: "abstained",
+        })
+        return []
+      }
       for (const path of new Set(hits.map((h) => h.path)))
         if (!texts.has(path)) texts.set(path, (await Promise.resolve(getContent?.(path, "new")).catch(() => undefined)) ?? "")
     }
@@ -3520,12 +3632,12 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     return docLookups.get(name)!
   }
   // The project keeps docs blocks of its own (a `{% docs x %}` in its `.md` files, outside the
-  // installed packages): a file's first `doc()` can then be checked. A failed search stays silent.
-  let docsAny: Promise<boolean> | undefined
+  // installed packages): a file's first `doc()` can then be checked. Undefined when the search failed.
+  let docsAny: Promise<boolean | undefined> | undefined
   const projectHasDocs = () =>
     (docsAny ??= searchFiles("docs ", (p) => /\.md$/i.test(p) && !p.startsWith(installPath))
-      .then((hits) => !!hits?.some((h) => /\{%-?\s*docs\s+\w+\s*-?%\}/.test(h.text)))
-      .catch(() => false))
+      .then((hits) => (hits === undefined ? undefined : hits.some((h) => /\{%-?\s*docs\s+\w+\s*-?%\}/.test(h.text))))
+      .catch(() => undefined))
 
   // schema.yml-level detectors (test removal) — run on changed YAML files
   // regardless of tier, since deleting a guardrail test is always worth flagging.
@@ -3649,7 +3761,7 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   // The regex portability catalog defers to core for these (single source);
   // regex still covers functions core didn't flag (dialect-suppressed / not in
   // core's set) plus reserved words / types / operators that L033 doesn't do.
-  const flat = all.flat()
+  const flat = foldConsumerDuplicates(all.flat())
   // An undecided (unknown-confidence) finding never stands in for another: it
   // may not block, so a regex twin it dropped could hide a blocking exposure.
   const schemaPiiFiles = new Set(
@@ -3937,7 +4049,7 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   // built. `notPostedOn` stays empty until the AI lane has answered.
   let notPostedOn = new Set<string>()
   const hiddenReason = (f: Finding): "rule_off" | "not_posted" | undefined =>
-    ruleTier(f.rule, input.config.rules) === "off"
+    ruleTier(f.rule, input.config.rules, dialect) === "off"
       ? "rule_off"
       : notPostedOn.has(f.file) && hiddenByRulesOff(f, input.rulesOff?.ids)
         ? "not_posted"
@@ -3946,23 +4058,19 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     let out = dedupe(list)
       .filter((f) => !exclusionReason(f, input.rubric))
       .map((f) => {
-        // The matched source text some lanes record, quoted as evidence. It is
-        // PR text: URL userinfo and credential-shaped values are masked before
-        // it reaches the envelope or the comment.
+        // The matched source text some lanes record, used to anchor the finding. It is
+        // PR text: URL userinfo and credential-shaped values are masked. It never reaches
+        // posted text or the envelope (`publicEvidence`).
         const line = (f.evidence?.result as { line?: unknown } | undefined)?.line
         if (typeof line !== "string") return f
-        const masked = maskForAi(line)!
-        const evidence = { ...f.evidence!, result: { ...(f.evidence!.result as object), line: masked } }
-        return line.trim() && !f.evidenceLine
-          ? { ...f, evidence, evidenceLine: masked.trim().slice(0, 200) }
-          : { ...f, evidence }
+        return { ...f, evidence: { ...f.evidence!, result: { ...(f.evidence!.result as object), line: maskForAi(line)! } } }
       })
     // Per-rule posting policy: `off` rules are dropped from what is shown (and
     // so never ground the AI lane), unless `keepOff` asks for them (the verdict
     // and the withheld counts); the rest are marked for inline or summary-only posting.
     out = out
       .filter((f) => keepOff || !hiddenReason(f))
-      .map((f) => ({ ...f, tier: ruleTier(f.rule, input.config.rules) === "inline" ? ("inline" as const) : ("summary" as const) }))
+      .map((f) => ({ ...f, tier: ruleTier(f.rule, input.config.rules, dialect) === "inline" ? ("inline" as const) : ("summary" as const) }))
     // Cross-engine portability advice from the regex catalog is noise for a
     // project that runs on one known engine. Core's dialect-aware check (a
     // function missing on THIS engine) is a real error and is kept.
@@ -4004,10 +4112,13 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     // Macros, data tests, snapshots, yml and seeds carry defects no model diff shows.
     // Seeds go as a diff only: the full CSV is data, not logic. Their text is masked
     // (URL userinfo, credential-shaped values) before it leaves for the provider.
-    const supporting = reviewable.filter(
-      // A file whose name says it can hold credentials (connection profiles, env files, keys) is never sent.
-      (f) => AI_SUPPORTING_KINDS.has(f.kind) && f.status !== "deleted" && !mayHoldCredentials(f.path),
-    )
+    const byPath = (a: { path: string }, b: { path: string }) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0)
+    const supporting = reviewable
+      .filter(
+        // A file whose name says it can hold credentials (connection profiles, env files, keys) is never sent.
+        (f) => AI_SUPPORTING_KINDS.has(f.kind) && f.status !== "deleted" && !mayHoldCredentials(f.path),
+      )
+      .sort(byPath)
     const contents = await Promise.all(
       supporting.map((f) => (f.kind === "seed" ? undefined : getContent?.(f.path, "new")?.catch(() => undefined))),
     )
@@ -4019,7 +4130,8 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     // context lines and the head content, so a PR that removes a secret from such a file does
     // not send it. Never credential-named files, CI workflows, compose files or env files
     // (`isCiOrEnvFile`), nor the user's exclusions.
-    const optIn: Array<{ f: ChangedFile; kind: string }> = []
+    // `rank` keeps the groups in order (other files, then Python inside the project, then outside it).
+    const optIn: Array<{ f: ChangedFile; kind: string; rank: number }> = []
     if (switchOn("otherFiles", input.aiSwitches)) {
       const root = input.layout?.root
       for (const f of reviewable)
@@ -4027,12 +4139,15 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
           isAiOtherFile(f) &&
           !mayHoldCredentials(f.path) &&
           !isCiOrEnvFile(f.path) &&
+          // A team convention file is read from the base only; its PR version is never sent.
+          !isConventionFile(f.path) &&
           (root === undefined || relativeToRoot(f.path, root) !== undefined)
         )
-          optIn.push({ f, kind: f.kind })
+          optIn.push({ f, kind: f.kind, rank: 0 })
     }
     if (switchOn("pythonFiles", input.aiSwitches)) {
       const queued = new Set([...aiFiles.map((f) => f.path), ...optIn.map((o) => o.f.path)])
+      const inProject = new Set(reviewable.map((f) => f.path))
       for (const f of [...reviewable, ...(input.aiOutsideFiles ?? [])])
         if (
           isAiPythonFile(f) &&
@@ -4042,9 +4157,10 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
           !queued.has(f.path)
         ) {
           queued.add(f.path)
-          optIn.push({ f, kind: AI_PYTHON_KIND })
+          optIn.push({ f, kind: AI_PYTHON_KIND, rank: inProject.has(f.path) ? 1 : 2 })
         }
     }
+    optIn.sort((a, b) => a.rank - b.rank || byPath(a.f, b.f))
     const optInContents = await Promise.all(
       optIn.map(({ f }) =>
         getContent?.(f.path, "new")?.catch((err) => {
@@ -4163,8 +4279,14 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
       }
       const outsidePaths = new Set((input.aiOutsideFiles ?? []).map((f) => f.path))
       aiReviewedOutside = [...aiReviewed].filter((p) => outsidePaths.has(p))
-      // Defense in depth: the AI never blocks, regardless of what it returns.
-      for (const f of aiFindings) merged.push(f.severity === "critical" ? { ...f, severity: "warning" } : f)
+      // Defense in depth: the AI never blocks, regardless of what it returns, and an AI finding
+      // never takes a deterministic finding's id (a replayed envelope can carry any id): it would
+      // replace that finding in the dedupe, in the posted list and in the verdict.
+      const deterministicIds = new Set(merged.map((f) => f.id))
+      for (const f of aiFindings) {
+        if (deterministicIds.has(f.id)) continue
+        merged.push(f.severity === "critical" ? { ...f, severity: "warning" } : f)
+      }
     } catch (err) {
       // A failed AI lane must never fail the review — but it must say so.
       aiStatus = laneGuard.signal.aborted
@@ -4208,13 +4330,12 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   // The rule verifier: catalog findings the review would post, after the AI
   // lane answered. Only a refutation grounded in a tool result of its batch
   // hides one (ai-verify-rules.ts); engine, critical and AI findings are never
-  // sent, nor a merged comment with an AI member, nor a file whose name or
-  // text can hold credentials (the AI lane's screen).
-  const mixedGroups = new Set(allInstances.filter((f) => findingOrigin(f) === "ai").map(repeatGroupId))
-  const inMixed = (f: Finding) => mixedGroups.has(f.id) || mixedGroups.has(repeatGroupId(f))
+  // sent (an AI finding never merges into a rule finding's comment, see
+  // `mergeRepeats`), nor a file whose name or text can hold credentials (the
+  // AI lane's screen).
   const screenedOut = (p: string) => mayHoldCredentials(p) || (laneText.get(p) ?? []).some((t) => holdsCredentials(t))
   const ruleCandidates = findings.filter(
-    (f) => findingOrigin(f) === "catalog" && f.severity !== "critical" && !inMixed(f) && !screenedOut(f.file),
+    (f) => findingOrigin(f) === "catalog" && f.severity !== "critical" && !screenedOut(f.file),
   )
   let ruleVerifier: RuleVerifierStatus | undefined
   const refuted = new Set<string>()
@@ -4278,8 +4399,16 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
       if (w.at.length < 5 && !w.at.includes(loc)) w.at.push(loc)
     }
     w.findings.push({ id: f.id, file: f.file, ...(f.startLine ? { line: f.startLine } : {}), severity: f.severity, verdict: counts })
+    // Off by the default tier table, not by a `rules:` entry: the banner says so.
+    if (reason === "rule_off" && !overrideTier(rule, input.config.rules)) w.byDefault = true
     withheldBy.set(key, w)
   }
+  // Whether the hidden findings decide anything: the verdict without them differs.
+  const withheldDecides =
+    withheldBy.size > 0
+      ? computeIdealVerdict(verdictFindings.filter((f) => !withheldReason(f)), input.rubric) !==
+        computeIdealVerdict(verdictFindings, input.rubric)
+      : undefined
   const withheld: Withheld[] = [...withheldBy.values()]
     .map(({ at, ...w }) => ({ ...w, ...(at.length ? { at } : {}) }))
     .sort((a, b) => a.rule.localeCompare(b.rule) || (a.reason ?? "").localeCompare(b.reason ?? ""))
@@ -4345,9 +4474,10 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     internalFailure,
     ai: aiStatus,
     policy: input.policy,
-    findings,
+    findings: findings.map(publicEvidence),
     verdictFindings,
     withheld,
+    withheldDecides,
     tier,
     mode: input.mode,
     rubric: input.rubric,

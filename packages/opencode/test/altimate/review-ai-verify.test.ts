@@ -1,4 +1,4 @@
-import { describe, test, expect, spyOn, mock, afterEach } from "bun:test"
+import { describe, test, expect, spyOn, mock, afterEach, beforeEach } from "bun:test"
 import { streamText, tool, type ModelMessage } from "ai"
 import { MockLanguageModelV3 } from "ai/test"
 import z from "zod"
@@ -47,6 +47,11 @@ import { runReview, type ReviewRunner } from "../../src/altimate/review/orchestr
 import { DEFAULT_REVIEW_CONFIG } from "../../src/altimate/review/config"
 import { DEFAULT_RUBRIC } from "../../src/altimate/review/rubric"
 import { Provider } from "../../src/provider/provider"
+
+// The core prompt runs for real: re-register the engine in case another file called `Dispatcher.reset()`.
+beforeEach(async () => {
+  ;(await import("../../src/altimate/native/altimate-core")).registerAll()
+})
 
 /**
  * The dbt-grounded verifier: an opt-in second model call that tries to refute
@@ -508,7 +513,9 @@ describe("triage (first match wins)", () => {
     )
     expect(res.findings.map((x) => x.title)).toEqual([a.title, b.title, d.title])
     const [va, vb, vd] = res.findings
-    expect(va.body).toBe(`${a.body}\n\nVerified: ${M.evidence}`)
+    // The verifier's evidence is recorded, never added to the posted body.
+    expect(va.body).toBe(a.body)
+    expect((va.evidence?.result as any).verification.evidence).toBe(M.evidence)
     expect(va.severity).toBe(a.severity)
     expect(va.evidence?.tool).toBe("ai-review")
     expect((va.evidence?.result as any).confidence).toBe("medium")
@@ -675,7 +682,8 @@ describe("runAiVerify: the bounded tool loop", () => {
     ])
     expect(findings).toHaveLength(1)
     expect((findings[0].evidence?.result as any).verification).toMatchObject({ decision: "keep", rule: "verified" })
-    expect(findings[0].body).toContain("Verified: line 11")
+    expect(findings[0].body).not.toContain("Verified:")
+    expect((findings[0].evidence?.result as any).verification.evidence).toContain("line 11")
     expect(status).toMatchObject({
       state: "ok",
       turns: 1,
@@ -1097,7 +1105,7 @@ describe("runAiVerify: the bounded tool loop", () => {
     mkdirSync(path.join(tmp.path, "models"))
     writeFileSync(path.join(tmp.path, "models", "a.sql"), "select amount from t\n")
     run("add", ".")
-    run("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init")
+    run("-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgsign=false", "commit", "-qm", "init")
     expect(await grepFixedAt(tmp.path, "HEAD", "amount", ["models"])).toEqual([{ path: "models/a.sql", line: 1, text: "select amount from t" }])
     expect(await grepFixedAt(tmp.path, "HEAD", "nothing_here", ["models"])).toEqual([])
     expect(await grepFixedAt(tmp.path, "no-such-ref", "amount", ["models"])).toBeUndefined()
@@ -1111,7 +1119,7 @@ describe("runAiVerify: the bounded tool loop", () => {
     mkdirSync(path.join(tmp.path, "models", "café"), { recursive: true })
     writeFileSync(path.join(tmp.path, "models", "café", "a.sql"), "select amount from t\n")
     run("add", ".")
-    run("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init")
+    run("-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgsign=false", "commit", "-qm", "init")
     for (const ref of ["HEAD", undefined])
       expect(await grepFixedAt(tmp.path, ref, "amount", ["models"])).toEqual([{ path: "models/café/a.sql", line: 1, text: "select amount from t" }])
   })

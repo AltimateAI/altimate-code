@@ -2,7 +2,7 @@
 // in a tool result of its batch, never engine, critical or AI findings), that no outcome changes the
 // verdict, what it sends, its deadline, its note, and where its failures are reported. Every model
 // call is a stub; no network.
-import { describe, test, expect, spyOn, afterEach, mock } from "bun:test"
+import { describe, test, expect, spyOn, afterEach, mock, beforeEach } from "bun:test"
 import { writeFileSync } from "fs"
 import path from "path"
 import { tmpdir } from "../fixture/fixture"
@@ -27,6 +27,11 @@ import { Telemetry } from "../../src/altimate/telemetry"
 import { reviewExitCode } from "../../src/cli/cmd/review"
 import type { AiReviewInput, AiReviewResult } from "../../src/altimate/review/ai-review"
 import type { VerdictEnvelope } from "../../src/altimate/review/verdict"
+
+// The core prompt runs for real: re-register the engine in case another file called `Dispatcher.reset()`.
+beforeEach(async () => {
+  ;(await import("../../src/altimate/native/altimate-core")).registerAll()
+})
 
 afterEach(() => mock.restore())
 
@@ -366,20 +371,24 @@ describe("verdict independence: no rule-verifier outcome changes the gate", () =
     expect(env.withheld?.some((w) => w.reason === "refuted")).toBeFalsy()
   })
 
-  test("a merged comment with an AI member is never sent, so it is never hidden", async () => {
+  test("an AI twin of a rule finding never merges with it: the rule finding is sent on its own, the AI twin never", async () => {
     const first = await review(MIX, { verifier: null })
     const union = first.findings.find((f) => f.rule === "rule-catalog:union-select-star")!
     const twin = makeFinding({ ...union, id: undefined, evidence: { tool: "ai-review", result: {} }, rule: undefined } as any)
-    let sent: string[] = []
+    let sent: Finding[] = []
     const env = await review(MIX, {
       ai: [twin],
       verifier: async (input, d) => {
-        sent = input.findings.map((f) => f.title)
+        sent = input.findings
         return VERIFIERS[1][1]()(input, d)
       },
     })
-    expect(sent.some((t) => t.startsWith(union.title))).toBe(false)
-    expect(env.findings.some((f) => f.title.startsWith(union.title))).toBe(true)
+    expect(sent.filter((f) => f.title.startsWith(union.title)).map((f) => [f.id, f.title])).toEqual([[union.id, union.title]])
+    // The AI twin is posted as itself; the rule finding, refuted with a tool result, is
+    // withheld and still counts, as any rule finding would be.
+    expect(env.findings.filter((f) => f.title.startsWith(union.title)).map((f) => f.origin)).toEqual(["ai"])
+    expect(env.withheld?.find((w) => w.rule === union.rule)?.reason).toBe("refuted")
+    expect(env.verdict).toBe(first.verdict)
   })
 })
 
@@ -424,7 +433,8 @@ describe("deadline: the rule verifier is a second provider call under the lane's
     expect(env.findings.map((f) => f.id).sort()).toEqual(off.findings.map((f) => f.id).sort())
     expect(gate(env)).toEqual(gate(off))
     expect(env.ai?.ruleVerifier?.state).toBe("timeout")
-    expect(renderSummary(env)).toContain("The rule verifier did not run; rule findings are shown unverified.")
+    // It ran and timed out: the comment says so, not that it did not run.
+    expect(renderSummary(env)).toContain("The rule verifier timed out; rule findings are shown unverified.")
     stderr.mockRestore()
   })
 
@@ -455,7 +465,8 @@ describe("the comment says what the rule verifier did", () => {
     const stderr = spyOn(process.stderr, "write").mockImplementation(() => true)
     for (const [, make] of VERIFIERS.filter(([n]) => ["throws", "garbage", "injected function throws"].includes(n))) {
       const env = await review(MIX, { verifier: make() })
-      expect(ruleVerifierNote(env)).toBe("The rule verifier did not run; rule findings are shown unverified.")
+      expect(env.ai?.ruleVerifier?.state).toBe("error")
+      expect(ruleVerifierNote(env)).toBe("The rule verifier failed; rule findings are shown unverified.")
       expect(env.withheld?.some((w) => w.reason === "refuted")).toBeFalsy()
     }
     stderr.mockRestore()

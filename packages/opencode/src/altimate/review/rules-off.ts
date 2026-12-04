@@ -7,8 +7,10 @@
 // still counts toward the verdict when it is verdict-eligible, and it is listed in the signed
 // envelope's `withheld` list (reason `not_posted`); the comment counts it per rule and names it
 // whenever it counts toward the verdict. AI findings and `critical` findings are never hidden.
-// The list holds no engine rule, no PII rule and no rule the summary tier keeps for a real
-// catch in the benchmark (rule-tiers.ts `SUMMARY`); a test pins it.
+// The list holds no engine rule (engine PII findings are always shown) and no rule the summary
+// tier keeps for a real catch in the benchmark (rule-tiers.ts `SUMMARY`); a test pins it. The one
+// PII rule on it, the catalog's `select-pii-columns` name match, fired on nearly every input with
+// no true positive.
 //
 // `ai.rulesOff: false` or `ALTIMATE_REVIEW_RULES_OFF=0` turns it off; `ai.rulesOn: [ids]` takes
 // single ids back out; `ALTIMATE_REVIEW_RULES_OFF_FILE=<absolute path>` replaces the list with a
@@ -37,6 +39,7 @@ export const NOISY_RULES_OFF: readonly string[] = [
   "rule-catalog:now-in-filter",
   "rule-catalog:ref-to-source-table",
   "rule-catalog:regexp-heavy",
+  "rule-catalog:select-pii-columns",
   "rule-catalog:select-star-in-cte-final",
   "rule-catalog:staging-as-table",
   "rule-catalog:where-cast-column",

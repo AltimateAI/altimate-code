@@ -305,10 +305,15 @@ describe("validation against a partial schema", () => {
     )
     dispatcherSpy = spyOn(Dispatcher, "call").mockImplementation((async () => notFound) as any)
     const runner = createDispatcherRunner({ manifestPath })
-    expect((await runner.check("select id from stg", "duckdb")).issues?.some((i) => i.rule === "validate")).toBe(false)
+    const res = await runner.check("select id from stg", "duckdb")
+    expect(res.issues?.some((i) => i.rule === "validate")).toBe(false)
+    // Not silent either: the column references of that model were not checked.
+    expect(res.unresolvedColumns).toBe(true)
   })
 
-  test("manifest-only schema: an undocumented column is not reported as missing", async () => {
+  // The engine reports a missing column only once every relation resolved, i.e.
+  // against a relation whose columns are documented: the error is real (as on main).
+  test("manifest-only schema: a column missing from a documented relation is still reported", async () => {
     await using tmp = await tmpdir()
     const manifestPath = path.join(tmp.path, "manifest.json")
     writeFileSync(
@@ -323,7 +328,37 @@ describe("validation against a partial schema", () => {
     const colNotFound = { data: { validation: { errors: [{ message: "Column 'name' not found in table 'fct'" }] } } }
     dispatcherSpy = spyOn(Dispatcher, "call").mockImplementation((async () => colNotFound) as any)
     const runner = createDispatcherRunner({ manifestPath })
-    expect((await runner.check("select id, name from fct", "duckdb")).issues?.some((i) => i.rule === "validate")).toBe(false)
+    const res = await runner.check("select id, name from fct", "duckdb")
+    expect(res.issues?.filter((i) => i.rule === "validate").map((i) => [i.message, i.severity])).toEqual([
+      ["Column 'name' not found in table 'fct'", "error"],
+    ])
+    expect(res.unresolvedColumns).toBeUndefined()
+  })
+
+  test("manifest-only schema: a missing column next to an undocumented relation abstains, never reported or silent", async () => {
+    await using tmp = await tmpdir()
+    const manifestPath = path.join(tmp.path, "manifest.json")
+    writeFileSync(
+      manifestPath,
+      JSON.stringify({
+        nodes: {
+          "model.d.fct": { resource_type: "model", name: "fct", depends_on: { nodes: [] }, columns: { id: { name: "id", data_type: "int" } } },
+        },
+        sources: {},
+      }),
+    )
+    const both = {
+      data: {
+        validation: {
+          errors: [notFound.data.validation.errors[0], { code: "E002", message: "Column 'x' not found", kind: { type: "ColumnNotFound", column: "x", table: null } }],
+        },
+      },
+    }
+    dispatcherSpy = spyOn(Dispatcher, "call").mockImplementation((async () => both) as any)
+    const runner = createDispatcherRunner({ manifestPath })
+    const res = await runner.check("select f.id, x from fct f join stg s on f.id = s.id", "duckdb")
+    expect(res.issues?.some((i) => i.rule === "validate")).toBe(false)
+    expect(res.unresolvedColumns).toBe(true)
   })
 
   test("catalog schema: a missing table is still reported", async () => {
@@ -334,5 +369,117 @@ describe("validation against a partial schema", () => {
       schemaContext: { tables: { fct: { columns: [{ name: "id", type: "int" }] } }, version: "1" },
     })
     expect((await runner.check("select id from stg", "duckdb")).issues?.some((i) => i.rule === "validate")).toBe(true)
+  })
+})
+
+describe("a planner type error over yml columns with no data_type", () => {
+  const planning = {
+    data: {
+      validation: {
+        errors: [{ code: "E099", message: "Error during planning: Execution error: Function 'sum' user-defined coercion failed with \"Sum not supported for Utf8\"" }],
+      },
+    },
+  }
+  const manifestWith = async (dir: string, type: string | undefined) => {
+    const manifestPath = path.join(dir, "manifest.json")
+    writeFileSync(
+      manifestPath,
+      JSON.stringify({
+        nodes: {
+          "model.d.stg": {
+            resource_type: "model",
+            name: "stg",
+            depends_on: { nodes: [] },
+            columns: { id: { name: "id", data_type: "int" }, amount: { name: "amount", ...(type ? { data_type: type } : {}) } },
+          },
+        },
+        sources: {},
+      }),
+    )
+    return manifestPath
+  }
+
+  test("the runner marks the schema untyped only when a yml column has no data_type", async () => {
+    await using tmp = await tmpdir()
+    dispatcherSpy = spyOn(Dispatcher, "call").mockImplementation((async () => planning) as any)
+    const untyped = createDispatcherRunner({ manifestPath: await manifestWith(tmp.path, undefined) })
+    expect((await untyped.check("select sum(amount) from stg", "snowflake")).untypedColumns).toBe(true)
+    const typed = createDispatcherRunner({ manifestPath: await manifestWith(tmp.path, "numeric") })
+    expect((await typed.check("select sum(amount) from stg", "snowflake")).untypedColumns).toBeUndefined()
+  })
+
+  test("the review lists it with the fix instead of an engine error; a typed schema keeps the engine error", async () => {
+    const { runReview, UNTYPED_COLUMNS_REASON } = await import("../../src/altimate/review/orchestrate")
+    const { DEFAULT_REVIEW_CONFIG } = await import("../../src/altimate/review/config")
+    const { DEFAULT_RUBRIC } = await import("../../src/altimate/review/rubric")
+    const sql = "select customer_id, sum(amount) as revenue from stg group by customer_id"
+    const review = (untypedColumns: boolean) =>
+      runReview({
+        changedFiles: [{ path: "models/rpt.sql", status: "modified", diff: "@@ -1 +1,2 @@\n+-- revenue\n " + sql }],
+        config: { ...DEFAULT_REVIEW_CONFIG, dialect: "snowflake" },
+        rubric: DEFAULT_RUBRIC,
+        mode: "gate",
+        runner: {
+          grade: async () => ({ score: 1, issues: [] }),
+          check: async () => ({
+            ran: true,
+            piiColumns: [],
+            issues: [{ rule: "validate", message: String(planning.data.validation.errors[0].message), severity: "error" }],
+            ...(untypedColumns ? { untypedColumns } : {}),
+          }),
+          equivalence: async () => ({ decided: true, equivalent: true }),
+          impact: async () => ({ hasManifest: true, severity: "SAFE", directCount: 0, transitiveCount: 0, testCount: 0 }),
+          detectPii: async () => ({ columns: [] }),
+        } as any,
+        getContent: async (_f: string, side: "old" | "new") => (side === "old" ? sql : "-- revenue\n" + sql),
+      } as any)
+    const listed = await review(true)
+    expect(listed.engineErrors ?? []).toEqual([])
+    expect(listed.scope?.unverified?.filter((u) => u.reason === UNTYPED_COLUMNS_REASON).map((u) => u.path)).toEqual(["models/rpt.sql"])
+    expect(listed.verdict).toBe("APPROVE")
+    const stderr = spyOn(process.stderr, "write").mockImplementation(() => true)
+    const fault = await review(false).finally(() => stderr.mockRestore())
+    expect(fault.engineErrors?.map((e) => e.method)).toEqual(["check"])
+    expect(fault.verdict).not.toBe("APPROVE")
+  })
+})
+
+describe("modelConsumers: which manifest node a changed file is", () => {
+  const write = async (dir: string, metadata: Record<string, unknown>) => {
+    const manifestPath = path.join(dir, "manifest.json")
+    const node = (pkg: string) => ({
+      resource_type: "model",
+      name: "stg_orders",
+      package_name: pkg,
+      original_file_path: "models/stg_orders.sql",
+      depends_on: { nodes: [] },
+      config: { contract: { enforced: pkg === "shop" } },
+      columns: { id: { name: "id" } },
+    })
+    writeFileSync(
+      manifestPath,
+      JSON.stringify({ metadata, nodes: { "model.shop.stg_orders": node("shop"), "model.pkg.stg_orders": node("pkg") }, sources: {}, exposures: {} }),
+    )
+    return manifestPath
+  }
+
+  test("the root project is told by `project_id` when `project_name` is absent", async () => {
+    await using tmp = await tmpdir()
+    const { createHash } = await import("node:crypto")
+    const runner = createDispatcherRunner({ manifestPath: await write(tmp.path, { project_id: createHash("md5").update("shop").digest("hex") }) })
+    const hit = await runner.modelConsumers!("stg_orders", "models/stg_orders.sql")
+    expect(hit?.ambiguous).toBeUndefined()
+    expect(hit?.contractEnforced).toBe(true)
+  })
+
+  test("a file under a local package's own directory is that package's model, not the root project's", async () => {
+    await using tmp = await tmpdir()
+    const runner = createDispatcherRunner({ manifestPath: await write(tmp.path, { project_name: "shop" }) })
+    // `pkg`'s node has no enforced contract; the root's has.
+    const pkg = await runner.modelConsumers!("stg_orders", "packages/pkg/models/stg_orders.sql")
+    expect([pkg?.ambiguous, pkg?.contractEnforced]).toEqual([undefined, false])
+    // A project in a subdirectory still resolves to the root project's node.
+    expect((await runner.modelConsumers!("stg_orders", "dbt/models/stg_orders.sql"))?.contractEnforced).toBe(true)
+    expect((await runner.modelConsumers!("stg_orders", "models/stg_orders.sql"))?.contractEnforced).toBe(true)
   })
 })

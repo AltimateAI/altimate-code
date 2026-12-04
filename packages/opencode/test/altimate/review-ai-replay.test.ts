@@ -1,5 +1,5 @@
 import { describe, test, expect, spyOn, mock, afterEach } from "bun:test"
-import { mkdtempSync, writeFileSync } from "node:fs"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { replayFindings } from "../../src/altimate/review/ai-replay"
@@ -93,7 +93,13 @@ async function storedEnvelope(): Promise<{ envelope: any; status: AiLaneStatus }
   )
   const status: AiLaneStatus = { state: "ok", model: "fake/m", durationMs: 1, tokens: TOKENS, cost: 0.12, calls: 1, verifier: v.status }
   // What the envelope stores: posting tier from policy, origin stamped, sorted by severity and file.
-  const findings = [...v.findings].reverse().map((f) => ({ ...f, origin: "ai", tier: f.tier ?? "inline" }))
+  // Envelopes from earlier builds carry the verifier's evidence as a `Verified:` body suffix; the
+  // fixture keeps one so the replay's reversal of it stays covered.
+  const suffix = (f: Finding) => {
+    const ver = (f.evidence?.result as any)?.verification
+    return ver?.rule === "verified" && ver.evidence ? `${f.body}\n\nVerified: ${ver.evidence}` : f.body
+  }
+  const findings = [...v.findings].reverse().map((f) => ({ ...f, body: suffix(f), origin: "ai", tier: f.tier ?? "inline" }))
   const engine = makeFinding({ severity: "warning", category: "sql_quality", title: "engine", body: "b", file: "models/fct.sql", evidence: { tool: "dbt.manifest" } })
   return { envelope: JSON.parse(JSON.stringify({ findings: [engine, ...findings], ai: status })), status }
 }
@@ -149,16 +155,20 @@ describe("replayFindings (envelope → the generator's findings)", () => {
 
 describe("runAiReview with ALTIMATE_REVIEW_AI_REPLAY", () => {
   const saved = { ...process.env }
+  const dirs: string[] = []
   afterEach(() => {
     mock.restore()
     for (const k of ["ALTIMATE_REVIEW_AI_REPLAY", "ALTIMATE_REVIEW_AI_VERIFY"]) {
       if (saved[k] === undefined) delete process.env[k]
       else process.env[k] = saved[k]
     }
+    for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true })
   })
 
   const write = (data: string) => {
-    const p = path.join(mkdtempSync(path.join(tmpdir(), "ai-replay-")), "stored.json")
+    const dir = mkdtempSync(path.join(tmpdir(), "ai-replay-"))
+    dirs.push(dir)
+    const p = path.join(dir, "stored.json")
     writeFileSync(p, data)
     return p
   }
@@ -220,6 +230,30 @@ describe("runAiReview with ALTIMATE_REVIEW_AI_REPLAY", () => {
     expect(res.status).toMatchObject({ state: "ok", replayed: true })
     expect(res.status.verifier).toMatchObject({ state: "skipped", reviewed: 0, kept: GENERATED.length })
     expect(res.status.verifier?.reason).toContain("no usable model")
+  })
+
+  test("a replayed envelope is operator input: refused inside the checkout, foreign files left out", async () => {
+    const stderr = spyOn(process.stderr, "write").mockImplementation(() => true)
+    const { envelope } = await storedEnvelope()
+    // A copy inside the repository checkout is refused before it is read.
+    process.env.ALTIMATE_REVIEW_AI_REPLAY = path.join(process.cwd(), "package.json")
+    const inside = await runAiReview({ files: [FILE], grounding: [] })
+    expect(inside.status).toMatchObject({ state: "error", replayed: true })
+    expect(stderr.mock.calls.map((c) => String(c[0])).join("")).toContain("is inside the git work tree")
+    // A finding on a file this run's lane was not given is left out.
+    const foreign = { ...envelope.findings.at(-1), id: "f_foreign", file: "models/other.sql" }
+    const dir = mkdtempSync(path.join(tmpdir(), "ai-replay-"))
+    try {
+      const p = path.join(dir, "stored.json")
+      writeFileSync(p, JSON.stringify({ ...envelope, findings: [...envelope.findings, foreign] }))
+      process.env.ALTIMATE_REVIEW_AI_REPLAY = p
+      delete process.env.ALTIMATE_REVIEW_AI_VERIFY
+      const res = await runAiReview({ files: [FILE], grounding: [] })
+      expect(res.findings.map((f) => f.id)).toEqual(GENERATED.map((f) => f.id))
+      expect(stderr.mock.calls.map((c) => String(c[0])).join("")).toContain("1 finding(s) on files this run's AI lane was not given were left out")
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 
   test("a missing or unparsable file is an error on stderr, never a generator call", async () => {

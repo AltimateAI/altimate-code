@@ -1,4 +1,4 @@
-import { describe, test, expect, spyOn, mock, afterEach } from "bun:test"
+import { describe, test, expect, spyOn, mock, afterEach, beforeEach } from "bun:test"
 import { writeFileSync } from "node:fs"
 import path from "node:path"
 import { runReview, type ReviewRunner } from "../../src/altimate/review/orchestrate"
@@ -21,6 +21,11 @@ import { createDispatcherRunner } from "../../src/altimate/review/runner"
 import type { ChangedFile } from "../../src/altimate/review/diff-filter"
 import type { VerdictEnvelope } from "../../src/altimate/review/verdict"
 import { tmpdir } from "../fixture/fixture"
+
+// The core prompt runs for real: re-register the engine in case another file called `Dispatcher.reset()`.
+beforeEach(async () => {
+  ;(await import("../../src/altimate/native/altimate-core")).registerAll()
+})
 
 afterEach(() => mock.restore())
 

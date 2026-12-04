@@ -223,7 +223,8 @@ export const ReviewScope = z.object({
   /** Every changed file the review did not look at (excluded, outside the
    *  project, moved, not a dbt file, no check at this tier, no manifest), with
    *  the reason; also repeats the `unverified` entries. */
-  notReviewed: z.array(z.object({ path: z.string(), reason: z.string() })).default([]),
+  /** Optional (no default) so an envelope from an older release still verifies after a parse. */
+  notReviewed: z.array(z.object({ path: z.string(), reason: z.string() })).optional(),
   /** Multi-project review (`--all-projects`): each dbt project the PR touches
    *  (projects are taken from the base commit), its changed-file count and its
    *  own verdict. Empty when the PR touches no project. */
@@ -242,6 +243,8 @@ export const ReviewScope = z.object({
         status: z.enum(["budget", "failed"]).optional(),
         /** The project does not exist at the base commit (this PR adds it). */
         added: z.literal(true).optional(),
+        /** This PR removes (or moves away) the project's directory: nothing was reviewed in it. */
+        removed: z.literal(true).optional(),
         /** Reviewed without a manifest (lint-only). */
         lintOnly: z.literal(true).optional(),
       }),
@@ -328,6 +331,9 @@ export const VerdictEnvelope = z.object({
         verdict: z.number().int().nonnegative(),
         /** Where the verdict-counting ones are (`file` or `file:line`), at most five. */
         at: z.array(z.string()).optional(),
+        /** `rule_off` from the default tier table, not from a `rules:` entry. Absent on
+         *  envelopes from older releases. */
+        byDefault: z.literal(true).optional(),
         /** Every withheld finding of this rule and reason. */
         findings: z
           .array(
@@ -344,6 +350,9 @@ export const VerdictEnvelope = z.object({
       }),
     )
     .optional(),
+  /** Whether the hidden (withheld) findings change the verdict: false when the verdict is the
+   *  same without them. Absent on envelopes from older releases and when nothing is hidden. */
+  withheldDecides: z.boolean().optional(),
   /** The review policy applied: from the base branch, the working tree, or
    *  defaults; its hash; and settings the PR changes but that were not applied. */
   policy: z
@@ -409,9 +418,11 @@ export const VerdictEnvelope = z.object({
         .optional(),
       /** Sendable files the coverage quotas kept from the model (the deterministic lanes are unaffected). */
       unsent: z.array(z.string()).optional(),
-      /** Calls that failed (threw, timed out, or answered without a findings list). */
+      /** Calls that failed (threw, timed out, or answered without a usable finding). */
       failedCalls: z.number().int().nonnegative().optional(),
-      /** Files in the failed calls of a partial failure: not reviewed by the AI. */
+      /** A call's answer held more findings than the core parser keeps (8 per call); the rest were dropped. */
+      capped: z.boolean().optional(),
+      /** Files in the failed calls (all of them when every call failed): not reviewed by the AI. */
       unreviewed: z.array(z.string()).optional(),
       /** Team convention files from the base commit (no text): those given to the finder, and
        *  those dropped with the reason (`skipped`). */
@@ -617,6 +628,7 @@ export interface BuildEnvelopeInput {
   engineErrors?: VerdictEnvelope["engineErrors"]
   internalFailure?: boolean
   withheld?: VerdictEnvelope["withheld"]
+  withheldDecides?: boolean
 }
 
 /** Severity counts for the headline. A pre-existing finding is not counted:
@@ -910,6 +922,7 @@ export function buildEnvelope(input: BuildEnvelopeInput): VerdictEnvelope {
     engineErrors: input.engineErrors,
     internalFailure: input.internalFailure ? true : undefined,
     withheld: input.withheld?.length ? input.withheld : undefined,
+    withheldDecides: input.withheld?.length ? input.withheldDecides : undefined,
     generatedAt: input.generatedAt,
   })
 }

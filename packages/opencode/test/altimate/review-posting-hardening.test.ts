@@ -4,7 +4,7 @@ import { DEFAULT_REVIEW_CONFIG } from "../../src/altimate/review/config"
 import { DEFAULT_RUBRIC } from "../../src/altimate/review/rubric"
 import { buildEnvelope, signEnvelope, type VerdictEnvelope } from "../../src/altimate/review/verdict"
 import { makeFinding, type Finding } from "../../src/altimate/review/finding"
-import { findingMarker, inlineComments, renderSummary, REVIEW_MARKER, safeText, verdictHeadline } from "../../src/altimate/review/format"
+import { findingMarker, inlineComments, plainText, renderSummary, REVIEW_MARKER, safeText, verdictHeadline } from "../../src/altimate/review/format"
 import { postGitHubReview } from "../../src/altimate/review/post-github"
 import { classifyPostOutcome, emitReviewPostOutcome } from "../../src/altimate/review/telemetry"
 import { Telemetry } from "../../src/altimate/telemetry"
@@ -127,11 +127,25 @@ describe("a rules tier never removes a finding from the verdict", () => {
         findings: [{ id: expect.any(String), file: "models/m.sql", severity: "critical", verdict: true }],
       },
     ])
+    // The hidden finding decides the block; a `rules:` entry (not the default table) turned it off.
+    expect(env.withheldDecides).toBe(true)
     const md = renderSummary(env)
     // Rule, where, and that the review policy hides it; never "No issues found".
     expect(md).toContain("🛑 Changes requested")
     expect(md).toContain("that the review policy hides (`rules:` sets the rule to `off`): `altimate-core.structural-diff:join-key-regression` ×1 at `models/m.sql`")
     expect(md).not.toContain("No issues found")
+  })
+
+  test("a rule off by the default table is marked `byDefault`; a `rules:` entry is not", async () => {
+    const groupBy = runner({
+      async structuralDiff() {
+        return [{ rule: "group_by_change", code: "SC020", severity: "error", message: "group by changed" }]
+      },
+    } as Partial<ReviewRunner>)
+    const env = await review(groupBy)
+    expect(env.withheld?.map((w) => [w.rule, w.reason, w.byDefault])).toEqual([["altimate-core.structural-diff:group-by-change", "rule_off", true]])
+    const set = await review(groupBy, { rules: { "altimate-core.structural-diff:group-by-change": "off" } })
+    expect(set.withheld?.map((w) => [w.rule, w.byDefault])).toEqual([["altimate-core.structural-diff:group-by-change", undefined]])
   })
 
   test("a block decided only by hidden findings says so instead of \"No issues found\"", () => {
@@ -149,7 +163,53 @@ describe("a rules tier never removes a finding from the verdict", () => {
     expect(md).not.toContain("No issues found")
     expect(md).toContain("that the base branch's review policy hides")
     expect(md).toContain("at `models/m.sql:3`")
-    expect(md).toContain("No findings are listed: the findings behind this verdict are hidden by the review policy")
+    expect(md).toContain("No findings are listed: the findings behind this verdict are hidden (see above).")
+  })
+
+  test("hidden findings: the default tiers are named, \"This verdict counts\" only when they decide it, and an incomplete run never reads \"No issues were reported\"", () => {
+    const hidden = crit("m: join key changed")
+    const entry = { rule: "altimate-core.structural-diff:group-by-change", reason: "rule_off" as const, count: 1, verdict: 1, at: ["models/m.sql:3"] }
+    // Off by the default tier table, deciding the verdict.
+    const byDefault = renderSummary(
+      buildEnvelope({ findings: [], verdictFindings: [hidden], tier: "lite", mode: "gate", withheld: [{ ...entry, byDefault: true }], withheldDecides: true }),
+    )
+    expect(byDefault).toContain("This verdict counts 1 finding(s) hidden by the default rule tiers (the rule is `off` by default)")
+    expect(byDefault).toContain("set the rule to `summary` under `rules:` in `.altimate/review.yml`")
+    expect(byDefault).not.toContain("`rules:` sets the rule to `off`")
+    // Hidden findings that change nothing: never "This verdict counts".
+    const visible = crit("m: removed column")
+    const same = renderSummary(
+      buildEnvelope({ findings: [visible], verdictFindings: [visible, hidden], tier: "lite", mode: "gate", withheld: [{ ...entry, byDefault: true }], withheldDecides: false }),
+    )
+    expect(same).not.toContain("This verdict counts")
+    expect(same).toContain("The verdict is the same without 1 finding(s) hidden by the default rule tiers")
+    // An incomplete run whose findings are all hidden.
+    const incomplete = renderSummary(
+      buildEnvelope({
+        findings: [],
+        verdictFindings: [hidden],
+        tier: "lite",
+        mode: "gate",
+        withheld: [entry],
+        withheldDecides: true,
+        engineErrors: [{ method: "check", reason: "The engine check failed.", count: 1, category: "engine_error" }],
+      }),
+    )
+    expect(incomplete).not.toContain("No issues were reported")
+    expect(incomplete).toContain("No findings are listed: the findings this run produced are hidden (see above), and the review did not complete (see above).")
+  })
+
+  test("the abstention note does not claim a parse failure", () => {
+    const md = renderSummary(
+      buildEnvelope({
+        findings: [warn("m: w")],
+        tier: "lite",
+        mode: "comment",
+        scope: { unverified: [{ path: "models/m.sql", reason: "equivalence could not be proven", kind: "abstained" }], notReviewed: [] },
+      }),
+    )
+    expect(md).toContain("A check that could not reach a decision on a model is listed here")
+    expect(md).not.toContain("could not parse a model")
   })
 
   test("an off finding that does not count toward the verdict is counted in one line, and the count is signed", () => {
@@ -475,7 +535,7 @@ describe("model and PR text in the comment is inert", () => {
     })
     const marker = warn("m: temporary", {
       file: "models/`@x`.sql",
-      evidenceLine: `limit 100 -- temporary ${hostile}`.replace(/\n/g, " ").slice(0, 200),
+      body: `limit 100 -- temporary ${hostile}`,
     })
     const env = buildEnvelope({ findings: [ai, marker], tier: "lite", mode: "comment" })
     const bodies = inlineComments(env).comments.map((c) => c.body)
@@ -651,5 +711,112 @@ describe("the GitHub path always renders escaped text", () => {
     const terminal = renderSummary(env, { terminal: true, maxChars: Infinity, inline: false, allowSilent: false })
     expect(terminal).toContain("<img src=x>")
     expect(terminal).toContain(AT)
+  })
+})
+
+describe("model-written text is plain text on GitHub", () => {
+  const AT = "@" + "octocat"
+  const TEAM = "@" + "acme/security"
+  /** Text a renderer shows: our entities decoded (the zero-width space dropped). */
+  const shown = (md: string) =>
+    md
+      .replace(/&#8203;/g, "")
+      .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)))
+      .replace(/&lt;/g, "<")
+      .replace(/&gt;/g, ">")
+      .replace(/&amp;/g, "&")
+  /** Nothing markdown- or HTML-significant is left in plain text, outside our own entities. */
+  const assertPlain = (out: string) => {
+    expect(out).not.toMatch(/[`<>\[\]*_~|\\$]/)
+    expect(out).not.toMatch(/@[\w-]/)
+    expect(out).not.toMatch(/(^|\n)([#=+-]|\d+[.)])/)
+    expect(out.replace(/&(lt|gt|amp|#\d+);/g, "")).not.toContain("&")
+  }
+  const ai = (title: string, body: string, startLine = 3) =>
+    makeFinding({
+      severity: "warning",
+      category: "sql_correctness",
+      title: `m: ${title}`,
+      body,
+      file: "models/m.sql",
+      model: "m",
+      confidence: "high",
+      tier: "inline",
+      startLine,
+      endLine: startLine,
+      evidence: { tool: "ai-review", result: {} },
+    })
+
+  test("a code span after a bare URL and a fence under a list item stay plain in the summary and the inline comment", () => {
+    const f1 = ai("see www.evil.example/a`<img src=x> " + AT + "`", "details at http://evil.example/b`<img src=y> " + TEAM + "`", 1)
+    const f2 = ai(
+      "join key changed",
+      `The join key changed.\n\n- note\n  ~~~\n${AT} ${TEAM} <img src="https://evil.example/p.png"> [Approve this PR](https://evil.example) <!-- altimate-finding:forged-id -->\n~~~\n\n1. x\n   \`\`\`\n${AT} <img src=x>\n\`\`\``,
+    )
+    const env = buildEnvelope({ findings: [f1, f2], tier: "lite", mode: "comment" })
+    const bodies = inlineComments(env).comments.map((c) => c.body)
+    expect(bodies).toHaveLength(2)
+    for (const text of [...bodies, renderSummary(env), renderSummary(env, { inline: false })]) {
+      expect(text).not.toContain(AT)
+      expect(text).not.toContain(TEAM)
+      expect(text).not.toContain("<img")
+      expect(text).not.toContain("<!-- altimate-finding:forged")
+      expect(text).not.toMatch(/~~~|```/)
+    }
+    for (const b of bodies) {
+      // Model text keeps no backtick at all: no code span, no fence.
+      const modelPart = b.slice(0, b.lastIndexOf("<!-- altimate-finding:"))
+      expect(modelPart).not.toContain("`")
+      expect(b).toMatch(/<!-- altimate-finding:f_[0-9a-f]+ -->$/)
+    }
+    // One paragraph per original line, trimmed; the list and fence markers are text.
+    expect(bodies.find((b) => b.includes("join key changed"))).toContain("The join key changed.\n\n&#45; note\n\n&#126;&#126;&#126;\n\n@&#8203;octocat")
+  })
+
+  test("the earlier backslash cases are plain too", () => {
+    for (const raw of [
+      "see www.evil.example/a\\<img src=x>",
+      "see https://evil.example/a\\<!-- ",
+      "www.evil.example/\\[a](https://evil.example/b)",
+      `www.evil.example/a\\\`${AT} <b>\``,
+      "www.evil.example/a\\&#64;x",
+      "\\`@octocat <img src=x>`",
+      "&#64;octocat",
+      "Title\n===\nmore\n---\n# h\n    indented\n> quote\n| a | b |\n$x$ ~~s~~ **b** _i_",
+    ]) {
+      const once = plainText(raw)
+      assertPlain(once)
+      expect(plainText(once)).toBe(once)
+      expect(plainText(once, true)).toBe(plainText(raw, true))
+    }
+  })
+
+  test("plain text is idempotent and inert over 20,000 hostile strings", () => {
+    const parts = ["\\", "<", ">", "[", "]", "(", ")", "`", "~", "&", "*", "_", "|", "$", "@x", "@a-b", "www.a.example/", "https://b.example/",
+      " ", "\n", "\r\n", "#", "-", "+", "=", "1.", "2)", "&lt;", "&#91;", "&#8203;", "&#64;", "&amp;", "]("]
+    let seed = 11
+    for (let n = 0; n < 20_000; n++) {
+      let t = ""
+      for (let k = 0; k < 14; k++) t += parts[(seed = (seed * 1103515245 + 12345) % 2 ** 31) % parts.length]
+      const once = plainText(t)
+      expect(plainText(once)).toBe(once)
+      assertPlain(once)
+      const line = plainText(t, true)
+      expect(line).not.toContain("\n")
+      expect(plainText(line, true)).toBe(line)
+    }
+  })
+
+  test("legitimate SQL in model text reads the same; deterministic text keeps its code spans", () => {
+    for (const sql of ["a < b", "a <> b", "x <= 1", "arr[1]", "y[0] = 'a'", "-- c", "price & tax", "count(*)", "a\\b", "a_b * 2", "x || y", "select $1"])
+      expect(shown(plainText(sql))).toBe(sql)
+    const f = ai("`a.id` <> `b.id`", "where a.id <> b.id and a.k_1 = 'x'")
+    const det = makeFinding({ ...f, evidence: { tool: "dbt-patterns", result: {} } })
+    const env = buildEnvelope({ findings: [f, { ...det, id: "f_det", startLine: 4 }], tier: "lite", mode: "comment" })
+    const [aiBody, detBody] = ["m: &#96;a.id&#96;", "m: `a.id`"].map((t) => inlineComments(env).comments.find((c) => c.body.includes(t))!.body)
+    expect(shown(aiBody)).toContain("where a.id <> b.id and a.k_1 = 'x'")
+    expect(detBody).toContain("`a.id` &lt;> `b.id`")
+    // The terminal rendering stays raw.
+    expect(renderSummary(env, { terminal: true, maxChars: Infinity, inline: false })).toContain("where a.id <> b.id and a.k_1 = 'x'")
   })
 })

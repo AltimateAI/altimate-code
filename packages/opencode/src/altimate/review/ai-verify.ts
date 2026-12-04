@@ -28,6 +28,7 @@ import {
   maskForAi,
   mayHoldCredentials,
   promptPathList,
+  seedDiffExcerpt,
   streamUsage,
   untilAborted,
 } from "./ai-review"
@@ -35,6 +36,7 @@ import { type ReviewRunner, scanDiffLines, walkDiffLines } from "./orchestrate"
 import { readStreamStep, type StepToolCall } from "../llm/stream-text"
 import { logDetail, reportFailure } from "./failure"
 import { DEFAULT_DBT_DIRS, type DbtProjectLayout } from "./diff-filter"
+import { envFlag } from "./ai-switches"
 
 const log = Log.create({ service: "ai-verify" })
 
@@ -482,8 +484,14 @@ export function buildVerifyMessage(
     parts.push("", "Test files this PR changes (paths only; read_file opens their head side):", ...promptPathList(testFiles, PR_TEST_FILES_MAX))
   parts.push("", "Candidates:")
   for (const { id, finding: f, diff, kind } of candidates) {
-    // Parity with the finder (`fileSection`): a supporting file's diff is masked; a model's SQL is sent as is.
-    const hunk = hunkAround(MODEL_KINDS.has(kind) ? diff : maskForAi(diff), f.startLine)
+    // Parity with the finder (`fileSection`): a supporting file's diff is masked; a model's SQL is sent as is;
+    // a seed's diff is the finder's excerpt (header and at most three changed rows).
+    const hunk =
+      kind === "seed" || (diff !== undefined && isSeedData(f.file))
+        ? diff
+          ? seedDiffExcerpt(maskForAi(diff)!).text
+          : "(no diff)"
+        : hunkAround(MODEL_KINDS.has(kind) ? diff : maskForAi(diff), f.startLine)
     parts.push(
       "",
       `id: ${id}`,
@@ -518,8 +526,8 @@ export const DEFAULT_TRIAGE_KNOBS: TriageKnobs = { dropNits: true, keepUnverifie
  */
 export function triageKnobs(env: Record<string, string | undefined> = process.env): TriageKnobs {
   return {
-    dropNits: env.ALTIMATE_REVIEW_AI_VERIFY_DROP_NITS !== "0",
-    keepUnverifiedLocal: env.ALTIMATE_REVIEW_AI_VERIFY_KEEP_LOCAL !== "0",
+    dropNits: envFlag("ALTIMATE_REVIEW_AI_VERIFY_DROP_NITS", { fallback: true }, env),
+    keepUnverifiedLocal: envFlag("ALTIMATE_REVIEW_AI_VERIFY_KEEP_LOCAL", { fallback: true }, env),
     failMode: env.ALTIMATE_REVIEW_AI_VERIFY_FAIL === "closed" ? "closed" : "open",
   }
 }
@@ -759,7 +767,6 @@ export function applyTriage(
     out.push({
       ...f,
       evidence: { tool: f.evidence?.tool ?? "ai-review", result: { ...prior, verification } },
-      ...(rule === "verified" && m.evidence ? { body: `${f.body}\n\nVerified: ${m.evidence}` } : {}),
       ...(decision === "summary" ? { tier: "summary" as const } : {}),
     })
   })
@@ -939,12 +946,19 @@ export function readableTestFiles(ev: Pick<AiVerifyEvidence, "prTestFiles" | "pr
   return [...out]
 }
 
+/** Seed data: a seed file, or any `.csv` file. No verifier tool reads it. */
+function isSeedData(path: string, kind?: string): boolean {
+  return kind === "seed" || /\.csv$/i.test(path)
+}
+
 /**
  * The one allowlist for the verifier's file tools (`read_file`,
  * `compiled_sql`, `equivalence`, `grain`, `grep_project`, `model_columns`):
  * - readable: the dbt files the AI lane was given (`ev.files`) plus their
  *   manifest parents and direct children inside the project's dbt
- *   directories. Never any other changed file, nothing outside the project;
+ *   directories. Never any other changed file, nothing outside the project,
+ *   and never seed data (a seed or any `.csv` file: its rows can be personal
+ *   data; the batch message carries the finder's seed excerpt instead);
  * - never a credential-named file (`mayHoldCredentials`), never a symlink in a
  *   working-tree review, never content that holds a private key;
  * - also readable, head side only: test files the PR changes inside the
@@ -971,13 +985,13 @@ export function verifierPaths(ev: AiVerifyEvidence, graph: Graph = { parents: []
   const inProject = (p: string) => !root || p.startsWith(root)
   const kindOf = new Map<string, string | undefined>(ev.files.map((f) => [f.path, f.kind]))
   const readable = new Set<string>()
-  for (const f of ev.files) if (inProject(f.path) && !mayHoldCredentials(f.path)) readable.add(f.path)
+  for (const f of ev.files) if (inProject(f.path) && !mayHoldCredentials(f.path) && !isSeedData(f.path, f.kind)) readable.add(f.path)
   for (const p of [...graph.parents.map((x) => x.path), ...graph.downstream.map((x) => x.path)]) {
     const clean = cleanPath(p)
-    if (clean && under(clean, dbtDirs) && !mayHoldCredentials(clean) && /\.(sql|py|ya?ml|csv)$/i.test(clean)) readable.add(clean)
+    if (clean && under(clean, dbtDirs) && !mayHoldCredentials(clean) && /\.(sql|py|ya?ml)$/i.test(clean)) readable.add(clean)
   }
   // The PR's other test files: head side only (`oldSideOk` is false for them).
-  const headOnly = new Set(readableTestFiles(ev).filter((p) => !readable.has(p)))
+  const headOnly = new Set(readableTestFiles(ev).filter((p) => !readable.has(p) && !isSeedData(p)))
   for (const p of headOnly) readable.add(p)
   const list = [...readable]
   /** The allowed path a tool argument names (repo- or project-relative), or undefined. */

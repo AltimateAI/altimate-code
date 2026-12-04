@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process"
-import { existsSync } from "node:fs"
+import { lstatSync } from "node:fs"
 import path from "node:path"
 import { promisify } from "node:util"
 import { reportFailure } from "./failure"
@@ -46,6 +46,16 @@ const IDENT = /^[A-Za-z_][A-Za-z0-9_$]*$/
 /** The identifier a match is assigned to: the last `name =` / `name:` before it on its line. */
 const ASSIGNED = /([A-Za-z_][A-Za-z0-9_.$-]*)["']?\s*(?::=|=|:)\s*$/
 
+/** Whether a directory entry exists at `p`, itself (a symlink whose target is missing counts). */
+function pathEntryExists(p: string): boolean {
+  try {
+    lstatSync(p)
+    return true
+  } catch {
+    return false
+  }
+}
+
 /** One column list per match of `pattern` in `content` (each lowercased and
  *  de-duplicated, with where it is), so two lists in one file are checked separately. */
 export function findColumnLists(
@@ -74,7 +84,9 @@ export function findColumnLists(
     const first = content.slice(0, start).split("\n").length
     const last = first + matched.split("\n").length - 1
     // The text before the capture group: `NAME = [` (the pattern's own prefix, or the line's).
-    const group = m.indices?.[1]?.[0] ?? start + m[0].indexOf(m[1] ?? "")
+    // `m[1]` is defined past the check above, and the `d` flag gives its offset.
+    const capture = m[1]!
+    const group = m.indices![1]![0]
     const lead = content.slice(content.lastIndexOf("\n", start - 1) + 1, group)
     const name = ASSIGNED.exec(lead.replace(/[\s\[({]+$/, ""))?.[1]
     // An empty list (`[]`) is a column list only when the entry names its model
@@ -85,7 +97,7 @@ export function findColumnLists(
     const lineStart = content.lastIndexOf("\n", start - 1) + 1
     const lineEndAt = content.indexOf("\n", start + matched.length)
     const lineEnd = lineEndAt < 0 ? content.length : lineEndAt
-    const own = content.slice(lineStart, group) + content.slice(Math.min(group + (m[1] ?? "").length, lineEnd), lineEnd)
+    const own = content.slice(lineStart, group) + content.slice(Math.min(group + capture.length, lineEnd), lineEnd)
     out.push({ columns: [...cols], line: first, name, context, own })
   }
   return out
@@ -184,11 +196,16 @@ export function droppedLists(base: ConsumerColumnList[], head: ConsumerColumnLis
   // lines around the list, never by its file alone.
   const same = (l: ConsumerColumnList, h: ConsumerColumnList) =>
     h.path === l.path && (l.name ? h.name === l.name : !h.name && h.own !== undefined && h.own === l.own)
+  // Lists of different models never stand in for each other: the configured model, and the
+  // identifiers when both lists have one, must agree (a moved file keeps both).
+  const owner = (l: ConsumerColumnList, h: ConsumerColumnList) =>
+    (l.model ?? "").toLowerCase() === (h.model ?? "").toLowerCase() &&
+    (!l.name || !h.name || l.name.toLowerCase() === h.name.toLowerCase())
   const passes: Array<(l: ConsumerColumnList) => (h: ConsumerColumnList) => boolean> = [
     (l) => (h) => same(l, h) && key(h) === key(l),
     (l) => (h) => same(l, h),
-    (l) => (h) => h.path === l.path && key(h) === key(l),
-    (l) => (h) => key(h) === key(l),
+    (l) => (h) => h.path === l.path && key(h) === key(l) && owner(l, h),
+    (l) => (h) => key(h) === key(l) && owner(l, h),
   ]
   let remaining = base
   for (const pass of passes) remaining = remaining.filter((l) => !take(pass(l)))
@@ -219,6 +236,8 @@ export interface ConsumerListLoad {
  *  a value with no glob characters names a file or a directory. */
 function globMatcher(files: string): (path: string) => boolean {
   const spec = files.replace(/^(?:\.\/)+/, "").replace(/\/+$/, "")
+  // `.` (or an empty spec) is the repository root to git: every path.
+  if (spec === "." || spec === "") return () => true
   if (!/[*?[\]{}]/.test(spec)) return (p) => p === spec || p.startsWith(`${spec}/`)
   const glob = new Bun.Glob(spec)
   return (p) => glob.match(p)
@@ -281,8 +300,9 @@ export async function loadConsumerLists(opts: {
       invalid.push(`${entry}: the pattern is not a valid regular expression`)
       continue
     }
-    // A plain or named group captures; `(?:`, `(?=`, `(?!`, `(?<=`, `(?<!` do not.
-    if (!/\((?!\?)|\(\?<(?![=!])/.test(cfg.pattern.replace(/\\./g, ""))) {
+    // The compiled pattern's own group count (`x|` matches the empty string, one slot per
+    // group): a `(` in a character class or escaped is not a group, a named group is.
+    if (new RegExp(`${cfg.pattern}|`).exec("")!.length < 2) {
       invalid.push(`${entry}: the pattern has no capture group, so it selects no list`)
       continue
     }
@@ -305,9 +325,10 @@ export async function loadConsumerLists(opts: {
       }
       // The working tree is listed from the index: a tracked file deleted on
       // disk is not at the head, not unreadable.
-      if (content === undefined && !opts.head && readError === undefined && !existsSync(path.join(opts.gitRoot, file))) continue
+      if (content === undefined && !opts.head && readError === undefined && !pathEntryExists(path.join(opts.gitRoot, file))) continue
       if (content === undefined) {
-        fail("consumerColumnLists.read", `could not read ${file}`, readError, file)
+        // The path is the PR author's: a fixed sentence here, the path in the job log only.
+        fail("consumerColumnLists.read", "a list file could not be read, so its lists were not checked; see the job log", readError, file)
         continue
       }
       for (const l of findColumnLists(content, re, { model: cfg.model })) lists.push({ path: file, model: cfg.model, content, ...l })

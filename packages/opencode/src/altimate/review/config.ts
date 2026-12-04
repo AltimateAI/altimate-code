@@ -37,8 +37,9 @@ export const ReviewConfig = z.object({
    * the operator's setting in the CI workflow, not repository policy. Each key
    * takes a boolean or the env spellings (`on`/`off`, `yes`/`no`, `1`/`0`,
    * `true`/`false`; YAML reads `off` and `no` as text); any other text means
-   * off, with a warning. Every key is optional so the default policy hash does
-   * not change; an unknown key fails the load, so a typo cannot leave a switch on.
+   * off, with a warning. Every key is optional (absent keys are not hashed, so an
+   * unchanged `ai:` keeps its policy hash); an unknown key fails the load, so a
+   * typo cannot leave a switch on.
    */
   ai: z
     .union([
@@ -126,7 +127,14 @@ export const ReviewConfig = z.object({
    * rule-tiers.ts. Read from the base branch, so a PR cannot relax it.
    * Engine rules that decide the verdict can be turned off only by exact id.
    */
-  rules: z.record(z.string(), z.enum(["inline", "summary", "off"])).default({}),
+  rules: z
+    .record(
+      // A rule id (`tool:rule`), a `tool:*` glob or `*`. Any other key (a `posting:` setting
+      // nested here by mistake, say) fails the load instead of being ignored.
+      z.string().regex(/^\*$|^[\w.-]+:[\w.*-]+$/, { message: "not a rule id (`tool:rule`), a `tool:*` glob or `*`" }),
+      z.enum(["inline", "summary", "off"]),
+    )
+    .default({}),
   /**
    * How findings reach the PR: `inlineBudget` caps new inline comments per run
    * (the rest stay in the summary), `inlineSeverityFloor` keeps lower
@@ -134,7 +142,8 @@ export const ReviewConfig = z.object({
    * a run with no findings and nothing to report about coverage.
    */
   posting: z
-    .object({
+    // An unknown key fails the load, as under `ai:`: a typo cannot leave a setting at its default.
+    .strictObject({
       inlineBudget: z.number().int().min(0).default(DEFAULT_POSTING_POLICY.inlineBudget),
       inlineSeverityFloor: Severity.default(DEFAULT_POSTING_POLICY.inlineSeverityFloor),
       silentWhenClean: z.boolean().default(DEFAULT_POSTING_POLICY.silentWhenClean),
@@ -237,8 +246,14 @@ function canonical(value: unknown): string {
 }
 
 /** Short, stable hash of a resolved config. */
+/** Keys added after the policy hash was first signed: each enters the hash only when set to a
+ *  value other than its default, so an unchanged policy keeps its hash across the upgrade. */
+const HASHED_WHEN_SET = ["checkContractColumns", "consumerColumnLists", "incrementalSliceVars", "rules", "posting"] as const
+
 export function policyHash(config: ReviewConfig): string {
-  return createHash("sha256").update(canonical(config)).digest("hex").slice(0, 16)
+  const hashed: Record<string, unknown> = { ...config }
+  for (const k of HASHED_WHEN_SET) if (canonical(hashed[k]) === canonical(DEFAULT_REVIEW_CONFIG[k])) delete hashed[k]
+  return createHash("sha256").update(canonical(hashed)).digest("hex").slice(0, 16)
 }
 
 /** Settings that differ between two configs: top-level keys, and `rubric.*` one level down. */

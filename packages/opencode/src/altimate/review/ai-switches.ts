@@ -89,11 +89,27 @@ const WARNED = new Set<string>()
 
 /** One warning per setting and value per process (`--all-projects` resolves the switches per
  *  project). Fixed text: the setting's name only, never its value. */
-export function warnUnrecognisedSwitch(setting: string, raw?: unknown): void {
+export function warnUnrecognisedSwitch(setting: string, raw?: unknown, taken: "on" | "off" = "off"): void {
   const key = `${setting}\0${String(raw)}`
   if (WARNED.has(key)) return
   WARNED.add(key)
-  process.stderr.write(`⚠️  ${setting} has an unrecognised value, so it is off; use 1/0 (or true/false, on/off, yes/no)\n`)
+  process.stderr.write(`⚠️  ${setting} has an unrecognised value, so it is ${taken}; use 1/0 (or true/false, on/off, yes/no)\n`)
+}
+
+/**
+ * A boolean env switch outside the `ai:` switches (`ALTIMATE_REVIEW_AI_DRYRUN`, `_TEST_GAP`,
+ * `_GRAPH`, the verifier's triage knobs), read like every switch (`envBool`): unset or empty is
+ * `fallback`; an unrecognised value is `unrecognised` (off unless a switch must fail safe on), with
+ * one warning naming the variable.
+ */
+export function envFlag(name: string, opts: { fallback: boolean; unrecognised?: boolean }, env: Env = process.env): boolean {
+  const raw = env[name]
+  if (raw === undefined || !raw.trim()) return opts.fallback
+  const v = envBool(raw)
+  if (v !== undefined) return v
+  const taken = opts.unrecognised ?? false
+  warnUnrecognisedSwitch(name, raw, taken ? "on" : "off")
+  return taken
 }
 
 /** Every switch for one review: env, then the `ai:` config object, then the default. */

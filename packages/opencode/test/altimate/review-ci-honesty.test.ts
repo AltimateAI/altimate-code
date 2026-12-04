@@ -307,7 +307,7 @@ describe("coverage ledger: what the review did not look at", () => {
       forceTier: "trivial",
       scope: { notReviewed: [{ path: "other_project/models/x.sql", reason: "outside the dbt project (analytics)" }] },
     })
-    const reasons = Object.fromEntries(env.scope!.notReviewed.map((e) => [e.path, e.reason]))
+    const reasons = Object.fromEntries(env.scope!.notReviewed!.map((e) => [e.path, e.reason]))
     expect(reasons).toEqual({
       "other_project/models/x.sql": "outside the dbt project (analytics)",
       "models/legacy/old.sql": "excluded by glob models/legacy/**",
@@ -380,7 +380,8 @@ describe("coverage ledger: what the review did not look at", () => {
       ...buildEnvelope({ findings: [], tier: "lite", mode: "comment" }),
       scope: { outOfScopeFiles: 2 },
     })
-    expect(env.scope!.notReviewed).toEqual([])
+    // No ledger is added by the parse (an added default would break the signature).
+    expect(env.scope!.notReviewed).toBeUndefined()
     expect(coverageNotes(env).join("\n")).toContain("2 changed file(s) outside the dbt project were not reviewed")
   })
 })

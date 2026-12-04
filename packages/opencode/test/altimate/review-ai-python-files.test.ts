@@ -1,4 +1,4 @@
-import { describe, test, expect, afterEach } from "bun:test"
+import { describe, test, expect, afterEach, beforeEach } from "bun:test"
 import path from "node:path"
 import os from "node:os"
 import { promises as fs } from "node:fs"
@@ -11,6 +11,11 @@ import { aiInputBudget, planAiInput, selectAiFilesByQuota, type AiReviewFile, ty
 import { AI_PYTHON_KIND, isAiPythonFile } from "../../src/altimate/review/ai-python-files"
 import { mergeProjectEnvelopes, reviewAllProjects } from "../../src/altimate/review/multi-project"
 import { makeFinding, ruleId } from "../../src/altimate/review/finding"
+
+// The core prompt runs for real: re-register the engine in case another file called `Dispatcher.reset()`.
+beforeEach(async () => {
+  ;(await import("../../src/altimate/native/altimate-core")).registerAll()
+})
 
 // The `pythonFiles` switch (ALTIMATE_REVIEW_AI_PYTHON_FILES) sends changed .py files, inside or outside the dbt project, to the AI lane.
 
@@ -126,8 +131,8 @@ describe("ALTIMATE_REVIEW_AI_PYTHON_FILES: orchestrator file list", () => {
     const on = await lane(IN_ROOT, { layoutRoot: "dbt", outside: OUTSIDE, flags: PY })
     expect(on.files.slice(0, off.files.length)).toEqual(off.files)
     expect(on.files.slice(off.files.length).map((f) => [f.path, f.kind, f.sql])).toEqual([
-      ["dbt/scripts/helper.py", AI_PYTHON_KIND, "# head of dbt/scripts/helper.py\n"],
       ["dbt/analyses/check.py", AI_PYTHON_KIND, "# head of dbt/analyses/check.py\n"],
+      ["dbt/scripts/helper.py", AI_PYTHON_KIND, "# head of dbt/scripts/helper.py\n"],
       ["airflow/dags/load.py", AI_PYTHON_KIND, "# head of airflow/dags/load.py\n"],
     ])
     // The Python model is not sent twice; deleted and build-output files never are.
@@ -140,8 +145,8 @@ describe("ALTIMATE_REVIEW_AI_PYTHON_FILES: orchestrator file list", () => {
     expect(other.files.filter((f) => f.path.endsWith(".py")).map((f) => f.path)).toEqual(["dbt/models/py_model.py"])
     expect(both.files.slice(0, other.files.length)).toEqual(other.files)
     expect(both.files.slice(other.files.length).map((f) => [f.path, f.kind])).toEqual([
-      ["dbt/scripts/helper.py", AI_PYTHON_KIND],
       ["dbt/analyses/check.py", AI_PYTHON_KIND],
+      ["dbt/scripts/helper.py", AI_PYTHON_KIND],
       ["airflow/dags/load.py", AI_PYTHON_KIND],
     ])
     const paths = both.files.map((f) => f.path)
@@ -279,7 +284,7 @@ describe("reviewPullRequest end to end: .py files outside the dbt project reach 
         "ℹ️  1 changed Python file(s) outside the dbt project (dbt) are offered to the AI review only, when that lane runs; the result lists any it did not review.\n",
       ])
       // The dry run made no model call, so the file is still listed as not reviewed.
-      expect(on.scope?.notReviewed.map((n) => n.path)).toContain("airflow/dags/load.py")
+      expect(on.scope?.notReviewed?.map((n) => n.path)).toContain("airflow/dags/load.py")
       expect(on.scope?.aiReviewedOutside).toBeUndefined()
     } finally {
       ;(process.stderr as any).write = write0
@@ -326,7 +331,7 @@ describe("a Python file renamed out of the dbt project", () => {
     process.env.ALTIMATE_REVIEW_AI_VERIFY = "0"
     return replay
   }
-  const outsideListed = (env: { scope?: { notReviewed: Array<{ path: string; reason: string }> } }) =>
+  const outsideListed = (env: { scope?: { notReviewed?: Array<{ path: string; reason: string }> } }) =>
     (env.scope?.notReviewed ?? []).filter((n) => n.reason.startsWith("outside the dbt project")).map((n) => n.path)
   const single = (name: string) =>
     movedRepo(name, "dbt/", { "dbt/dbt_project.yml": "name: p\n", "dbt/models/m.sql": "select 1 as id\n", "README.md": "docs\n" }, {
@@ -372,7 +377,7 @@ describe("a Python file renamed out of the dbt project", () => {
       process.env.ALTIMATE_REVIEW_AI_PYTHON_FILES = "0"
       const env = await reviewPullRequest({ cwd: path.join(root, "dbt"), base: "main", head: "HEAD" })
       expect(env.scope?.aiReviewedOutside).toBeUndefined()
-      expect(env.scope?.notReviewed.find((n) => n.path === "airflow/load.py")?.reason).toBe("outside the dbt project (dbt)")
+      expect(env.scope?.notReviewed?.find((n) => n.path === "airflow/load.py")?.reason).toBe("outside the dbt project (dbt)")
       expect(env.scope?.outOfScopeFiles).toBe(2)
     } finally {
       await fs.rm(replay, { force: true })
@@ -400,7 +405,7 @@ describe("a Python file renamed out of the dbt project", () => {
       const env = await reviewAllProjects({ cwd: root, base: "main", head: "HEAD" })
       expect(env.ai?.input?.map((r) => r.path).sort()).toEqual(["a/models/m.sql", "airflow/load.py", "b/models/n.sql"])
       expect(env.scope?.projects?.find((p) => p.root === "a")?.files).toBe(2)
-      expect(env.scope?.notReviewed.map((n) => n.path)).toContain("airflow/load.py")
+      expect(env.scope?.notReviewed?.map((n) => n.path)).toContain("airflow/load.py")
       expect(env.scope?.outOfScopeFiles).toBe(1)
     } finally {
       await fs.rm(root, { recursive: true, force: true })
@@ -413,7 +418,7 @@ describe("a Python file renamed out of the dbt project", () => {
     try {
       const env = await reviewAllProjects({ cwd: root, base: "main", head: "HEAD" })
       expect(env.scope?.aiReviewedOutside).toEqual(["airflow/load.py"])
-      expect(env.scope?.notReviewed.map((n) => n.path)).not.toContain("airflow/load.py")
+      expect(env.scope?.notReviewed?.map((n) => n.path)).not.toContain("airflow/load.py")
       // Counted outside the projects: no deterministic check covered it.
       expect(env.scope?.outOfScopeFiles).toBe(1)
     } finally {
@@ -457,7 +462,7 @@ describe("outside-project Python files the AI lane reviewed are not listed as no
 
   test("lane answered: dropped from notReviewed, recorded as aiReviewedOutside; the outside count keeps its meaning", async () => {
     const env = await run("ok")
-    expect(env.scope?.notReviewed.map((n) => n.path)).toEqual(["README.md"])
+    expect(env.scope?.notReviewed?.map((n) => n.path)).toEqual(["README.md"])
     expect(env.scope?.aiReviewedOutside).toEqual(["airflow/load.py"])
     // `outOfScopeFiles` counts changed files outside the project no deterministic check covered.
     expect(env.scope?.outOfScopeFiles).toBe(2)
@@ -471,14 +476,14 @@ describe("outside-project Python files the AI lane reviewed are not listed as no
 
   test("lane failed: still listed as outside the project, not reviewed", async () => {
     const env = await run("error")
-    expect(env.scope?.notReviewed.map((n) => n.path)).toEqual(["airflow/load.py", "README.md"])
+    expect(env.scope?.notReviewed?.map((n) => n.path)).toEqual(["airflow/load.py", "README.md"])
     expect(env.scope?.aiReviewedOutside).toBeUndefined()
     expect(env.scope?.outOfScopeFiles).toBe(2)
   })
 
   test("its call failed while others answered: still listed as outside the project, not reviewed", async () => {
     const env = await run("partial")
-    expect(env.scope?.notReviewed.map((n) => n.path)).toEqual(["airflow/load.py", "README.md"])
+    expect(env.scope?.notReviewed?.map((n) => n.path)).toEqual(["airflow/load.py", "README.md"])
     expect(env.scope?.aiReviewedOutside).toBeUndefined()
   })
 
@@ -489,7 +494,7 @@ describe("outside-project Python files the AI lane reviewed are not listed as no
       { root: "dbt", paths: ["dbt/models/m.sql"], env: a },
       { root: "other", paths: [], env: b },
     ])
-    expect(merged.scope?.notReviewed.map((n) => n.path)).toEqual(["README.md"])
+    expect(merged.scope?.notReviewed?.map((n) => n.path)).toEqual(["README.md"])
     expect(merged.scope?.aiReviewedOutside).toEqual(["airflow/load.py"])
     expect(merged.scope?.outOfScopeFiles).toBe(2)
   })
@@ -521,7 +526,7 @@ describe("--all-projects: an outside-project Python file goes to one project's A
       // A file is taken only by a lane that reviewed it (a call that answered); a dry run answers none.
       const py = (env.ai?.input ?? []).filter((r) => r.path === "airflow/load.py")
       expect(py.length).toBe(2)
-      expect(env.scope?.notReviewed.map((n) => n.path)).toContain("airflow/load.py")
+      expect(env.scope?.notReviewed?.map((n) => n.path)).toContain("airflow/load.py")
     } finally {
       await fs.rm(root, { recursive: true, force: true })
     }

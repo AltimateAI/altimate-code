@@ -7,6 +7,12 @@ import { emitReviewRun } from "../review/telemetry"
 import { renderSummary, verdictHeadline } from "../review/format"
 import { ReviewMode } from "../review/verdict"
 
+/** `text` without control characters (C0 other than newline and tab, DEL, C1): no terminal
+ *  escape sequence from file or model text reaches the agent session. */
+export function stripControl(text: string): string {
+  return text.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, "")
+}
+
 /**
  * dbt_pr_review — run the full deterministic dbt PR review and return a signed
  * verdict envelope. The reviewer agent calls this to produce a review backed by
@@ -77,7 +83,9 @@ export const DbtPrReviewTool = Tool.define("dbt_pr_review", {
         signature: env.signature,
         findingCount: env.findings.length,
       },
-      output: renderSummary(env, { maxChars: Infinity, inline: false, allowSilent: false, terminal: true }),
+      // Raw text for the local agent (not a GitHub comment), with control characters removed:
+      // file and model text cannot carry terminal escapes into the session.
+      output: stripControl(renderSummary(env, { maxChars: Infinity, inline: false, allowSilent: false, terminal: true })),
     }
   },
 })

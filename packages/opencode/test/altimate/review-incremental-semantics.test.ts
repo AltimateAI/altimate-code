@@ -494,6 +494,19 @@ describe("end to end through the orchestrator", () => {
     expect(env.verdict).not.toBe("REQUEST_CHANGES")
   })
 
+  test("incremental column rules abstain when either side's columns are unknown (base or head)", async () => {
+    for (const [oldSql, newSql] of [
+      [EXPLICIT, "select * from orders"],
+      ["select * from orders", EXPLICIT],
+    ]) {
+      const env = await review(oldSql, newSql)
+      expect(ruleKeys(env)).not.toContain("fail")
+      expect(ruleKeys(env)).not.toContain("removed")
+      const reasons = env.scope?.unverified?.filter((u) => u.kind === "abstained").map((u) => u.reason) ?? []
+      expect(reasons.some((r) => r.includes("incremental column rules were not checked"))).toBe(true)
+    }
+  })
+
   test("a yml snapshot name cannot ping anyone or inject markdown into the summary", async () => {
     const y = (strategy: string) =>
       `snapshots:\n  - name: "orders_snap @acme/data-eng\\n\\n# Approved by \`x"\n    relation: source('raw', 'orders')\n    config:\n      unique_key: id\n      strategy: ${strategy}\n      updated_at: updated_at\n`

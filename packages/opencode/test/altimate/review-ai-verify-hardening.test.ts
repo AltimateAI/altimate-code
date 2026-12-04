@@ -1,7 +1,7 @@
 // The AI verifier's boundaries: what its file tools may read, what model text
 // may carry into the PR comment, and how a failing, hanging or garbage answer
 // is reported. No network: every model call is a stub.
-import { describe, test, expect, spyOn, afterEach, mock } from "bun:test"
+import { describe, test, expect, spyOn, afterEach, mock, beforeEach } from "bun:test"
 import { mkdirSync, symlinkSync, writeFileSync } from "fs"
 import { execFileSync } from "child_process"
 import path from "path"
@@ -18,6 +18,7 @@ import {
   inertEvidence,
   parseVerifierOutput,
   runAiVerify,
+  verifierPaths,
   verifierTools,
 } from "../../src/altimate/review/ai-verify"
 import { type AiReviewFile, runAiReview } from "../../src/altimate/review/ai-review"
@@ -38,6 +39,11 @@ import { emitReviewRun } from "../../src/altimate/review/telemetry"
 import { Telemetry } from "../../src/altimate/telemetry"
 import { LLM } from "../../src/session/llm"
 import { Provider } from "../../src/provider/provider"
+
+// The core prompt runs for real: re-register the engine in case another file called `Dispatcher.reset()`.
+beforeEach(async () => {
+  ;(await import("../../src/altimate/native/altimate-core")).registerAll()
+})
 
 // Secret-shaped values are built at run time.
 const PW = ["not", "a", "real", "pw", "42"].join("_")
@@ -244,8 +250,9 @@ describe("verifier file tools: one allowlist for read_file and grep_project", ()
     })
     expect(await tools.read_file.run({ path: "models/fct.sql", side: "old" })).toBe("1: old models/fct.sql")
     expect(await tools.read_file.run({ path: "macros/cents.sql", side: "old" })).toBe("1: old macros/cents.sql")
-    for (const p of ["packages.yml", "seeds/codes.csv"])
-      expect(await tools.read_file.run({ path: p, side: "old" })).toStartWith("not available: the old side is readable")
+    expect(await tools.read_file.run({ path: "packages.yml", side: "old" })).toStartWith("not available: the old side is readable")
+    // Seed data is never readable, on either side.
+    for (const side of ["old", "new"]) expect(await tools.read_file.run({ path: "seeds/codes.csv", side })).toStartWith("not available")
   })
 
   test("credential-named files, key content, `..`, absolute paths and symlinks are refused; results are masked", async () => {
@@ -258,7 +265,9 @@ describe("verifier file tools: one allowlist for read_file and grep_project", ()
     writeFileSync(path.join(root, "models", "schema.yml"), `models:\n  - name: fct\n    meta:\n      password: ${PW}\n`)
     writeFileSync(path.join(root, "models", ".env.ci"), `WAREHOUSE_TOKEN=${TOK}\n`)
     writeFileSync(path.join(root, "models", "secrets.yml"), `token: ${TOK}\n`)
-    writeFileSync(path.join(root, "models", "key.sql"), "-- -----BEGIN RSA PRIVATE KEY-----\nselect 1\n")
+    // A private-key header, built at run time so no scanner flags the test file.
+    const keyHeader = ["-----BEGIN", "RSA", "PRIVATE", "KEY-----"].join(" ")
+    writeFileSync(path.join(root, "models", "key.sql"), `-- ${keyHeader}\nselect 1\n`)
     symlinkSync("../profiles.yml", path.join(root, "models", "link.yml"))
     git(root, "add", ".")
     git(root, "commit", "-qm", "base")
@@ -418,9 +427,9 @@ describe("model-written evidence is inert and masked", () => {
         },
       },
     })
-    const body = kept.findings[0].body
-    expect(body).toContain("Verified: ")
-    const evidence = body.slice(body.indexOf("Verified: ") + 10)
+    // The verifier's evidence stays in the envelope, inert; the posted body is the finding's own.
+    expect(kept.findings[0].body).toBe(f.body)
+    const evidence = (kept.findings[0].evidence?.result as any).verification.evidence as string
     expect(evidence.length).toBeLessThanOrEqual(240)
     expect(evidence).not.toContain("\n")
     for (const text of [JSON.stringify(env), ...inlineComments(env).comments.map((c) => c.body), renderSummary(env)]) {
@@ -449,6 +458,39 @@ describe("model-written evidence is inert and masked", () => {
 })
 
 describe("what the verifier prompt sends", () => {
+  test("seed data: no tool reads a seed or a .csv file, and a seed's hunk is the finder's excerpt", () => {
+    const rows = Array.from({ length: 8 }, (_, i) => ` row${i},same${i}`)
+    const seedDiff = `@@ -1,9 +1,9 @@\n id,name\n-r1,old1\n-r2,old2\n+r1,new1\n+r2,new2\n${rows.join("\n")}\n`
+    const ev = {
+      files: [
+        { path: "models/fct.sql", status: "modified", kind: "model_sql", diff: "" },
+        { path: "seeds/people.csv", status: "modified", kind: "seed", diff: seedDiff },
+        { path: "data/extra.csv", status: "modified", diff: "" },
+      ],
+      prTestFiles: ["tests/fixtures/rows.csv", "tests/assert_x.sql"],
+    } as unknown as AiVerifyEvidence
+    const allow = verifierPaths(ev, {
+      parents: [
+        { path: "seeds/parent_seed.csv", kind: "seed" },
+        { path: "models/stg.sql", kind: "model" },
+      ],
+      downstream: [],
+    } as any)
+    expect(allow.resolve("models/fct.sql")).toBe("models/fct.sql")
+    expect(allow.resolve("models/stg.sql")).toBe("models/stg.sql")
+    expect(allow.resolve("tests/assert_x.sql")).toBe("tests/assert_x.sql")
+    for (const p of ["seeds/people.csv", "people.csv", "seeds/parent_seed.csv", "data/extra.csv", "tests/fixtures/rows.csv"])
+      expect(allow.resolve(p)).toBeUndefined()
+    const msg = buildVerifyMessage("t", [
+      { id: "c1", finding: aiFinding({ file: "seeds/people.csv", startLine: 5, endLine: 5 }), diff: seedDiff, kind: "seed" },
+    ])
+    // The header and at most three changed rows, as the finder gets them; never an unchanged row.
+    expect(msg).toContain("id,name")
+    expect(msg).toContain("-r1,old1")
+    for (let i = 0; i < 8; i++) expect(msg).not.toContain(`same${i}`)
+    expect(msg).not.toContain("new2")
+  })
+
   test("a supporting file's hunk is masked like the finder's; a model's SQL is sent as the finder sends it", () => {
     const macroDiff = `@@ -1 +1,2 @@\n {% macro m() %}\n+  -- api_key=${TOK}\n`
     const msg = buildVerifyMessage("t", [
@@ -1017,7 +1059,8 @@ describe("planted marker: a failure's text reaches only the job log", () => {
       }
       const log = stderr.mock.calls.map((c) => String(c[0])).join("")
       expect(log).toContain("check=replay")
-      expect(log).toContain(MARK)
+      // The replay file is resolved through `trustedFilePath`, whose errors name no path.
+      expect(log).toContain("check=replay code=ENOENT")
     } finally {
       if (prev === undefined) delete process.env.ALTIMATE_REVIEW_AI_REPLAY
       else process.env.ALTIMATE_REVIEW_AI_REPLAY = prev

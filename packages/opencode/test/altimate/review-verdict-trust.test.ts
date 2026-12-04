@@ -1,5 +1,5 @@
 import { describe, test, expect, afterEach } from "bun:test"
-import { promises as fs } from "node:fs"
+import { promises as fs, readFileSync } from "node:fs"
 import path from "node:path"
 import { tmpdir } from "node:os"
 import { execFile } from "node:child_process"
@@ -7,8 +7,8 @@ import { promisify } from "node:util"
 import { makeFinding, findingOrigin, fingerprint, ruleId, type Finding } from "../../src/altimate/review/finding"
 import { runReview, type ReviewRunner } from "../../src/altimate/review/orchestrate"
 import { DEFAULT_RUBRIC, Rubric } from "../../src/altimate/review/rubric"
-import { buildEnvelope, computeIdealVerdict, signEnvelope, verdictEligible, verifyEnvelope } from "../../src/altimate/review/verdict"
-import { DEFAULT_REVIEW_CONFIG, policyChanges, policyHash } from "../../src/altimate/review/config"
+import { buildEnvelope, computeIdealVerdict, signEnvelope, verdictEligible, verifyEnvelope, VerdictEnvelope } from "../../src/altimate/review/verdict"
+import { DEFAULT_REVIEW_CONFIG, parseReviewConfig, policyChanges, policyHash } from "../../src/altimate/review/config"
 import { reviewPullRequest } from "../../src/altimate/review/run"
 import { showAtRef } from "../../src/altimate/review/git"
 import { renderSummary } from "../../src/altimate/review/format"
@@ -305,5 +305,46 @@ describe("every finding carries a stable rule id", () => {
   test("findings without evidence carry no rule", () => {
     const x = makeFinding({ severity: "suggestion", category: "sql_quality", title: "t", body: "b", file: "a.sql" })
     expect(x.rule).toBeUndefined()
+  })
+})
+
+describe("upgrade compatibility with envelopes and policies from the previous release", () => {
+  // An envelope produced by the previous release (main) for a small PR, stored as it was signed.
+  const fixture = path.join(import.meta.dir, "fixtures", "review-envelope-main.json")
+
+  test("a main-produced envelope still verifies after the schema parses it", () => {
+    const raw = JSON.parse(readFileSync(fixture, "utf8"))
+    expect(verifyEnvelope(raw)).toBe(true)
+    const parsed = VerdictEnvelope.parse(raw)
+    // No field is added by a default: the parsed envelope is the signed one.
+    expect(JSON.parse(JSON.stringify(parsed))).toEqual(raw)
+    expect(verifyEnvelope(parsed)).toBe(true)
+  })
+
+  test("an unchanged policy keeps main's hash; a new key enters it only when set", () => {
+    const raw = JSON.parse(readFileSync(fixture, "utf8"))
+    // main's hashes: the default policy (also in the fixture) and `mode: gate`.
+    expect(policyHash(DEFAULT_REVIEW_CONFIG)).toBe("6762a95df5d6c3f0")
+    expect(raw.policy.hash).toBe("6762a95df5d6c3f0")
+    expect(policyHash(parseReviewConfig("mode: gate\n"))).toBe("6de8f6d5b121885e")
+    // A default value written out is the same policy.
+    expect(policyHash(parseReviewConfig("posting:\n  inlineBudget: 10\nrules: {}\n"))).toBe("6762a95df5d6c3f0")
+    expect(policyHash(parseReviewConfig("posting:\n  inlineBudget: 5\n"))).not.toBe("6762a95df5d6c3f0")
+    expect(policyHash(parseReviewConfig("rules:\n  'rule-catalog:*': off\n"))).not.toBe("6762a95df5d6c3f0")
+  })
+})
+
+describe("`posting:` and `rules:` keys are checked like `ai:`", () => {
+  test("a typo under `posting:` fails the load, naming the key", () => {
+    expect(() => parseReviewConfig("posting:\n  silentWhenClen: false\n")).toThrow(/silentWhenClen/)
+    expect(parseReviewConfig("posting:\n  silentWhenClean: false\n").posting.silentWhenClean).toBe(false)
+  })
+
+  test("a `rules:` key that is not a rule id, a glob or `*` fails the load; real ids and globs load", () => {
+    expect(() => parseReviewConfig("rules:\n  inlineBudget: off\n")).toThrow(/rule id/)
+    const cfg = parseReviewConfig(
+      "rules:\n  '*': summary\n  'rule-catalog:*': off\n  'rule_catalog:join_*': inline\n  'dbt.manifest:left-join-key-not-unique': off\n",
+    )
+    expect(Object.keys(cfg.rules)).toHaveLength(4)
   })
 })

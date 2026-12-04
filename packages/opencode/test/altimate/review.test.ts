@@ -2293,7 +2293,9 @@ describe("orchestrate", () => {
     })
     const twin = env.findings.find((f) => (f.evidence?.result as any)?.rule === "pii_into_mart")
     expect(twin?.severity).toBe("critical")
-    expect((twin?.evidence?.result as any)?.line).toContain("passport")
+    // The envelope names the column; the matched source line is not published.
+    expect((twin?.evidence?.result as any)?.column).toBe("passport")
+    expect((twin?.evidence?.result as any)?.line).toBeUndefined()
     // `select-pii-columns` names a column the base lacked, so it is kept too.
     const catalog = env.findings.find((f) => (f.evidence?.result as any)?.rule === "select-pii-columns")
     expect((catalog?.evidence?.result as any)?.columns).toEqual(["ssn", "passport"])

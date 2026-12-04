@@ -18,7 +18,7 @@ import { aiReplayPath, runAiReplay } from "./ai-replay"
 import { walkDiffLines } from "./diff-filter"
 import type { RuleVerifierStatus } from "./ai-verify-rules"
 import { CARD_BATCH_CHARS_PER_FILE, CARD_BATCH_MAX_CHARS } from "./ai-context-card"
-import { type AiSwitches, switchOn } from "./ai-switches"
+import { type AiSwitches, envFlag, switchOn } from "./ai-switches"
 import { AI_OTHER_FILES_QUOTA, AI_OTHER_KINDS } from "./ai-other-files"
 import { AI_PYTHON_FILES_QUOTA, AI_PYTHON_KIND } from "./ai-python-files"
 import { type Convention, type ConventionRecord, conventionRecords, groupConventionFindings, renderConventions } from "./conventions"
@@ -134,14 +134,15 @@ export function aiInputBudget(
 }
 
 /** `ALTIMATE_REVIEW_AI_DRYRUN=1`: plan the lane's input and record it on the
- *  status without calling a model (state `skipped`), for free coverage counts. */
+ *  status without calling a model (state `skipped`), for free coverage counts. An
+ *  unrecognised value fails safe: a dry run, so no paid call is made. */
 export function aiDryRunEnabled(env: Record<string, string | undefined> = process.env): boolean {
-  return env.ALTIMATE_REVIEW_AI_DRYRUN === "1"
+  return envFlag("ALTIMATE_REVIEW_AI_DRYRUN", { fallback: false, unrecognised: true }, env)
 }
 
 /** Opt-in test-gap instruction (`ALTIMATE_REVIEW_AI_TEST_GAP=1`), appended to the core system prompt. */
 export function aiTestGapEnabled(env: Record<string, string | undefined> = process.env): boolean {
-  return env.ALTIMATE_REVIEW_AI_TEST_GAP === "1"
+  return envFlag("ALTIMATE_REVIEW_AI_TEST_GAP", { fallback: false }, env)
 }
 
 export const TEST_GAP_INSTRUCTION = `
@@ -890,9 +891,11 @@ export interface AiLaneStatus {
    *  Files only the AI lane reads (other/analysis, Python) are not listed, unless a deterministic
    *  lane checked them (`checkedPaths`): the coverage ledger has the rest. */
   unsent?: string[]
-  /** Calls that failed (threw, timed out, or answered without a findings list); set when any did. */
+  /** Calls that failed (threw, timed out, or answered without a usable finding); set when any did. */
   failedCalls?: number
-  /** Files in the failed calls when other calls answered (a partial failure): not reviewed by the AI. */
+  /** A call's answer held more findings than the core parser keeps per call; the rest were dropped. */
+  capped?: boolean
+  /** Files in the failed calls (all of them when every call failed): not reviewed by the AI. */
   unreviewed?: string[]
   /** The team convention files from the base commit (no text): loaded and skipped. */
   conventions?: ConventionRecord[]
@@ -1373,9 +1376,10 @@ async function runAiLane(input: AiReviewInput, deps: AiReviewDeps, laneSignal: A
     const spent = laneUsage(results)
     const failedCalls = failed.length ? { failedCalls: failed.length } : {}
     if (failed.length === results.length)
-      return done([], { state: failed[0].state, reason: failed[0].reason, model: modelLabel, ...spent, ...failedCalls })
+      return done([], { state: failed[0].state, reason: failed[0].reason, model: modelLabel, ...spent, ...failedCalls, ...(unreviewed.length ? { unreviewed } : {}) })
     const reason = failed.length ? `${failed.length} of ${results.length} calls failed: ${failed[0].reason}` : undefined
     const reviewedPaths = batches.flatMap((b, i) => (results[i].state === "ok" ? b.map((f) => f.path) : []))
+    const cappedCalls = results.filter((r) => r.state === "ok" && r.capped).length
     // Try to refute each finding with dbt evidence (the `verify` switch). Never throws.
     let verifier: VerifierStatus | undefined
     if (input.evidence && switchOn("verify", input.switches)) {
@@ -1395,6 +1399,7 @@ async function runAiLane(input: AiReviewInput, deps: AiReviewDeps, laneSignal: A
         ...(reason ? { reason } : {}),
         ...spent,
         ...failedCalls,
+        ...(cappedCalls ? { capped: true } : {}),
         ...(unreviewed.length ? { unreviewed } : {}),
         ...(verifier ? { verifier } : {}),
       }),
@@ -1410,6 +1415,21 @@ interface BatchResult {
   state: AiLaneState
   reason?: string
   usage?: BatchUsage
+  /** Core kept its maximum number of findings and the answer held more. */
+  capped?: boolean
+}
+
+/** Most findings the core parser keeps from one call's answer. */
+export const CORE_FINDINGS_PER_CALL = 8
+
+/** Whether an answer is exactly an empty JSON array (after `<think>` blocks and code fences). */
+export function isEmptyAnswer(text: string): boolean {
+  return /^\[\s*\]$/.test(text.replace(/<think>[\s\S]*?<\/think>/gi, "").replace(/```[a-z]*\n?/gi, "").trim())
+}
+
+/** Items in the answer's longest JSON array of objects (0 when it has none). */
+function answerItems(text: string): number {
+  return Math.max(0, ...jsonArrays(text).filter((a) => a.every((v) => !!v && typeof v === "object" && !Array.isArray(v))).map((a) => a.length))
 }
 
 export interface BatchUsage {
@@ -1550,15 +1570,6 @@ async function reviewBatch(
         usage,
       }
     const parsed = parsedRaw as any[]
-    // A prose, refusal or truncated answer holds no JSON array: an error for
-    // this call (its files stay not reviewed), never "ok, no findings".
-    if (!parsed.length && !jsonArrays(text).length)
-      return {
-        findings: [],
-        state: "error",
-        reason: reportFailure("ai_error", { check: "answer" }, "the answer holds no JSON array").message,
-        usage,
-      }
     const byFile = new Map(files.map((f) => [f.path, f]))
 
     const out: Finding[] = []
@@ -1594,7 +1605,20 @@ async function reviewBatch(
         log.warn("skipping malformed ai finding", { error: logDetail(err) })
       }
     }
-    return { findings: out, state: "ok", usage }
+    // A call is ok only when the answer is exactly an empty JSON array, or at least one of its
+    // findings maps to a file in this call. Anything else (prose, a refusal, another shape,
+    // only files outside the call, every item dropped) is an error for this call: its files
+    // stay not reviewed, never "ok, no findings".
+    if (!out.length && !isEmptyAnswer(text))
+      return {
+        findings: [],
+        state: "error",
+        reason: reportFailure("ai_error", { check: "answer" }, "the answer holds no usable finding").message,
+        usage,
+      }
+    // Core keeps at most `CORE_FINDINGS_PER_CALL` findings per call; an answer with more items was cut.
+    const capped = parsed.length >= CORE_FINDINGS_PER_CALL && answerItems(text) > parsed.length
+    return { findings: out, state: "ok", usage, ...(capped ? { capped: true } : {}) }
   } catch (err) {
     if (controller.signal.aborted) return timedOut()
     return { findings: [], state: "error", reason: reportFailure("ai_error", { check: "request" }, err).message, usage }

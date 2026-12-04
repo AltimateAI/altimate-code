@@ -417,6 +417,35 @@ describe("graph context: the changed files' unchanged dbt parents", () => {
   })
 })
 
+describe("graph context and seeds", () => {
+  test("an unchanged parent seed is sent as its header and row count, never its rows", async () => {
+    let seen: AiReviewInput | undefined
+    const withSeed = {
+      ...runner,
+      async graphParents() {
+        return [{ path: "seeds/people.csv", kind: "seed", name: "people", forPaths: ["models/marts/m.sql"] }]
+      },
+    } as ReviewRunner
+    await runReview({
+      changedFiles: [mod("models/marts/m.sql")],
+      config: { ...DEFAULT_REVIEW_CONFIG },
+      rubric: DEFAULT_RUBRIC,
+      mode: "comment",
+      runner: withSeed,
+      aiGraphContext: true,
+      forceTier: "full",
+      getContent: async (f, side) =>
+        side === "old" ? undefined : f === "seeds/people.csv" ? "id,email\n1,a@example.com\n2,b@example.com\n" : FILES[f],
+      generatedAt: "2026-11-14T00:00:00Z",
+      aiReview: async (input) => {
+        seen = input
+        return { findings: [], status: { state: "ok" } }
+      },
+    })
+    expect(seen?.context?.map((c) => [c.path, c.content])).toEqual([["seeds/people.csv", "id,email\n(2 data row(s) not sent)"]])
+  })
+})
+
 describe("token and cost accounting", () => {
   afterEach(() => mock.restore())
 
@@ -567,7 +596,9 @@ describe("input coverage (opt-in ALTIMATE_REVIEW_AI_COVERAGE=1)", () => {
     diff: "@@ -1,1 +1,1 @@\n" + "+x\n".repeat(changed),
   })
 
-  test("with both switches unset the prompt is byte-identical to the pre-change snapshot", () => {
+  // A regression lock on this feature's own default prompt (recorded at d7055d0891), not a
+  // comparison with the previous release's prompt.
+  test("with both switches unset the prompt matches the snapshot pinned at d7055d0891", () => {
     const input = defaultPromptInput()
     const messages = [{}, { ALTIMATE_REVIEW_AI_BATCH_CHARS: "12000" }].flatMap((env) => planAiInput(input, env).messages)
     const snapshot = readFileSync(path.join(import.meta.dir, "fixtures/review-ai-prompt-default.txt"), "utf8")

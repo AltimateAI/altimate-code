@@ -114,8 +114,9 @@ export function inlineConfig(sql: string | undefined): Record<string, string> {
     const close = closing(sql, open)
     if (close < 0) continue
     for (const part of topLevelSplit(sql.slice(open + 1, close))) {
-      const kv = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([\s\S]*?)\s*$/.exec(part)
-      if (kv) out[kv[1]] = kv[2]
+      // The value is the rest, trimmed (a lazy match against `\s*$` is quadratic in a long value).
+      const kv = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=/.exec(part)
+      if (kv) out[kv[1]] = part.slice(kv[0].length).trim()
     }
   }
   return out

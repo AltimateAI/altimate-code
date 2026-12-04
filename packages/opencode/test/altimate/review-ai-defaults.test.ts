@@ -144,7 +144,7 @@ describe("AI lane off: the switches change nothing", () => {
       for (const k of Object.values(AI_SWITCH_ENV)) process.env[k] = "0"
       const off = await reviewPullRequest({ cwd: path.join(root, "dbt"), base: "main", head: "HEAD", noAi: true })
       expect(strip(on)).toEqual(strip(off))
-      expect(on.scope?.notReviewed.map((n) => n.path)).toContain("airflow/load.py")
+      expect(on.scope?.notReviewed?.map((n) => n.path)).toContain("airflow/load.py")
       expect(on.ai?.state).toBe("skipped")
     } finally {
       await fs.rm(root, { recursive: true, force: true })

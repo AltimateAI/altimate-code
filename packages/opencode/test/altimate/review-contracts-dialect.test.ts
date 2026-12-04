@@ -246,6 +246,21 @@ describe("consumers outside the DAG", () => {
     expect(yml.findings.some((x) => x.title.includes("missing from the enforced contract"))).toBe(false)
   })
 
+  test("a changed schema file that cannot be read: the contract check abstains, never reads it as empty", async () => {
+    const consumers = { exposures: [], contractEnforced: true, contractColumns: ["id", "email", "amount"] }
+    const env = await review(consumers, {
+      ...optIn,
+      changedFiles: [...changed, { path: "models/marts/_fct.yml", status: "modified", diff: "+      - name: region\n" }],
+      getContent: async (f, side) => (f.endsWith(".yml") ? undefined : side === "old" ? OLD : NEW),
+    })
+    expect(env.findings.some((x) => x.title.includes("missing from the enforced contract"))).toBe(false)
+    expect(env.scope?.unverified).toContainEqual({
+      path: "models/marts/fct.sql",
+      reason: "a schema file this PR changes could not be read, so the new columns were not checked against the enforced contract",
+      kind: "abstained",
+    })
+  })
+
   test("a column another model declares in a changed yml does not count for this model", async () => {
     const consumers = { exposures: [], contractEnforced: true, contractColumns: ["id", "email", "amount"] }
     const other = await review(consumers, {
@@ -266,6 +281,18 @@ describe("consumers outside the DAG", () => {
     expect([...ymlModelColumns([yml], "fct_current")].sort()).toEqual(["id", "region"])
     const only = "models:\n  - name: fct\n    columns:\n      - name: id\n      - name: region\n    versions:\n      - v: 2\n        columns:\n          - include: [id]\n"
     expect([...ymlModelColumns([only], "fct_v2")]).toEqual(["id"])
+  })
+
+  test("with the manifest's name and version, another version's `defined_in` never selects it", () => {
+    // v2 lives in `fct_v3.sql` (declares `region`); v3 lives in `fct_current.sql` (does not).
+    const yml =
+      "models:\n  - name: fct\n    columns:\n      - name: id\n    versions:\n" +
+      "      - v: 2\n        defined_in: fct_v3\n        columns:\n          - include: all\n          - name: region\n" +
+      "      - v: 3\n        defined_in: fct_current\n"
+    expect([...ymlModelColumns([yml], "fct_current", { name: "fct", version: 3 })].sort()).toEqual(["id"])
+    expect([...ymlModelColumns([yml], "fct_v3", { name: "fct", version: 2 })].sort()).toEqual(["id", "region"])
+    // Another model's entry never counts.
+    expect([...ymlModelColumns([yml], "fct_current", { name: "dim", version: 3 })]).toEqual([])
   })
 
   test("the contract check matches a changed yml by the manifest node's name and version, not the file name", async () => {
@@ -844,7 +871,7 @@ describe("opt-in consumer column lists", () => {
     await fs.writeFile(path.join(root, "loaders", "nested", "fct.py"), 'COLS = ["id", "amount"]\n')
     await fs.writeFile(path.join(root, "loaders", "other.txt"), 'COLS = ["x"]\n')
     await g("add", "-A")
-    await g("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init")
+    await g("-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init")
     // Only in the working tree: must not be listed when reading the head.
     await fs.writeFile(path.join(root, "loaders", "untracked.py"), 'COLS = ["y"]\n')
     const lists = await loadConsumerLists({
@@ -864,11 +891,11 @@ describe("opt-in consumer column lists", () => {
     await fs.mkdir(path.join(root, "loaders"), { recursive: true })
     await fs.writeFile(path.join(root, "loaders", "fct.py"), "COLS = [id]\n")
     await g("add", "-A")
-    await g("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init")
+    await g("-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init")
     // A gitlink (mode 160000) at loaders/vendor_sdk, as `git submodule add` leaves it.
     const sha = (await g("rev-parse", "HEAD")).stdout.trim()
     await g("update-index", "--add", "--cacheinfo", `160000,${sha},loaders/vendor_sdk`)
-    await g("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "submodule")
+    await g("-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "submodule")
     const read = async (p: string) => fs.readFile(path.join(root, p), "utf8").catch(() => undefined)
     const cfg = [{ files: "loaders/**", pattern: "COLS = \\[([^\\]]*)\\]", model: "fct" }]
     for (const head of ["HEAD", undefined]) {
@@ -876,6 +903,23 @@ describe("opt-in consumer column lists", () => {
       expect(load.errors).toEqual([])
       expect(load.lists.map((l) => l.path)).toEqual(["loaders/fct.py"])
     }
+  })
+
+  test("`files: .` is every path; a tracked symlink whose target is missing is a read failure, not a deleted file", async () => {
+    await using tmp = await tmpdir()
+    const root = tmp.path
+    await exec("git", ["init", "-q", "-b", "main"], { cwd: root })
+    await fs.mkdir(path.join(root, "loaders"), { recursive: true })
+    await fs.writeFile(path.join(root, "loaders", "a.py"), "COLS = [id]\n")
+    await fs.symlink("missing-target.py", path.join(root, "loaders", "link.py"))
+    await exec("git", ["add", "-A"], { cwd: root })
+    const cfg = { files: ".", pattern: "COLS = \\[([^\\]]*)\\]", model: "fct" }
+    const read = async (p: string) => (p === "loaders/a.py" ? "COLS = [id]\n" : undefined)
+    const stderr = spyOn(process.stderr, "write").mockImplementation(() => true)
+    const load = await loadConsumerLists({ configs: [cfg], gitRoot: root, read }).finally(() => stderr.mockRestore())
+    expect(load.invalid).toEqual([])
+    expect(load.lists.map((l) => l.path)).toEqual(["loaders/a.py"])
+    expect(load.errors.map((e) => [e.method, e.count])).toEqual([["consumerColumnLists.read", 1]])
   })
 
   test("a failed file listing or list read is an engine error, so the run cannot approve", async () => {
@@ -893,7 +937,8 @@ describe("opt-in consumer column lists", () => {
     await exec("git", ["add", "-A"], { cwd: root })
     const unread = await loadConsumerLists({ configs: [cfg], gitRoot: root, read: async () => undefined })
     expect(unread.errors).toEqual([
-      { method: "consumerColumnLists.read", reason: "could not read loaders/a.py", count: 2, category: "file_unreadable" },
+      // A fixed sentence: the path (PR-controlled) is in the job log only.
+      { method: "consumerColumnLists.read", reason: "a list file could not be read, so its lists were not checked; see the job log", count: 2, category: "file_unreadable" },
     ])
 
     const env = await review(undefined, { consumerLists: unread })
@@ -916,6 +961,9 @@ describe("opt-in consumer column lists", () => {
       "entry 1: the pattern is not a valid regular expression",
       "entry 2: the pattern has no capture group, so it selects no list",
     ])
+    // A `(` in a character class is no group: such a pattern is listed, never silently skipped.
+    const classParen = await loadConsumerLists({ configs: [{ files: "loaders/**", pattern: "COLS = [(].*" }], gitRoot: noRepo.path, read: async () => "COLS = (id)" })
+    expect(classParen.invalid).toEqual(["entry 1: the pattern has no capture group, so it selects no list"])
     // The policy comes from the base: failing the run would also fail the PR that fixes the pattern.
     expect(none.errors).toEqual([])
     const env = await review(undefined, { consumerLists: none })
@@ -1072,6 +1120,22 @@ describe("opt-in consumer column lists", () => {
     expect(droppedLists(mk("l.py", py, B), mk("l.py", 'ORDER_COLUMNS = ["order_id"]\n', B))).toEqual([])
   })
 
+  test("dropped lists: another model's list with the same columns never stands in for a removed one", () => {
+    const B = /\[([^\]]*)\]/
+    const mk = (path: string, content: string, model?: string) =>
+      findColumnLists(content, B, { model }).map((l) => ({ path, content, model, ...l }))
+    // The configured `orders` list file is deleted; a configured `customers` list with the same columns is added.
+    expect(droppedLists(mk("exports/orders.py", 'COLS = ["id", "name"]\n', "orders"), mk("exports/customers.py", 'COLS = ["id", "name"]\n', "customers"))).toEqual([
+      { path: "exports/orders.py", reason: "consumerColumnLists: column list COLS is no longer found at the head, so it is not checked" },
+    ])
+    // Same file: `ORDERS_COLUMNS` removed, `CUSTOMERS_COLUMNS` with the same columns added.
+    expect(droppedLists(mk("l.py", 'ORDERS_COLUMNS = ["id", "name"]\n'), mk("l.py", 'CUSTOMERS_COLUMNS = ["id", "name"]\n'))).toEqual([
+      { path: "l.py", reason: "consumerColumnLists: column list ORDERS_COLUMNS is no longer found at the head, so it is not checked" },
+    ])
+    // The same model's list moved to another file is kept.
+    expect(droppedLists(mk("a/orders.py", 'COLS = ["id", "name"]\n', "orders"), mk("b/orders.py", 'COLS = ["id", "name"]\n', "orders"))).toEqual([])
+  })
+
   test("a list the base had and the head no longer yields is listed, not silently dropped", async () => {
     await using tmp = await tmpdir()
     const root = tmp.path
@@ -1080,9 +1144,9 @@ describe("opt-in consumer column lists", () => {
     await fs.mkdir(path.join(root, "exports"))
     await fs.writeFile(path.join(root, "exports", "fct.py"), 'COLUMNS = ["id", "email", "amount"]\n')
     await g("add", "-A")
-    await g("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "base")
+    await g("-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "base")
     await fs.writeFile(path.join(root, "exports", "fct.py"), 'COLUMNS = list(["id", "email", "amount"])\n')
-    await g("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "head")
+    await g("-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-qam", "head")
     const configs = [{ files: "exports/**/*.py", pattern: "COLUMNS\\s*=\\s*\\[([^\\]]*)\\]", model: "fct" }]
     const at = (ref: string) => (p: string) => exec("git", ["show", `${ref}:${p}`], { cwd: root }).then((r) => r.stdout)
     const atHead = await loadConsumerLists({ configs, gitRoot: root, head: "HEAD", read: at("HEAD") })
@@ -1112,6 +1176,8 @@ describe("a PR that switches a consumer list off", () => {
     await using tmp = await tmpdir({ git: true })
     const dir = tmp.path
     const g = (...a: string[]) => execFileSync("git", a, { cwd: dir }).toString().trim()
+    // A fixed base branch name: the head branch `pr` must differ from it whatever `init.defaultBranch` is.
+    g("branch", "-M", "fixture-base")
     const base = g("rev-parse", "--abbrev-ref", "HEAD")
     await fs.writeFile(path.join(dir, "dbt_project.yml"), "name: demo\nversion: '1'\nprofile: demo\n")
     await fs.mkdir(path.join(dir, "models"))
@@ -1153,6 +1219,8 @@ describe("a PR that switches a consumer list off", () => {
     await using tmp = await tmpdir({ git: true })
     const dir = tmp.path
     const g = (...a: string[]) => execFileSync("git", a, { cwd: dir }).toString().trim()
+    // A fixed base branch name: the head branch `pr` must differ from it whatever `init.defaultBranch` is.
+    g("branch", "-M", "fixture-base")
     const base = g("rev-parse", "--abbrev-ref", "HEAD")
     await fs.writeFile(path.join(dir, "dbt_project.yml"), "name: demo\nversion: '1'\nprofile: demo\n")
     await fs.mkdir(path.join(dir, "models"))
@@ -1412,7 +1480,8 @@ describe("no error text from these checks reaches the comment, the envelope or t
       expect(renderSummary(env)).not.toContain(m)
       expect(renderSummary(env, { maxChars: Infinity })).not.toContain(m)
       expect(events).not.toContain(m)
-      expect(events.length).toBeGreaterThan(2)
+      // `events` is the JSON text of what telemetry received: the run's `review_run` event.
+      expect(events).toContain('"review_run"')
       expect(log).toContain(m)
       expect(log).toMatch(/altimate review: (file_unreadable|engine_error) check=(consumerColumnLists\.\w+|modelConsumers)\b/)
     })

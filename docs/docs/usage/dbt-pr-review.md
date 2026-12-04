@@ -127,7 +127,7 @@ Options:
 | `0` | The review completed without an internal exception, and in `gate` mode the verdict is not `REQUEST_CHANGES`. An engine fault, a model without compiled SQL, or a side of a changed file that could not be read makes the verdict COMMENT and still exits `0`, in both modes. |
 | `2` | `gate` mode, the verdict is `REQUEST_CHANGES`, and there was no internal exception. |
 | `3` | The review hit an internal exception (a check or a file's review threw), in any mode. It takes precedence over `2`. The verdict and comment are still produced and name the failure; the envelope carries `internalFailure: true`, and the verdict is never APPROVE. |
-| `1` | The review could not run at all (bad arguments, no git repository, an unreadable base). |
+| `1` | The review could not run at all: bad arguments, no git repository, an unreadable base, or a base `.altimate/review.yml` that fails validation (a value of the wrong type, an unknown key under `ai:` or `posting:`, a `rules:` key that is not a rule id, a `tool:*` glob or `*`). Also when posting the summary to GitHub fails after a completed review; this exit `1` replaces the `2` a `gate` block would have given. |
 
 > **Full vs lint-only.** With a compiled `manifest.json` present, the reviewer
 > proves lineage and equivalence exactly. Without it (or without a warehouse) it
@@ -155,9 +155,10 @@ Options:
 
 !!! note "Current limitations"
     - **BigQuery equivalence** on some compiled SQL (3-part backtick relations)
-      is currently *undecidable* — the reviewer reports a suggestion ("could not
-      prove equivalent") rather than an `APPROVE`-on-proof. It never reports a
-      false equivalence; it just can't prove some BigQuery refactors yet.
+      is currently *undecidable* — the model is listed as not fully verified
+      ("equivalence could not be proven"), which does not hold back approval. It
+      never reports a false equivalence; it just can't prove some BigQuery
+      refactors yet.
     - With no manifest, the SQL dialect defaults to `snowflake`. For a
       non-Snowflake project, pass a compiled `manifest.json` (its `adapter_type`
       is auto-detected) or set `dialect:` in `.altimate/review.yml`.
@@ -296,10 +297,17 @@ default: without the flag the review covers the one project at `--cwd`
   headline counts each project's own findings, and a lint-only banner names the
   projects that ran without a manifest.
 - **One time budget.** Projects are reviewed one after another within 30
-  minutes overall (`ALTIMATE_REVIEW_ALL_PROJECTS_BUDGET_MS` changes it). Each
-  project's advisory AI lane gets at most the time left. A project not started
-  when the budget runs out is listed as not reviewed, and the run does not
-  approve.
+  minutes overall (`ALTIMATE_REVIEW_ALL_PROJECTS_BUDGET_MS` changes it). The
+  budget bounds the advisory AI work: each project's AI lane gets at most the
+  time left, and once too little is left to start a lane (a quarter of the lane
+  deadline, at most one minute) the remaining projects are reviewed **with the
+  AI lane off**; their deterministic review always runs, and the comment's AI
+  line names them. AI time never skips a project. A project is listed as not
+  reviewed (and the run does not approve) only when the reviews run with the
+  AI lane off have by themselves used the whole budget.
+- **A project the PR removes or moves away** is listed as removed (not
+  reviewed), never counted among the reviewed projects; its changed files are
+  listed by their old paths.
 - **The comment** names the projects reviewed (as code spans), those not
   reviewed and those whose review failed; the envelope lists each project with
   its verdict, mode, manifest and policy hash in `scope.projects`, and the
@@ -352,8 +360,10 @@ the review posts with an App token.
 
 ### AI lane defaults, cost and opt-ins
 
-With a model configured, the advisory lane runs with these parts. None of them
-changes the verdict: the lane is advisory either way.
+With a model configured, the advisory lane runs with these parts. The lane is
+advisory: it never blocks, never changes the exit code, and an AI failure never
+holds back approval. An AI finding that is shown does make the verdict COMMENT
+instead of APPROVE (as any shown finding does); it never makes it REQUEST_CHANGES.
 
 | Part | Switch (`ai:` key / env variable) | Before this release | Now |
 |------|-----------------------------------|---------------------|-----|
@@ -374,7 +384,12 @@ or `yes` and off for `0`, `false`, `off` or `no` (any case); an empty env value
 counts as unset. **Any other value means off**, with one warning line in the job
 log that names the variable or key but not its value, for example
 `ALTIMATE_REVIEW_AI_VERIFY has an unrecognised value, so it is off`. A value of
-another type under `ai:` (a number) fails the config load. `ai: false` (or
+another type under `ai:` (a number) fails the config load. The other boolean env
+variables (`ALTIMATE_REVIEW_AI_DRYRUN`, `ALTIMATE_REVIEW_AI_TEST_GAP`,
+`ALTIMATE_REVIEW_AI_GRAPH`, `ALTIMATE_REVIEW_AI_VERIFY_DROP_NITS`,
+`ALTIMATE_REVIEW_AI_VERIFY_KEEP_LOCAL`) read the same values, with one exception:
+an unrecognised `ALTIMATE_REVIEW_AI_DRYRUN` value fails safe and means **on** (a
+dry run, no model call). `ai: false` (or
 `ai: { enabled: false }`, or `--no-ai`) turns the whole lane off.
 
 **Cost per PR** with the defaults, measured with a stub model that returns one
@@ -394,9 +409,12 @@ clock:** each finder call waits up to 60 s plus 1 s per 2,000 characters (at mos
 5 minutes), two calls at a time; the verifier has one timer of the same shape;
 and the whole lane, finder and verifier, stops at
 `ALTIMATE_REVIEW_AI_LANE_TIMEOUT_MS` (default 15 minutes), also when a provider
-ignores the abort. Past it the remaining files are listed as not reviewed and the
-review continues; the gate result is the same as without the AI lane.
-`--all-projects` runs each project's lane in turn within one overall budget.
+ignores the abort. Past it the files the AI did not review are named in the
+comment's AI line (and marked `failed` in `ai.input`), and the review continues;
+the gate result is the same as without the AI lane.
+`--all-projects` runs each project's lane in turn within one overall budget;
+when it can no longer cover a lane, the remaining projects run with the AI lane
+off and their deterministic review still runs.
 
 **Opt-in Python and other files.** With `pythonFiles` or `otherFiles` on, those
 files are sent masked more strictly than dbt files (every value after a key
@@ -444,8 +462,10 @@ the verdict**. It is on by default; `ai: { verify: false }` or
 What its tools can read:
 
 - the dbt files the AI lane was given, plus their manifest parents and direct
-  children inside the project's dbt directories. No other changed file, and
-  nothing outside the dbt project;
+  children inside the project's dbt directories. No other changed file,
+  nothing outside the dbt project, and never seed data: no tool reads a seed or
+  any `.csv` file (changed or a parent), and a seed finding's batch carries the
+  finder's seed excerpt (header and at most three changed rows) instead of its diff;
 - the head side (never the old side) of test files the PR changes inside the dbt
   project and named like tests (`tests/`, `test/`, `integration_tests/`,
   `test_*.py`, `*_test.*`, `*.spec.*`), so a test-coverage finding can be checked;
@@ -468,15 +488,16 @@ Every tool result is masked before it is sent: URL userinfo and credential-shape
 values (`password: …`, `token=…`) are replaced. The diff hunks in its prompt are
 masked for supporting files (macros, yml, tests), as the finder masks them;
 model SQL is sent as the finder sends it. The evidence text the model writes is
-masked, cut to one line of at most 240 characters and escaped before it reaches
-a finding body, the comment or the envelope.
+masked and cut to one line of at most 240 characters; it is kept in the envelope
+(`evidence.result.verification`) and never added to a posted finding: the comment
+carries only the verifier's fixed note with its counts.
 
 If the verifier fails, the findings it did not review stay as they were
 (fail-open); if it times out or runs out of budget, they move to the summary. With `ALTIMATE_REVIEW_AI_VERIFY_FAIL=closed`
 they are discarded instead. An answer with no parseable verdicts is an error,
 never a clean result. The whole AI lane (finder and verifier) has one deadline,
-`ALTIMATE_REVIEW_AI_LANE_TIMEOUT_MS` (default 15 minutes). Past it the remaining
-files are listed as not reviewed and the review continues. The PR comment carries
+`ALTIMATE_REVIEW_AI_LANE_TIMEOUT_MS` (default 15 minutes). Past it the files the
+AI did not review are named in the comment's AI line and the review continues. The PR comment carries
 one line on what the verifier did, for example *Advisory AI verifier timed out: 2
 AI finding(s) discarded, 0 moved to the summary, 2 not reviewed.* Error details
 go to the job log only.
@@ -487,13 +508,14 @@ Two parts of the AI lane cut rule comments that were rarely worth reading. **Nei
 changes the verdict, the summary's severity counts or the exit code:** a hidden
 finding still counts exactly as it would if it were posted.
 
-**The not-posted list.** 18 rule types whose findings were almost never real
+**The not-posted list.** 19 rule types whose findings were almost never real
 defects when judged on replayed public dbt PRs, with the AI lane reviewing the
 same PRs, are not posted on a file the AI lane reviewed (sent in a call that
 answered). On any other file, or when the lane is off, skipped or failed, they are
-posted as before. The list holds no engine rule, no PII rule and no rule the
-`summary` tier keeps because it produced a real catch; **PII findings are always
-shown**. A listed finding is hidden like a rule set to `off` (see
+posted as before. The list holds no engine rule and no rule the `summary` tier
+keeps because it produced a real catch; **engine PII findings are always
+shown**. The one PII rule on it is the catalog's `select-pii-columns` name match,
+which fired on nearly every input with no true positive. A listed finding is hidden like a rule set to `off` (see
 [Posting policy](#posting-policy-rules-and-posting)) and listed in the signed
 envelope; unlike `off`, every hidden finding, a suggestion too, still counts in
 the verdict and the severity counts. The list applied to a run
@@ -520,12 +542,12 @@ one. A finding is hidden **only** when the verifier refutes it with evidence tha
 cites a tool result from the same batch (the PR description does not count).
 Confirmed, unverifiable, no verdict, a refutation without evidence, a batch that
 made no tool call, a failed, garbage or timed-out answer: the finding is posted as
-before. Engine findings, critical findings, AI findings and a merged comment with
-an AI member are never sent and never hidden. `ai: { verifyRules: false }` (or
+before. Engine findings, critical findings and AI findings are never sent and
+never hidden. `ai: { verifyRules: false }` (or
 `ALTIMATE_REVIEW_AI_VERIFY_RULES=0`, or `verify: false`) turns it off.
 
 - **What it sends** to the AI provider: the PR title, each finding's title and
-  body (masked like supporting files; a body can quote a source line), file,
+  body (masked like supporting files), file,
   line, category and severity, and the diff hunk around it (model SQL as the
   finder sends it). Findings on a file whose name can hold credentials, or whose
   diff or content holds a private key, are never sent. It has the same file
@@ -542,12 +564,14 @@ an AI member are never sent and never hidden. `ai: { verifyRules: false }` (or
   tool rounds and an answer); 10: 1 call (the batch of 2; the batch of 8 is not
   sent; at most 4); 50: no call (40 sent to the ceiling, five batches, none with
   a tool round).
-- **Deadline:** it is a second provider call after the finder and runs within
-  the AI lane's deadline (`ALTIMATE_REVIEW_AI_LANE_TIMEOUT_MS`), also when a
-  provider ignores the abort; past it the findings are posted as if it were off.
+- **Deadline:** it is a second provider call after the finder and runs until the
+  AI lane's deadline (`ALTIMATE_REVIEW_AI_LANE_TIMEOUT_MS`) plus the lane's
+  60-second guard, also when a provider ignores the abort; past it the findings
+  are posted as if it were off.
 - **Fail-open:** if it fails or times out, every rule finding is posted and the
-  comment says *The rule verifier did not run; rule findings are shown
-  unverified.* When it ran, one line says how many findings it was given and
+  comment says *The rule verifier failed* (or *timed out*) *; rule findings are
+  shown unverified.* When it was not run (the AI review did not answer), it says
+  *The rule verifier did not run; rule findings are shown unverified.* When it ran, one line says how many findings it was given and
   sent, and how many it hid, posted and left without a verdict. Error details go
   to the job log only. Its record is in the envelope under `ai.ruleVerifier`; the
   evidence text it wrote is masked, cut to 240 characters and inert.
@@ -564,7 +588,8 @@ rule in one line per reason.
 
 These switches change what the advisory lane sends; coverage and context cards
 are on by default (see [AI lane defaults](#ai-lane-defaults-cost-and-opt-ins)).
-None of them changes the verdict: the lane is advisory either way.
+The lane is advisory either way: it never blocks (a shown AI finding makes an
+approval a COMMENT, see above).
 
 | Variable | Default | Effect |
 |----------|---------|--------|
@@ -577,7 +602,7 @@ None of them changes the verdict: the lane is advisory either way.
 | `ALTIMATE_REVIEW_AI_QUOTA_OTHER` | `8` | Coverage with `otherFiles` on: other and analysis files sent |
 | `ALTIMATE_REVIEW_AI_QUOTA_PYTHON` | `6` | Coverage with `pythonFiles` on: Python files sent |
 | `ALTIMATE_REVIEW_AI_CONTEXT_CARD` | on | Adds a short block of dbt manifest facts to each file sent (needs a manifest) |
-| `ALTIMATE_REVIEW_AI_DRYRUN=1` | off | Plans the input and records it in the envelope (`ai.input`) without calling a model |
+| `ALTIMATE_REVIEW_AI_DRYRUN=1` | off | Plans the input and records it in the envelope (`ai.input`) without calling a model; an unrecognised value also means a dry run |
 
 Under coverage, quota a kind leaves unused goes to the other kinds, up to the sum
 of the quotas (30 files by default), and a quota of `0` turns that kind off. Within a kind, the files
@@ -631,15 +656,23 @@ below), the grounding for its own files, and the paths and kinds of up to 40 oth
 files in the PR, which it is told not to comment on. Finding ids include the line
 and do not depend on how the files were split.
 
-A call fails when the request fails, times out, or the answer holds no findings
-list (empty, prose, a refusal, cut off). When some calls fail and others answer,
+A call fails when the request fails, times out, or the answer is not usable. An
+answer is usable only when it is exactly an empty JSON array (`[]`, also inside a
+code fence or after a `<think>` block) or at least one of its findings names a
+file of that call; prose (even with a `[1]` in it), a refusal, a cut-off answer,
+another JSON shape, paths that do not match the call's files (such as paths
+relative to the dbt project in a monorepo) or findings that were all dropped are
+failures, and the not-posted rule list does not apply to those files. The core
+parser keeps at most 8 findings per call; when an answer held more, the envelope
+sets `ai.capped` and the comment says the rest were dropped. When some calls fail and others answer,
 the lane is still `ok`; the envelope sets `ai.failedCalls` and lists the failed
 calls' files in `ai.unreviewed` (and `failed: true` on their `ai.input` entries),
 and those files stay in "Not reviewed" unless a deterministic check covered them.
 The comment says, for example: *Advisory AI review partly failed: 1 of 4 calls
 failed: the model request failed. See the job log for details. The advisory AI did
 not review 5 file(s): `models/a.sql`, … +1 more.* When every call fails, the lane
-is `error` (or `timeout`). Error text goes to the job log only.
+is `error` (or `timeout`), `ai.unreviewed` lists every file it was given, and the
+comment names them the same way. Error text goes to the job log only.
 
 The paths these switches add to a prompt (other files in a focused call, the
 test-gap list of up to 40 changed paths) are file names only: exclude globs and
@@ -658,22 +691,36 @@ characters removed.
 | Manifest metadata (cards) | names, types, test names, config fields | same | yes |
 | The verifier's prompt and tool results | the AI findings, their diff hunks, and what its tools read (dbt files only, see above) | same | yes, except model SQL |
 | The rule verifier's prompt and tool results | pattern-rule finding titles and bodies, their diff hunks, the PR title, and what its tools read (same allowlist) | same | yes, except model SQL hunks |
-| Analyses and other project `.sql`/`.yml`/`.yaml` | **no** (opt-in `otherFiles`: new side only) | no | yes, stricter |
+| Analyses and other project `.sql`/`.yml`/`.yaml` | **no** (opt-in `otherFiles`: new side only; never a team convention file such as `.coderabbit.yaml` or a `.cursor/rules` file, which is read from the base only) | no | yes, stricter |
 | `.py` files, in or outside the project | **no** (opt-in `pythonFiles`: new side only) | no | yes, stricter |
 | CI, compose and env files, shell scripts, notebooks, CSV outside `seeds/` | never | never | — |
-| Unchanged parent files (`ALTIMATE_REVIEW_AI_GRAPH=1`) | up to 8,000 chars each | same | yes, except model SQL |
+| Unchanged parent files (`ALTIMATE_REVIEW_AI_GRAPH=1`) | up to 8,000 chars each; a seed as its header and row count only | same | yes, except model SQL |
 | Paths of other changed files (focused, test gap) | up to 40 per call | same | names only |
 | Team conventions (base-commit text of the review-instruction files) | up to 3,000 chars per call | same | yes |
 
-Masking replaces URL userinfo and credential-shaped values (`password: …`,
-`token=…`, provider-prefixed tokens). It cannot recognise an arbitrary string
-literal as a secret.
+Masking is best-effort. It replaces exactly these shapes: URL userinfo
+(`https://user:pass@…`, `https://token@…`); a value after one of the key words
+`password`, `passwd`, `secret`, `token`, `api_key`/`api-key`/`apikey`,
+`auth_token`, `access_token`, `authorization` followed by `:` or `=` (also quoted
+JSON keys); `_auth`, `_authToken` and `_password` assignments; the word after
+`Bearer`, `Basic` or `token`, and the rest of an `Authorization:` line; tokens with
+the prefixes `ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`, `glpat-`,
+`npm_`, `sk-` and `xoxb-`/`xoxa-`/`xoxp-`/`xoxr-`/`xoxs-`; hex strings of 32 or
+more characters and base64-like strings of 40 or more. It does not recognise
+other shapes: an AWS key id (`AKIA…`), a Stripe key (`sk_live_…`), a key word
+followed by a space instead of `:`/`=` (`key X`, `secret X`), a word such as
+`key:` that is not in the list, or any shorter opaque string literal. Opt-in
+files (`otherFiles`, `pythonFiles`) are masked more strictly: also the value after
+any word ending in `key`, `secret`, `token`, `password`, `pwd` or `credential`
+followed by `:` or `=`, and any word of 20 or more characters that has a digit
+and either both letter cases or a `+`, `/` or `=`.
 
 **Never sent:** credential-named files (`profiles.yml`, `.env*`, `*.pem`,
 `*.key`, `id_rsa*`, `credentials*`, `secrets*`, `.netrc`, `.pgpass`), the other
 rows of a changed seed, git metadata (commit messages, authors), environment
 variable values, and error text. An unchanged seed that a changed model reads is
-sent as file content when `ALTIMATE_REVIEW_AI_GRAPH=1` is set.
+sent as its CSV header and row count only when `ALTIMATE_REVIEW_AI_GRAPH=1` is
+set; its rows are never sent.
 
 ### Team conventions
 
@@ -779,7 +826,7 @@ ai: true                      # the advisory AI lane; false turns it off. Or an 
 #   otherFiles: false         # opt-in: other/analysis files inside the project (.sql/.yml/.yaml)
 #   pythonFiles: false        # opt-in: changed Python files, inside or outside the project
 #   conventions: true         # the repository's review-instruction files, from the base branch
-#   rulesOff: true            # 18 low-value rule types not posted on files the AI lane reviewed
+#   rulesOff: true            # 19 low-value rule types not posted on files the AI lane reviewed
 #   rulesOn: []               # rule ids taken back out of that list
 #   verifyRules: true         # hide a pattern-rule finding only when the verifier refutes it with a tool result
 dataDiff:                     # OFF by default — see "Data-diff in CI" below
@@ -830,7 +877,11 @@ rubric:
   `rubric.blockingRules`. One pattern finding blocks without being named: a
   highly sensitive PII column proven new when the base or the head cannot be
   compiled, so the engine has nothing to compare (see the **PII** bullet under
-  "What the PR comment shows"). The advisory AI lane never blocks.
+  "What the PR comment shows"). The advisory AI lane never blocks. Engine
+  findings include the manifest checks (`dbt.manifest:*`): a column removed from
+  a model with exposures or an enforced contract
+  (`dbt.manifest:removed-columns-declared-consumers`) is a warning that counts
+  toward the three-warning block like any other engine warning.
 - **Upgrading a `gate` setup.** Before this policy, any critical finding in a
   `blockOn` category could block, including pattern rules such as the regex
   PII check. Now pattern-rule findings comment but don't block, except the one
@@ -884,21 +935,379 @@ Both are read from the base branch, like the rest of the policy.
   configured) does not count as a coverage note. A run is never silent while
   an earlier request for changes from this tool may still stand (see above).
 
+### Rule ids, severity and default tier
+
+Every rule the review ships, with its severity and its default tier. `inline`
+posts on the diff line (at or above `inlineSeverityFloor`), `summary` keeps it to
+the summary comment, `off` does not post it (a verdict-eligible finding still
+counts, see above). "Not-posted list: yes" means the rule is also hidden on files
+the advisory AI lane reviewed ([Fewer low-value rule comments](#fewer-low-value-rule-comments)).
+Only engine-origin rules (`altimate-core.*`, `dbt.manifest:*`, `impact-analysis:*`,
+`schema.detect-pii:*`, `data.diff:*`) count toward REQUEST_CHANGES by default.
+Engine lint rules not listed here take the engine's severity and the `summary`
+tier. `altimate-core.lexical:op-pg-regex-match` (`~`) is `off` by default only on
+Postgres and Redshift, where the operator is valid; elsewhere it is an error and
+is shown. The default tiers are `DEFAULT_RULE_TIERS` in
+`src/altimate/review/rule-tiers.ts`; `rules:` overrides any of them.
+
+Notes on a few rules:
+
+- `altimate-core.check:validate`: with a schema built from the manifest (no
+  `catalog.json`), a missing column is reported when every relation the model
+  reads has columns documented in yml (as before). A relation with no documented
+  columns is not reported as missing; the model is listed as not fully verified
+  (*column references were not checked*). A planner type error over yml columns
+  without `data_type` (`sum` of a column the review had to type as text) is
+  listed with the fix (*add `data_type` to those columns in yml*), not counted
+  as an engine failure.
+- `dbt-project-rules:doc-block-missing` and
+  `dbt-project-rules:dispatch-kwarg-not-in-variant`: when the repository search
+  they need fails or times out, the file is listed as not fully verified, never
+  read as clean.
+- `dbt.manifest:left-join-key-not-unique`: silent when the joined rows are
+  grouped back to the other side's grain (a date spine `LEFT JOIN` facts, then
+  `GROUP BY` the spine) and when the PR only reformats or moves an existing join
+  (same joined model, same keys).
+
+<details>
+<summary>All rule ids</summary>
+
+| Rule id | Severity | Default tier | Not-posted list |
+|---|---|---|---|
+| `altimate-core.check:aggregation-before-join` | warning | summary |  |
+| `altimate-core.check:non-deterministic-dedup` | suggestion | inline |  |
+| `altimate-core.check:non-portable-function` | suggestion | summary |  |
+| `altimate-core.check:non-portable-type` | the engine's | summary |  |
+| `altimate-core.column-lineage:removed-columns` | critical | inline |  |
+| `altimate-core.dbt-config:incremental-no-guard` | warning / suggestion | summary |  |
+| `altimate-core.dbt-config:unique-key-change` | suggestion | summary |  |
+| `altimate-core.grain:conflicts-declared-uniqueness` | warning | off |  |
+| `altimate-core.lexical:op-pg-regex-match` | suggestion | summary; `off` on postgres, redshift |  |
+| `altimate-core.lexical:reserved-word-alias` | suggestion | off |  |
+| `altimate-core.source-filters:sibling-mismatch` | warning | off |  |
+| `altimate-core.structural-diff:coalesce-removed` | the engine's | off |  |
+| `altimate-core.structural-diff:group-by-change` | warning | off |  |
+| `altimate-core.structural-diff:join-key-regression` | critical | summary |  |
+| `altimate-core.structural-diff:join-type-change` | warning | summary |  |
+| `altimate-core.structural-diff:removed-predicate` | warning | summary |  |
+| `altimate-core.structural-diff:type-narrowing` | the engine's | off |  |
+| `consumer-column-list:stale` | warning | summary |  |
+| `contract-check:missing-columns` | warning | summary |  |
+| `data.diff:row-delta` | warning | summary |  |
+| `dbt-patterns:between-timestamp` | suggestion | summary |  |
+| `dbt-patterns:boolean-precedence` | suggestion | off |  |
+| `dbt-patterns:case-no-else` | suggestion | off |  |
+| `dbt-patterns:clock-in-transform` | warning | summary |  |
+| `dbt-patterns:comma-join` | warning | off |  |
+| `dbt-patterns:constant-join` | warning | summary |  |
+| `dbt-patterns:count-distinct-change` | warning | summary |  |
+| `dbt-patterns:cross-join` | critical | summary |  |
+| `dbt-patterns:dedup-load-timestamp-only` | suggestion | summary |  |
+| `dbt-patterns:dedup-no-tiebreaker` | warning | inline |  |
+| `dbt-patterns:division-no-guard` | suggestion | summary |  |
+| `dbt-patterns:dml-in-model` | critical | summary |  |
+| `dbt-patterns:equals-null` | warning | summary |  |
+| `dbt-patterns:fanout-join` | suggestion | summary |  |
+| `dbt-patterns:float-equality` | suggestion | summary |  |
+| `dbt-patterns:full-refresh-true` | warning | summary |  |
+| `dbt-patterns:grain-key-not-null-missing` | suggestion | summary |  |
+| `dbt-patterns:hardcoded-date` | suggestion | summary |  |
+| `dbt-patterns:having-no-group-by` | suggestion | summary |  |
+| `dbt-patterns:leading-wildcard` | suggestion | summary | yes |
+| `dbt-patterns:limit-in-model` | warning | summary |  |
+| `dbt-patterns:macro-var-no-default` | warning | inline |  |
+| `dbt-patterns:multi-count-distinct` | suggestion | summary | yes |
+| `dbt-patterns:natural-join` | warning | summary |  |
+| `dbt-patterns:not-in-nullable` | warning | summary |  |
+| `dbt-patterns:offset-no-order` | suggestion | summary |  |
+| `dbt-patterns:order-by-no-limit` | suggestion | summary |  |
+| `dbt-patterns:partition-function` | suggestion | summary | yes |
+| `dbt-patterns:pii-into-mart` | warning | summary |  |
+| `dbt-patterns:random-nondeterminism` | warning | summary |  |
+| `dbt-patterns:redundant-join-predicate` | suggestion | summary |  |
+| `dbt-patterns:removed-tests` | warning / suggestion | summary |  |
+| `dbt-patterns:self-join` | suggestion | summary |  |
+| `dbt-patterns:subquery-pruning` | suggestion | summary |  |
+| `dbt-patterns:timestamp-to-date` | suggestion | summary |  |
+| `dbt-patterns:window-no-partition` | suggestion | off |  |
+| `dbt-project-rules:dispatch-kwarg-not-in-variant` | warning | summary |  |
+| `dbt-project-rules:doc-block-missing` | warning | summary |  |
+| `dbt-project-rules:grants-duplicate` | suggestion | summary |  |
+| `dbt-project-rules:incremental-filter-created-only` | suggestion | inline |  |
+| `dbt-project-rules:incremental-filter-not-partition` | suggestion | summary |  |
+| `dbt-project-rules:jinja-unbalanced` | warning | summary |  |
+| `dbt-project-rules:jinja-utcnow` | suggestion | summary |  |
+| `dbt-project-rules:macro-param-no-default` | warning | summary |  |
+| `dbt-project-rules:macro-param-shifted` | warning | inline |  |
+| `dbt-project-rules:merge-no-incremental-predicates` | suggestion | summary |  |
+| `dbt-project-rules:microbatch-granularity-mismatch` | warning | inline |  |
+| `dbt-project-rules:models-disabled` | suggestion | summary |  |
+| `dbt-project-rules:package-git-branch` | warning | summary |  |
+| `dbt-project-rules:package-lock-in-package` | suggestion | summary |  |
+| `dbt-project-rules:partition-not-in-merge-key` | suggestion | summary |  |
+| `dbt-project-rules:project-version-lowered` | warning | summary |  |
+| `dbt-project-rules:quickstart-public-model-missing` | suggestion | summary |  |
+| `dbt-project-rules:ref-target-missing` | warning | inline |  |
+| `dbt-project-rules:temporary-code-marker` | warning | inline |  |
+| `dbt-project-rules:test-on-null-column` | warning | summary |  |
+| `dbt-project-rules:test-window-shrunk` | suggestion | summary |  |
+| `dbt-project-rules:unique-key-not-incremental` | suggestion | summary |  |
+| `dbt-project-rules:var-renamed-no-fallback` | warning | summary |  |
+| `dbt-project-rules:yaml-parse-error` | warning | summary |  |
+| `dbt-semantics:incremental-history-plan` | suggestion | summary |  |
+| `dbt-semantics:incremental-partition-change` | warning | inline |  |
+| `dbt-semantics:non-atomic-table-replace` | suggestion | summary |  |
+| `dbt-semantics:on-schema-change-fail` | warning / suggestion | summary |  |
+| `dbt-semantics:snapshot-logic-no-plan` | warning / suggestion | summary |  |
+| `dbt-semantics:snapshot-tracking-change` | warning | summary |  |
+| `dbt-semantics:unique-key-missing-slice-column` | warning / suggestion | summary |  |
+| `dbt.manifest:left-join-key-not-unique` | suggestion | summary |  |
+| `dbt.manifest:new-model-no-grain-test` | suggestion | summary |  |
+| `dbt.manifest:removed-columns-declared-consumers` | warning | inline |  |
+| `dbt.manifest:removed-final-layer-columns` | suggestion | inline |  |
+| `dbt.manifest:unique-key-differs-from-test` | suggestion | summary |  |
+| `rule-catalog:accepted-values-removed` | suggestion | summary |  |
+| `rule-catalog:adapter-call` | suggestion | summary | yes |
+| `rule-catalog:agg-without-group` | suggestion | summary |  |
+| `rule-catalog:approx-in-financial` | suggestion | summary |  |
+| `rule-catalog:avg-of-avg` | warning | summary |  |
+| `rule-catalog:bool-and-or-mix-3` | suggestion | summary |  |
+| `rule-catalog:boolean-as-int` | suggestion | off |  |
+| `rule-catalog:boolean-eq-literal` | suggestion | off |  |
+| `rule-catalog:bq-approx-good` | suggestion | summary |  |
+| `rule-catalog:bq-array-no-offset` | suggestion | off |  |
+| `rule-catalog:bq-cross-join-unnest` | suggestion | off |  |
+| `rule-catalog:bq-datetime-vs-timestamp` | suggestion | summary | yes |
+| `rule-catalog:bq-float64-money` | suggestion | summary |  |
+| `rule-catalog:bq-generate-array-large` | suggestion | off |  |
+| `rule-catalog:bq-legacy-sql` | warning | off |  |
+| `rule-catalog:bq-no-partition-filter` | warning | summary |  |
+| `rule-catalog:bq-select-star-replace` | suggestion | summary |  |
+| `rule-catalog:bq-string-comparison-collation` | suggestion | summary |  |
+| `rule-catalog:bq-wildcard-no-suffix` | warning | summary |  |
+| `rule-catalog:cartesian-via-union-subquery` | suggestion | summary |  |
+| `rule-catalog:case-duplicate-when` | suggestion | inline |  |
+| `rule-catalog:case-when-no-end` | warning | summary |  |
+| `rule-catalog:cast-as-text` | suggestion | summary |  |
+| `rule-catalog:cast-chain` | suggestion | summary | yes |
+| `rule-catalog:cast-float-to-int` | suggestion | off |  |
+| `rule-catalog:clickhouse-mutation-async` | suggestion | summary |  |
+| `rule-catalog:coalesce-all-null` | warning | summary |  |
+| `rule-catalog:coalesce-mismatched-type` | suggestion | summary |  |
+| `rule-catalog:coalesce-single-arg` | suggestion | summary |  |
+| `rule-catalog:concat-number-string` | suggestion | summary |  |
+| `rule-catalog:count-distinct-large` | suggestion | summary | yes |
+| `rule-catalog:count-distinct-multiple-cols` | suggestion | off |  |
+| `rule-catalog:count-distinct-star` | warning | summary |  |
+| `rule-catalog:count-of-nullable-pct` | suggestion | summary |  |
+| `rule-catalog:count-star-nullable` | suggestion | summary |  |
+| `rule-catalog:count-star-with-left-join` | suggestion | summary |  |
+| `rule-catalog:create-or-replace` | critical | summary |  |
+| `rule-catalog:current-user` | suggestion | summary |  |
+| `rule-catalog:date-plus-int` | suggestion | summary |  |
+| `rule-catalog:dateadd-from-now` | warning | summary | yes |
+| `rule-catalog:datediff-arg-order` | suggestion | summary | yes |
+| `rule-catalog:datename-language-dependent` | suggestion | summary |  |
+| `rule-catalog:dbt-utils-star` | suggestion | summary |  |
+| `rule-catalog:dbx-cache-in-model` | suggestion | summary |  |
+| `rule-catalog:dbx-collect-list-no-sort` | suggestion | summary |  |
+| `rule-catalog:dbx-explode-fanout` | suggestion | summary |  |
+| `rule-catalog:dbx-merge-no-condition` | warning | summary |  |
+| `rule-catalog:dbx-no-partition-large` | suggestion | summary |  |
+| `rule-catalog:dbx-string-to-date-fmt` | suggestion | summary |  |
+| `rule-catalog:ddl-grant` | warning | summary |  |
+| `rule-catalog:decimal-no-scale` | suggestion | summary |  |
+| `rule-catalog:delete-insert-no-key` | warning | summary |  |
+| `rule-catalog:distinct-and-group-by` | suggestion | summary |  |
+| `rule-catalog:distinct-on` | suggestion | summary |  |
+| `rule-catalog:distinct-star` | warning | summary |  |
+| `rule-catalog:distinct-with-window` | warning | off |  |
+| `rule-catalog:double-aggregation-alias` | suggestion | off |  |
+| `rule-catalog:empty-string-eq` | suggestion | off |  |
+| `rule-catalog:enforced-contract-removed` | warning | summary |  |
+| `rule-catalog:env-var-in-model` | suggestion | summary |  |
+| `rule-catalog:ephemeral-with-joins` | suggestion | summary |  |
+| `rule-catalog:extract-on-partition` | suggestion | summary |  |
+| `rule-catalog:fetch-first` | suggestion | summary |  |
+| `rule-catalog:filter-after-agg` | suggestion | summary |  |
+| `rule-catalog:full-outer-join` | suggestion | summary | yes |
+| `rule-catalog:function-on-join-key` | suggestion | summary |  |
+| `rule-catalog:generic-cte-name` | suggestion | summary |  |
+| `rule-catalog:greatest-least-null` | suggestion | summary |  |
+| `rule-catalog:group-by-alias` | suggestion | summary |  |
+| `rule-catalog:group-by-all-ordinal` | suggestion | summary |  |
+| `rule-catalog:group-by-count-mismatch` | suggestion | summary |  |
+| `rule-catalog:group-by-positional` | suggestion | summary |  |
+| `rule-catalog:hardcoded-credential` | critical | summary |  |
+| `rule-catalog:hardcoded-env-name` | warning | summary |  |
+| `rule-catalog:hardcoded-fx-multiplier` | suggestion | summary |  |
+| `rule-catalog:hardcoded-row-id` | suggestion | summary |  |
+| `rule-catalog:hardcoded-year-filter` | suggestion | summary |  |
+| `rule-catalog:having-row-filter` | suggestion | summary |  |
+| `rule-catalog:ignore-nulls-inside-call` | warning | inline |  |
+| `rule-catalog:ilike-anywhere` | suggestion | summary |  |
+| `rule-catalog:implicit-alias-no-as` | suggestion | summary |  |
+| `rule-catalog:implicit-cast-compare` | suggestion | summary |  |
+| `rule-catalog:implicit-cross-join-comma` | warning | summary |  |
+| `rule-catalog:in-empty-list` | warning | summary |  |
+| `rule-catalog:in-subquery-large` | suggestion | summary |  |
+| `rule-catalog:in-with-null` | suggestion | summary |  |
+| `rule-catalog:inequality-join` | suggestion | off |  |
+| `rule-catalog:information-schema` | warning | summary |  |
+| `rule-catalog:integer-division` | suggestion | summary |  |
+| `rule-catalog:intersect-perf` | suggestion | off |  |
+| `rule-catalog:interval-string-literal` | suggestion | summary |  |
+| `rule-catalog:jinja-concat-missing-space` | suggestion | summary |  |
+| `rule-catalog:join-case-folded-one-side` | suggestion | summary |  |
+| `rule-catalog:join-no-on` | critical | off |  |
+| `rule-catalog:join-on-cast` | suggestion | summary |  |
+| `rule-catalog:join-or-condition` | warning | summary |  |
+| `rule-catalog:join-self-column` | warning | summary |  |
+| `rule-catalog:join-without-schema-prefix` | suggestion | off |  |
+| `rule-catalog:json-extract-no-cast` | suggestion | summary |  |
+| `rule-catalog:lag-lead-no-default` | suggestion | off |  |
+| `rule-catalog:large-in-list` | suggestion | off |  |
+| `rule-catalog:lateral-join` | suggestion | summary | yes |
+| `rule-catalog:left-join-filtered-in-where` | warning | summary |  |
+| `rule-catalog:like-no-wildcard` | suggestion | summary |  |
+| `rule-catalog:limit-in-subquery-dev` | warning | summary |  |
+| `rule-catalog:limit-no-order` | suggestion | summary |  |
+| `rule-catalog:loaded-at-field-removed` | warning | summary |  |
+| `rule-catalog:macro-group-by-ordinal` | suggestion | summary |  |
+| `rule-catalog:magic-number` | suggestion | summary |  |
+| `rule-catalog:masking-removed` | warning | summary |  |
+| `rule-catalog:merge-no-key` | warning | summary |  |
+| `rule-catalog:min-max-by-portability` | suggestion | summary |  |
+| `rule-catalog:min-max-on-string-date` | suggestion | summary |  |
+| `rule-catalog:mod-by-zero` | warning | summary |  |
+| `rule-catalog:multiple-left-joins` | suggestion | summary |  |
+| `rule-catalog:multiple-statements` | critical | summary |  |
+| `rule-catalog:nested-aggregate` | warning | summary |  |
+| `rule-catalog:nested-case` | suggestion | summary | yes |
+| `rule-catalog:nested-coalesce` | suggestion | summary |  |
+| `rule-catalog:nested-subqueries-deep` | suggestion | summary |  |
+| `rule-catalog:not-equal-drops-null` | suggestion | summary |  |
+| `rule-catalog:not-exists-suggested` | suggestion | off |  |
+| `rule-catalog:now-in-filter` | warning | summary | yes |
+| `rule-catalog:null-concat` | suggestion | summary |  |
+| `rule-catalog:null-safe-join-removed` | warning | summary |  |
+| `rule-catalog:nullif-self` | warning | summary |  |
+| `rule-catalog:on-schema-change-ignore` | warning | summary |  |
+| `rule-catalog:order-by-in-cte` | suggestion | summary |  |
+| `rule-catalog:order-by-positional` | suggestion | summary |  |
+| `rule-catalog:order-by-rand` | warning | summary |  |
+| `rule-catalog:percentile-no-within` | suggestion | summary |  |
+| `rule-catalog:pii-concat` | suggestion | summary |  |
+| `rule-catalog:pivot-portability` | suggestion | summary |  |
+| `rule-catalog:plaintext-pii-key` | suggestion | summary |  |
+| `rule-catalog:power-caret` | suggestion | summary |  |
+| `rule-catalog:pre-hook-dml` | warning | summary |  |
+| `rule-catalog:qualify-unsupported` | warning | inline |  |
+| `rule-catalog:qualify-without-window` | suggestion | summary |  |
+| `rule-catalog:recursive-cte` | suggestion | summary |  |
+| `rule-catalog:redundant-distinct-count` | suggestion | summary |  |
+| `rule-catalog:redundant-subquery` | suggestion | summary |  |
+| `rule-catalog:ref-to-source-table` | warning | summary | yes |
+| `rule-catalog:regexp-heavy` | suggestion | summary | yes |
+| `rule-catalog:relationship-test-removed-yml` | warning | summary |  |
+| `rule-catalog:right-join` | suggestion | summary |  |
+| `rule-catalog:rows-vs-range` | suggestion | summary |  |
+| `rule-catalog:rs-getdate` | suggestion | summary |  |
+| `rule-catalog:rs-leader-node-fn` | warning | summary |  |
+| `rule-catalog:rs-listagg-limit` | suggestion | summary |  |
+| `rule-catalog:rs-no-distkey-sortkey` | suggestion | summary |  |
+| `rule-catalog:rs-super-no-cast` | suggestion | summary |  |
+| `rule-catalog:rs-varchar-default` | suggestion | summary |  |
+| `rule-catalog:run-query-parse` | warning | off |  |
+| `rule-catalog:running-total-no-order` | warning | summary |  |
+| `rule-catalog:sample-clause` | warning | summary |  |
+| `rule-catalog:scalar-subquery-select` | suggestion | summary |  |
+| `rule-catalog:select-into` | critical | summary |  |
+| `rule-catalog:select-now-column` | suggestion | summary |  |
+| `rule-catalog:select-pii-columns` | warning | summary | yes |
+| `rule-catalog:select-star-in-cte-final` | suggestion | summary | yes |
+| `rule-catalog:self-equality` | warning | summary |  |
+| `rule-catalog:self-join-no-inequality` | suggestion | off |  |
+| `rule-catalog:sf-copy-into` | critical | summary |  |
+| `rule-catalog:sf-flatten-explosion` | suggestion | summary |  |
+| `rule-catalog:sf-ilike-perf` | suggestion | summary |  |
+| `rule-catalog:sf-result-scan` | warning | summary |  |
+| `rule-catalog:sf-sample-clause` | warning | summary |  |
+| `rule-catalog:sf-time-travel` | warning | summary |  |
+| `rule-catalog:sf-transient-loss` | suggestion | summary |  |
+| `rule-catalog:sf-variant-no-cast` | suggestion | summary |  |
+| `rule-catalog:snapshot-check-no-cols` | warning | summary |  |
+| `rule-catalog:snapshot-hard-deletes` | suggestion | summary |  |
+| `rule-catalog:snapshot-select-star` | warning | summary |  |
+| `rule-catalog:snapshot-timestamp-no-updated` | warning | summary |  |
+| `rule-catalog:source-freshness-removed` | warning | summary |  |
+| `rule-catalog:staging-as-table` | suggestion | summary | yes |
+| `rule-catalog:string-agg-no-order` | suggestion | summary |  |
+| `rule-catalog:string-concat-key-no-sep` | suggestion | summary |  |
+| `rule-catalog:string-date-compare` | suggestion | summary |  |
+| `rule-catalog:string-in-numeric-agg` | suggestion | summary |  |
+| `rule-catalog:string-length-no-trim` | suggestion | summary |  |
+| `rule-catalog:string-trim-missing` | suggestion | summary |  |
+| `rule-catalog:string-truncate-left` | suggestion | off |  |
+| `rule-catalog:subquery-in-select-count` | suggestion | summary |  |
+| `rule-catalog:substr-zero-index` | suggestion | summary |  |
+| `rule-catalog:sum-of-ratio` | suggestion | summary |  |
+| `rule-catalog:table-no-cluster-large` | suggestion | summary |  |
+| `rule-catalog:temp-table` | warning | summary |  |
+| `rule-catalog:test-disabled` | warning | summary |  |
+| `rule-catalog:test-severity-warn` | suggestion | summary |  |
+| `rule-catalog:timestamp-plus-int` | suggestion | summary |  |
+| `rule-catalog:timestamp-string-format` | suggestion | summary |  |
+| `rule-catalog:timezone-naive-now` | suggestion | summary |  |
+| `rule-catalog:top-n-no-order` | suggestion | summary |  |
+| `rule-catalog:trailing-semicolon` | suggestion | summary |  |
+| `rule-catalog:truncate-in-model` | critical | summary |  |
+| `rule-catalog:uncorrelated-exists` | warning | summary |  |
+| `rule-catalog:union-not-all` | suggestion | summary |  |
+| `rule-catalog:union-select-star` | warning | summary |  |
+| `rule-catalog:unqualified-column-multi-table` | suggestion | summary |  |
+| `rule-catalog:update-from-in-model` | critical | summary |  |
+| `rule-catalog:using-join` | suggestion | summary |  |
+| `rule-catalog:values-inline-seed` | suggestion | summary |  |
+| `rule-catalog:varchar-fixed-size` | suggestion | off |  |
+| `rule-catalog:weak-pii-hash` | suggestion | summary |  |
+| `rule-catalog:where-1-eq-1` | suggestion | summary |  |
+| `rule-catalog:where-cast-column` | suggestion | summary | yes |
+| `rule-catalog:where-leading-and` | warning | summary |  |
+| `rule-catalog:where-not-null-or` | suggestion | summary |  |
+| `rule-catalog:window-order-repeats-partition` | suggestion | summary |  |
+| `rule-catalog:yml-column-removed` | warning | summary |  |
+| `rule-catalog:yml-data-type-narrowed` | warning | summary |  |
+| `rule-catalog:yml-description-removed` | suggestion | summary |  |
+| `test-adequacy:test-compares-model-with-itself` | warning | summary |  |
+| `test-adequacy:test-inherits-threshold` | suggestion | summary |  |
+| `test-adequacy:test-inherits-warn` | suggestion | summary |  |
+| `test-adequacy:test-thresholds-loosened` | warning | summary |  |
+| `unit-test-fixtures:unit-test-empty-inputs` | suggestion | summary |  |
+| `unit-test-fixtures:unit-test-no-input-rows` | suggestion | summary |  |
+
+</details>
+
 ### Consumers outside dbt
 
 A column removed or renamed can break readers the dbt DAG doesn't show. With a
 manifest, the review reports:
 
 - **Exposures and contracts.** Removing a column from a model that has
-  `exposures` (dashboards, apps, ML) or an enforced contract names those
-  consumers and suggests a deprecation period or a new model version.
-  Downstream dbt models that select the column are reported separately, with
-  the models named.
+  `exposures` (dashboards, apps, ML) or an enforced contract names the exposures,
+  notes the enforced contract as a compatibility boundary, and suggests a
+  deprecation period or a new model version. Downstream dbt models that select
+  the column are reported as a critical finding naming them; when both apply to
+  the same column there is one report, the critical one (posted on the removed
+  line), which names the exposures and the contract too.
 - **Contract vs `SELECT` (opt-in).** A new column missing from an enforced
   contract fails `dbt build`, so this is off by default. Turn it on with
   `checkContractColumns: true` when CI runs only `dbt parse` or `dbt compile`.
   A column the PR declares in a changed yml counts as declared even when the
-  manifest predates the PR. It comments; it never blocks.
+  manifest predates the PR (matched by the manifest node's name and version;
+  another version's `defined_in` file name never counts). A changed schema file
+  that cannot be read lists the model as not fully verified instead of reading
+  the file as empty. It comments; it never blocks.
 - **Explicit column lists (opt-in).** Some projects copy a model's columns
   into code outside dbt: an export or reverse-ETL script, a feature list, an
   API schema. Name those files and the list's pattern, and when a PR adds or
@@ -923,15 +1332,21 @@ whose columns are known (`select * from final`, also with `exclude` /
 `replace` / `rename`, plain joins, `where`, `group by`, `qualify`,
 `order by`, `limit` and `union [all]`) counts; a `*` over a table or `ref()`,
 an unnamed expression, or any other syntax on the way (`pivot`, `unpivot`,
-`lateral`, table functions, `(values …)`, other set operators) does not. If the files cannot be listed or a list file cannot be
-read, the comment names the lookup (`consumerColumnLists.listFiles` or
-`consumerColumnLists.read`) and the run cannot approve; the envelope's
+`lateral`, table functions, `(values …)`, other set operators) does not. `files: .`
+means every file. If the files cannot be listed or a list file cannot be
+read (a tracked symlink whose target is missing counts as unreadable), the
+comment names the lookup (`consumerColumnLists.listFiles` or
+`consumerColumnLists.read`, with a fixed sentence: the file's path is in the job
+log only) and the run cannot approve; the envelope's
 `engineErrors` entry has `category: file_unreadable`, and the git or file
 system message is only in the job log. A pattern that is not a valid regex, or
 has no capture group, is listed by its entry number (`entry 2: the pattern is
 not a valid regular expression`), never quoted; it and a list the base branch
 had that the PR's head no longer yields are listed without holding back
-approval. An entry whose `files` glob matches no file is listed as not fully
+approval. A list of another model (another `model`, or another identifier) with
+the same columns never stands in for a removed one. When the review gets its
+files from a CI provider rather than git, there is no base to compare with, and
+that is listed too. An entry whose `files` glob matches no file is listed as not fully
 verified on every run until the entry is fixed or removed.
 
 ### What the PR comment shows
@@ -942,7 +1357,8 @@ verified on every run until the entry is fixed or removed.
   (`altimate review --json --output <file>`). Local CLI output is never truncated.
 - **Repeated findings are grouped:** the same rule several times in one file
   (one finding per column of a grain test, say) is one finding listing each
-  instance; critical findings stay separate. The same rule and message (ignoring
+  instance; critical findings stay separate, and an AI finding never merges with
+  an engine or rule finding (even with the same title). The same rule and message (ignoring
   model and column names) at the same severity on two or more models is one
   bullet listing the models, with each model's own names when they differ.
   Local CLI output lists every finding with its location.
@@ -952,6 +1368,16 @@ verified on every run until the entry is fixed or removed.
   summary. If GitHub rejects some inline comments (a file without a known
   patch), the review is posted with the rest and the summary lists every
   dropped finding in full.
+- **Locations, not source lines:** a finding names the flagged line by its
+  location (`file:line`) and says what is wrong in the tool's own words. The
+  comment, the inline comments and the envelope never quote the line's text (a
+  literal on it can be a credential); the envelope's `evidence.result` keeps the
+  rule, line numbers, counts and column or table names only.
+- **Model-written text is plain text:** an AI finding's title and body are shown
+  as written, with no markdown or HTML of the model's: every markdown character
+  is escaped, each line of the model's text is its own paragraph, and an `@name`
+  cannot ping anyone. A bare URL can still become a link. The terminal output
+  prints the text as written.
 - **Pre-existing findings:** a finding from a whole-file check (the rule
   catalog, regex patterns, the lexical scan) on a line the PR did not add is
   listed in a collapsed "Pre-existing" block. It does not count toward the
@@ -1253,7 +1679,11 @@ reviewer does **not** re-implement Jinja — it consumes dbt's own compiled outp
 
 ## What it checks — deterministic rule catalog
 
-Every blocking signal is an AST/engine fact in the Rust core, not a regex on text.
+Every signal that can block by default comes from an engine lane: the Rust
+core's AST, lineage, equivalence and PII analysis, or a manifest lookup in the
+review itself (`dbt.manifest:*`, for example a removed column on a model with
+declared consumers). Pattern rules (regex over the diff) block only when named in
+`rubric.blockingRules`, except the one sensitive-PII case described above.
 The deterministic rules group into four families:
 
 - **SQL anti-pattern lint (AST).** Parsed-SQL rules that a string literal or alias
@@ -1475,11 +1905,12 @@ across 12 dialects all plan; anything still unrecognized stays *undecidable*, ne
    [AI lane defaults](#ai-lane-defaults-cost-and-opt-ins)). The text of supporting
    files is masked before it is sent (credentials in URLs and credential-shaped
    values such as `password:` or `token:`); model SQL is sent as is. Connection
-   profiles (`profiles.yml`) are never sent. The masking is best-effort:
-   provider-prefixed tokens in a seed row, a test comment or a macro default are
-   not all recognised, and an ordinary word after `Basic` or `Authorization:` can
-   be masked. A package `git:` URL is printed as host and path only; a token
-   written into the URL path itself is printed. Findings are clamped to ≤ warning
+   profiles (`profiles.yml`) are never sent. The masking is best-effort (see
+   [What is sent](#focused-ai-batches-and-the-test-gap-instruction) for the exact shapes it
+   covers): an AWS key id, a Stripe key or another unlisted token in a seed row, a
+   test comment or a macro default is not recognised, and an ordinary word after
+   `Basic` or `Authorization:` can be masked. A package `git:` URL is printed as
+   its host only. Findings are clamped to ≤ warning
    and never block; within a severity, the engine's findings are posted inline
    before AI ones, and AI comments take at most half the inline budget. An AI
    finding on a line outside the file's diff goes to the summary. Skipped (clean
@@ -1498,9 +1929,10 @@ across 12 dialects all plan; anything still unrecognized stays *undecidable*, ne
 ## The safety invariant
 
 Query equivalence is undecidable in general. An **undecidable** equivalence
-result is always a `suggestion` — **never** a block. The reviewer never claims a
-refactor is unsafe when it could not prove it; it asks you to verify with a
-data-diff instead. A false "this is safe" is worse than a noisy suggestion, so
+result is not a finding: the model is listed as **not fully verified**
+("equivalence could not be proven … verify with a data-diff"), which never
+blocks and does not hold back approval by itself. The reviewer never claims a
+refactor is unsafe when it could not prove it. A false "this is safe" is worse than a noisy suggestion, so
 the rubric clamps unknown/low-confidence findings out of `critical`.
 
 ## Agent & skill

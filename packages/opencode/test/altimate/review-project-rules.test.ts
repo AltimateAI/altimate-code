@@ -89,7 +89,8 @@ describe("packages.yml text in the comment", () => {
       `packages:\n  - git: "https://${token}@github.com/acme/priv.git"\n    revision: main\n  - git: "https://ci:${token}@github.com/acme/other.git"\n    revision: dev\n` +
       `  - git: "https://github.com/acme/third.git?token=${token}#frag"\n    revision: feature/x\n` +
       `  - git: "https://ci:p#a?ss-${token}@github.com/acme/fourth.git"\n    revision: dev2\n` +
-      `  - git: "ci:${token}@github.com/acme/fifth.git"\n    revision: dev3\n`
+      `  - git: "ci:${token}@github.com/acme/fifth.git"\n    revision: dev3\n` +
+      `  - git: "https://github.com/${token}/sixth.git"\n    revision: dev4\n`
     const env = await runReview({
       changedFiles: [{ path: "packages.yml", status: "modified", diff: plus(pkgs) }],
       config: { ...DEFAULT_REVIEW_CONFIG, reviewers: ["dbt_patterns"] },
@@ -99,8 +100,8 @@ describe("packages.yml text in the comment", () => {
       getContent: async (_f: string, side: "old" | "new") => (side === "new" ? pkgs : "packages: []\n"),
     })
     const f = env.findings.find((x) => x.title.includes("package installed from a git branch"))
-    // Host and path only: no userinfo, query string or fragment.
-    expect(f?.body).toContain("`github.com/acme/priv.git` @ `main`, `github.com/acme/other.git` @ `dev`, `github.com/acme/third.git` @ `feature/x`, `github.com/acme/fourth.git` @ `dev2`, `github.com/acme/fifth.git` @ `dev3`")
+    // Host only: no userinfo, path, query string or fragment (a token can sit in the path too).
+    expect(f?.body).toContain("`github.com` @ `main`, `github.com` @ `dev`, `github.com` @ `feature/x`, `github.com` @ `dev2`, `github.com` @ `dev3`, `github.com` @ `dev4`")
     const md = renderSummary(env, { maxChars: 100_000 })
     for (const text of [md, JSON.stringify(env)]) {
       expect(text).not.toContain(token)
@@ -339,6 +340,62 @@ describe("join keys", () => {
     ]
     for (const sql of skipped) expect(joinTargets(sql, ["left join {{ ref('terms') }} as t"])).toHaveLength(0)
   })
+  test("a LEFT JOIN whose rows are grouped back to the other side's grain is marked aggregated", () => {
+    const spine = (groupBy: string) =>
+      `with days as (select date_day from {{ ref('dim_dates') }})\nselect days.date_day, count(o.order_id) as n\nfrom days\nleft join {{ ref('orders') }} as o\n    on days.date_day = o.order_date\ngroup by ${groupBy}`
+    const lines = ["left join {{ ref('orders') }} as o"]
+    expect(joinTargets(spine("days.date_day"), lines).map((t) => t.aggregated)).toEqual([true])
+    // Grouping on a joined column, positional keys and `group by all` cannot be told apart: not marked.
+    for (const g of ["days.date_day, o.status", "1", "all"]) expect(joinTargets(spine(g), lines).map((t) => t.aggregated)).toEqual([undefined])
+    // Aggregates over the other side's columns are multiplied by the join: not marked (a real fan-out).
+    const sales = `select p.product_id, sum(l.quantity) as units\nfrom {{ ref('products') }} as p\njoin lines as l on p.product_id = l.product_id\nleft join {{ ref('orders') }} as o\n    on p.product_title = o.product_title\ngroup by p.product_id`
+    expect(joinTargets(sales, lines).map((t) => t.aggregated)).toEqual([undefined])
+    // An unqualified aggregate argument could be either side's: not marked.
+    expect(joinTargets(spine("days.date_day").replace("count(o.order_id)", "count(order_id)"), lines).map((t) => t.aggregated)).toEqual([undefined])
+    // A GROUP BY in another block (a CTE) does not count.
+    const cte = `with x as (select a, count(*) from t group by a)\nselect * from e\nleft join {{ ref('orders') }} as o on e.id = o.customer_id`
+    expect(joinTargets(cte, lines).map((t) => t.aggregated)).toEqual([undefined])
+  })
+
+  test("left-join-key-not-unique: silent on a date-spine aggregate and on a join the PR only reformats", async () => {
+    const runner = {
+      ...stubRunner,
+      async modelConfig() {
+        return { materialized: "table" }
+      },
+      async declaredUniqueKeys(model: string) {
+        return model === "orders" ? [["order_id"]] : []
+      },
+    } as unknown as ReviewRunner
+    const review = async (oldSql: string | undefined, newSql: string) => {
+      const env = await runReview({
+        changedFiles: [
+          {
+            path: "models/agg.sql",
+            status: oldSql === undefined ? "added" : "modified",
+            diff: plus(newSql.split("\n").filter((l) => !(oldSql ?? "").split("\n").includes(l)).join("\n")),
+          },
+        ],
+        config: { ...DEFAULT_REVIEW_CONFIG, dialect: "snowflake", reviewers: ["dbt_patterns"] },
+        rubric: DEFAULT_RUBRIC,
+        mode: "comment",
+        runner,
+        getContent: async (_f, side) => (side === "old" ? oldSql : newSql),
+      })
+      return env.findings.filter((f) => f.rule === "dbt.manifest:left-join-key-not-unique").length
+    }
+    const body = "select days.date_day, o.amount\nfrom {{ ref('dim_dates') }} as days\n"
+    const join = "left join {{ ref('orders') }} as o\n    on days.date_day = o.order_date\n"
+    // A new non-key LEFT JOIN: reported (the true positive stays).
+    expect(await review(body, body + join)).toBe(1)
+    // The same join followed by GROUP BY on the spine: the fan-out is the intent.
+    expect(await review(body, body.replace("o.amount", "sum(o.amount) as amount") + join + "group by days.date_day\n")).toBe(0)
+    // The join only moved onto one line: same model, same keys, not new.
+    expect(await review(body + join, body + join.replace("\n    on", " on"))).toBe(0)
+    // The PR changes the key: reported.
+    expect(await review(body + join, body + join.replace("o.order_date", "o.order_day"))).toBe(1)
+  })
+
   test("a CTE that aggregates changes the grain, and an unchanged join is not this PR's: skipped", () => {
     const sql = `with o as (\n  select order_id, count(*) n from {{ ref('orders') }} group by 1\n)\nselect * from e join o on o.order_id = e.order_id\njoin {{ ref('users') }} u on u.id = e.user_id`
     expect(joinTargets(sql, ["select * from e join o on o.order_id = e.order_id"])).toHaveLength(0)
@@ -927,6 +984,29 @@ describe("parameter added to an existing macro without a default", () => {
   })
 })
 
+describe("adapter.dispatch variants when the repository cannot be searched", () => {
+  test("a failed search lists the macro as not checked, never silence", async () => {
+    const macro = "{% macro cents(col) %}{{ return(adapter.dispatch('cents')(col=col, scale=2)) }}{% endmacro %}\n"
+    const run = (grepFiles: (p: string, f: string[]) => Promise<{ path: string; line: number; text: string }[]>) =>
+      runReview({
+        changedFiles: [{ path: "macros/cents.sql", status: "added", diff: plus(macro) }],
+        config: { ...DEFAULT_REVIEW_CONFIG, dialect: "snowflake", reviewers: ["dbt_patterns"] },
+        rubric: DEFAULT_RUBRIC,
+        mode: "comment",
+        runner: stubRunner as unknown as ReviewRunner,
+        getContent: async (_f, side) => (side === "new" ? macro : undefined),
+        projectFiles: async () => ["macros/cents.sql", "macros/snowflake__cents.sql"],
+        grepFiles,
+      } as Parameters<typeof runReview>[0])
+    const failed = await run(async () => {
+      throw new Error("git grep timed out")
+    })
+    expect(failed.scope?.unverified?.filter((u) => /adapter\.dispatch/.test(u.reason)).map((u) => u.path)).toEqual(["macros/cents.sql"])
+    const ok = await run(async () => [])
+    expect(ok.scope?.unverified?.some((u) => /adapter\.dispatch/.test(u.reason)) ?? false).toBe(false)
+  })
+})
+
 describe("adapter.dispatch keyword a variant does not take", () => {
   const head = (variantParams: string, body = "select 1", prefix = "snowflake") =>
     [
@@ -1286,6 +1366,23 @@ describe("doc() reference with no docs block", () => {
     expect(reasons).toHaveLength(1)
     expect(reasons[0]).toContain("`email`")
   })
+  test("a docs search that failed is listed as not checked, never silence", async () => {
+    // Every lookup unknown (the search threw or timed out): nothing reported, the reference listed.
+    const reasons: string[] = []
+    expect(await docRefFindings(yml("payment_idd"), base, head("payment_idd"), async () => "unknown", (r) => reasons.push(r))).toHaveLength(0)
+    expect(reasons).toEqual(["the project's docs blocks could not be searched, so the `doc()` reference to `payment_idd` was not checked"])
+    // The new name is missing but the other names could not be searched: listed too.
+    const other: string[] = []
+    const mixed = async (n: string): Promise<DocLookup> => (n === "campaign_id" ? "unknown" : "missing")
+    expect(await docRefFindings(yml("payment_idd"), base, head("payment_idd"), mixed, (r) => other.push(r))).toHaveLength(0)
+    expect(other).toHaveLength(1)
+    // The only doc() and the project's own docs search failed: listed.
+    const solo = 'models:\n  - name: orders\n    description: "{{ doc(\'orders_grain\') }}"\n'
+    const added: ChangedFile = { path: "models/orders.yml", status: "added", diff: `@@ -0,0 +1,3 @@\n+${solo.trimEnd().split("\n").join("\n+")}\n` }
+    const solos: string[] = []
+    expect(await docRefFindings(added, undefined, solo, async () => "missing", (r) => solos.push(r), async () => undefined)).toHaveLength(0)
+    expect(solos).toHaveLength(1)
+  })
   describe("a file whose only doc() is the new one", () => {
     const solo = 'models:\n  - name: orders\n    description: "{{ doc(\'orders_grain\') }}"\n'
     const added: ChangedFile = { path: "models/orders.yml", status: "added", diff: `@@ -0,0 +1,3 @@\n+${solo.trimEnd().split("\n").join("\n+")}\n` }
@@ -1499,12 +1596,13 @@ describe("every value this PR's new rules print stays inside a code span", () =>
       expect(prose(md)).not.toContain("](http://x)")
     }
   })
-  test("an ordinary backticked BigQuery column renders as one code span", () => {
+  test("the redundant predicate is located by its line, not quoted (a BigQuery backticked column)", () => {
     const join = "select *\nfrom a\ninner join b on b.id = a.id and a.`date` = b.`date`\ninner join c on c.id = b.id and a.`date` = b.`date`"
     const f: ChangedFile = { path: "models/j.sql", status: "modified", diff: `@@ -4 +4 @@\n-inner join c on c.id = b.id\n+${join.split("\n")[3]}\n` }
     const hit = detectModelPatterns(f, join, DEFAULT_RUBRIC).find((x) => x.rule === "dbt-patterns:redundant-join-predicate")!
     expect(hit.startLine).toBe(4)
-    expect(hit.body.startsWith("``a.`date` = b.`date```") || hit.body.startsWith("`` a.`date` = b.`date` ``")).toBe(true)
+    expect(hit.body.startsWith("This predicate doesn't involve the relation this join adds")).toBe(true)
+    expect(hit.body).not.toContain("`date`")
   })
   test("the redundant predicate's own line must be added: older code is not blamed on an unrelated added line", () => {
     const sql = [

@@ -9,11 +9,14 @@ import * as Orchestrate from "../../src/altimate/review/orchestrate"
 import * as Git from "../../src/altimate/review/git"
 import {
   assignToProjects,
+  BUDGET_AI_REASON,
   BUDGET_REASON,
+  minAiLaneMs,
   discoverDbtProjects,
   mergeProjectEnvelopes,
   owningProject,
   PROJECT_FILE_REASON,
+  PROJECT_GONE_REASON,
   reviewAllProjects,
   type ProjectRun,
 } from "../../src/altimate/review/multi-project"
@@ -563,6 +566,23 @@ describe("project names reach the comment only as code spans", () => {
   }, 60_000)
 })
 
+describe("a project the PR moves to another directory", () => {
+  test("the old paths are listed as not reviewed, and the removed project is not counted as reviewed", async () => {
+    const { root, base } = await fixture()
+    await g(root, "mv", "proj_a", "proj_z")
+    await commitAll(root, "move")
+    const env = await reviewAllProjects({ cwd: root, base, head: "HEAD", noAi: true, mode: "gate" })
+    const gone = (env.scope?.notReviewed ?? []).filter((n) => n.reason === PROJECT_GONE_REASON).map((n) => n.path)
+    expect(gone.length).toBeGreaterThan(0)
+    expect(gone.every((p) => p.startsWith("proj_a/"))).toBe(true)
+    expect(env.scope?.projects?.find((p) => p.root === "proj_a")?.removed).toBe(true)
+    const md = renderSummary(env, { maxChars: 65_000 })
+    expect(md).toContain("Reviewed 1 dbt project: `proj_z` (new in this PR)")
+    expect(md).toContain("Removed by this PR (not reviewed): `proj_a`")
+    expect(md).not.toContain("Reviewed 2 dbt projects")
+  }, 60_000)
+})
+
 describe("bounded run: one overall budget for every project", () => {
   test("projects not started when the budget runs out are listed as not reviewed and the run cannot approve", async () => {
     const root = await initRepo()
@@ -607,6 +627,64 @@ describe("bounded run: one overall budget for every project", () => {
     expect(started).toEqual(["p1", "p2", "p3"])
     expect(all.verdict).toBe("APPROVE")
   }, 60_000)
+
+  test("AI time never skips a project: once the budget is spent the rest are reviewed with the AI lane off", async () => {
+    const root = await initRepo()
+    for (const p of ["p1", "p2", "p3"]) {
+      await write(root, `${p}/dbt_project.yml`, PROJECT_YML(p))
+      await write(root, `${p}/models/orders.sql`, "select id from {{ ref('stg') }}\n")
+    }
+    const base = await commitAll(root, "base")
+    for (const p of ["p1", "p2", "p3"]) await write(root, `${p}/models/orders.sql`, "select id, 1 as x from {{ ref('stg') }}\n")
+    await commitAll(root, "head")
+    const calls: Array<[string, boolean, string | undefined]> = []
+    // With its AI lane on, a project's review uses more than the whole budget (a hung
+    // provider); with it off it is quick. Only `p3` has a blocking finding.
+    const reviewProject = async (o: ReviewPullRequestOptions) => {
+      const name = path.basename(o.cwd)
+      calls.push([name, !!o.noAi, o.noAiReason])
+      if (!o.noAi) await new Promise((r) => setTimeout(r, 80))
+      const findings =
+        name === "p3"
+          ? [
+              makeFinding({
+                severity: "critical",
+                category: "lineage_breakage",
+                title: "p3: column removed",
+                body: "b",
+                file: "p3/models/orders.sql",
+                confidence: "high",
+                evidence: { tool: "altimate_core.equivalence", result: {} },
+              }),
+            ]
+          : []
+      const ai = o.noAi ? { state: "skipped" as const, reason: o.noAiReason } : { state: "timeout" as const, reason: "the AI review ran out of time" }
+      return signEnvelope(buildEnvelope({ findings, tier: "lite", mode: "gate", ai, scope: { notReviewed: [] } }))
+    }
+    const env = await reviewAllProjects({ cwd: root, base, head: "HEAD", mode: "gate" }, { reviewProject, budgetMs: 50 })
+    expect(calls).toEqual([
+      ["p1", false, undefined],
+      ["p2", true, BUDGET_AI_REASON],
+      ["p3", true, BUDGET_AI_REASON],
+    ])
+    expect(env.scope?.projects?.map((p) => [p.root, p.status ?? "reviewed"])).toEqual([
+      ["p1", "reviewed"],
+      ["p2", "reviewed"],
+      ["p3", "reviewed"],
+    ])
+    // The deterministic block in `p3` is computed and kept.
+    expect(env.verdict).toBe("REQUEST_CHANGES")
+    expect(env.scope?.unverified ?? []).toEqual([])
+    // The comment names the projects whose AI lane the budget turned off.
+    expect(env.ai?.reason).toBe(
+      "`p1`: the AI review ran out of time; the `--all-projects` time budget left no time for the AI lane of `p2`, `p3`; their deterministic review ran in full",
+    )
+  }, 60_000)
+
+  test("the AI lane is turned off only below the least lane time worth starting", () => {
+    expect(minAiLaneMs(900_000)).toBe(60_000)
+    expect(minAiLaneMs(9_000)).toBe(2_250)
+  })
 })
 
 describe("failures are listed with fixed text; the detail goes only to the job log", () => {
