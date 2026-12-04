@@ -374,15 +374,38 @@ describe("action: the review step keeps the model credentials to itself", () => 
     expect(await exists(conf + ".altimate-review-saved")).toBe(false)
   })
 
-  test("a removal that fails inside the cleanup keeps the review's exit code and still puts the user's config back", async () => {
+  test("a removal that fails inside the cleanup keeps the review's exit code and never loses the user's config", async () => {
     const { home } = await setup()
     const conf = path.join(home, ".altimate", "altimate.json")
     await fs.writeFile(conf, '{"mine":true}')
     // The key file is replaced by a directory, so the cleanup's `rm -f` fails.
     const r = await runStep(await review(), env(home, { IN_ALT_KEY: key(), IN_ALT_INSTANCE: "t", BREAK_CONF: "1", ALT_EXIT: "2" }))
     expect(r.exitCode, r.stdout + r.stderr).toBe(2)
-    // The move that follows still ran: nothing is left under the parked name.
+    // The path could not be cleared, so the user's config is not moved into the directory: it
+    // stays whole under the parked name and the step says where it is.
+    expect((await fs.stat(conf)).isDirectory()).toBe(true)
+    expect(await fs.readdir(conf)).toEqual([])
+    expect(await fs.readFile(conf + ".altimate-review-saved", "utf8")).toBe('{"mine":true}')
+    expect(r.stdout + r.stderr).toContain("::warning::Could not clear")
+
+    // The next run refuses while the directory is there, and puts the config back once it is gone.
+    const blocked = await runStep(await review(), env(home, { IN_ALT_KEY: key(), IN_ALT_INSTANCE: "t" }))
+    expect(blocked.exitCode).toBe(1)
+    expect(blocked.stdout + blocked.stderr).toContain("::error::")
+    expect(await fs.readFile(conf + ".altimate-review-saved", "utf8")).toBe('{"mine":true}')
+    await fs.rmdir(conf)
+    const next = await runStep(await review(), env(home, { IN_ALT_KEY: key(), IN_ALT_INSTANCE: "t" }))
+    expect(next.exitCode, next.stdout + next.stderr).toBe(0)
+    expect(await fs.readFile(conf, "utf8")).toBe('{"mine":true}')
     expect(await exists(conf + ".altimate-review-saved")).toBe(false)
+  })
+
+  test("the advisory inputs need jq: the step checks for it before the first use and says what to do", async () => {
+    const script = (await review()).run!
+    const check = script.indexOf("command -v jq")
+    expect(check).toBeGreaterThan(-1)
+    expect(check).toBeLessThan(script.indexOf("jq -nc"))
+    expect(script.slice(check, check + 400)).toContain("::error::jq is needed")
   })
 })
 
@@ -557,7 +580,7 @@ describe("action: what PR code in dbt_prepare can and cannot change for the cred
     expect(await fs.readFile(realPath, "utf8")).toBe("/opt/tool/bin\n")
   })
 
-  test("loader and option variables set in the job do not reach the review command; proxy variables do", async () => {
+  test("loader and option variables set in the job do not reach the review command; proxy and CA variables do", async () => {
     const w = await world("applied")
     const r = await runStep(
       await actionStep("Run dbt PR review"),
@@ -582,8 +605,12 @@ describe("action: what PR code in dbt_prepare can and cannot change for the cred
     expect(r.exitCode, r.stdout + r.stderr).toBe(0)
     const seen = await fs.readFile(path.join(w.root, "seen"), "utf8")
     const lines = seen.split("\n")
-    for (const v of ["NODE_OPTIONS", "BUN_OPTIONS", "NODE_PATH", "ENV", "LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "NODE_TLS_REJECT_UNAUTHORIZED", "OPENCODE_CONFIG"])
+    for (const v of ["NODE_OPTIONS", "BUN_OPTIONS", "NODE_PATH", "ENV", "LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "NODE_TLS_REJECT_UNAUTHORIZED", "OPENCODE_CONFIG"])
       expect(lines).toContain(`${v}=`)
+    // A runner's own CA bundle is kept: without it, posting and the model call fail TLS behind
+    // a TLS-inspecting proxy or a private CA.
+    expect(seen).toContain(`NODE_EXTRA_CA_CERTS=${w.evil}/ca.pem\n`)
+    expect(seen).toContain(`SSL_CERT_FILE=${w.evil}/ca.pem\n`)
     expect(seen).toContain("config-content=\n")
     expect(seen).toContain("project-config=1\n")
     expect(seen).toContain("HTTPS_PROXY=http://proxy.example.invalid:3128\n")

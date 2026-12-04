@@ -351,6 +351,7 @@ describe("a supporting or opt-in file whose head read returns nothing is withhel
 })
 
 describe("a model is sent only with its head text read, unless it was deleted", () => {
+  const COMPILED_MARK = ["compiled", "only", "marker"].join("_")
   async function laneFor(file: ChangedFile) {
     let seen: AiReviewInput | undefined
     const env = await runReview({
@@ -361,7 +362,7 @@ describe("a model is sent only with its head text read, unless it was deleted", 
       runner: runner("none"),
       forceTier: "full",
       getContent: async () => undefined,
-      getCompiled: async () => "select 1 as id\n",
+      getCompiled: async () => `select '${COMPILED_MARK}' as id\n`,
       isSymlink: async () => false,
       generatedAt: "2026-12-04T00:00:00Z",
       aiReview: async (input: AiReviewInput) => {
@@ -376,6 +377,7 @@ describe("a model is sent only with its head text read, unless it was deleted", 
     const path = "models/unread_model.sql"
     const { env, sent } = await laneFor({ path, status: "modified", diff: `@@ -1 +1 @@\n-a\n+'${CANARY}'\n` })
     expect(sent).not.toContain(CANARY)
+    expect(sent).not.toContain(COMPILED_MARK)
     expect(env.ai?.notSentReasons).toContainEqual({ path, reason: "not_screened" })
   })
 

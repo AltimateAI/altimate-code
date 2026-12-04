@@ -251,20 +251,24 @@ The action can build these for you with `dbt_prepare` (off by default):
   (cancellation and a failed write included); a config of your own at that path
   is put back.
 - What holds: the key is not present while `dbt_prepare` runs, and the
-  preparation cannot change the job's `$GITHUB_ENV` / `$GITHUB_PATH` (PR code
-  gets throwaway files; the real ones are put back as they were when the step
-  ends, and it is the action's last step before the review step). Before it
+  preparation cannot change the job's `$GITHUB_ENV` / `$GITHUB_PATH` while that
+  step runs (PR code gets throwaway files; the real ones are put back as they
+  were when the step ends, and it is the action's last step before the review
+  step; a process it leaves running could still append afterwards). Before it
   writes the key, the review step drops `NODE_OPTIONS`, `BUN_OPTIONS`,
   `NODE_PATH`, `BASH_ENV`, `ENV`, `LD_PRELOAD`, `LD_LIBRARY_PATH`,
-  `DYLD_INSERT_LIBRARIES`, `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`,
-  `NODE_TLS_REJECT_UNAUTHORIZED`, `OPENCODE_CONFIG` and a job-level
-  `OPENCODE_CONFIG_CONTENT` (proxy variables are kept), and reads no config file
-  from the PR checkout (`opencode.json`, `.altimate-code/`, `.opencode/`).
+  `DYLD_INSERT_LIBRARIES`, `NODE_TLS_REJECT_UNAUTHORIZED`, `OPENCODE_CONFIG`
+  and a job-level `OPENCODE_CONFIG_CONTENT` for the processes it starts (the
+  step's own shell has already started by then). Proxy variables and the
+  runner's CA bundle (`NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`) are kept. It
+  reads no config file from the PR checkout (`opencode.json`,
+  `.altimate-code/`, `.opencode/`).
 - This is not isolation. Code run by `dbt_prepare` executes on the same runner
   as the review step: it can leave processes running, or change files the
   review step then uses (binaries on `PATH`, git config, the checkout). **With
   untrusted PR code (fork PRs, or a repository where not every contributor may
-  see the model key), run the preparation in a separate job without the key**
+  see the model key, the token or the `signing_key`, all of which the review
+  step holds), run the preparation in a separate job without them**
   and pass the artifacts on (upload them, and run the review in a job that
   downloads them with `dbt_prepare: none`), or keep `dbt_prepare: none`. The
   same holds for a `dbt deps` / `dbt compile` step of your own before the

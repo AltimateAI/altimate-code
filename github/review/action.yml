@@ -342,11 +342,14 @@ runs:
         IN_MODEL: ${{ inputs.model }}
         IN_MODEL_API_KEY: ${{ inputs.model_api_key }}
       run: |
-        # Before the key is touched: no variable that loads code into node, bun or a shell this
-        # step starts, or changes which certificates the provider client trusts, and no model
-        # config from the job (route B sets its own below). Proxy settings are kept.
+        # Before the key is touched: the processes this step starts get no variable that loads code
+        # into node, bun or a shell, none that turns certificate checks off, and no model config
+        # from the job (route B sets its own below). This shell has already started, so it only
+        # covers what it starts. Proxy settings and the runner's own CA bundle
+        # (NODE_EXTRA_CA_CERTS, SSL_CERT_FILE) are kept: runners behind a TLS-inspecting proxy
+        # or a private CA need them to post and to reach the model.
         unset NODE_OPTIONS BUN_OPTIONS NODE_PATH BASH_ENV ENV LD_PRELOAD LD_LIBRARY_PATH DYLD_INSERT_LIBRARIES \
-          NODE_EXTRA_CA_CERTS SSL_CERT_FILE NODE_TLS_REJECT_UNAUTHORIZED OPENCODE_CONFIG_CONTENT OPENCODE_CONFIG
+          NODE_TLS_REJECT_UNAUTHORIZED OPENCODE_CONFIG_CONTENT OPENCODE_CONFIG
         # Config files in the PR checkout (opencode.json, .altimate-code/, .opencode/) are PR code too.
         export OPENCODE_DISABLE_PROJECT_CONFIG=1
 
@@ -364,14 +367,32 @@ runs:
           trap - EXIT INT TERM
           if [[ -n "$CHILD" ]]; then kill "$CHILD" 2>/dev/null; fi
           if [[ "$WROTE_KEY_FILE" == 1 ]]; then rm -f "$CONF"; fi
-          if [[ "$MOVED_USER_CONFIG" == 1 && -e "$SAVED" ]]; then mv -f "$SAVED" "$CONF"; fi
+          if [[ "$MOVED_USER_CONFIG" == 1 && -e "$SAVED" ]]; then
+            # Only onto a free path: moving onto something that could not be removed (a directory)
+            # would put the file inside it and lose the copy the next run recovers from.
+            if [[ -e "$CONF" || -L "$CONF" ]]; then
+              echo "::warning::Could not clear $CONF, so your own config stays at $SAVED. Remove $CONF and the next run puts it back."
+            else
+              mv -f "$SAVED" "$CONF"
+            fi
+          fi
           exit "$rc"
         }
         trap cleanup EXIT
         trap 'exit 143' TERM
         trap 'exit 130' INT
+        if [[ -n "${IN_ALT_KEY:-}" || -n "${IN_MODEL:-}" ]] && ! command -v jq >/dev/null 2>&1; then
+          echo "::error::jq is needed to configure the advisory model (the altimate_api_key or model input) and was not found on PATH. Install jq on the runner, or drop those inputs to run the deterministic review only."
+          exit 1
+        fi
         # A file parked by an earlier run that was killed outright is the user's: put back first.
-        if [[ -e "$SAVED" ]]; then mv -f "$SAVED" "$CONF"; fi
+        if [[ -e "$SAVED" ]]; then
+          if [[ -d "$CONF" && ! -L "$CONF" ]]; then
+            echo "::error::$CONF is a directory, so your config parked at $SAVED cannot be put back. Remove $CONF and run again."
+            exit 1
+          fi
+          mv -f "$SAVED" "$CONF"
+        fi
         if [[ -n "${IN_ALT_KEY:-}" ]]; then
           # Route A — hosted altimate model. The config file exists only while this step runs;
           # one that was there before is put back.
