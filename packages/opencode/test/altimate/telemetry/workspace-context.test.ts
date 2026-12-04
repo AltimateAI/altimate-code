@@ -153,6 +153,12 @@ describe("workspace id on the telemetry context", () => {
       { ...base, type: "workspace_switched", to_workspace_id: 2, how: "rebind_remote" },
       { ...base, type: "workspace_auth_expired", endpoint: "GET /datamates/", status: 401 },
       { ...base, type: "workspace_api_error", endpoint: "GET /datamates/", status_class: "5xx", status: 500 },
+      {
+        ...base,
+        type: "workspace_link_check_stale",
+        endpoint: "GET /datamate-project-bindings/by-remote",
+        status_class: "timeout",
+      },
       { ...base, type: "starter_shown", workspace_id: 1, knowledge: "off" },
       { ...base, type: "starter_action_picked", workspace_id: 1, action: "done" },
       { ...base, type: "workspace_memory_contributed", workspace_id: 1, block_count: 1 },
@@ -175,7 +181,7 @@ describe("workspace id on the telemetry context", () => {
 
   test("the workspace rows are sent when telemetry is on and dropped when it is off", async () => {
     const names = workspaceRows().map((e) => e.type)
-    expect(new Set(names).size).toBe(16) // plus tool_call rows, which are not new types
+    expect(new Set(names).size).toBe(17) // plus tool_call rows, which are not new types
 
     await Telemetry.shutdown()
     await Telemetry.init()
