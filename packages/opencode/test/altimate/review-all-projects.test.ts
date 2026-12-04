@@ -1065,7 +1065,7 @@ describe("--head is another commit than the checkout: the head tree decides", ()
     await g(root, "checkout", "-q", "main")
     return { root, base }
   }
-  const unavailableOf = (env: VerdictEnvelope) =>
+  const notCheckedOutOf = (env: VerdictEnvelope) =>
     (env.scope?.unverified ?? []).filter((u) => u.reason === PROJECT_NOT_CHECKED_OUT_REASON)
 
   test("a project the PR adds is not reviewed and holds back approval (never an abstention)", async () => {
@@ -1076,11 +1076,11 @@ describe("--head is another commit than the checkout: the head tree decides", ()
     const env = await reviewAllProjects({ cwd: root, base, head: "feature", noAi: true })
     expect(env.verdict).not.toBe("APPROVE")
     expect(reviewIncomplete(env)).toBe(true)
-    expect(unavailableOf(env).map((u) => [u.path, u.kind])).toEqual([
+    expect(notCheckedOutOf(env).map((u) => [u.path, u.kind])).toEqual([
       ["proj_new/dbt_project.yml", "failed"],
       ["proj_new/models/x.sql", "failed"],
     ])
-    expect(env.scope?.projects?.find((p) => p.root === "proj_new")).toMatchObject({ status: "unavailable", added: true })
+    expect(env.scope?.projects?.find((p) => p.root === "proj_new")).toMatchObject({ status: "not_checked_out", added: true })
     expect((env.scope?.notReviewed ?? []).some((n) => n.reason === PROJECT_GONE_REASON)).toBe(false)
     expect(verifyEnvelope(env)).toBe(true)
     const md = render(env)
@@ -1098,7 +1098,7 @@ describe("--head is another commit than the checkout: the head tree decides", ()
     const gone = (env.scope?.notReviewed ?? []).filter((n) => n.reason === PROJECT_GONE_REASON).map((n) => n.path)
     expect(gone.length).toBeGreaterThan(0)
     expect(gone.every((p) => p.startsWith("proj_b/"))).toBe(true)
-    expect(unavailableOf(env)).toEqual([])
+    expect(notCheckedOutOf(env)).toEqual([])
   }, 60_000)
 
   test("a project the PR moves: the old directory is removed, the new one is not reviewed and holds back approval", async () => {
@@ -1107,9 +1107,9 @@ describe("--head is another commit than the checkout: the head tree decides", ()
     })
     const env = await reviewAllProjects({ cwd: root, base, head: "feature", noAi: true })
     expect(env.scope?.projects?.find((p) => p.root === "proj_a")?.removed).toBe(true)
-    expect(env.scope?.projects?.find((p) => p.root === "proj_z")?.status).toBe("unavailable")
-    expect(unavailableOf(env).length).toBeGreaterThan(0)
-    expect(unavailableOf(env).every((u) => u.path.startsWith("proj_z/") && u.kind === "failed")).toBe(true)
+    expect(env.scope?.projects?.find((p) => p.root === "proj_z")?.status).toBe("not_checked_out")
+    expect(notCheckedOutOf(env).length).toBeGreaterThan(0)
+    expect(notCheckedOutOf(env).every((u) => u.path.startsWith("proj_z/") && u.kind === "failed")).toBe(true)
     expect(env.verdict).not.toBe("APPROVE")
   }, 60_000)
 
@@ -1119,7 +1119,7 @@ describe("--head is another commit than the checkout: the head tree decides", ()
     })
     await g(root, "checkout", "-q", "feature")
     const env = await reviewAllProjects({ cwd: root, base, head: "feature", noAi: true })
-    expect(unavailableOf(env)).toEqual([])
+    expect(notCheckedOutOf(env)).toEqual([])
     expect(env.scope?.projects?.find((p) => p.root === "proj_z")?.status).toBeUndefined()
   }, 60_000)
 

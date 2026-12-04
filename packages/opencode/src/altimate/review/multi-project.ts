@@ -402,7 +402,7 @@ export async function reviewAllProjects(
     // be another commit. A project the head has but the checkout lacks has nowhere to run.
     const atHead = head ? root === "" || headList.some((f) => f.startsWith(root + "/")) : onDisk
     if (atHead && !onDisk) {
-      runs.push({ ...run, ...placeholder(root, own, "unavailable", opts.mode) })
+      runs.push({ ...run, ...placeholder(root, own, "not_checked_out", opts.mode) })
       continue
     }
     if (!atHead) {
@@ -447,7 +447,7 @@ export async function reviewAllProjects(
 }
 
 /** The envelope for a project that was not reviewed (`budget`: the time budget ran out;
- *  `unavailable`: the head has it but the checkout does not) or whose review threw (`failed`):
+ *  `not_checked_out`: the head has it but the checkout does not) or whose review threw (`failed`):
  *  its files are listed as failed, so the run cannot approve; a throw also sets `internalFailure`. */
 function placeholder(
   root: string,
@@ -455,7 +455,7 @@ function placeholder(
   status: ProjectStatus,
   mode: ReviewMode | undefined,
 ): { env: VerdictEnvelope; status: ProjectStatus } {
-  const reason = { budget: BUDGET_REASON, failed: PROJECT_FAILED_REASON, unavailable: PROJECT_NOT_CHECKED_OUT_REASON }[status]
+  const reason = { budget: BUDGET_REASON, failed: PROJECT_FAILED_REASON, not_checked_out: PROJECT_NOT_CHECKED_OUT_REASON }[status]
   const unverified = own.map((f) => ({
     path: f.path,
     reason,
@@ -491,7 +491,7 @@ export interface ProjectRun {
   env: VerdictEnvelope
   /** Every path the project's review was given (its own and the files outside every project). */
   received?: string[]
-  /** Not reviewed (`budget`, `unavailable`) or its review threw (`failed`). */
+  /** Not reviewed (`budget`, `not_checked_out`) or its review threw (`failed`). */
   status?: ProjectStatus
   /** The project does not exist at the base commit. */
   added?: true

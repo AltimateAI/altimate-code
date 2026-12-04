@@ -302,6 +302,20 @@ async function filesNewerThanManifest(
   return out
 }
 
+/** `fn` called at most once per path for the run; a rejected answer is not kept. */
+export function memoizeByPath<T>(fn: (path: string) => Promise<T>): (path: string) => Promise<T> {
+  const seen = new Map<string, Promise<T>>()
+  return (path) => {
+    let hit = seen.get(path)
+    if (!hit) {
+      hit = fn(path)
+      seen.set(path, hit)
+      hit.catch(() => seen.delete(path))
+    }
+    return hit
+  }
+}
+
 export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise<VerdictEnvelope> {
   // Resolve the repo top-level once; used to root working-tree FS reads, the
   // stale-manifest existence check, and the compiled-SQL resolver's path
@@ -500,8 +514,9 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
   // into the signed envelope so downstream auditors see it too.
   // Under `--head` the manifest and compiled SQL describe the checkout: a changed file whose
   // checkout content is not the head's is treated as newer than the manifest.
-  const differsFromHead =
-    needGit && head ? async (file: string) => !(await workingTreeMatchesCommit(gitRoot, head, file)) : undefined
+  // Asked up to three times per file (stale-manifest check, files newer than the manifest,
+  // compiled SQL): one answer per path for the run.
+  const differsFromHead = needGit && head ? memoizeByPath(async (file: string) => !(await workingTreeMatchesCommit(gitRoot, head, file))) : undefined
   const staleManifest = await detectStaleManifest(manifestAbs, changedFiles, gitRoot, differsFromHead)
 
   // Resolve the SQL dialect: explicit config wins; otherwise auto-detect from

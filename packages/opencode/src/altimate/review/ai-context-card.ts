@@ -7,6 +7,7 @@
 // and their tests, sibling models; for a macro, its callers and adapter variants.
 import { type AiReviewFile, screenedText } from "./ai-review"
 import { reportFailure } from "./failure"
+import { clipUnits } from "./format"
 
 /** Manifest facts about one model, snapshot or seed. */
 export interface ModelCard {
@@ -100,7 +101,7 @@ export function renderContextCard(card: ContextCard | ContextCard[], maxChars = 
     text = cards.flatMap((c) => renderOne(c, cap)).join("\n")
     if (text.length <= maxChars) return text
   }
-  return text.slice(0, maxChars - 1) + "…"
+  return clipUnits(text, maxChars - 1) + "…"
 }
 
 const MODEL_KINDS = new Set(["model_sql", "python_model", "snapshot", "seed"])

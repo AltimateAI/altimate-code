@@ -91,6 +91,52 @@ describe("code-point-safe clips", () => {
       expect(md).not.toMatch(CUT_ENTITY)
     }
   })
+
+  test("raw text keeps an ampersand and what follows it: only a cut inside a complete entity moves back", () => {
+    expect(clipUnits("R&D budget", 3)).toBe("R&D")
+    expect(clipUnits("Fix R&D totals", 7)).toBe("Fix R&D")
+    expect(clipUnits("a & b", 3)).toBe("a &")
+    expect(clipUnits("x &amp; y", 5)).toBe("x ")
+    // An AI title cut right after `R&D` still shows `R&D` in the posted comment.
+    const ai = finding({ title: "R&D" + " x".repeat(200), evidence: { tool: "ai-review", result: {} }, origin: "ai" } as Partial<Finding>)
+    const env = buildEnvelope({ findings: [ai], tier: "lite", mode: "comment" })
+    expect(renderSummary(env, { alreadyPosted: new Set([ai.id]) })).toMatch(/R(&amp;|&)D/)
+  })
+
+  test("provider-bound clips (PR description, prompt paths) never leave half a surrogate pair", async () => {
+    const { promptPath } = await import("../../src/altimate/review/ai-review")
+    const { verifierTools } = await import("../../src/altimate/review/ai-verify")
+    expect(promptPath("models/" + emoji)).not.toMatch(LONE_SURROGATE)
+    const tools = verifierTools({
+      files: [],
+      runner: {} as never,
+      addedLines: new Map(),
+      readFile: async () => undefined,
+      compiledSql: async () => undefined,
+      isSymlink: async () => false,
+      prTitle: "t",
+      prBody: "x" + emoji.repeat(10),
+    })
+    expect(await tools.pr_description.run({})).not.toMatch(LONE_SURROGATE)
+  })
+})
+
+describe("memoizeByPath", () => {
+  test("one call per path for the run; a rejection is not kept", async () => {
+    const { memoizeByPath } = await import("../../src/altimate/review/run")
+    const calls: string[] = []
+    let fail = true
+    const f = memoizeByPath(async (p: string) => {
+      calls.push(p)
+      if (p === "bad" && fail) throw new Error("x")
+      return p.length
+    })
+    expect(await Promise.all([f("a"), f("a"), f("bb"), f("a")])).toEqual([1, 1, 2, 1])
+    expect(calls).toEqual(["a", "bb"])
+    await expect(f("bad")).rejects.toThrow()
+    fail = false
+    expect(await f("bad")).toBe(3)
+  })
 })
 
 describe("inline comment size", () => {

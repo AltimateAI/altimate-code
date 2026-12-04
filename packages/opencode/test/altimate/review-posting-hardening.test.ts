@@ -1089,4 +1089,3 @@ describe("`off` and the verdict", () => {
     expect(off.findings).toEqual([])
   })
 })
-

@@ -3,6 +3,7 @@ import YAML from "yaml"
 import { type Finding, SEVERITY_ORDER, blankNames } from "./finding"
 import { holdsCredentials } from "./ai-review"
 import type { CONVENTION_SKIP_REASONS, CONVENTION_SOURCES } from "./verdict"
+import { clipUnits } from "./format"
 
 /**
  * Team conventions from the repository's review-instruction files, read from the
@@ -96,7 +97,7 @@ const CONTRIBUTING_HEADING = /dbt|model|sql|test|yml|naming|macro|incremental/i
 const TRUNCATED = "\n… (truncated)"
 
 function cut(text: string, max: number): { text: string; truncated: boolean } {
-  return text.length > max ? { text: text.slice(0, max) + TRUNCATED, truncated: true } : { text, truncated: false }
+  return text.length > max ? { text: clipUnits(text, max) + TRUNCATED, truncated: true } : { text, truncated: false }
 }
 
 function depth(scope: string): number {

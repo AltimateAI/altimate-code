@@ -7,6 +7,7 @@ import { DEFAULT_RUBRIC } from "../../src/altimate/review/rubric"
 import { DEFAULT_REVIEW_CONFIG } from "../../src/altimate/review/config"
 import { verdictEligible } from "../../src/altimate/review/verdict"
 import { publicationError, reviewExitCode } from "../../src/cli/cmd/review"
+import { CliError } from "../../src/cli/effect-cmd"
 import { FormatError } from "../../src/cli/error"
 
 /**
@@ -581,7 +582,10 @@ describe("engine check results in a dbt model", () => {
     try {
       const failed = new Error("EACCES: permission denied, open '/out.json'")
       process.exitCode = 1
-      expect(FormatError(publicationError(failed, { mode: "comment", verdict: "COMMENT", internalFailure: true }))).toBe(failed.message)
+      const err = publicationError(failed, { mode: "comment", verdict: "COMMENT", internalFailure: true })
+      expect(err).toBeInstanceOf(CliError)
+      expect((err as CliError).exitCode).toBe(3)
+      expect(FormatError(err)).toBe(failed.message)
       expect(process.exitCode).toBe(3)
       // Without an internal failure the error goes through as it is (the top level exits 1), also over a gate block.
       expect(publicationError(failed, { mode: "gate", verdict: "REQUEST_CHANGES" })).toBe(failed)

@@ -2,6 +2,7 @@ import { promises as fs } from "node:fs"
 import { UI } from "../ui"
 import { cmd } from "./cmd"
 import { bootstrap } from "../bootstrap"
+import { CliError } from "../effect-cmd"
 import { Installation } from "../../installation"
 import { prContextFromEnv, reviewPullRequest } from "../../altimate/review/run"
 import { reviewAllProjects } from "../../altimate/review/multi-project"
@@ -222,7 +223,7 @@ export const ReviewCommand = cmd({
  */
 export function publicationError(err: unknown, env: Pick<VerdictEnvelope, "mode" | "verdict" | "internalFailure">): unknown {
   if (reviewExitCode(env) !== EXIT_INTERNAL_FAILURE) return err
-  return { _tag: "CliError", message: err instanceof Error ? err.message : String(err), exitCode: EXIT_INTERNAL_FAILURE }
+  return new CliError({ message: err instanceof Error ? err.message : String(err), exitCode: EXIT_INTERNAL_FAILURE })
 }
 
 /** Exit code when the review hit an internal exception (see `internalFailure`). */

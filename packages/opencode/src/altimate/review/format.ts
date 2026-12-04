@@ -377,8 +377,8 @@ function projectLines(projects: ProjectEntry[]): string[] {
   const removed = projects.filter((p) => p.removed)
   const budget = projects.filter((p) => p.status === "budget")
   const failed = projects.filter((p) => p.status === "failed")
-  const unavailable = projects.filter((p) => p.status === "unavailable")
-  if (projects.length < 2 && !budget.length && !failed.length && !unavailable.length && !projects.some((p) => p.added)) return []
+  const notCheckedOut = projects.filter((p) => p.status === "not_checked_out")
+  if (projects.length < 2 && !budget.length && !failed.length && !notCheckedOut.length && !projects.some((p) => p.added)) return []
   const out: string[] = []
   if (reviewed.length)
     out.push(`Reviewed ${reviewed.length} dbt project${reviewed.length === 1 ? "" : "s"}: ${listProjects(reviewed)}`, "")
@@ -393,9 +393,9 @@ function projectLines(projects: ProjectEntry[]): string[] {
       `> ℹ️ The review of ${listProjects(failed)} hit an internal error; this verdict is not a clean approval. See the job log for details.`,
       "",
     )
-  if (unavailable.length)
+  if (notCheckedOut.length)
     out.push(
-      `> ℹ️ Not reviewed: ${listProjects(unavailable)} exists at the head commit but not in the checked-out tree; this verdict is not a clean approval.`,
+      `> ℹ️ Not reviewed: ${listProjects(notCheckedOut)} exists at the head commit but not in the checked-out tree; this verdict is not a clean approval.`,
       "",
     )
   return out
@@ -425,14 +425,23 @@ function takeWhole(units: string[], max: number, sep: string): string[] {
   return out
 }
 
+/** A complete HTML entity at the start of a string (`&#8203;`, `&#x1F;`, `&lt;`). */
+const ENTITY_AT = /^&(?:#\d{1,7}|#[xX][0-9A-Fa-f]{1,6}|[A-Za-z][A-Za-z0-9]{1,30});/
+
 /** The first `n` UTF-16 units of `text`, never ending inside a surrogate pair (a lone half
- *  renders as U+FFFD) or inside an HTML entity (`&#8203` without its `;` shows as text). Every
- *  clip of posted text goes through here. */
+ *  renders as U+FFFD) or inside an HTML entity (`&#8203` without its `;` shows as text). Only a
+ *  cut that falls inside a complete entity of `text` is moved back: raw text such as `R&D` keeps
+ *  its `&D`. Every clip of posted text goes through here. */
 export function clipUnits(text: string, n: number): string {
   if (text.length <= n) return text
   let cut = text.slice(0, Math.max(0, n))
   if (/[\uD800-\uDBFF]$/.test(cut)) cut = cut.slice(0, -1)
-  return cut.replace(/&#?[A-Za-z0-9]{0,8}$/, "")
+  const amp = cut.lastIndexOf("&")
+  if (amp >= 0 && cut.length - amp <= 40) {
+    const entity = ENTITY_AT.exec(text.slice(amp))?.[0]
+    if (entity && amp + entity.length > cut.length) cut = cut.slice(0, amp)
+  }
+  return cut
 }
 
 /** The last `n` UTF-16 units of `text`, never starting inside a surrogate pair. */

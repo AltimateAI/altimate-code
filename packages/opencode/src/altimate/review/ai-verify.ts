@@ -479,7 +479,7 @@ export function hunkAround(diff: string | undefined, line?: number): string {
     .map((r) => (r.head !== undefined ? `${String(r.head).padStart(4)} ${r.text}` : `     ${r.text}`))
   const text = picked.join("\n")
   return text.length > HUNK_MAX_CHARS
-    ? text.slice(0, HUNK_MAX_CHARS) + "\n… (truncated)"
+    ? clipUnits(text, HUNK_MAX_CHARS) + "\n… (truncated)"
     : text || "(the line is outside the diff)"
 }
 
@@ -493,7 +493,7 @@ export function buildVerifyMessage(
   candidates: Array<{ id: string; finding: Finding; diff?: string; kind?: string }>,
   testFiles: string[] = [],
 ): string {
-  const parts = [`PR: ${(prTitle ?? "(untitled)").slice(0, 200)}`]
+  const parts = [`PR: ${clipUnits(prTitle ?? "(untitled)", 200)}`]
   if (testFiles.length && candidates.some((c) => c.finding.category === "test_coverage"))
     parts.push("", "Test files this PR changes (paths only; read_file opens their head side):", ...promptPathList(testFiles, PR_TEST_FILES_MAX))
   parts.push("", "Candidates:")
@@ -898,7 +898,7 @@ async function gatherGraph(ev: AiVerifyEvidence): Promise<Graph> {
 }
 
 function clampOutput(s: string): string {
-  return s.length > TOOL_OUTPUT_MAX ? s.slice(0, TOOL_OUTPUT_MAX) + "\n… (truncated)" : s
+  return s.length > TOOL_OUTPUT_MAX ? clipUnits(s, TOOL_OUTPUT_MAX) + "\n… (truncated)" : s
 }
 
 
@@ -1362,7 +1362,7 @@ export function verifierTools(
       input: z.object({}),
       async run() {
         const text = `${ev.prTitle ?? ""}\n\n${ev.prBody ?? ""}`.trim()
-        return text ? text.slice(0, PR_TEXT_MAX) : NA("the PR has no title or description")
+        return text ? clipUnits(text, PR_TEXT_MAX) : NA("the PR has no title or description")
       },
     },
   }

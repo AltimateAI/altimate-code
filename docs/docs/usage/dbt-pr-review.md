@@ -347,7 +347,8 @@ default: without the flag the review covers the one project at `--cwd`
   listed by their old paths. With `--head`, the head commit decides whether a
   project was removed, not the checked-out tree. A project the head has but the
   checkout lacks (the PR adds or moves it, and another commit is checked out)
-  is listed as not reviewed and keeps the run from approving.
+  is listed as not reviewed (`scope.projects[].status: not_checked_out`) and
+  keeps the run from approving.
 - **With `--head`, the PR's own files are read at that commit**: the project's
   `dbt_project.yml` (where it is and its layout) and what the PR changes in
   `.altimate/review.yml`. The manifest and compiled SQL describe the checkout,

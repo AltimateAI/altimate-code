@@ -11,7 +11,7 @@ import { readFile } from "node:fs/promises"
 import { trustedFilePath } from "./trusted-file"
 import { type Finding, type ReviewCategory, type Severity, makeFinding, ruleId } from "./finding"
 import { readStreamText } from "../llm/stream-text"
-import { stripUrlUserinfo } from "./format"
+import { clipUnits, stripUrlUserinfo } from "./format"
 import { redactSecrets } from "@/installation"
 import { type AiVerifyEvidence, type VerifierStatus, type VerifyDeps, runAiVerify } from "./ai-verify"
 import { aiReplayPath, runAiReplay } from "./ai-replay"
@@ -157,7 +157,7 @@ const PROMPT_PATH_CHARS = 300
  *  so a file name cannot start a line of its own (a heading, an instruction) in the message. */
 export function promptPath(p: string): string {
   const flat = oneLinePath(p)
-  return flat.length > PROMPT_PATH_CHARS ? flat.slice(0, PROMPT_PATH_CHARS) + "…" : flat
+  return flat.length > PROMPT_PATH_CHARS ? clipUnits(flat, PROMPT_PATH_CHARS) + "…" : flat
 }
 
 /** A path on one line, whole (a heading the model's answer names the file by): a line break or
@@ -439,7 +439,7 @@ export function seedDiffExcerpt(diff: string): { text: string } & Omit<SectionSt
   const data = rows.filter((r) => !r.header)
   if (!data.length) return { text: diff, hunksSent: hunkCount, hunksTotal: hunkCount, rowsOmitted: 0 }
   const kept = new Set<Row>(rows.filter((r) => r.header))
-  const clip = (t: string) => (t.length > SEED_ROW_CHARS ? t.slice(0, SEED_ROW_CHARS) + "…" : t)
+  const clip = (t: string) => (t.length > SEED_ROW_CHARS ? clipUnits(t, SEED_ROW_CHARS) + "…" : t)
   const out = [...preamble]
   let lastHunk = -2
   for (const r of rows) {
@@ -484,7 +484,7 @@ export function excerptDiff(diff: string, maxChars: number): { text: string } & 
       continue
     }
     if (sent === 0) {
-      const head = h.text.slice(0, Math.max(0, maxChars - used))
+      const head = clipUnits(h.text, Math.max(0, maxChars - used))
       const nl = head.lastIndexOf("\n")
       out.push((nl > 0 ? head.slice(0, nl) : head) + "\n… (hunk truncated)")
       sent = 1
@@ -1167,7 +1167,7 @@ export interface AiReviewDeps {
 
 function truncate(s: string | undefined, n: number): string {
   if (!s) return ""
-  return s.length > n ? s.slice(0, n) + "\n… (truncated)" : s
+  return s.length > n ? clipUnits(s, n) + "\n… (truncated)" : s
 }
 
 /** Context sections for the parents of the files in this call, within the context budget. */
