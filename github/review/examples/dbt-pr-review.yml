@@ -47,6 +47,10 @@ jobs:
       # warehouse (e.g. a malicious macro calling run_query()). Use a
       # LEAST-PRIVILEGE, read-only warehouse role for these credentials so a
       # hostile PR can't read or mutate production data at compile time.
+      # It runs as the same user in the same job as the review step below, which
+      # holds the advisory model key and the token: with PRs from people you do
+      # not trust, compile in a separate job without them and pass the
+      # artifacts on (see the dbt-pr-review docs).
       - name: dbt deps + compile
         env:
           DBT_PROFILES_DIR: ${{ github.workspace }}

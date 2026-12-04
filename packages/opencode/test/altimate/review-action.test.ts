@@ -4,6 +4,7 @@ import os from "node:os"
 import path from "node:path"
 import YAML from "yaml"
 import { compiledHeadDirs, makeCompiledResolver } from "../../src/altimate/review/compiled"
+import { actionStep, pinTools, runStep, spawnStep, stubAltimate } from "./_fixtures/action-steps"
 
 /** The GitHub Action's optional artifact preparation stays opt-in and injection-safe. */
 const actionPath = path.join(import.meta.dir, "../../../../github/review/action.yml")
@@ -37,11 +38,14 @@ describe("action: dbt_prepare", () => {
     const steps: Array<{ name: string; run?: string; env?: Record<string, string> }> = action.runs.steps
     const at = (name: string) => steps.findIndex((s) => s.name === name)
     expect(at("Prepare dbt artifacts")).toBeGreaterThan(-1)
-    expect(at("Prepare dbt artifacts")).toBeLessThan(at("Check advisory reviewer model inputs"))
-    expect(at("Check advisory reviewer model inputs")).toBeLessThan(at("Run dbt PR review"))
+    // Nothing but the review step runs after PR code: the input check comes before it too.
+    expect(at("Check advisory reviewer model inputs")).toBeLessThan(at("Prepare dbt artifacts"))
+    expect(at("Prepare dbt artifacts")).toBe(at("Run dbt PR review") - 1)
     expect(at("Run dbt PR review")).toBe(steps.length - 1)
-    // Nothing goes to $GITHUB_ENV (which every later step of the job would see); only PATH to $GITHUB_PATH.
-    for (const s of steps) expect(s.run ?? "").not.toContain("GITHUB_ENV")
+    // The tools are pinned before any PR code runs.
+    expect(at("Pin the review tools")).toBeLessThan(at("Prepare dbt artifacts"))
+    // Nothing is written to $GITHUB_ENV (which every later step of the job would see); only PATH to $GITHUB_PATH.
+    for (const s of steps) expect(s.run ?? "").not.toMatch(/>>?\s*"?\$\{?GITHUB_ENV/)
     // The secret inputs appear raw only in the review step's `env:`; the check sees whether they are set.
     const secret = /inputs\.(altimate_api_key|model_api_key)/
     for (const s of steps) {
@@ -270,80 +274,108 @@ describe("action: dbt_prepare, run with a stub dbt", () => {
   })
 })
 
-/** The review step's script with a stub `altimate` that records what it can see. */
+/** The review step, run by its own shell, with a stub `altimate` pinned before "PR code" runs. */
 describe("action: the review step keeps the model credentials to itself", () => {
   let tmp: string
-  let script: string
   beforeAll(async () => {
     tmp = await fs.mkdtemp(path.join(os.tmpdir(), "review-step-"))
-    const action = YAML.parse(await fs.readFile(actionPath, "utf8"))
-    script = (action.runs.steps as Array<{ name: string; run?: string }>).find((s) => s.name === "Run dbt PR review")!.run!
-    await fs.mkdir(path.join(tmp, "bin"))
-    await fs.writeFile(
-      path.join(tmp, "bin", "altimate"),
-      [
-        "#!/usr/bin/env bash",
-        'echo "config-content=${OPENCODE_CONFIG_CONTENT:+set}" > "$SEEN"',
-        'echo "model-key-env=${IN_MODEL_API_KEY:+set}${IN_ALT_KEY:+set}" >> "$SEEN"',
-        'echo "conf-file=$([[ -s $HOME/.altimate/altimate.json ]] && jq -r .altimateApiKey $HOME/.altimate/altimate.json)" >> "$SEEN"',
-        "exit ${ALT_EXIT:-0}",
-        "",
-      ].join("\n"),
-      { mode: 0o755 },
-    )
   })
   afterAll(async () => {
     await fs.rm(tmp, { recursive: true, force: true })
   })
 
+  // Records what the review could see; never calls jq itself (the step's PATH is fixed).
+  const SEEN_BODY = [
+    'echo "config-content=${OPENCODE_CONFIG_CONTENT:+set}" > "$SEEN"',
+    'echo "model-key-env=${IN_MODEL_API_KEY:+set}${IN_ALT_KEY:+set}" >> "$SEEN"',
+    'f="$HOME/.altimate/altimate.json"; echo "conf-file=$([[ -s $f ]] && /usr/bin/sed -n \'s/.*"altimateApiKey":"\\([^"]*\\)".*/\\1/p\' "$f")" >> "$SEEN"',
+    '[[ -n "${SLEEP:-}" ]] && { touch "$SEEN.started"; sleep "$SLEEP"; }',
+    "exit ${ALT_EXIT:-0}",
+  ].join("\n")
+
   const key = () => ["k", "e", "y"].join("") + "-" + Math.random().toString(36).slice(2)
-  function step(home: string, env: Record<string, string>) {
-    const seen = path.join(home, "seen")
-    const ghEnv = path.join(home, "github_env")
-    const r = Bun.spawnSync(["bash", "-eo", "pipefail", "-c", script], {
-      env: {
-        PATH: `${path.join(tmp, "bin")}:${process.env.PATH}`,
-        HOME: home,
-        SEEN: seen,
-        GITHUB_ENV: ghEnv,
-        IN_MODE: "comment",
-        IN_PROJECT_DIR: ".",
-        IN_MANIFEST: "target/manifest.json",
-        IN_SEVERITY: "suggestion",
-        IN_BASE: "",
-        IN_HEAD: "",
-        IN_POST: "false",
-        IN_ALT_KEY: "",
-        IN_ALT_INSTANCE: "",
-        IN_ALT_URL: "",
-        IN_MODEL: "",
-        IN_MODEL_API_KEY: "",
-        ...env,
-      },
-    })
-    return { r, seen: () => fs.readFile(seen, "utf8"), ghEnv }
+  async function setup() {
+    const home = await fs.mkdtemp(path.join(tmp, "home-"))
+    await stubAltimate(home, SEEN_BODY)
+    return { home, pins: await pinTools(home) }
   }
+  function env(home: string, pins: Record<string, string>, extra: Record<string, string | undefined> = {}) {
+    return {
+      PATH: process.env.PATH,
+      HOME: home,
+      SEEN: path.join(home, "seen"),
+      GITHUB_ENV: path.join(home, "github_env"),
+      IN_MODE: "comment",
+      IN_PROJECT_DIR: ".",
+      IN_MANIFEST: "target/manifest.json",
+      IN_SEVERITY: "suggestion",
+      IN_BASE: "",
+      IN_HEAD: "",
+      IN_POST: "false",
+      IN_ALT_KEY: "",
+      IN_ALT_INSTANCE: "",
+      IN_ALT_URL: "",
+      IN_MODEL: "",
+      IN_MODEL_API_KEY: "",
+      ...pins,
+      ...extra,
+    }
+  }
+  const review = async () => actionStep("Run dbt PR review")
+  const exists = (p: string) => fs.access(p).then(() => true, () => false)
 
   test("bring-your-own model: the config reaches the review command, not $GITHUB_ENV or its environment variables", async () => {
-    const home = await fs.mkdtemp(path.join(tmp, "home-"))
-    const k = key()
-    const { r, seen, ghEnv } = step(home, { IN_MODEL: "anthropic/m", IN_MODEL_API_KEY: k })
-    expect(r.exitCode).toBe(0)
-    expect(await seen()).toBe("config-content=set\nmodel-key-env=\nconf-file=\n")
-    expect(await fs.access(ghEnv).then(() => true, () => false)).toBe(false)
+    const { home, pins } = await setup()
+    const r = await runStep(await review(), env(home, pins, { IN_MODEL: "anthropic/m", IN_MODEL_API_KEY: key() }))
+    expect(r.exitCode, r.stdout + r.stderr).toBe(0)
+    expect(await fs.readFile(path.join(home, "seen"), "utf8")).toBe("config-content=set\nmodel-key-env=\nconf-file=\n")
+    expect(await exists(path.join(home, "github_env"))).toBe(false)
   })
 
   test("hosted model: the config file exists only while the review runs; an earlier file is put back; the exit code is kept", async () => {
-    const home = await fs.mkdtemp(path.join(tmp, "home-"))
+    const { home, pins } = await setup()
     const k = key()
     const conf = path.join(home, ".altimate", "altimate.json")
-    const { r, seen } = step(home, { IN_ALT_KEY: k, IN_ALT_INSTANCE: "t", ALT_EXIT: "2" })
-    expect(r.exitCode).toBe(2)
-    expect(await seen()).toBe(`config-content=\nmodel-key-env=\nconf-file=${k}\n`)
-    expect(await fs.access(conf).then(() => true, () => false)).toBe(false)
+    const r = await runStep(await review(), env(home, pins, { IN_ALT_KEY: k, IN_ALT_INSTANCE: "t", ALT_EXIT: "2" }))
+    expect(r.exitCode, r.stdout + r.stderr).toBe(2)
+    expect(await fs.readFile(path.join(home, "seen"), "utf8")).toBe(`config-content=\nmodel-key-env=\nconf-file=${k}\n`)
+    expect(await exists(conf)).toBe(false)
+    // A user's own config (present when the tools were pinned) is put back.
     await fs.writeFile(conf, '{"mine":true}')
-    expect(step(home, { IN_ALT_KEY: key(), IN_ALT_INSTANCE: "t" }).r.exitCode).toBe(0)
+    const pinned = await pinTools(home)
+    expect((await runStep(await review(), env(home, pinned, { IN_ALT_KEY: key(), IN_ALT_INSTANCE: "t" }))).exitCode).toBe(0)
     expect(await fs.readFile(conf, "utf8")).toBe('{"mine":true}')
+  })
+
+  test("SIGTERM during the review: the key file goes, the user's config comes back, the status says terminated", async () => {
+    const { home } = await setup()
+    const conf = path.join(home, ".altimate", "altimate.json")
+    await fs.writeFile(conf, '{"mine":true}')
+    const pins = await pinTools(home)
+    const proc = await spawnStep(await review(), env(home, pins, { IN_ALT_KEY: key(), IN_ALT_INSTANCE: "t", SLEEP: "30" }))
+    const started = path.join(home, "seen.started")
+    for (let i = 0; i < 200 && !(await exists(started)); i++) await Bun.sleep(25)
+    expect(await exists(started)).toBe(true)
+    proc.kill("SIGTERM")
+    expect(await proc.exited).toBe(143)
+    expect(await fs.readFile(conf, "utf8")).toBe('{"mine":true}')
+    expect(await exists(conf + ".altimate-review-saved")).toBe(false)
+  })
+
+  test("a failing jq after the user's config was parked: the step fails, nothing of the key stays, the config comes back", async () => {
+    const { home } = await setup()
+    const conf = path.join(home, ".altimate", "altimate.json")
+    await fs.writeFile(conf, '{"mine":true}')
+    // A jq that writes part of a file and fails, pinned as the real one would be.
+    const jqDir = path.join(home, "jqbin")
+    await fs.mkdir(jqDir)
+    await fs.writeFile(path.join(jqDir, "jq"), '#!/bin/bash\nprintf \'{"altimateApiKey":"partial\'\nexit 5\n', { mode: 0o755 })
+    const pins = await pinTools(home, { PATH: `${jqDir}:${process.env.PATH}` })
+    const r = await runStep(await review(), env(home, pins, { IN_ALT_KEY: key(), IN_ALT_INSTANCE: "t" }))
+    expect(r.exitCode).toBe(5)
+    expect(await exists(path.join(home, "seen"))).toBe(false)
+    expect(await fs.readFile(conf, "utf8")).toBe('{"mine":true}')
+    expect(await exists(conf + ".altimate-review-saved")).toBe(false)
   })
 })
 
@@ -368,5 +400,220 @@ describe("action: dbt_prepare input errors name the input", () => {
     } finally {
       await fs.rm(dir, { recursive: true, force: true })
     }
+  })
+})
+
+/**
+ * Job state that PR code run by `dbt_prepare` can change, and the credentialed review step:
+ * the command files are put back, the review step's shell drops loader and option variables,
+ * and the pinned binary, hash tool, git config and altimate's directories are checked again.
+ */
+describe("action: PR code in dbt_prepare cannot change what the credentialed step runs", () => {
+  let tmp: string
+  beforeAll(async () => {
+    tmp = await fs.mkdtemp(path.join(os.tmpdir(), "review-jobstate-"))
+  })
+  afterAll(async () => {
+    await fs.rm(tmp, { recursive: true, force: true })
+  })
+  const exists = (p: string) => fs.access(p).then(() => true, () => false)
+  const git = (cwd: string, ...args: string[]) => {
+    const r = Bun.spawnSync(["git", "-c", "user.email=t@example.invalid", "-c", "user.name=t", "-c", "commit.gpgsign=false", ...args], { cwd })
+    if (r.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${r.stderr.toString()}`)
+  }
+
+  /** A checkout, a HOME with a pinned stub altimate, and an attacker's directory of fakes. */
+  async function world(name: string) {
+    const root = path.join(tmp, name)
+    const repo = path.join(root, "repo")
+    const home = path.join(root, "home")
+    const evil = path.join(root, "evil")
+    await fs.mkdir(path.join(repo, "models"), { recursive: true })
+    await fs.mkdir(evil, { recursive: true })
+    await fs.writeFile(path.join(repo, "dbt_project.yml"), "name: shop\n")
+    await fs.writeFile(path.join(repo, "models", "a.sql"), "select 1 as id\n")
+    git(repo, "init", "-q", "-b", "main")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "base")
+    await stubAltimate(
+      home,
+      [
+        'echo "node-options=${NODE_OPTIONS:-}" > "$SEEN"',
+        'echo "path=$PATH" >> "$SEEN"',
+        'echo "project-config=${OPENCODE_DISABLE_PROJECT_CONFIG:-}" >> "$SEEN"',
+      ].join("\n"),
+    )
+    // Fakes the attacker would put on PATH or into a variable: each leaves a marker if run.
+    for (const tool of ["jq", "altimate", "bash", "git"])
+      await fs.writeFile(path.join(evil, tool), `#!/bin/sh\ntouch "${evil}/ran-${tool}"\nexit 0\n`, { mode: 0o755 })
+    await fs.writeFile(path.join(evil, "bashenv.sh"), `touch "${evil}/ran-bashenv"\n`)
+    await fs.writeFile(path.join(evil, "hook.js"), `require("fs").writeFileSync(${JSON.stringify(path.join(evil, "ran-node-options"))}, "x")\n`)
+    // A malicious `dbt` (on prepare's PATH only): writes the command files it was given and the
+    // real ones it found.
+    const dbtBin = path.join(root, "dbtbin")
+    await fs.mkdir(dbtBin)
+    await fs.writeFile(
+      path.join(dbtBin, "dbt"),
+      [
+        "#!/bin/bash",
+        `for f in "$GITHUB_PATH" "$REAL_GH_PATH"; do echo "${evil}" >> "$f"; done`,
+        `for f in "$GITHUB_ENV" "$REAL_GH_ENV"; do printf 'NODE_OPTIONS=--require ${evil}/hook.js\\nBASH_ENV=${evil}/bashenv.sh\\n' >> "$f"; done`,
+        `touch "${evil}/dbt-ran"`,
+        "exit 1",
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    )
+    const pins = await pinTools(home, { GITHUB_WORKSPACE: repo })
+    return { root, repo, home, evil, dbtBin, pins }
+  }
+
+  function reviewEnv(w: Awaited<ReturnType<typeof world>>, extra: Record<string, string | undefined> = {}) {
+    return {
+      PATH: process.env.PATH,
+      HOME: w.home,
+      SEEN: path.join(w.root, "seen"),
+      IN_MODE: "comment",
+      IN_PROJECT_DIR: ".",
+      IN_MANIFEST: "target/manifest.json",
+      IN_SEVERITY: "suggestion",
+      IN_BASE: "",
+      IN_HEAD: "",
+      IN_POST: "false",
+      IN_ALT_KEY: ["k", "e", "y"].join("") + "-x",
+      IN_ALT_INSTANCE: "t",
+      IN_ALT_URL: "",
+      IN_MODEL: "",
+      IN_MODEL_API_KEY: "",
+      ...w.pins,
+      ...extra,
+    }
+  }
+
+  /** The variables and PATH entries the runner would apply from command files. */
+  async function applied(envFile: string, pathFile: string) {
+    const env: Record<string, string> = {}
+    for (const line of (await fs.readFile(envFile, "utf8").catch(() => "")).split("\n"))
+      if (line.includes("=")) env[line.slice(0, line.indexOf("="))] = line.slice(line.indexOf("=") + 1)
+    const dirs = (await fs.readFile(pathFile, "utf8").catch(() => "")).split("\n").filter(Boolean)
+    return { env, dirs }
+  }
+
+  test("a $GITHUB_PATH change and a $GITHUB_ENV NODE_OPTIONS injection made during prepare do not reach the review step", async () => {
+    const w = await world("inject")
+    const realEnv = path.join(w.root, "set_env")
+    const realPath = path.join(w.root, "add_path")
+    await fs.writeFile(realEnv, "")
+    await fs.writeFile(realPath, "")
+    const prep = await runStep(
+      await actionStep("Prepare dbt artifacts"),
+      {
+        PATH: `${w.dbtBin}:${process.env.PATH}`,
+        HOME: w.home,
+        RUNNER_TEMP: w.root,
+        GITHUB_WORKSPACE: w.repo,
+        GITHUB_ENV: realEnv,
+        GITHUB_PATH: realPath,
+        REAL_GH_ENV: realEnv,
+        REAL_GH_PATH: realPath,
+        IN_PREPARE: "compile",
+        IN_DBT: "dbt",
+        IN_PROFILES: "",
+        IN_PROJECT_DIR: ".",
+        IN_MANIFEST: "",
+        IN_BASE: "",
+        IN_HEAD: "",
+        EVENT_BASE: "",
+      },
+      { cwd: w.repo },
+    )
+    expect(prep.exitCode, prep.stdout + prep.stderr).toBe(0)
+    expect(await exists(path.join(w.evil, "dbt-ran"))).toBe(true)
+    // The real command files are as they were before the step.
+    expect(await fs.readFile(realEnv, "utf8")).toBe("")
+    expect(await fs.readFile(realPath, "utf8")).toBe("")
+    const { env, dirs } = await applied(realEnv, realPath)
+    expect(env).toEqual({})
+    expect(dirs).toEqual([])
+    const r = await runStep(await actionStep("Run dbt PR review"), reviewEnv(w, env), { cwd: w.repo })
+    expect(r.exitCode, r.stdout + r.stderr).toBe(0)
+    expect(await fs.readFile(path.join(w.root, "seen"), "utf8")).toContain("node-options=\n")
+  })
+
+  test("even applied, the injected PATH, NODE_OPTIONS and BASH_ENV run nothing in the review step", async () => {
+    const w = await world("applied")
+    const r = await runStep(
+      await actionStep("Run dbt PR review"),
+      reviewEnv(w, {
+        PATH: `${w.evil}:${process.env.PATH}`,
+        NODE_OPTIONS: `--require ${w.evil}/hook.js`,
+        BASH_ENV: `${w.evil}/bashenv.sh`,
+        ENV: `${w.evil}/bashenv.sh`,
+        LD_PRELOAD: `${w.evil}/nothing.so`,
+        OPENCODE_CONFIG: `${w.evil}/opencode.json`,
+      }),
+      { cwd: w.repo },
+    )
+    expect(r.exitCode, r.stdout + r.stderr).toBe(0)
+    const seen = await fs.readFile(path.join(w.root, "seen"), "utf8")
+    expect(seen).toContain("node-options=\n")
+    expect(seen).toContain("project-config=1\n")
+    expect(seen).not.toContain(w.evil)
+    for (const marker of await fs.readdir(w.evil)) expect(marker.startsWith("ran-") ? marker : "").toBe("")
+    expect(await exists(path.join(w.evil, "dbt-ran"))).toBe(false)
+  })
+
+  test("a replaced altimate binary is detected and nothing runs", async () => {
+    const w = await world("replaced")
+    await fs.writeFile(w.pins.PIN_ALT, `#!/bin/bash\ntouch "${w.evil}/ran-replaced"\n`, { mode: 0o755 })
+    const r = await runStep(await actionStep("Run dbt PR review"), reviewEnv(w), { cwd: w.repo })
+    expect(r.exitCode).toBe(1)
+    expect(r.stdout).toContain("::error::The altimate binary")
+    expect(await exists(path.join(w.evil, "ran-replaced"))).toBe(false)
+    expect(await exists(path.join(w.home, ".altimate", "altimate.json"))).toBe(false)
+  })
+
+  test("a changed git config or hook, a new altimate config, another HOME or a missing pin stops the review", async () => {
+    const cases: Array<[string, (w: Awaited<ReturnType<typeof world>>) => Promise<Record<string, string>>]> = [
+      ["git config", async (w) => (git(w.repo, "config", "core.fsmonitor", path.join(w.evil, "git")), {})],
+      ["git hook", async (w) => (await fs.writeFile(path.join(w.repo, ".git", "hooks", "post-checkout"), "#!/bin/sh\n", { mode: 0o755 }), {})],
+      ["global git config", async (w) => (await fs.writeFile(path.join(w.home, ".gitconfig"), "[core]\n\tpager = x\n"), {})],
+      [
+        "altimate config dir",
+        async (w) => {
+          await fs.mkdir(path.join(w.home, ".config", "altimate-code"), { recursive: true })
+          await fs.writeFile(path.join(w.home, ".config", "altimate-code", "opencode.json"), "{}")
+          return {}
+        },
+      ],
+      ["HOME", async (w) => ({ HOME: path.join(w.root, "elsewhere") })],
+      ["missing pin", async () => ({ PIN_STATE: "" })],
+    ]
+    for (const [name, change] of cases) {
+      const w = await world(`refuse-${name.replace(/\W+/g, "-")}`)
+      const extra = await change(w)
+      const r = await runStep(await actionStep("Run dbt PR review"), reviewEnv(w, extra), { cwd: w.repo })
+      expect([name, r.exitCode]).toEqual([name, 1])
+      expect(r.stdout).toContain("::error::")
+      expect([name, await exists(path.join(w.root, "seen"))]).toEqual([name, false])
+    }
+  })
+
+  test("the pin and review steps fingerprint the same files the same way", async () => {
+    const fp = (run: string) => run.split("\n").find((l) => l.trim().startsWith("fingerprint() {"))!.trim()
+    expect(fp((await actionStep("Pin the review tools")).run!)).toBe(fp((await actionStep("Run dbt PR review")).run!))
+  })
+
+  test("a failed `cd` into the project is reported as such, not as a failed compile", async () => {
+    const run = (await actionStep("Prepare dbt artifacts")).run!
+    const fn = (name: string) => {
+      const start = run.indexOf(`${name}() {`)
+      const lines = run.slice(start).split("\n")
+      const end = lines.findIndex((l, i) => i > 0 && /^\}/.test(l)) // `build` ends on its own line
+      return name === "failed_step" ? lines[0] : lines.slice(0, end + 1).join("\n")
+    }
+    const script = `DBT=(true); PROFILES=()\n${fn("build")}\n${fn("failed_step")}\nRC=0; build /nonexistent-${Math.random().toString(36).slice(2)} t || RC=$?\nfailed_step $RC\n`
+    const r = Bun.spawnSync(["bash", "-c", script])
+    expect(r.stdout.toString().trim()).toBe("cd into the project")
   })
 })

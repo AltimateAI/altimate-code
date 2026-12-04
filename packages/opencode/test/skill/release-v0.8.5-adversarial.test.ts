@@ -9,6 +9,7 @@ import path from "node:path"
 import { pathToFileURL } from "node:url"
 import YAML from "yaml"
 import { tmpdir } from "../fixture/fixture"
+import { actionStep, pinTools, runStep, stubAltimate } from "../altimate/_fixtures/action-steps"
 
 const repoRoot = path.resolve(import.meta.dir, "../../../..")
 const actionPath = path.join(repoRoot, "github/review/action.yml")
@@ -50,8 +51,9 @@ describe("v0.8.5 adversarial - composite action", () => {
     const action = YAML.parse(await fs.readFile(actionPath, "utf8"))
     expect(action.runs.using).toBe("composite")
     expect(action.runs.steps.length).toBeGreaterThan(0)
+    // Every run step is bash; the credentialed review step names it by absolute path in a fixed environment.
     for (const step of action.runs.steps as ActionStep[]) {
-      if (step.run) expect(step.shell).toBe("bash")
+      if (step.run) expect(step.shell === "bash" || /^\/usr\/bin\/env .* \/bin\/bash --noprofile --norc -eo pipefail \{0\}$/.test(step.shell ?? "")).toBe(true)
     }
   })
 
@@ -115,13 +117,15 @@ describe("v0.8.5 adversarial - composite action", () => {
     const capture = path.join(tmp.path, "args")
     const sentinel = path.join(tmp.path, "injected")
     await fs.mkdir(bin)
-    await Bun.write(path.join(bin, "altimate"), `#!/usr/bin/env bash\nprintf '%s\\0' "$@" > "$CAPTURE"\n`)
-    await fs.chmod(path.join(bin, "altimate"), 0o755)
+    await stubAltimate(tmp.path, `printf '%s\\0' "$@" > "$CAPTURE"`)
+    const pins = await pinTools(tmp.path)
 
     const manifest = `target/manifest $(touch ${sentinel}) .json`
     const base = `main; touch ${sentinel}`
     const head = `HEAD && touch ${sentinel}`
-    const result = await runBash(await actionScript("Run dbt PR review"), {
+    const result = await runStep(await actionStep("Run dbt PR review"), {
+      ...pins,
+      HOME: tmp.path,
       CAPTURE: capture,
       PATH: `${bin}:${process.env.PATH}`,
       IN_MODE: "comment",
@@ -177,24 +181,23 @@ describe("v0.8.5 adversarial - composite action", () => {
     IN_MODEL_API_KEY: "",
     ...extra,
   })
-  const stubAltimate = async (bin: string) => {
-    await fs.mkdir(bin, { recursive: true })
-    // Records the credential file as the review saw it.
-    await Bun.write(
-      path.join(bin, "altimate"),
-      `#!/usr/bin/env bash\nf="$HOME/.altimate/altimate.json"\nstat -f %Lp "$f" 2>/dev/null > "$SEEN_MODE" || stat -c %a "$f" > "$SEEN_MODE"\ncp "$f" "$SEEN_FILE"\n`,
+  // Records the credential file as the review saw it; pinned before "PR code" runs, as in the action.
+  const recordingAltimate = (home: string) =>
+    stubAltimate(
+      home,
+      `f="$HOME/.altimate/altimate.json"\nstat -f %Lp "$f" 2>/dev/null > "$SEEN_MODE" || stat -c %a "$f" > "$SEEN_MODE"\ncp "$f" "$SEEN_FILE"`,
     )
-    await fs.chmod(path.join(bin, "altimate"), 0o755)
-  }
 
   test("hosted credentials are written owner-only for the review only, and never printed", async () => {
     await using tmp = await tmpdir()
     const bin = path.join(tmp.path, "bin")
-    await stubAltimate(bin)
+    await recordingAltimate(tmp.path)
+    const pins = await pinTools(tmp.path)
     const secret = "alt-secret-that-must-not-leak"
-    const result = await runBash(
-      await actionScript("Run dbt PR review"),
+    const result = await runStep(
+      await actionStep("Run dbt PR review"),
       reviewEnv(tmp.path, bin, {
+        ...pins,
         IN_ALT_KEY: secret,
         IN_ALT_INSTANCE: "demo",
         SEEN_MODE: path.join(tmp.path, "mode"),
@@ -353,14 +356,14 @@ describe("v0.8.5 adversarial - composite action", () => {
     await fs.mkdir(bin)
     // Fake jq captures its argv (and writes nothing), so we can assert the
     // secret is delivered via the environment, not the process arg list.
-    await Bun.write(path.join(bin, "jq"), `#!/usr/bin/env bash\nprintf '%s\\0' "$@" > "$JQ_ARGS"\n`)
+    await Bun.write(path.join(bin, "jq"), `#!/bin/bash\nprintf '%s\\0' "$@" > "$JQ_ARGS"\n`)
     await fs.chmod(path.join(bin, "jq"), 0o755)
-    await Bun.write(path.join(bin, "altimate"), "#!/usr/bin/env bash\nexit 0\n")
-    await fs.chmod(path.join(bin, "altimate"), 0o755)
+    await stubAltimate(tmp.path, "exit 0")
+    const pins = await pinTools(tmp.path, { PATH: `${bin}:${process.env.PATH}` })
 
-    const result = await runBash(
-      await actionScript("Run dbt PR review"),
-      reviewEnv(tmp.path, bin, { JQ_ARGS: argsPath, IN_ALT_KEY: secret, IN_ALT_INSTANCE: "demo" }),
+    const result = await runStep(
+      await actionStep("Run dbt PR review"),
+      reviewEnv(tmp.path, bin, { ...pins, JQ_ARGS: argsPath, IN_ALT_KEY: secret, IN_ALT_INSTANCE: "demo" }),
     )
 
     expect(result.exitCode, result.stderr).toBe(0)
