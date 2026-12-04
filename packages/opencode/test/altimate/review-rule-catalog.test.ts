@@ -9,6 +9,8 @@ import {
   selectItemColumns,
   selectItems,
   ROOT_SCOPE,
+  AND_OR_AND,
+  maskSqlCode,
 } from "../../src/altimate/review/rule-catalog"
 
 describe("rule catalog (self-verifying scenario corpus)", () => {
@@ -800,5 +802,84 @@ describe("rawReach", () => {
       `\nselect x${n} from c${n}`
     expect(reaches(chain)).toBe(true)
     expect(reaches(chain.replace(`select x${n} from`, "select customer_id from"))).toBe(false)
+  })
+})
+
+describe("linear-time line tests", () => {
+  // The regex the `bool-and-or-mix-3` line test replaces; same answers, without its runaway backtracking.
+  const OLD = /\b\w+[^;]*\band\b[^;]*\bor\b[^;]*\band\b/i
+
+  test("AND_OR_AND answers as the regex did", () => {
+    for (const s of [
+      "where a and b or c and d",
+      "WHERE A AND B OR C AND D",
+      "and or and",
+      "x and or and",
+      "x and y; or z and w",
+      "x and y or z; and w",
+      "a_and b or c and d",
+      "x andy or z and w",
+      "x and y or z and_w",
+      "where a or b and c",
+      "where a and b and c or d",
+      "x and y or z or w and v",
+      "",
+      "and",
+    ])
+      expect([s, AND_OR_AND.test(s)]).toEqual([s, OLD.test(s)])
+  })
+
+  test("a 16k-character `on a=b and …` line is scanned well under a second", async () => {
+    const { detectModelPatterns } = await import("../../src/altimate/review/dbt-patterns")
+    const { DEFAULT_RUBRIC } = await import("../../src/altimate/review/rubric")
+    const line = "left join t on " + "a.x = b.x and ".repeat(16_000 / 14)
+    const model = `with a as (\nselect id from {{ ref('x') }}\n)\nselect\n  id,\n  ${line}\nfrom a\n`
+    const file = { path: "models/marts/m.sql", status: "modified" as const, diff: `@@ -1,0 +1,1 @@\n+  ${line}` }
+    const t = performance.now()
+    detectModelPatterns(file, model, DEFAULT_RUBRIC, { dialect: "snowflake", dialectKnown: true })
+    expect(performance.now() - t).toBeLessThan(1000)
+  })
+
+  test("inlineConfig reads a 100k-character value in linear time, the value trimmed", async () => {
+    const { inlineConfig } = await import("../../src/altimate/review/incremental-semantics")
+    const v = `'${" ".repeat(100_000)}x'`
+    const t = performance.now()
+    expect(inlineConfig(`{{ config(materialized='incremental', unique_key=${v}  ) }}\nselect 1`).unique_key).toBe(v)
+    expect(performance.now() - t).toBeLessThan(500)
+  })
+})
+
+describe("integer-division: literals and comments are masked together, over the whole file", () => {
+  const rule = CATALOG.find((r) => r.id === "integer-division")!
+  const fires = (newSql: string, diff?: string) => {
+    const added = newSql.split("\n")
+    const file = { path: "models/m.sql", status: "added" as const, diff: diff ?? `@@ -0,0 +1,${added.length} @@\n` + added.map((l) => "+" + l).join("\n") }
+    return ruleMatches(rule, { file, newSql, added, removed: [] })
+  }
+
+  test("maskSqlCode blanks comments and literal contents in one pass, keeping lines", () => {
+    const src = "select '--', a -- c\n/* 'x\ny' */ b"
+    const out = maskSqlCode(src)
+    expect(out.split("\n").map((l) => l.length)).toEqual(src.split("\n").map((l) => l.length))
+    expect(out.replace(/ +/g, " ")).toBe("select ' ', a \n \n b")
+    expect(maskSqlCode("select $$a/b$$, $t$1/2$t$, 'it''s'")).toBe("select $     $, $       $, '     '")
+  })
+
+  test("a count ratio after a `--` inside a literal is code; division inside a literal or a comment is not", () => {
+    expect(fires("select '--', count(*) / count(x) from t")).toBe(true)
+    expect(fires("select $$count(*) / count(x)$$ from t")).toBe(false)
+    expect(fires("select 'a\n1 / 2\nb' as note from t")).toBe(false)
+    expect(fires("select 1 as a /* not\n1 / 2\n*/ from t")).toBe(false)
+  })
+
+  test("only the added lines are tested, masked as the whole file reads them", () => {
+    // The literal opens on an unchanged line: its added middle line is masked.
+    const newSql = "select 'a\n1 / 2\nb' as note from t"
+    expect(fires(newSql, "@@ -1,3 +1,3 @@\n select 'a\n-x\n+1 / 2\n b' as note from t")).toBe(false)
+  })
+
+  test("NULLIF with a numeric fallback is not an integer divisor; an integral one still is", () => {
+    expect(fires("select count(*) / nullif(count(x), 0.0) as r from t")).toBe(false)
+    expect(fires("select count(*) / nullif(count(x), 0) as r from t")).toBe(true)
   })
 })

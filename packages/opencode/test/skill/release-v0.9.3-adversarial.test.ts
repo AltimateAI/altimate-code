@@ -190,7 +190,7 @@ describe("v0.9.3 release: tierReasons surfaces for full-tier runs even without -
     expect(env.tierReasons).toBeDefined()
     expect(env.tierReasons!.length).toBeGreaterThan(0)
     // The rendered PR summary now carries the "🧭 Tier: full" blockquote.
-    const rendered = renderSummary(env)
+    const rendered = renderSummary(env, { allowSilent: false })
     expect(rendered).toContain("Tier: full")
   })
 
@@ -212,7 +212,7 @@ describe("v0.9.3 release: tierReasons surfaces for full-tier runs even without -
     })
     expect(env.tier).not.toBe("full")
     expect(env.tierReasons).toBeUndefined()
-    const rendered = renderSummary(env)
+    const rendered = renderSummary(env, { allowSilent: false })
     expect(rendered).not.toContain("Tier: trivial")
     expect(rendered).not.toContain("Tier: lite")
   })

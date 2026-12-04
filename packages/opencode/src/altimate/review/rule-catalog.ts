@@ -3,6 +3,7 @@ import { type ChangedFile, fileKind } from "./diff-filter"
 import { type Rubric, clampSeverity, exclusionReason } from "./rubric"
 import path from "node:path"
 import { createHash } from "node:crypto"
+import { capabilityFor, type AdapterCapability } from "./adapter-capabilities"
 
 /**
  * Declarative rule catalog for dbt/SQL PR review.
@@ -21,7 +22,7 @@ import { createHash } from "node:crypto"
  * Redshift/Databricks anti-pattern docs, r/dataengineering, dbt-core issues.
  */
 
-export type RuleKind = "model_sql" | "schema_yml" | "snapshot" | "any"
+export type RuleKind = "model_sql" | "schema_yml" | "snapshot" | "macro" | "any"
 
 export interface RuleExample {
   add?: string // text treated as added (+) lines
@@ -36,8 +37,9 @@ export interface Rule {
   severity: Severity
   title: string
   body: string
-  /** at least one match condition; all present conditions must hold (AND). */
-  added?: RegExp
+  /** at least one match condition; all present conditions must hold (AND). A line test
+   *  object stands in for a pattern a regex can only express with heavy backtracking. */
+  added?: Pick<RegExp, "test">
   removed?: RegExp
   newSql?: RegExp
   absentNewSql?: RegExp
@@ -52,18 +54,164 @@ export interface Rule {
    * missing from it, or a rule with no `worksOn`, keeps the advice: it may be
    * a real error on that engine.
    */
-  portability?: { worksOn?: string[] }
+  portability?: {
+    worksOn?: string[]
+    /** More engines that accept the construct when `check` holds on the new file (comments and strings blanked). */
+    alsoWorksOn?: { engines: string[]; check: (sql: string) => boolean }
+  }
   /** Column-token pattern (first capture group is the column name) collected on
    *  every line `added` matches — every token, not just the first — and kept on
    *  `evidence.result.columns` / `items` so the orchestrator can reconcile each
    *  column (and its `AS` alias) with the base. */
   capturesColumns?: RegExp
+  /**
+   * Engine-dependent rule: fires as written where this capability is true for
+   * the project's adapter; where it is false, fires with `portabilityBody`
+   * instead, tagged as portability (dropped for single-engine projects, kept
+   * for packages).
+   */
+  dialectGate?: keyof Omit<AdapterCapability, "sources">
+  portabilityBody?: string
+  /** Match `added` outside quoted strings only (e.g. `'2024/01/15'` is not a division). */
+  ignoreStrings?: boolean
+  /** An added line with the same text as a removed line (moved or reindented) does not count,
+   *  for `added` and for `check`. `"joinedColumns"`: only when the base already selected its
+   *  columns bare in a joining SELECT (a column moved into a join is new there). */
+  skipMoved?: boolean | "joinedColumns"
+  /** Silent until the project's engine is known: the construct is valid on the common engines. */
+  knownDialectOnly?: boolean
+  /**
+   * Structural condition on the whole new file (comments and string contents
+   * blanked), for shapes a regex can't see: real nesting depth, CASE/END
+   * balance, the final SELECT. ANDed with the other conditions.
+   */
+  check?: (sql: string, added: string[], input: RuleInput) => boolean
+  /** Give `check` the string literals too (comments still blanked), for checks that compare literal text. */
+  checkKeepsStrings?: boolean
+  /**
+   * Matched against each JOIN's whole ON clause (comments and strings blanked),
+   * so a predicate split across lines is seen whole. Relevant only when one of
+   * the clause's lines was added.
+   */
+  onClause?: RegExp
+  /** Also run on changed macros: the shape means the same thing in a SQL template. */
+  macros?: boolean
   example: RuleExample
   counter?: RuleExample
 }
 
+/**
+ * A word, then `and`, then `or`, then `and`, in one statement (no `;` between): the line test of
+ * `bool-and-or-mix-3`, in one pass over the words. The regex form
+ * (`\b\w+[^;]*\band\b[^;]*\bor\b[^;]*\band\b`) backtracks with the cube of the line length on a long `and` chain.
+ */
+export const AND_OR_AND: Pick<RegExp, "test"> = {
+  test(s: string): boolean {
+    for (const segment of s.split(";")) {
+      let state = 0
+      for (const m of segment.matchAll(/\w+/g)) {
+        const w = m[0].toLowerCase()
+        if (state === 0) state = 1
+        else if ((state === 1 || state === 3) && w === "and") {
+          if (state === 3) return true
+          state = 2
+        } else if (state === 2 && w === "or") state = 3
+      }
+    }
+    return false
+  },
+}
+
 function modelName(p: string): string {
   return path.basename(p).replace(/\.(sql|py)$/i, "")
+}
+
+/**
+ * SQL text with comments blanked and string-literal contents blanked (quotes kept), in one
+ * pass, so neither hides the other (`'--'` is a literal; a quote inside a block comment is
+ * comment text). Covers `'…'` (`''` escapes), `"…"`, Postgres/Snowflake `$$…$$` and
+ * `$tag$…$tag$`, `--` and block comments, and `{# #}`. Line breaks are kept, so the result
+ * has the input's lines.
+ */
+export function maskSqlCode(sql: string): string {
+  let out = ""
+  let i = 0
+  const blank = (text: string) => text.replace(/[^\n]/g, " ")
+  while (i < sql.length) {
+    const c = sql[i]
+    const two = sql.slice(i, i + 2)
+    let end = -1
+    let keepQuotes = false
+    if (two === "--") end = (sql.indexOf("\n", i) + 1 || sql.length + 1) - 1
+    else if (two === "/*") end = (sql.indexOf("*/", i + 2) + 1 || sql.length - 1) + 1
+    else if (two === "{#") end = (sql.indexOf("#}", i + 2) + 1 || sql.length - 1) + 1
+    else if (c === "'" || c === '"') {
+      keepQuotes = true
+      let j = i + 1
+      while (j < sql.length) {
+        if (sql[j] === c && sql[j + 1] === c) j += 2
+        else if (sql[j] === "\\" && c === '"') j += 2
+        else if (sql[j] === c) break
+        else j++
+      }
+      end = Math.min(j + 1, sql.length)
+    } else if (c === "$") {
+      const tag = /^\$(?:[A-Za-z_]\w*)?\$/.exec(sql.slice(i, i + 64))?.[0]
+      if (tag) {
+        keepQuotes = true
+        const close = sql.indexOf(tag, i + tag.length)
+        end = close < 0 ? sql.length : close + tag.length
+      }
+    }
+    if (end < 0) {
+      out += c
+      i++
+      continue
+    }
+    const text = sql.slice(i, end)
+    out += keepQuotes && text.length >= 2 ? text[0] + blank(text.slice(1, -1)) + text[text.length - 1] : blank(text)
+    i = end
+  }
+  return out
+}
+
+/** The new file's line numbers of a diff's added lines, in order; undefined when the diff has no hunks to place them. */
+function addedLinesInOrder(diff: string | undefined): number[] | undefined {
+  if (!diff) return undefined
+  const out: number[] = []
+  let line = 0
+  let inHunk = false
+  for (const l of diff.split("\n")) {
+    const h = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(l)
+    if (h) {
+      line = Number(h[1])
+      inHunk = true
+    } else if (!inHunk || l.startsWith("\\")) continue
+    else if (l.startsWith("+") && !l.startsWith("+++")) out.push(line++)
+    else if (!l.startsWith("-")) line++
+  }
+  return inHunk ? out : undefined
+}
+
+/**
+ * The added lines as code (comments and literal contents blanked by `maskSqlCode`), aligned
+ * with `input.added`. The whole new file is masked, so a line inside a multi-line literal or
+ * block comment is masked too; when the diff cannot place the lines in the file, the added
+ * lines are masked as one text.
+ */
+function maskedAddedLines(input: RuleInput): string[] {
+  const at = addedLinesInOrder(input.file.diff)
+  const fileLines = input.newSql.split("\n")
+  if (at && at.length === input.added.length && at.every((n, k) => fileLines[n - 1] === input.added[k])) {
+    const masked = maskSqlCode(input.newSql).split("\n")
+    return at.map((n) => masked[n - 1])
+  }
+  return maskSqlCode(input.added.join("\n")).split("\n")
+}
+
+/** Replace quoted string contents so text inside literals can't match. */
+function stripStrings(s: string): string {
+  return s.replace(/'(?:[^']|'')*'/g, "''").replace(/"(?:[^"\\]|\\.)*"/g, '""')
 }
 
 function stripComments(s: string): string {
@@ -85,19 +233,122 @@ export function stripLiterals(s: string): string {
   return s.replace(/'(?:[^']|'')*'/g, "''")
 }
 
+/** A `{{ … }}` select item that can render several columns: a list filter or join, a star macro,
+ *  or a name for a column list. A single expression (`{{ date_column }}`, `cast({{ c }} as date)`) is one column. */
+const JINJA_COLUMN_LIST =
+  /\|\s*join\b|\bstar\s*\(|\bget_columns\w*|\b\w*(?:columns|cols|fields|dims|dimensions|group_by\w*|select_list|column_list)\b/i
+
+/** Split on top-level commas (outside parentheses, brackets and Jinja braces). */
+function splitTopLevelCommas(text: string): string[] {
+  const out: string[] = []
+  let depth = 0
+  let last = 0
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]
+    if ("([{".includes(ch)) depth++
+    else if (")]}".includes(ch)) depth = Math.max(0, depth - 1)
+    else if (ch === "," && depth === 0) {
+      out.push(text.slice(last, i))
+      last = i + 1
+    }
+  }
+  out.push(text.slice(last))
+  return out
+}
+
+/** Whether a select item makes the positions after it depend on the caller. */
+function variableWidthItem(item: string): boolean {
+  if (/\{%-?\s*(for|if|elif|else|endfor|endif)\b/i.test(item)) return true
+  const t = item.trim()
+  const only = /^\{\{([\s\S]*)\}\}$/.exec(t)
+  return !!only && !/\}\}[\s\S]*\{\{/.test(t) && JINJA_COLUMN_LIST.test(only[1])
+}
+
+/**
+ * True when an added `GROUP BY <n>[, <m>…]` line refers to a position at or after a SELECT-list item
+ * that Jinja builds with a variable number of columns. A fixed list (`cast({{ c }} as date) as day,
+ * count(*)`) is silent. The positions are read across lines (`group by 1\n , 2` is two positions).
+ * `sql` has comments and string contents blanked.
+ */
+export function groupByOrdinalOverJinja(sql: string, added: string[]): boolean {
+  const flat = (l: string) => stripStrings(stripComments(l)).replace(/\s+/g, " ").trim().toLowerCase()
+  const addedLines = new Set(added.map(flat))
+  const lines = sql.split("\n")
+  const lineStart = (n: number) => lines.slice(0, n).reduce((a, l) => a + l.length + 1, 0)
+  // Frames: one per parenthesis, so a GROUP BY pairs with the SELECT at its own depth.
+  const tokens = [...sql.matchAll(/[()]|\bselect\b|\bfrom\b|\bgroup\s+by\b/gi)]
+  for (const [li, line] of lines.entries()) {
+    const g = /\bgroup\s+by\s+\d+\b(?!\s*,)/i.exec(line)
+    if (!g || !addedLines.has(flat(line))) continue
+    const at = lineStart(li) + g.index
+    // The SELECT of this GROUP BY: the last one before it in the same parenthesis.
+    const stack: number[] = [0]
+    let frames = 0
+    let select: { end: number; frame: number } | undefined
+    let from: number | undefined
+    for (const t of tokens) {
+      if (t.index! >= at) break
+      const w = t[0].toLowerCase()
+      if (w === "(") stack.push(++frames)
+      else if (w === ")") stack.length > 1 && stack.pop()
+      else if (w === "select") {
+        select = { end: t.index! + t[0].length, frame: stack[stack.length - 1] }
+        from = undefined
+      } else if (w === "from" && select && select.frame === stack[stack.length - 1] && from === undefined) from = t.index!
+    }
+    if (!select || select.frame !== stack[stack.length - 1]) continue
+    const list = sql.slice(select.end, from ?? at).replace(/^\s*(distinct|all)\b/i, "")
+    const items = splitTopLevelCommas(list)
+    // The positions: integers in the clause up to its end (HAVING, ORDER BY, … or a closing parenthesis).
+    const clause = sql.slice(at + g[0].length - g[0].replace(/^group\s+by\s+/i, "").length)
+    const end = clause.search(/\b(having|order\s+by|limit|qualify|window|union|intersect|except)\b|[);]|\{%/i)
+    const positions = splitTopLevelCommas(end < 0 ? clause : clause.slice(0, end))
+      .map((p) => p.trim())
+      .filter((p) => /^\d+$/.test(p))
+      .map(Number)
+    if (positions.some((n) => items.slice(0, n).some(variableWidthItem))) return true
+  }
+  return false
+}
+
 export interface RuleInput {
   file: ChangedFile
   newSql: string
   added: string[]
   removed: string[]
+  /** The base version of the file, when known (a moved line, a star that replaced a column list). */
+  oldSql?: string
+}
+
+/** The added lines that are not a removed line moved or reindented. With `"joinedColumns"`, a
+ *  moved line stays when the base did not already select its columns bare in a joining SELECT. */
+function withoutMovedLines(mode: true | "joinedColumns", input: RuleInput): string[] {
+  const flat = (l: string) => stripComments(l).replace(/\s+/g, " ").trim()
+  const removed = new Set(input.removed.map(flat))
+  const baseJoined = mode === "joinedColumns" && input.oldSql !== undefined ? joinedBareColumns(input.oldSql) : undefined
+  return input.added.filter(
+    (l) =>
+      !removed.has(flat(l)) ||
+      (!!baseJoined && ![...stripComments(l).matchAll(/[a-z_]\w*/gi)].every((t) => baseJoined.has(t[0].toLowerCase()))),
+  )
 }
 
 /** True when the rule matches the change. */
 export function ruleMatches(rule: Rule, input: RuleInput): boolean {
+  return matchRule(rule, input) !== null
+}
+
+/**
+ * Match a rule against the change. Returns null when it doesn't match, else the
+ * raw added line that carried the signal (the first one that satisfied `added`,
+ * else the added line inside the matching ON clause, else the first added line
+ * where the `newSql` pattern shows), when one exists.
+ */
+export function matchRule(rule: Rule, input: RuleInput): { line?: string } | null {
   const kind = fileKind(input.file)
   const wantKind = rule.kind ?? "model_sql"
-  if (wantKind !== "any" && kind !== wantKind) return false
-  if (rule.pathGlob && !rule.pathGlob.test(input.file.path)) return false
+  if (wantKind !== "any" && kind !== wantKind && !(kind === "macro" && rule.macros)) return null
+  if (rule.pathGlob && !rule.pathGlob.test(input.file.path)) return null
 
   // Relevance gate: a rule only fires when its signal is in THE DIFF, never on
   // an unrelated edit to a matching file. added/removed are diff-anchored by
@@ -105,26 +356,62 @@ export function ruleMatches(rule: Rule, input: RuleInput): boolean {
   // changed lines to count as relevant. `absentNewSql` is a whole-file guard.
   const diffText = stripComments([...input.added, ...input.removed].join("\n"))
   let relevant = false
+  const changed = rule.skipMoved ? withoutMovedLines(rule.skipMoved, input) : input.added
+  let line: string | undefined
   if (rule.added) {
-    const hit = input.added.some((l) => {
-      const s = stripComments(l)
-      return rule.added!.test(s) && !(rule.unless && rule.unless.test(s))
-    })
-    if (!hit) return false
+    // Tested on the stripped line; the raw line is what gets recorded. Outside strings, the
+    // comments and literals are masked together over the whole file (`maskedAddedLines`).
+    const masked = rule.ignoreStrings ? maskedAddedLines(input) : undefined
+    const kept = rule.skipMoved ? new Set(changed) : undefined
+    for (let k = 0; k < input.added.length && line === undefined; k++) {
+      const l = input.added[k]
+      if (kept && !kept.has(l)) continue
+      const s = masked ? masked[k] : stripComments(l)
+      if (rule.added.test(s) && !(rule.unless && rule.unless.test(s))) line = l
+    }
+    if (line === undefined) return null
     relevant = true
   }
   if (rule.removed) {
-    if (!input.removed.some((l) => rule.removed!.test(stripComments(l)))) return false
+    if (!input.removed.some((l) => rule.removed!.test(stripComments(l)))) return null
     relevant = true
   }
   if (rule.newSql) {
-    if (!rule.newSql.test(stripComments(input.newSql))) return false
+    if (!rule.newSql.test(stripComments(input.newSql))) return null
     if (rule.newSql.test(diffText)) relevant = true
   }
   if (rule.absentNewSql) {
-    if (rule.absentNewSql.test(stripComments(input.newSql))) return false
+    if (rule.absentNewSql.test(stripComments(input.newSql))) return null
   }
-  return relevant
+  if (
+    rule.check &&
+    !rule.check(
+      rule.checkKeepsStrings ? stripComments(input.newSql) : stripStrings(stripComments(input.newSql)),
+      changed.map(stripComments),
+      input,
+    )
+  )
+    return null
+  if (rule.onClause) {
+    // The clause holds the added line (a multi-line ON), or the line holds the clause (`join x on …` on one line).
+    const norm = (t: string) => t.replace(/\s+/g, " ").trim()
+    const changedOn = input.added
+      .map((raw) => ({ raw, s: norm(stripStrings(stripComments(raw))) }))
+      .filter(({ s }) => /\w{2}/.test(s))
+    let onLine: string | undefined
+    for (const c of onClauses(input.newSql)) {
+      if (!rule.onClause!.test(c)) continue
+      const clause = norm(c)
+      onLine = changedOn.find(({ s }) => clause.includes(s) || s.includes(clause))?.raw
+      if (onLine !== undefined) break
+    }
+    if (onLine === undefined) return null
+    line ??= onLine
+    relevant = true
+  }
+  if (!relevant) return null
+  if (line === undefined && rule.newSql) line = input.added.find((l) => rule.newSql!.test(stripComments(l)))
+  return line === undefined ? {} : { line }
 }
 
 /** A column token found in a select item, with the item's `AS` alias (the
@@ -1062,9 +1349,21 @@ export interface FinalOutputs {
    *  `ParsedSelects.unmodelled`, `misread` and `unknownSources`): its outputs
    *  may be incomplete. */
   unfollowed: boolean
+  /** The final projection's output names in column order, with a `*` (plain,
+   *  qualified, or with `exclude` / `except` / `replace` / `rename`) expanded
+   *  over CTEs and subqueries whose columns are all known; `undefined` for an
+   *  unnamed column. The whole list is `undefined` when it cannot be told: a
+   *  `*` over a table, a `ref()` or an unknown layout, or a query the parser
+   *  does not model. A source it cannot name (`(values …) m(id, label)`) does
+   *  not matter when the projection names its columns. */
+  columns?: Array<string | undefined>
 }
 
-interface ScopeOutputs extends Omit<FinalOutputs, "passthrough" | "starRaw" | "prefixes" | "bodies" | "bodyTexts" | "rootText" | "unfollowed" | "unionStar" | "unionBranches"> {
+interface ScopeOutputs
+  extends Omit<
+    FinalOutputs,
+    "passthrough" | "starRaw" | "prefixes" | "bodies" | "bodyTexts" | "rootText" | "unfollowed" | "unionStar" | "unionBranches" | "columns"
+  > {
   /** `*` items, whose columns pass through unnamed (`select * from customers`). */
   stars: Array<{ branch: number; qualifier?: string }>
   /** The output names in column order (`undefined` for an unnamed one), when
@@ -1981,7 +2280,60 @@ export function finalOutputs(sql: string): FinalOutputs {
   const rootText = textOf(rootBody.replace(/;\s*$/, ""))
   const rootBranches = new Set((byScope.get(ROOT_SCOPE) ?? []).map((i) => i.branch)).size
   const unionStar = rootBranches > 1 && stars.some((st) => st.branch > 0 || !layout)
-  return { raw, names, lineage, reads, unmapped, passthrough: stars.length > 0, starRaw, prefixes, bodies, bodyTexts, rootText, unionStar, unionBranches: rootBranches, unfollowed: unmodelled || misread || unknownSources.size > 0 }
+  // The root's columns in order, from an allow-list of shapes: a scope whose
+  // `*` is expanded, or that is a UNION, must have the plain shape `plainShape`
+  // accepts, and each `*` must span only CTEs or subqueries whose own columns
+  // are known the same way. A modified `*` applies its exclusions and renames.
+  // Anything else is unknown, and stays unknown through every scope that
+  // expands it.
+  const strictMemo = new Map<string, Array<string | undefined> | undefined>()
+  const strictLayout = (scope: string, seen: Set<string>): Array<string | undefined> | undefined => {
+    if (strictMemo.has(scope)) return strictMemo.get(scope)
+    strictMemo.set(scope, undefined) // a scope that reads itself has no known layout
+    const result = strictLayoutOf(scope, seen)
+    strictMemo.set(scope, result)
+    return result
+  }
+  const strictLayoutOf = (scope: string, seen: Set<string>): Array<string | undefined> | undefined => {
+    const all = byScope.get(scope) ?? []
+    const items = all.filter((i) => i.branch === 0).sort((a, b) => a.position - b.position)
+    if (!items.length) return undefined
+    const body = scope === ROOT_SCOPE ? rootBody : scopeBody.get(scope)
+    const expands = all.some((i) => STAR_PREFIX.test(i.text))
+    if ((expands || all.some((i) => i.branch > 0)) && (body === undefined || !plainShape(body))) return undefined
+    const key = `${scope}#0`
+    const inner = new Set([...seen, scope])
+    const out: Array<string | undefined> = []
+    for (const item of items) {
+      if (!STAR_PREFIX.test(item.text)) {
+        if (UNNAMED_COLUMNS.test(item.text)) return undefined
+        out.push(item.name)
+        continue
+      }
+      const star = starItem(item.text)
+      if (!star || star.opaque) return undefined
+      const q = star.qualifier
+      // A `using`/natural join outputs each merged column once for an
+      // unqualified `*` only; `o.*` is exactly `o`'s columns.
+      if (!q && merged.has(key)) return undefined
+      // An unqualified `*` spans every source, so one the parser cannot name
+      // (`(values …) m(id, label)`) makes its columns unknown.
+      if (!q && unknownSources.has(key)) return undefined
+      const srcs = (sources.get(key) ?? []).filter((src) => !q || src.alias === q || src.name === q)
+      const parts = srcs.map((src) => (isDerived(src, scope, seen) ? strictLayout(src.name, inner) : undefined))
+      if (!srcs.length || parts.some((part) => !part)) return undefined
+      for (const column of parts.flatMap((part) => part!)) {
+        if (column === undefined) return undefined
+        out.push(...star.outputs(column))
+      }
+    }
+    // Two outputs under one name: engines rename or reject them.
+    const named = out.filter((c): c is string => !!c).map((c) => c.toLowerCase())
+    if (new Set(named).size !== named.length) return undefined
+    return out
+  }
+  const rootColumns = () => (unmodelled || misread ? undefined : strictLayout(ROOT_SCOPE, new Set()))
+  return { raw, names, lineage, reads, unmapped, passthrough: stars.length > 0, starRaw, prefixes, bodies, bodyTexts, rootText, unionStar, unionBranches: rootBranches, unfollowed: unmodelled || misread || unknownSources.size > 0, columns: rootColumns() }
 }
 
 /** A Jinja statement tag that emits no text of its own: control flow and `set`. */
@@ -2109,11 +2461,136 @@ interface StarItem {
   /** The names `column` leaves the star under: none when it is excluded or
    *  replaced by an expression, its new name when renamed. */
   carries: (column: string) => string[]
+  /** The output column `column` becomes, raw or not: none when excluded, its
+   *  new name when renamed (a `replace` keeps the slot and the name). */
+  outputs: (column: string) => string[]
 }
 
 const STAR_ONLY_CALL = new RegExp(String.raw`(?<![\w$."\x60])([A-Za-z_][\w$]*)\s*\(\s*(?:${SEGMENT}\s*\.\s*)*\*\s*\)`, "g")
 const STAR_HEAD = new RegExp(String.raw`^((?:${SEGMENT}\s*\.\s*)*)\*`)
 const SEGMENT_ONLY = new RegExp(String.raw`^${SEGMENT}$`)
+
+/** Words that are never a source's alias: join and clause keywords, and the
+ *  FROM-item modifiers whose columns `plainShape` does not follow. */
+const PLAIN_NOT_ALIAS = new Set(
+  ("select from where group order by limit qualify having window offset fetch into for union intersect except minus " +
+    "join inner left right full outer cross natural lateral on using as pivot unpivot match_recognize tablesample " +
+    "sample at before changes asof positional semi anti view with ordinality values table unnest connect start").split(" "),
+)
+const CLAUSE_WORDS = new Set("where group order limit qualify having window offset fetch into for union intersect except minus".split(" "))
+const JOIN_LEAD = new Set("join inner left right full cross natural lateral asof positional semi anti".split(" "))
+
+/**
+ * Whether a select's text (a CTE or subquery body, or the final query) has a
+ * shape whose output columns the parser follows: `select [distinct] … from`
+ * plain sources (names or parenthesised subqueries, with an optional alias
+ * and no column list) joined by `,` or `[inner|left|right|full [outer]|cross]
+ * join … on …|using (…)`, then only `where`, `group by`, `qualify`,
+ * `order by`, `limit`, and branches joined by `union [all]`. Anything else
+ * (`pivot`, `unpivot`, `match_recognize`, `lateral`, table functions,
+ * `tablesample`, `at`/`changes`, `natural`/`asof`/`positional` joins,
+ * `union by name`, `intersect`, `except`, `minus`, `having`, `window`, `into`,
+ * …) is not followed.
+ */
+function plainShape(body: string): boolean {
+  let text = body.replace(/'(?:[^']|'')*'/g, "''").replace(/;\s*$/, "")
+  // Each parenthesised group (a subquery, a call's arguments) becomes `()`.
+  let flat = ""
+  for (let i = 0, depth = 0; i < text.length; i++) {
+    const c = text[i]
+    if (c === "(") {
+      if (depth++ === 0) flat += " () "
+    } else if (c === ")") depth = Math.max(0, depth - 1)
+    else if (depth === 0) flat += c
+  }
+  text = flat
+  const tokens = [...text.matchAll(/"(?:[^"]|"")*"|`[^`]*`|\[[^\]]*\]|[A-Za-z_][\w$]*|\(\)|''|\d+(?:\.\d+)?|[^\s\w]/g)].map((m) => m[0])
+  const word = (t: string | undefined) => (t && /^[A-Za-z_]/.test(t) ? t.toLowerCase() : undefined)
+  const isName = (t: string | undefined) => !!t && (/^["`[]/.test(t) || (!!word(t) && !PLAIN_NOT_ALIAS.has(word(t)!)))
+  let i = 0
+  const at = (k = 0) => word(tokens[i + k])
+  const end = () => i >= tokens.length
+  // `[inner|left|right|full [outer]|cross] join`; any other join word fails.
+  const join = (): boolean | undefined => {
+    const w = at()
+    if (w === "join") return (i += 1), true
+    if (w === "inner" || w === "cross") return at(1) === "join" ? ((i += 2), true) : false
+    if (w === "left" || w === "right" || w === "full") {
+      if (at(1) === "join") return (i += 2), true
+      if (at(1) === "outer" && at(2) === "join") return (i += 3), true
+      return false
+    }
+    return JOIN_LEAD.has(w ?? "") ? false : undefined
+  }
+  const source = (): boolean => {
+    if (tokens[i] === "()") i++
+    else if (isName(tokens[i])) {
+      i++
+      while (tokens[i] === "." && isName(tokens[i + 1])) i += 2
+    } else return false
+    if (at() === "as") {
+      if (!isName(tokens[i + 1])) return false
+      i += 2
+    } else if (isName(tokens[i])) i++
+    // A column list after the alias, or a call (a table function), renames or
+    // computes columns.
+    return tokens[i] !== "()" && tokens[i] !== "."
+  }
+  const branch = (): boolean => {
+    if (at() !== "select") return false
+    i++
+    if (at() === "distinct") i++
+    while (!end() && at() !== "from") {
+      if (CLAUSE_WORDS.has(at() ?? "")) return tail()
+      i++
+    }
+    if (end()) return true
+    i++ // from
+    if (!source()) return false
+    for (;;) {
+      if (end()) return true
+      if (tokens[i] === ",") {
+        i++
+        if (!source()) return false
+        continue
+      }
+      const j = join()
+      if (j === false) return false
+      if (j === true) {
+        if (!source()) return false
+        if (at() === "using") {
+          if (tokens[i + 1] !== "()") return false
+          i += 2
+        } else if (at() === "on") {
+          i++
+          while (!end() && tokens[i] !== "," && !CLAUSE_WORDS.has(at() ?? "") && !(JOIN_LEAD.has(at() ?? "") && tokens[i + 1] !== "()")) i++
+        }
+        continue
+      }
+      return tail()
+    }
+  }
+  // `where`, `group by`, `qualify`, `order by`, `limit`, in any order, then
+  // the end or `union [all]` and another branch.
+  const tail = (): boolean => {
+    for (;;) {
+      if (end()) return true
+      const w = at()
+      if (w === "union") {
+        i++
+        if (at() === "all") i++
+        return branch()
+      }
+      if (w === "group" || w === "order") {
+        if (at(1) !== "by") return false
+        i += 2
+      } else if (w === "where" || w === "qualify" || w === "limit") i++
+      else return false
+      while (!end() && !CLAUSE_WORDS.has(at() ?? "")) i++
+    }
+  }
+  return branch()
+}
 
 function starItem(text: string): StarItem | undefined {
   const head = STAR_HEAD.exec(text)
@@ -2121,7 +2598,7 @@ function starItem(text: string): StarItem | undefined {
     // A positional column (`$2`), a column pattern (`columns('ss.')`) or a name
     // resolved at run time (`identifier('ssn')`, `identifier($col)`) names nothing.
     if (/(?<![\w$])\$\d+/.test(text) || /(?<![\w$.])(?:columns|identifier)\s*\(/i.test(text))
-      return { opaque: true, carries: (c) => [c] }
+      return { opaque: true, carries: (c) => [c], outputs: (c) => [c] }
     // A `*` inside the item that is not a multiplication (an operand on both
     // sides): `object_construct(*)`, `struct(t.*)`, `as struct *`. `count(*)`
     // reads no column, and neither does a count or a masking call over the
@@ -2132,7 +2609,7 @@ function starItem(text: string): StarItem | undefined {
       const prev = /(\S)\s*$/.exec(t.slice(0, i))?.[1]
       const next = /^\s*(\S)/.exec(t.slice(i + 1))?.[1]
       const product = !!prev && /[\w$)"'\x60\]]/.test(prev) && !!next && /[\w$("'\x60.+-]/.test(next)
-      if (!product) return { opaque: true, carries: (c) => [c] }
+      if (!product) return { opaque: true, carries: (c) => [c], outputs: (c) => [c] }
     }
     return undefined
   }
@@ -2145,7 +2622,7 @@ function starItem(text: string): StarItem | undefined {
   let rest = text.slice(head[0].length)
   while (rest.trim()) {
     const m = /^\s*(exclude|except|replace|rename)\b\s*/i.exec(rest)
-    if (!m) return { qualifier, opaque: true, carries: (c) => [c] }
+    if (!m) return { qualifier, opaque: true, carries: (c) => [c], outputs: (c) => [c] }
     rest = rest.slice(m[0].length)
     let list: string
     if (rest.startsWith("(")) {
@@ -2155,7 +2632,7 @@ function starItem(text: string): StarItem | undefined {
     } else {
       // One bare entry: `exclude ssn`, `rename a as b`.
       const bare = new RegExp(String.raw`^${SEGMENT}(?:\s+as\s+${SEGMENT})?`, "i").exec(rest)
-      if (!bare) return { qualifier, opaque: true, carries: (c) => [c] }
+      if (!bare) return { qualifier, opaque: true, carries: (c) => [c], outputs: (c) => [c] }
       list = bare[0]
       rest = rest.slice(bare[0].length)
     }
@@ -2163,14 +2640,14 @@ function starItem(text: string): StarItem | undefined {
     for (const entry of topLevelItems(list)) {
       if (!entry.trim()) continue
       if (kind === "exclude" || kind === "except") {
-        if (!SEGMENT_ONLY.test(entry.trim())) return { qualifier, opaque: true, carries: (c) => [c] }
+        if (!SEGMENT_ONLY.test(entry.trim())) return { qualifier, opaque: true, carries: (c) => [c], outputs: (c) => [c] }
         dropped.add(unquote(entry.trim()))
         continue
       }
       // `expr as name`: a raw column under `name`, or an expression that masks it.
       const item = describeItem(entry)
       const { alias } = splitAlias(item.text)
-      if (!alias) return { qualifier, opaque: true, carries: (c) => [c] }
+      if (!alias) return { qualifier, opaque: true, carries: (c) => [c], outputs: (c) => [c] }
       steps.push({ kind: kind as "replace" | "rename", from: item.rawColumn, expr: unmaskedExpr(item.text), to: unquote(alias) })
     }
   }
@@ -2188,7 +2665,9 @@ function starItem(text: string): StarItem | undefined {
     const renamed = (name: string) => steps.find((step) => step.kind === "rename" && step.from === name)?.to ?? name
     return [...new Set([...names].map(renamed))]
   }
-  return { qualifier, carries }
+  const outputs = (column: string) =>
+    dropped.has(column) ? [] : [steps.find((step) => step.kind === "rename" && step.from === column)?.to ?? column]
+  return { qualifier, carries, outputs }
 }
 
 const wordIn = (text: string | undefined, word: string, dotted = true) =>
@@ -2726,6 +3205,329 @@ function capturedColumns(rule: Rule, added: string[]): SelectItemColumn[] {
   return out
 }
 
+/** Evidence for a column-capturing rule: distinct columns plus each (column, alias, line) item. */
+function capturedEvidence(items: SelectItemColumn[]) {
+  return { columns: [...new Set(items.map((i) => i.column))], items }
+}
+
+const ON_END = /^(?:join|where|group\s+by|order\s+by|qualify|having|union|limit|window|left|right|inner|full|cross|natural|lateral|select|from)\b|^;|^\{%/i
+const BEFORE_ON = /\b(join|on|where|select|from|group|having|qualify|order|merge|using|into)\b/gi
+
+
+/** Blank everything inside nested parentheses, keeping the top level of `s`. */
+export function topLevel(s: string): string {
+  let depth = 0
+  let out = ""
+  for (const ch of s) {
+    if (ch === "(") depth++
+    out += depth > 0 ? " " : ch
+    if (ch === ")") depth = Math.max(0, depth - 1)
+  }
+  return out
+}
+
+/** Text inside the parentheses that open at `start` (exclusive), or the rest of `s` if unbalanced. */
+export function parenBody(s: string, start: number): string {
+  let depth = 0
+  for (let i = start; i < s.length; i++) {
+    if (s[i] === "(") depth++
+    else if (s[i] === ")" && --depth === 0) return s.slice(start + 1, i)
+  }
+  return s.slice(start + 1)
+}
+
+/** Top level of each CTE body (`name as ( select … )`). */
+export function cteBodies(sql: string): string[] {
+  const out: string[] = []
+  for (const m of sql.matchAll(/\bas\s*(\()\s*select\b/gi)) out.push(topLevel(parenBody(sql, m.index! + m[0].indexOf("("))))
+  return out
+}
+
+/** Each SELECT block at one paren level: whether its FROM joins, and whether its select list has a bare column. */
+/** Bare column names (lowercased) in the select lists of SELECTs whose FROM joins. */
+export function joinedBareColumns(sql: string): Set<string> {
+  const s = stripStrings(stripComments(sql))
+  const out = new Set<string>()
+  const scopes = [topLevel(s), ...[...s.matchAll(/\(\s*select\b/gi)].map((m) => topLevel(parenBody(s, m.index!)))]
+  for (const scope of scopes)
+    for (const blk of scope.split(/\bunion(?:\s+all|\s+distinct)?\b/i)) {
+      const m = /\bselect\b(?:\s+distinct\b)?([\s\S]*?)\bfrom\b([\s\S]*?)(?=\b(?:where|group\s+by|having|qualify|order\s+by|limit|window)\b|$)/i.exec(blk)
+      if (!m || !/\bjoin\b/i.test(m[2])) continue
+      for (const item of m[1].split(",")) {
+        const bare = /^\s*([a-z_]\w*)(?:\s+as\s+([a-z_]\w*))?\s*$/i.exec(item)
+        if (bare) for (const n of [bare[1], bare[2]]) if (n) out.add(n.toLowerCase())
+      }
+    }
+  return out
+}
+
+export function selectBlocks(sql: string): { joins: boolean; bareColumns: boolean }[] {
+  const scopes = [topLevel(sql), ...[...sql.matchAll(/\(\s*select\b/gi)].map((m) => topLevel(parenBody(sql, m.index!)))]
+  const out: { joins: boolean; bareColumns: boolean }[] = []
+  for (const scope of scopes) {
+    for (const blk of scope.split(/\bunion(?:\s+all|\s+distinct)?\b/i)) {
+      const m = /\bselect\b(?:\s+distinct\b)?([\s\S]*?)\bfrom\b([\s\S]*?)(?=\b(?:where|group\s+by|having|qualify|order\s+by|limit|window)\b|$)/i.exec(blk)
+      if (!m) continue
+      const items = m[1].split(",").map((x) => x.trim())
+      out.push({
+        joins: /\bjoin\b/i.test(m[2]),
+        bareColumns: items.some((x) => /^[a-z_]\w*(\s+as\s+[a-z_]\w*)?$/i.test(x) && !/^(\*|true|false|null)$/i.test(x)),
+      })
+    }
+  }
+  return out
+}
+
+/** The text of every JOIN's ON clause (comments and strings blanked), up to the next clause keyword at the same paren depth. */
+export function onClauses(sql: string): string[] {
+  const s = stripStrings(stripComments(sql))
+  const out: string[] = []
+  for (const m of s.matchAll(/\bon\b/gi)) {
+    const at = m.index!
+    const prior = [...s.slice(Math.max(0, at - 2000), at).matchAll(BEFORE_ON)].pop()
+    if (prior?.[1].toLowerCase() !== "join") continue
+    let depth = 0
+    let i = at + 2
+    for (; i < s.length; i++) {
+      const ch = s[i]
+      if (ch === "(") depth++
+      else if (ch === ")") {
+        if (depth === 0) break
+        depth--
+      } else if (depth === 0 && /\W/.test(s[i - 1]) && ON_END.test(s.slice(i, i + 12))) break
+    }
+    out.push(s.slice(at, i))
+  }
+  return out
+}
+
+/** The span `[start, end]` of each outermost subquery that holds `minDepth` levels of nested subqueries. */
+export function deepSubqueryRegions(sql: string, minDepth = 3): Array<[number, number]> {
+  const stack: Array<{ sub: boolean; at: number; depth: number; max: number }> = []
+  let depth = 0
+  const out: Array<[number, number]> = []
+  for (let i = 0; i < sql.length; i++) {
+    const ch = sql[i]
+    if (ch === "(") {
+      const sub = /^\(\s*select\b/i.test(sql.slice(i, i + 40))
+      if (sub) depth++
+      stack.push({ sub, at: i, depth, max: depth })
+    } else if (ch === ")") {
+      const top = stack.pop()
+      if (!top) continue
+      if (stack.length) stack[stack.length - 1].max = Math.max(stack[stack.length - 1].max, top.max)
+      if (top.sub) {
+        if (top.depth === 1 && top.max >= minDepth) out.push([top.at, i])
+        depth--
+      }
+    }
+  }
+  return out
+}
+
+/** Head line numbers of a diff's added lines; undefined when it has no hunk headers. */
+function addedLineNumbers(diff: string | undefined): Set<number> | undefined {
+  const out = new Set<number>()
+  let right = 0
+  let inHunk = false
+  for (const line of (diff ?? "").split("\n")) {
+    const h = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line)
+    if (h) {
+      right = Number(h[1])
+      inHunk = true
+    } else if (!inHunk || line.startsWith("-") || line.startsWith("\\")) continue
+    else if (line.startsWith("+")) out.add(right++)
+    else right++
+  }
+  return inHunk ? out : undefined
+}
+
+/** For a diff without hunk headers that still lists every head line (context and added),
+ *  the added lines' positions; undefined when it does not cover the whole file. */
+function wholeFileAddedLines(diff: string | undefined, newSql: string): Set<number> | undefined {
+  if (!diff) return undefined
+  const head = diff.replace(/\n$/, "").split("\n").filter((l) => !l.startsWith("-"))
+  if (head.length !== newSql.replace(/\n$/, "").split("\n").length) return undefined
+  if (!head.every((l) => l.startsWith("+") || l.startsWith(" ") || l === "")) return undefined
+  return new Set(head.flatMap((l, i) => (l.startsWith("+") ? [i + 1] : [])))
+}
+
+/** Whether a changed line overlaps a deep subquery (inside it, or the line that opens it).
+ *  With hunk headers, decided by the added lines' numbers in the head file; without them,
+ *  by finding the added lines' text among the file's lines. */
+function changeInDeepSubquery(sql: string, added: string[], input: RuleInput): boolean {
+  const numbers = addedLineNumbers(input.file.diff) ?? wholeFileAddedLines(input.file.diff, input.newSql)
+  if (numbers) {
+    // Comments blanked with their line breaks kept, so line numbers hold.
+    const text = input.newSql.replace(/\/\*[\s\S]*?\*\/|\{#[\s\S]*?#\}|--[^\n]*/g, (c) => c.replace(/[^\n]/g, " "))
+    const regions = deepSubqueryRegions(text)
+    const lineAt = (offset: number) => text.slice(0, offset).split("\n").length
+    // A line removed and re-added unchanged (moved or reindented) is not a change there.
+    const flat = (l: string) => l.replace(/\s+/g, " ").trim()
+    const removed = new Set(input.removed.map(flat))
+    const headLines = input.newSql.split("\n")
+    const changedNumbers = [...numbers].filter((n) => !removed.has(flat(headLines[n - 1] ?? "")))
+    return regions.some(([a, b]) => {
+      const [from, last] = [lineAt(a), lineAt(b)]
+      // The line that only closes the region (`)`, `),`) is not a change inside it.
+      const closesOnly = /^\s*$/.test(text.slice(text.lastIndexOf("\n", b - 1) + 1, b))
+      const to = closesOnly && last > from ? last - 1 : last
+      for (const n of changedNumbers) if (n >= from && n <= to) return true
+      return false
+    })
+  }
+  const regions = deepSubqueryRegions(sql)
+  if (!regions.length) return false
+  const changed = new Set(added.map((l) => l.trim()).filter((l) => /\w{2}|\(/.test(l)))
+  let at = 0
+  for (const line of sql.split("\n")) {
+    const [start, end] = [at, at + line.length]
+    at = end + 1
+    if (changed.has(line.trim()) && regions.some(([a, b]) => start <= b && end >= a)) return true
+  }
+  return false
+}
+
+/** Deepest stack of parenthesised subqueries: `(select … (select …))` is 2; sibling CTEs are 1 each. */
+export function subqueryDepth(sql: string): number {
+  const stack: boolean[] = []
+  let depth = 0
+  let max = 0
+  for (let i = 0; i < sql.length; i++) {
+    const ch = sql[i]
+    if (ch === "(") {
+      const sub = /^\(\s*select\b/i.test(sql.slice(i, i + 40))
+      stack.push(sub)
+      if (sub) max = Math.max(max, ++depth)
+    } else if (ch === ")") {
+      if (stack.pop()) depth--
+    }
+  }
+  return max
+}
+
+/** True when a CASE or END sits inside a Jinja `{% if %}`/`{% for %}` block, where branches can emit different counts. */
+export function caseOrEndInJinjaBranch(sql: string): boolean {
+  let depth = 0
+  let start = 0
+  for (const m of sql.matchAll(/\{%-?\s*(if|for|endif|endfor)\b/gi)) {
+    if (/^(if|for)$/i.test(m[1])) {
+      if (depth++ === 0) start = m.index!
+    } else if (depth > 0 && --depth === 0 && /\b(case|end)\b/i.test(sql.slice(start, m.index!))) return true
+  }
+  return depth > 0 && /\b(case|end)\b/i.test(sql.slice(start))
+}
+
+/** CASE…END nesting depth, or -1 when CASE and END don't balance. */
+export function caseDepth(sql: string): number {
+  let depth = 0
+  let max = 0
+  for (const m of sql.matchAll(/\b(case|end)\b/gi)) {
+    if (m[1].toLowerCase() === "case") max = Math.max(max, ++depth)
+    else if (depth > 0) depth--
+  }
+  return depth === 0 ? max : -1
+}
+
+/** The model's last top-level SELECT: its select list and FROM target, Jinja blocks blanked. */
+function finalSelect(sql: string): { items: string; from?: string; ctes: Set<string> } | undefined {
+  const s = stripStrings(stripComments(sql)).replace(/\{%[\s\S]*?%\}/g, " ")
+  let depth = 0
+  let last = -1
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i]
+    if (ch === "(") depth++
+    else if (ch === ")") depth = Math.max(0, depth - 1)
+    else if (depth === 0 && /^select\b/i.test(s.slice(i, i + 7)) && !/\w/.test(s[i - 1] ?? " ")) last = i
+  }
+  if (last < 0) return undefined
+  const m = /^select\s+(?:distinct\s+)?([\s\S]*?)\bfrom\s+([\w."`]+|\{\{[^}]*\}\})/i.exec(s.slice(last))
+  const ctes = new Set([...s.matchAll(/\b(\w+)\s+as\s*\(/gi)].map((c) => c[1].toLowerCase()))
+  return { items: m?.[1] ?? s.slice(last + 6), from: m?.[2].replace(/["`]/g, "").toLowerCase(), ctes }
+}
+
+/** The PR replaced the base's explicit final column list with a `select *` that reads a
+ *  relation (a ref, a source or a table, not a CTE of the file). A model that was already a
+ *  `select *`, or is new, is not this case. */
+export function starReplacedColumnList(input: Pick<RuleInput, "newSql" | "oldSql">): boolean {
+  if (input.oldSql === undefined) return false
+  const head = finalSelect(input.newSql)
+  const base = finalSelect(input.oldSql)
+  if (!head || !base || !head.from) return false
+  // A star item: `*`, `alias.*`, with `exclude (…)` / `except (…)` / `replace (…)`.
+  const STAR_ITEM = /^\s*(?:\w+\.)?\*(?:\s+(?:exclude|except|replace)\b[\s\S]*)?\s*$/i
+  const items = (list: string) => topLevel(list).split(",").map((i) => i.trim()).filter(Boolean)
+  const headItems = items(head.items)
+  const star = headItems.length === 1 && STAR_ITEM.test(headItems[0])
+  const explicit = items(base.items).length > 0 && !items(base.items).some((i) => STAR_ITEM.test(i))
+  return star && explicit && !head.ctes.has(head.from)
+}
+
+/** True when the last top-level SELECT is `select *` reading a relation that is not a CTE of this
+ *  file, other than a lone `ref()`/`source()` pass-through. */
+export function finalSelectStarFromRelation(sql: string): boolean {
+  const s = sql.replace(/\{%[\s\S]*?%\}/g, " ")
+  let depth = 0
+  let last = -1
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i]
+    if (ch === "(") depth++
+    else if (ch === ")") depth = Math.max(0, depth - 1)
+    else if (depth === 0 && /^select\b/i.test(s.slice(i, i + 7)) && !/\w/.test(s[i - 1] ?? " ")) last = i
+  }
+  if (last < 0) return false
+  const m = /^select\s+(?:distinct\s+)?\*\s+from\s+([\w."`]+|\{\{[^}]*\}\})/i.exec(s.slice(last))
+  if (!m) return false
+  const target = m[1].replace(/["`]/g, "").toLowerCase()
+  // `select * from {{ ref(…) }}` / `{{ source(…) }}` alone is the dbt pass-through
+  // idiom (staging, a public view): only a `*` across a join pulls in another model's columns.
+  const rest = topLevel(s.slice(last + m[0].length))
+  if (target.startsWith("{{")) return /\bjoin\b|^\s*(?:(?:as\s+)?\w+\s*)?,/i.test(rest)
+  const ctes = new Set([...s.matchAll(/\b(\w+)\s+as\s*\(/gi)].map((c) => c[1].toLowerCase()))
+  return !ctes.has(target)
+}
+
+/** The project's engine, for engine-dependent rules. Omitted = unknown. */
+export interface CatalogContext {
+  dialect: string
+  /** False when the dialect is a default guess, not read from config or the manifest. */
+  dialectKnown: boolean
+  /** The file's base version, when the PR modifies it. */
+  oldSql?: string
+}
+
+/** The body an engine-dependent rule reports for this project, or null to stay silent. */
+function gatedBody(rule: Rule, ctx: CatalogContext | undefined): string | null {
+  if (!rule.dialectGate || !ctx?.dialectKnown) return rule.body
+  const cap = capabilityFor(ctx.dialect)
+  if (!cap) return rule.body
+  if (cap[rule.dialectGate]) return rule.body
+  return rule.portabilityBody?.replace("{dialect}", ctx.dialect) ?? null
+}
+
+const PACK_ENGINE: Record<string, string> = {
+  BigQuery: "bigquery",
+  Snowflake: "snowflake",
+  Redshift: "redshift",
+  Databricks: "databricks",
+  // Spark SQL runs on the Databricks/Spark adapters (the `spark` adapter maps to `databricks`).
+  Spark: "databricks",
+  "Spark/Databricks": "databricks",
+}
+
+/** The engine a dialect-pack rule is about (from its `Engine:` title prefix), if any. */
+export function ruleEngine(rule: Rule): string | undefined {
+  const m = /^(BigQuery|Snowflake|Redshift|Databricks|Spark\/Databricks|Spark):/.exec(rule.title)
+  return m ? PACK_ENGINE[m[1]] : undefined
+}
+
+/** Engines a portability rule's construct runs on, for this file. */
+function worksOn(rule: Rule, newSql: string): string[] | undefined {
+  const p = rule.portability
+  if (!p?.worksOn || !p.alsoWorksOn?.check(stripStrings(stripComments(newSql)))) return p?.worksOn
+  return [...p.worksOn, ...p.alsoWorksOn.engines]
+}
+
 /** Evaluate the catalog against a changed file. */
 export function evaluateCatalog(
   file: ChangedFile,
@@ -2733,30 +3535,45 @@ export function evaluateCatalog(
   added: string[],
   removed: string[],
   rubric: Rubric,
+  ctx?: CatalogContext,
 ): Finding[] {
-  const input: RuleInput = { file, newSql, added, removed }
+  const input: RuleInput = { file, newSql, added, removed, oldSql: ctx?.oldSql }
   const model = modelName(file.path)
   const matched: { rule: Rule; finding: Finding }[] = []
   for (const rule of CATALOG) {
-    if (!ruleMatches(rule, input)) continue
+    // A dialect pack (BigQuery partition filters, Snowflake VARIANT…) only
+    // applies to its own engine once the project's engine is known.
+    const engine = ruleEngine(rule)
+    if (engine && ctx?.dialectKnown && ctx.dialect.toLowerCase().replace(/^spark$/, "databricks") !== engine) continue
+    if (rule.knownDialectOnly && !ctx?.dialectKnown) continue
+    const match = matchRule(rule, input)
+    if (!match) continue
+    const body = gatedBody(rule, ctx)
+    if (body === null) continue
     const f = makeFinding({
       severity: clampSeverity(rule.category, rule.severity, "high"),
       category: rule.category,
       title: `${model}: ${rule.title}`,
-      body: rule.body,
+      body,
       file: file.path,
       model,
       confidence: "high",
       evidence: {
         tool: "rule-catalog",
-        result: rule.portability
-          ? { rule: rule.id, portability: true, worksOn: rule.portability.worksOn }
-          : rule.capturesColumns
-            ? (() => {
-                const items = capturedColumns(rule, added)
-                return { rule: rule.id, columns: [...new Set(items.map((i) => i.column))], items }
-              })()
-            : { rule: rule.id },
+        result: {
+          rule: rule.id,
+          ...(rule.portability || body !== rule.body
+            ? {
+                portability: true,
+                // A dialect-gated body is the portability advice for the
+                // project's own engine, where the construct works as written.
+                worksOn: worksOn(rule, newSql) ?? (body !== rule.body && ctx ? [ctx.dialect.toLowerCase()] : undefined),
+              }
+            : rule.capturesColumns
+              ? capturedEvidence(capturedColumns(rule, added))
+              : {}),
+          ...(match.line !== undefined ? { line: match.line } : {}),
+        },
       },
       ruleKey: `${rule.category}:${rule.id}`,
     })
@@ -2776,15 +3593,29 @@ export function evaluateCatalog(
       covered.add((m[1] ?? m[2]).toLowerCase())
     }
   }
+  // A `lower()`/`upper()` on one side of a join is reported by the more specific
+  // `join-case-folded-one-side`; `join-on-cast` stays only for another wrapper.
+  const ids = new Set(matched.map(({ rule }) => rule.id))
+  const castOnlyFolded =
+    ids.has("join-on-cast") &&
+    ids.has("join-case-folded-one-side") &&
+    !ruleMatches({ ...CATALOG.find((r) => r.id === "join-on-cast")!, onClause: JOIN_KEY_WRAPPED_NOT_FOLDED }, input)
   return matched
     .filter(({ rule }) => !(rule.id.startsWith("fn-") && covered.has(rule.id.slice(3))))
+    .filter(({ rule }) => !(castOnlyFolded && rule.id === "join-on-cast"))
     .map(({ finding }) => finding)
 }
 
 /** Build a RuleInput from an example (for the catalog self-test). */
 export function inputFromExample(ex: RuleExample, kind: RuleKind = "model_sql"): RuleInput {
   const defaultPath =
-    kind === "schema_yml" ? "models/marts/_models.yml" : kind === "snapshot" ? "snapshots/s.sql" : "models/marts/m.sql"
+    kind === "schema_yml"
+      ? "models/marts/_models.yml"
+      : kind === "snapshot"
+        ? "snapshots/s.sql"
+        : kind === "macro"
+          ? "macros/m.sql"
+          : "models/marts/m.sql"
   const file: ChangedFile = { path: ex.path ?? defaultPath, status: "modified" }
   const added = ex.add ? ex.add.split("\n") : []
   const removed = ex.remove ? ex.remove.split("\n") : []
@@ -2802,10 +3633,271 @@ const r = (
   severity: Severity,
   title: string,
   body: string,
-  match: Pick<Rule, "added" | "removed" | "newSql" | "absentNewSql" | "unless" | "kind" | "pathGlob" | "portability" | "capturesColumns">,
+  match: Pick<
+    Rule,
+      | "added"
+      | "removed"
+      | "newSql"
+      | "absentNewSql"
+      | "unless"
+      | "kind"
+      | "pathGlob"
+      | "portability"
+      | "capturesColumns"
+      | "dialectGate"
+      | "portabilityBody"
+      | "ignoreStrings"
+      | "check"
+      | "onClause"
+      | "macros"
+      | "checkKeepsStrings"
+      | "skipMoved"
+      | "knownDialectOnly"
+  >,
   example: RuleExample,
   counter?: RuleExample,
 ): Rule => ({ id, category, severity, title, body, ...match, example, counter })
+
+
+/** Columns named in a comma list, lowercased; qualifiers are kept so `a.id` and `b.id` stay distinct. */
+const colList = (s: string) =>
+  s.split(",").map((c) => c.trim().replace(/\s+(asc|desc)(\s+nulls\s+(first|last))?$/i, "").toLowerCase()).filter(Boolean)
+
+/** An OVER clause whose ORDER BY repeats a PARTITION BY column (constant within each partition). */
+function windowOrderRepeatsPartition(sql: string): boolean {
+  for (const m of sql.matchAll(/\bover\s*\(/gi)) {
+    const body = topLevel(parenBody(sql, m.index! + m[0].length - 1))
+    const pm = /\bpartition\s+by\b([\s\S]*?)(?=\border\s+by\b|\brows\b|\brange\b|$)/i.exec(body)
+    const om = /\border\s+by\b([\s\S]*?)(?=\brows\b|\brange\b|$)/i.exec(body)
+    if (!pm || !om) continue
+    const parts = new Set(colList(pm[1]))
+    if (colList(om[1]).some((c) => /^\w+(\.\w+)?$/.test(c) && parts.has(c))) return true
+  }
+  return false
+}
+
+/** A CASE with two WHEN branches whose conditions are identical: the second is unreachable. */
+function duplicateCaseWhen(sql: string): boolean {
+  for (const m of sql.matchAll(/\bcase\b/gi)) {
+    // The CASE's own level: nested CASEs and calls are blanked by parens only, so cut at the matching END.
+    let depth = 0
+    const conds: string[] = []
+    const re = /\b(case|end|when)\b([\s\S]*?)(?=\b(?:case|end|when|then)\b)/gi
+    re.lastIndex = m.index!
+    for (let x = re.exec(sql); x; x = re.exec(sql)) {
+      const kw = x[1].toLowerCase()
+      if (kw === "case") depth++
+      else if (kw === "end") {
+        if (--depth === 0) break
+      } else if (depth === 1) conds.push(normalizeCondition(x[2]))
+    }
+    if (new Set(conds).size < conds.length) return true
+  }
+  return false
+}
+
+/** Condition text for comparison: case and spacing folded outside string literals and quoted
+ *  identifiers, which are kept verbatim ('A' is not 'a'; "Col" is case-sensitive). */
+function normalizeCondition(cond: string): string {
+  return cond
+    .split(/('(?:[^']|'')*'|"(?:[^"]|"")*")/)
+    .map((part, i) =>
+      i % 2
+        ? part
+        : part
+            .toLowerCase()
+            .replace(/\s+/g, " ")
+            .replace(/\s*([^\w\s])\s*/g, "$1"),
+    )
+    .join("")
+    .trim()
+}
+
+const NAVIGATION_WINDOW_FN = /^(first_value|last_value|nth_value|lead|lag)$/i
+
+/** Calls written `f(x IGNORE NULLS [ORDER BY …] [LIMIT n])`, with whether an OVER follows. */
+function ignoreNullsInCall(sql: string): { fn: string; over: boolean }[] {
+  const re = /\b(\w+)\s*\(\s*[^()]*?\bignore\s+nulls(?:\s+(?:order\s+by|limit)\b[^()]*)?\s*\)(\s*over\b)?/gi
+  return [...sql.matchAll(re)].map((m) => ({ fn: m[1], over: !!m[2] }))
+}
+
+/** A LEFT JOIN whose right side is filtered in the WHERE of the same SELECT: the join behaves as INNER.
+ *  With `added`, only when an added line references that right side (its columns or its join). */
+export function leftJoinNullifiedByWhere(sql: string, added?: string[]): boolean {
+  const scopes = [topLevel(sql), ...[...sql.matchAll(/\(\s*select\b/gi)].map((m) => topLevel(parenBody(sql, m.index!)))]
+  for (const scope of scopes) {
+    for (const blk of scope.split(/\bunion(?:\s+all|\s+distinct)?\b/i)) {
+      const where = /\bwhere\b([\s\S]*?)(?=\b(?:group\s+by|having|qualify|order\s+by|limit|window)\b|$)/i.exec(blk)?.[1]
+      if (!where) continue
+      // The alias, or the relation's own name when it has none.
+      const aliases = [...blk.matchAll(/\bleft\s+(?:outer\s+)?join\s+(\{\{[^}]*\}\}|[\w."`]+)\s*(?:as\s+)?(\w+)?/gi)]
+        .map((m) => (m[2] && !/^(on|using|where|left|right|inner|full|cross|join)$/i.test(m[2]) ? m[2] : /^[\w."`]+$/.test(m[1]) ? m[1].replace(/[`"]/g, "").split(".").pop() : undefined))
+        .filter((a): a is string => !!a)
+      const conjuncts = where.split(/\band\b/i)
+      for (const a of aliases) {
+        const ref = new RegExp(`\\b${a}\\.\\w+`, "i")
+        if (
+          conjuncts.some(
+            // `is distinct from` is true for NULL, so it keeps the unmatched rows.
+            (c) =>
+              ref.test(c) &&
+              !/\bor\b|coalesce|ifnull|nvl|\bis\s+distinct\s+from\b/i.test(c) &&
+              !new RegExp(`\\b${a}\\.\\w+\\s+is\\s+null\\b`, "i").test(c),
+          ) &&
+          (!added || added.some((l) => ref.test(l) || new RegExp(`\\bleft\\s+(?:outer\\s+)?join\\b.*\\b${a}\\b`, "i").test(l)))
+        )
+          return true
+      }
+    }
+  }
+  return false
+}
+
+/** Functions that wrap a join key (`join-on-cast`); `lower`/`upper` are added to it there. */
+const JOIN_KEY_WRAPPERS = "cast|try_cast|safe_cast|date|datetime|timestamp|to_date|to_timestamp|to_char|to_varchar|date_trunc|trim|ltrim|rtrim|substr|substring"
+const JOIN_KEY_WRAPPED_ARG = String.raw`\s*\(\s*(?:''\s*,\s*)?[a-z_]\w*(?:\.[a-z_]\w*)?\s*(?:\)|,|\bas\b)`
+const JOIN_KEY_WRAPPED_NOT_FOLDED = new RegExp(String.raw`\b(?:${JOIN_KEY_WRAPPERS})${JOIN_KEY_WRAPPED_ARG}`, "i")
+
+/** One `<col> is [not] null` test, or several joined by AND. */
+const NULL_TESTS = String.raw`[\w.]+\s+is\s+(?:not\s+)?null(?:\s+and\s+[\w.]+\s+is\s+(?:not\s+)?null)*`
+/** An OR in an ON clause whose disjunct on neither side is exactly IS [NOT] NULL tests. */
+const JOIN_OR_NOT_NULL_GUARD = new RegExp(
+  String.raw`(?<!(?:^|\(|\bor\b)\s*\(?\s*${NULL_TESTS}\s*\)?\s*)\bor\b(?!\s*\(?\s*${NULL_TESTS}\s*(?:\)|$|\bor\b))`,
+  "i",
+)
+
+const FEASIBLE: Rule[] = [
+  r(
+    "left-join-filtered-in-where",
+    "join_risk",
+    "warning",
+    "LEFT JOIN filtered in WHERE acts as an INNER JOIN",
+    "A WHERE predicate on the right side of a LEFT JOIN drops the rows where that side is NULL, so the LEFT JOIN behaves as an INNER JOIN. Move the predicate into the ON clause to keep unmatched rows, or write INNER JOIN if dropping them is intended.",
+    { added: /\b(where|and)\b|\bleft\s+(outer\s+)?join\b/i, check: leftJoinNullifiedByWhere },
+    { add: "select a.id, b.x\nfrom a\nleft join b on a.id = b.id\nwhere b.status = 'active'" },
+    { add: "select a.id, b.x\nfrom a\nleft join b on a.id = b.id and b.status = 'active'\nwhere a.kind = 'x'" },
+  ),
+  r(
+    "join-case-folded-one-side",
+    "sql_correctness",
+    "suggestion",
+    "join compares a case-folded key to a raw one",
+    "`lower()`/`upper()` on one side of the join only: values on the other side with different casing never match. Fold both sides, or normalize the key upstream.",
+    {
+      onClause: /\b(lower|upper)\s*\(\s*[\w.]+\s*\)\s*=\s*(?!\s*(lower|upper)\s*\()[a-z_][\w.]*|(?:^|[\s(])(?<![(\w.])[a-z_]\w*\.\w+\s*=\s*(lower|upper)\s*\(/i,
+      macros: true,
+    },
+    { add: "join u\n  on lower(c.email) = u.email" },
+    { add: "join u\n  on lower(c.email) = lower(u.email)" },
+  ),
+  r(
+    "null-safe-join-removed",
+    "sql_correctness",
+    "warning",
+    "null-safe comparison replaced by `=`",
+    "This change removes `IS NOT DISTINCT FROM` (or `<=>`). With `=`, rows whose key is NULL on both sides no longer match, so a join drops them and a comparison treats them as different.",
+    { removed: /\bis\s+not\s+distinct\s+from\b|<=>/i, absentNewSql: /\bis\s+not\s+distinct\s+from\b|<=>/i, added: /=/ },
+    { remove: "on a.k is not distinct from b.k", add: "on a.k = b.k", newSql: "select 1 from a join b on a.k = b.k" },
+    { remove: "on a.k is not distinct from b.k", add: "on a.k is not distinct from b.k and a.x = b.x" },
+  ),
+  r(
+    "window-order-repeats-partition",
+    "warehouse_cost",
+    "suggestion",
+    "window ORDER BY repeats a PARTITION BY column",
+    "Within a partition the PARTITION BY columns are constant, so ordering by them changes nothing and only adds sort keys. Order by the columns that actually vary within the partition.",
+    { added: /\border\s+by\b|\bpartition\s+by\b/i, check: windowOrderRepeatsPartition },
+    { add: "sum(x) over (partition by account_id, source_relation order by account_id, source_relation, d) as r" },
+    { add: "sum(x) over (partition by account_id order by d) as r" },
+  ),
+  r(
+    "case-duplicate-when",
+    "sql_correctness",
+    "suggestion",
+    "CASE has a duplicate WHEN condition",
+    "Two WHEN branches test the same condition; CASE returns the first match, so the later branch never runs. Merge them, or fix the condition that was meant.",
+    { added: /\bwhen\b/i, check: duplicateCaseWhen, checkKeepsStrings: true },
+    { add: "case\n  when spend = 0 then 'no spend'\n  when clicks = 0 then 'no clicks'\n  when spend = 0 then 'zero'\nend" },
+    { add: "case\n  when spend = 0 then 'no spend'\n  when clicks = 0 then 'no clicks'\nend" },
+  ),
+  r(
+    "qualify-unsupported",
+    "sql_correctness",
+    "warning",
+    "QUALIFY isn't supported on every engine",
+    "Trino, Athena and Postgres have no QUALIFY clause, so the model fails to parse there. Filter on the window result in an outer SELECT instead.",
+    {
+      added: /\bqualify\b/i,
+      macros: true,
+      knownDialectOnly: true,
+      portability: { worksOn: ["snowflake", "bigquery", "databricks", "spark", "duckdb", "redshift", "clickhouse", "teradata", "exasol"] },
+    },
+    { add: "qualify row_number() over (partition by id order by d desc) = 1" },
+    { add: "where rn = 1" },
+  ),
+  r(
+    "ignore-nulls-inside-call",
+    "sql_correctness",
+    "warning",
+    "IGNORE NULLS inside the function call is BigQuery syntax",
+    "`f(x IGNORE NULLS)` parses on BigQuery, and on DuckDB for window functions only. Trino, Snowflake and others take it after the call: `last_value(x) IGNORE NULLS OVER (…)`.",
+    {
+      added: /\bignore\s+nulls\b/i,
+      check: (sql) => ignoreNullsInCall(sql).length > 0,
+      macros: true,
+      // DuckDB takes the in-call form on navigation window functions only; on an aggregate it is a parse error.
+      portability: {
+        worksOn: ["bigquery"],
+        alsoWorksOn: {
+          engines: ["duckdb"],
+          check: (sql) => ignoreNullsInCall(sql).every((m) => m.over && NAVIGATION_WINDOW_FN.test(m.fn)),
+        },
+      },
+    },
+    { add: "last_value(x ignore nulls) over (partition by k order by d)" },
+    { add: "last_value(x) ignore nulls over (partition by k order by d)" },
+  ),
+  r(
+    "min-max-by-portability",
+    "sql_correctness",
+    "suggestion",
+    "MIN_BY/MAX_BY don't exist on Postgres or Redshift",
+    "`min_by`/`max_by` run on BigQuery, Snowflake, Databricks, Trino and DuckDB but not on Postgres or Redshift. In a package that supports those adapters, use a dispatched macro or a `row_number()` pick.",
+    { added: /\b(min_by|max_by)\s*\(/i, macros: true, portability: { worksOn: ["bigquery", "snowflake", "databricks", "spark", "trino", "athena", "duckdb"] } },
+    { add: "max_by(status, updated_at) as latest_status" },
+    { add: "max(updated_at) as latest_at" },
+  ),
+  r(
+    "clickhouse-mutation-async",
+    "sql_correctness",
+    "suggestion",
+    "ClickHouse ALTER … UPDATE/DELETE runs asynchronously",
+    "A ClickHouse mutation returns before it is applied unless `mutations_sync` is set, so the next statement can read the old rows. Add `SETTINGS mutations_sync = 2` (or 1) when later steps depend on the result.",
+    { added: /\balter\s+table\b[^;]*\b(update|delete)\b/i, absentNewSql: /mutations_sync/i, macros: true },
+    { add: "alter table {{ relation }} update col = null where col = ''" },
+    { add: "alter table {{ relation }} update col = null where col = '' settings mutations_sync = 2", newSql: "alter table t update col = null where col = '' settings mutations_sync = 2" },
+  ),
+  r(
+    "datename-language-dependent",
+    "sql_correctness",
+    "suggestion",
+    "DATENAME depends on the session language",
+    "SQL Server's `DATENAME(weekday|month, …)` returns names in the session's language, so comparisons against English names break on servers with another default. Use `DATEPART` with `@@DATEFIRST`-safe arithmetic.",
+    { added: /\bdatename\s*\(\s*(weekday|dw|month|mm|m)\b/i, macros: true },
+    { add: "datename(weekday, created_at) = 'Monday'" },
+    { add: "datepart(weekday, created_at) = 2" },
+  ),
+  r(
+    "hardcoded-year-filter",
+    "sql_correctness",
+    "suggestion",
+    "hardcoded year in a filter won't roll forward",
+    "A literal year in the filter freezes the model to that year. Read it from a var or derive it from the current date, or say in a comment why it is fixed.",
+    { added: /\b(where|and|or|on|having)\s+\(?\s*[\w.]*?(year|yr)\w*\s*(=|>=|<=|<|>)\s*20\d\d\b/i, unless: /var\s*\(/i },
+    { add: "where academic_year = 2024" },
+    { add: "where academic_year = {{ var('current_academic_year') }}" },
+  ),
+]
 
 export const CATALOG: Rule[] = []
 
@@ -2906,9 +3998,40 @@ const CORRECTNESS: Rule[] = [
     "suggestion",
     "GROUP BY positional refs are fragile",
     "`GROUP BY 1,2` breaks silently when the SELECT list reorders; group by explicit names.",
-    { added: /\bgroup\s+by\s+\d+(\s*,\s*\d+)+/i },
+    { added: /\bgroup\s+by\s+\d+(\s*,\s*\d+)+/i, macros: true },
     { add: "group by 1, 2" },
     { add: "group by customer_id" },
+  ),
+  r(
+    "jinja-concat-missing-space",
+    "sql_correctness",
+    "suggestion",
+    "SQL text concatenated in Jinja without a space",
+    "A string of SQL is joined with `~` to a macro call or variable with no space at the seam, so the rendered SQL runs the two together (`ticket_id` + `, source_relation` works, `ticket_id` + `source_relation` does not). Put a space inside the string next to `~`.",
+    {
+      // A literal holding SQL (it has whitespace) that ends, or starts, with a word character right at the `~`,
+      // inside an open `{{`/`{%` on the line (a bare `col ~ 'a b'` is a Postgres regex match, not Jinja).
+      // Single- or double-quoted; an escape (`\n`) at the seam is not a word.
+      added:
+        // The whitespace check is a lookahead so the literal is scanned once (no split backtracking on long lines).
+        /\{[{%](?:(?![}%]\}).)*?(?:'(?=[^'\n]*\s)[^'\n]*(?<!\\)[A-Za-z0-9]'\s*~\s*[A-Za-z_][\w.]*|[\w)]\s*~\s*'[A-Za-z0-9](?=[^'\n]*\s)[^'\n]*'|"(?=[^"\n]*\s)[^"\n]*(?<!\\)[A-Za-z0-9]"\s*~\s*[A-Za-z_][\w.]*|[\w)]\s*~\s*"[A-Za-z0-9](?=[^"\n]*\s)[^"\n]*")/,
+      // Messages are not SQL.
+      unless: /\b(?:log|print|raise_compiler_error|warn)\s*\(/,
+      macros: true,
+    },
+    { add: "{{ dbt.datediff('a', 'lead(a) over (partition by ticket_id' ~ pkg.partition_cols() ~ ' order by a)', 'second') }}" },
+    { add: "{{ dbt.datediff('a', 'lead(a) over (partition by ticket_id ' ~ pkg.partition_cols() ~ ' order by a)', 'second') }}" },
+  ),
+  r(
+    "macro-group-by-ordinal",
+    "sql_quality",
+    "suggestion",
+    "GROUP BY a column position in macro SQL",
+    "The SELECT list before this position is built by Jinja (a loop, a condition, or an expression that renders a column list), so the column at that position depends on the caller. `GROUP BY <n>` then groups by whichever column lands there. Group by the column name or expression.",
+    // A single position on the line; two or more on one line are `group-by-positional`.
+    { added: /\bgroup\s+by\s+\d+\b(?!\s*,)/i, kind: "macro", check: (sql, added) => groupByOrdinalOverJinja(sql, added) },
+    { add: "    SELECT {% for d in dims %}{{ d }}, {% endfor %} count(*) AS n\n    FROM t\n    GROUP BY 1" },
+    { add: "    SELECT cast({{ date_column }} as date) AS day, count(*) AS n\n    FROM t\n    GROUP BY 1" },
   ),
   r(
     "order-by-positional",
@@ -3146,20 +4269,27 @@ const JOINS: Rule[] = [
     "join_risk",
     "suggestion",
     "join key wrapped in CAST/function",
-    "Casting a column inside the ON clause defeats key pruning and signals a type mismatch.",
-    { added: /\bon\b[^;]*\bcast\s*\(/i },
-    { add: "on cast(a.id as string) = b.id" },
-    { add: "on a.id = b.id" },
+    "A CAST or function around a column in the ON clause defeats partition and cluster pruning on that side and usually signals a type mismatch; convert once upstream, or on the smaller side.",
+    {
+      macros: true,
+      onClause: new RegExp(String.raw`\b(?:${JOIN_KEY_WRAPPERS}|lower|upper)${JOIN_KEY_WRAPPED_ARG}`, "i"),
+    },
+    { add: "left join b\n  on a.id = b.id\n  and a.code = cast(b.code as string)" },
+    { add: "join b on a.id = b.id and b.day >= cast('2024-01-01' as date)" },
   ),
   r(
     "join-or-condition",
     "join_risk",
     "warning",
     "OR in a join condition — explosive/slow",
-    "`JOIN … ON a=b OR c=d` often produces a near-cartesian and disables hash joins. Split into UNION.",
-    { added: /\bon\b[^;]*\bor\b/i },
-    { add: "on a.id=b.id or a.alt=b.alt" },
-    { add: "on a.id=b.id and a.k=b.k" },
+    "An OR in the ON clause can match one row through more than one alternative (duplicates downstream), and an OR between join keys leaves no single key to hash on. Add a uniqueness test on the output grain, or split into a UNION of one join per alternative.",
+    // An open-ended interval guard (`b.valid_to is null or a.d < b.valid_to`) or a null-safe
+    // key (`a.k = b.k or (a.k is null and b.k is null)`) matches each row once by design, so an
+    // OR is excluded when the disjunct next to it is exactly IS [NOT] NULL tests. A disjunct that
+    // only starts with one (`or b.email is null and a.phone = b.phone`) is a second key.
+    { onClause: JOIN_OR_NOT_NULL_GUARD, macros: true },
+    { add: "join b\n  on a.id = b.id\n  and (\n    a.d between b.s and b.e\n    or a.d2 between b.s and b.e\n  )" },
+    { add: "join b\n  on a.id = b.id\n  and a.d >= b.valid_from\n  and (b.valid_to is null\n    or a.d < b.valid_to)" },
   ),
   r(
     "lateral-join",
@@ -3177,9 +4307,11 @@ const JOINS: Rule[] = [
     "suggestion",
     "unqualified column with multiple tables",
     "With joins present, unqualified columns are ambiguous and break when both sides add the name.",
-    { newSql: /select\s+\w+\s*,[\s\S]*\bjoin\b/i },
-    { add: "select id, name from a join b on a.k=b.k" },
-    { add: "select a.id from a join b on a.k=b.k" },
+    // A changed line that is a bare column in a select list, in a model where some
+    // query block selects a bare column from a FROM that joins.
+    { added: /^\s*,?\s*[a-z_]\w*\s*,?\s*$/i, skipMoved: "joinedColumns", unless: /^\s*,?\s*(select|from|where|and|or|on|as|end|else|then|union|all|distinct|group|order|by|having|qualify|limit|with|join)\b/i, check: (sql) => selectBlocks(sql).some((b) => b.joins && b.bareColumns) },
+    { add: "select\n  a.id,\n  name\nfrom a\njoin b on a.k = b.k" },
+    { add: "select\n  a.id,\n  b.name\nfrom a\njoin b on a.k = b.k" },
   ),
   r(
     "self-join-no-inequality",
@@ -3192,6 +4324,24 @@ const JOINS: Rule[] = [
     { add: "from t a join u b on a.k=b.k" },
   ),
 ]
+
+const NOT_EQUAL_FILTER = /(^\s*(where|and|or|on|having)\b|\bwhere\b).*\b[\w.]+\s*(<>|!=)\s*'/i
+
+/** A line with its CASE … END spans and `if(…)`/`iff(…)` calls blanked. */
+function withoutConditionals(line: string): string {
+  let out = stripStrings(line)
+  for (let m = /\biff?\s*\(/i.exec(out); m; m = /\biff?\s*\(/i.exec(out)) {
+    const open = m.index + m[0].length - 1
+    const end = Math.min(out.length, open + parenBody(out, open).length + 2)
+    out = out.slice(0, m.index) + " ".repeat(end - m.index) + out.slice(end)
+  }
+  let depth = 0
+  return out.replace(/\b(?:case|end)\b|[\s\S]/gi, (tok) => {
+    if (/^case$/i.test(tok)) return depth++, " ".repeat(tok.length)
+    if (/^end$/i.test(tok) && depth > 0) return depth--, " ".repeat(tok.length)
+    return depth > 0 ? " " : tok
+  })
+}
 
 const AGG: Rule[] = [
   r(
@@ -3346,7 +4496,9 @@ const PERF: Rule[] = [
     "suggestion",
     "ORDER BY inside a CTE/subquery is ignored",
     "Ordering inside a CTE has no guaranteed effect downstream and just adds a sort cost.",
-    { newSql: /\bas\s*\(\s*select[\s\S]*?\border\s+by\b[\s\S]*?\)/i },
+    // ORDER BY at a CTE's own top level (window/aggregate ORDER BYs sit in nested parens),
+    // and not a top-N, where the order decides which rows are kept.
+    { added: /\border\s+by\b/i, check: (sql) => cteBodies(sql).some((b) => /\border\s+by\b/i.test(b) && !/\b(limit|top|qualify|fetch\s+first)\b/i.test(b)) },
     { add: "with x as (select a from t order by a) select * from x" },
     { add: "with x as (select a from t) select * from x" },
   ),
@@ -3375,10 +4527,10 @@ const PERF: Rule[] = [
     "warehouse_cost",
     "suggestion",
     "SELECT * in final projection",
-    "A trailing `select *` carries every upstream column forward, bloating the model and storage.",
-    { added: /^\s*select\s+\*\s*$/i },
-    { add: "select *" },
-    { add: "select id, name" },
+    "The model's final `select *` reads straight from another relation, so every upstream column (including ones added later) lands in this model.",
+    { added: /\bselect\s+(distinct\s+)?(\w+\.)?\*/i, check: (sql, _added, input) => finalSelectStarFromRelation(sql) || starReplacedColumnList(input) },
+    { add: "select * from {{ ref('orders') }} o\njoin {{ ref('customers') }} c on o.customer_id = c.id" },
+    { add: "select * from {{ ref('orders') }}" },
   ),
   r(
     "large-in-list",
@@ -3396,9 +4548,11 @@ const PERF: Rule[] = [
     "suggestion",
     "deeply nested subqueries hurt readability/plans",
     "Several nested `(select … (select …))` levels are hard to optimize; flatten into CTEs.",
-    { newSql: /\(\s*select[\s\S]*\(\s*select[\s\S]*\(\s*select/i },
+    // dbt formatting puts `(` at the end of one line and `select` on the next.
+    // Only when the change is in the deep nesting, not an edit elsewhere in a model that has it.
+    { added: /\(\s*(?:select\b|$)|^\s*select\b/i, skipMoved: true, check: (s, added, input) => changeInDeepSubquery(s, added, input) },
     { add: "select (select (select (select 1)))" },
-    { add: "select a from t" },
+    { add: "with a as (select 1), b as (select 2), c as (select 3)\nselect * from a" },
   ),
   r(
     "distinct-star",
@@ -3537,16 +4691,6 @@ const MATERIALIZATION: Rule[] = [
 ]
 
 const DBT_CONV: Rule[] = [
-  r(
-    "ref-double-quotes",
-    "sql_quality",
-    "suggestion",
-    "ref() uses double quotes",
-    "dbt convention is single-quoted `ref('model')`; double quotes are inconsistent and can confuse linters.",
-    { added: /\{\{\s*ref\(\s*"/i },
-    { add: 'from {{ ref("x") }}' },
-    { add: "from {{ ref('x') }}" },
-  ),
   r(
     "information-schema",
     "sql_quality",
@@ -4301,9 +5445,9 @@ const STYLE: Rule[] = [
     "suggestion",
     "deeply nested CASE expression",
     "Nested `CASE WHEN … CASE WHEN` is hard to verify; flatten with combined conditions or a mapping.",
-    { newSql: /case\s+when[\s\S]*\bcase\s+when/i },
+    { added: /\bcase\b/i, check: (s) => caseDepth(s) >= 2 },
     { add: "case when a then case when b then 1 end end" },
-    { add: "case when a then 1 end" },
+    { add: "case when a then 1 end as x,\ncase when b then 2 end as y" },
   ),
   r(
     "hardcoded-env-name",
@@ -4355,7 +5499,7 @@ const STYLE: Rule[] = [
     "suggestion",
     "TOP n without ORDER BY",
     "`SELECT TOP n` without `ORDER BY` returns arbitrary rows; add an explicit order.",
-    { added: /select\s+top\s+\d+/i, unless: /order\s+by/i },
+    { added: /select\s+top\s+\d+/i, unless: /order\s+by/i, macros: true },
     { add: "select top 10 * from t" },
     { add: "select top 10 * from t order by d" },
   ),
@@ -4475,10 +5619,22 @@ const MISC: Rule[] = [
     "sql_correctness",
     "suggestion",
     "integer division truncates",
-    "`5 / 2` does integer division (=2) on many warehouses; cast a side to numeric for a real ratio.",
-    { added: /(?<![\d.])\d+\s*\/\s*\d+(?![\d.])/ },
-    { add: "select 7 / 2 as r" },
-    { add: "select 7.0 / 2 as r" },
+    "`7 / 2` returns 3, not 3.5, on Postgres, Redshift, Trino/Athena and SQL Server (`count(…) / count(…)` too): " +
+      "integer division drops the fraction. Cast one side to numeric for a real ratio.",
+    {
+      // A count ratio already made numeric (`100.0 * count(…) / …`, a trailing
+      // `::float` cast on the divisor) does not truncate; an integer cast
+      // (`::int`, `::bigint`) on either side still does.
+      added:
+        /(?<![\w.])\d[\d_]*\s*\/\s*\d[\d_]*(?![\d.])|(?<!\d*\.\d*\s*\*\s*)\bcount\s*\([^()]*\)(?:\s*::\s*(?:big|small|tiny)?int(?:eger|\d)?\b)?\s*\/\s*(?:nullif\s*\(\s*count\s*\([^()]*\)\s*,\s*\d+\s*\)|count\s*\([^()]*\))(?!\s*::(?!\s*(?:big|small|tiny)?int(?:eger|\d)?\b))/i,
+      dialectGate: "integerDivisionTruncates",
+      ignoreStrings: true,
+      portabilityBody:
+        "Not portable: `int / int` (including `count(…) / count(…)`) returns a decimal on {dialect} but truncates on " +
+        "Postgres, Redshift, Trino/Athena and SQL Server. In a package that supports several adapters, cast one side to numeric.",
+    },
+    { add: "select count(*) / count(distinct user_id) as r" },
+    { add: "select count(*) * 1.0 / count(distinct user_id) as r" },
   ),
   r(
     "mod-by-zero",
@@ -4496,7 +5652,12 @@ const MISC: Rule[] = [
     "suggestion",
     "<>/!= silently excludes NULL rows",
     "`col <> 'x'` drops rows where col IS NULL; add `or col is null` if those should remain.",
-    { added: /\b[\w.]+\s*(<>|!=)\s*'/i },
+    // Only a filter drops rows: in a CASE or a select-list expression `<>` yields NULL, not fewer rows.
+    // A CASE or IF elsewhere on the line does not hide a real filter.
+    {
+      added: NOT_EQUAL_FILTER,
+      check: (_sql, added) => added.some((l) => NOT_EQUAL_FILTER.test(withoutConditionals(l))),
+    },
     { add: "where status <> 'cancelled'" },
     { add: "where status is distinct from 'cancelled'" },
   ),
@@ -4596,7 +5757,8 @@ const MISC: Rule[] = [
     "warning",
     "SELECT * in a UNION",
     "`select *` on either side of a UNION breaks (column count/order) the moment a column is added.",
-    { newSql: /select\s+\*[\s\S]*\bunion\b/i },
+    // A UNION branch that is itself `select *` (not a `select *` elsewhere in the model).
+    { newSql: /\bselect\s+\*\s+from\s+(?:(?!\bselect\b|\bunion\b)[\s\S])*?\bunion\b|\bunion(?:\s+all|\s+distinct)?\s*\(?\s*select\s+\*/i },
     { add: "select * from a union all select * from b" },
     { add: "select id from a union all select id from b" },
   ),
@@ -4636,7 +5798,7 @@ const MISC: Rule[] = [
     "suggestion",
     "three-way AND/OR mix needs parentheses",
     "Long `a and b or c and d` chains are precedence traps; parenthesize the intended grouping.",
-    { added: /\b\w+[^;]*\band\b[^;]*\bor\b[^;]*\band\b/i, unless: /\(/ },
+    { added: AND_OR_AND, unless: /\(/ },
     { add: "where a and b or c and d" },
     { add: "where (a and b) or (c and d)" },
   ),
@@ -4705,10 +5867,12 @@ const MISC: Rule[] = [
     "sql_correctness",
     "warning",
     "CASE without END",
-    "A `CASE WHEN` with no matching `END` on the line/expression is a syntax error.",
-    { added: /\bcase\s+when\b[^;]*$/i, unless: /\bend\b|\{\{|\{%/i },
+    "The model has more `CASE` than `END` keywords, which is a syntax error.",
+    // Whole-file balance, not per line: a CASE whose END sits on a later line is fine.
+    // Jinja branches can emit different CASE/END counts per branch, so a CASE or END inside one abstains.
+    { added: /\bcase\s+when\b/i, check: (s) => caseDepth(s) === -1 && !caseOrEndInJinjaBranch(s) },
     { add: "case when x > 0 then 1" },
-    { add: "case when x > 0 then 1 end" },
+    { add: "case when x > 0\n  then 1\n  else 0\nend as flag" },
   ),
   r(
     "double-aggregation-alias",
@@ -4919,7 +6083,7 @@ const MISC2: Rule[] = [
     "suggestion",
     "GREATEST/LEAST NULL behavior varies",
     "Some warehouses return NULL if any GREATEST/LEAST argument is NULL — guard nullable inputs.",
-    { added: /\b(greatest|least)\s*\(/i, unless: /coalesce|nvl|ifnull/i },
+    { added: /\b(greatest|least)\s*\(/i, unless: /coalesce|nvl|ifnull/i, macros: true },
     { add: "greatest(a, b)" },
     { add: "greatest(coalesce(a,0), coalesce(b,0))" },
   ),
@@ -5012,6 +6176,7 @@ CATALOG.push(
   ...STYLE,
   ...MISC,
   ...MISC2,
+  ...FEASIBLE,
 )
 // NOTE: the large generated families (dialect-specific functions, reserved
 // words, non-portable types, operators) used to live in `rule-generators.ts`.

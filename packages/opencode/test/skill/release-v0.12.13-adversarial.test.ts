@@ -15,7 +15,7 @@ import { classifyAndCheck } from "../../src/altimate/tools/sql-classify"
 
 /**
  * v0.12.13 release: the fixes made during the release review (the review's git
- * locale, the merge-base policy notice, the app-token summary hint, the
+ * locale, the merge-base policy notice, the app-token summary account, the
  * lint-only empty result) and adversarial inputs for the shipped changes.
  */
 
@@ -238,27 +238,11 @@ describe("review: the summary comment under an app token", () => {
     return { octo: o as any, calls }
   }
 
-  test("an earlier summary by the app is named, with the override to set", async () => {
-    const { octo: o, calls } = octo("myapp[bot]", [{ id: 5, body: `${REVIEW_MARKER}\nold`, user: { login: "myapp[bot]" } }])
-    const err = await stderrOf(() => postGitHubReview(env, { ...target, actions: true }, o))
-    // Not adopted: the account was guessed as github-actions[bot].
-    expect(calls).toEqual(["create"])
-    expect(err).toContain("ALTIMATE_REVIEW_BOT_LOGIN=myapp[bot]")
-  })
-
   test("with the override set, the earlier summary is updated in place and nothing is said", async () => {
     const { octo: o, calls } = octo("myapp[bot]", [{ id: 5, body: `${REVIEW_MARKER}\nold`, user: { login: "myapp[bot]" } }])
     const err = await stderrOf(() => postGitHubReview(env, { ...target, actions: true, botLogin: "myapp[bot]" }, o))
     expect(calls).toEqual(["update 5"])
     expect(err).not.toContain("ALTIMATE_REVIEW_BOT_LOGIN")
-  })
-
-  test("an override that names another account is named, with the value to set", async () => {
-    const { octo: o, calls } = octo("myapp[bot]", [{ id: 5, body: `${REVIEW_MARKER}\nold`, user: { login: "myapp[bot]" } }])
-    const err = await stderrOf(() => postGitHubReview(env, { ...target, actions: true, botLogin: "MyApp[bot]" }, o))
-    expect(calls).toEqual(["create"])
-    expect(err).toContain("ALTIMATE_REVIEW_BOT_LOGIN is MyApp[bot], not myapp[bot]")
-    expect(err).toContain("ALTIMATE_REVIEW_BOT_LOGIN=myapp[bot]")
   })
 
   test("a marker planted by another account is neither adopted nor named", async () => {
@@ -274,12 +258,6 @@ describe("review: the summary comment under an app token", () => {
     expect(err).not.toContain("ALTIMATE_REVIEW_BOT_LOGIN")
   })
 
-  test("a login with shell or markdown characters is printed as data, not run", async () => {
-    const odd = "x`$(touch /tmp/pwn)`[bot]"
-    const { octo: o } = octo(odd, [{ id: 5, body: REVIEW_MARKER, user: { login: odd } }])
-    const err = await stderrOf(() => postGitHubReview(env, { ...target, actions: true }, o))
-    expect(err).toContain(`ALTIMATE_REVIEW_BOT_LOGIN=${odd}`)
-  })
 })
 
 describe("review: an empty lint-only run is not an all-clear", () => {
@@ -304,10 +282,11 @@ describe("review: an empty lint-only run is not an all-clear", () => {
     expect(md).not.toContain("🎉")
   })
 
-  test("a full run with no findings keeps the all-clear", () => {
+  test("a full run with no findings posts no summary", () => {
+    // #1894: a clean full run is silent, so it never reads as a lint-only all-clear either.
     const env = buildEnvelope({ findings: [], tier: "lite", mode: "comment" })
     env.summary.degraded = false
-    expect(renderSummary(env)).toContain("No issues found in the changed dbt models. 🎉")
+    expect(renderSummary(env)).toBe("")
   })
 
   test("lint-only with findings lists them and says neither line", () => {

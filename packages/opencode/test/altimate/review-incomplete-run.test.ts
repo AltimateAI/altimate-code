@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test"
-import { chmodSync, writeFileSync } from "node:fs"
+import { chmodSync, readFileSync, writeFileSync } from "node:fs"
 import { execFileSync } from "node:child_process"
 import path from "node:path"
 import { runReview, type ReviewRunner } from "../../src/altimate/review/orchestrate"
@@ -9,7 +9,7 @@ import { createDispatcherRunner, isParseFailure } from "../../src/altimate/revie
 import { Dispatcher } from "../../src/altimate/native"
 import { buildEnvelope, computeIdealVerdict, errorReason, type VerdictEnvelope } from "../../src/altimate/review/verdict"
 import { coverageNotes, renderSummary, verdictHeadline } from "../../src/altimate/review/format"
-import { resolveHeadRef, resolveReviewBase } from "../../src/altimate/review/git"
+import { FetchInterrupted, resolveHeadRef, resolveReviewBase } from "../../src/altimate/review/git"
 import { knownReviewers, TIER_LANES } from "../../src/altimate/review/risk-tier"
 import { tmpdir } from "../fixture/fixture"
 
@@ -677,7 +677,7 @@ describe("a run that did not complete is never summarised as clean", () => {
       expect(md).not.toContain("No issues found")
       expect(md).toContain("the review did not complete")
     }
-    expect(renderSummary(env([]))).toContain("No issues found in the changed dbt models. 🎉")
+    expect(renderSummary(env([]), { allowSilent: false })).toContain("No issues found in the changed dbt models. 🎉")
     expect(renderSummary(env([entry({ kind: "abstained" })]))).toContain(
       "No issues found; 1 file(s) not fully verified (see above).",
     )
@@ -702,7 +702,7 @@ describe("a clean run with files not fully verified says so", () => {
     // Only models/a.sql counts: models/b.sql lacks only its compiled base.
     expect(md).toContain("No issues found; 1 file(s) not fully verified (see above).")
     expect(md).not.toContain("🎉")
-    expect(renderSummary(env([]))).toContain("No issues found in the changed dbt models. 🎉")
+    expect(renderSummary(env([]), { allowSilent: false })).toContain("No issues found in the changed dbt models. 🎉")
   })
 
   test("the approval headline carries the count; a clean one does not", () => {
@@ -1180,7 +1180,8 @@ describe("engine error reasons never carry secret text", () => {
     // An engine error shows its check and count only; a reason is a code span.
     expect(summary).toContain("Engine checks that failed and did not run: `check` ×1. See the job log for details.")
     expect(summary).not.toContain("failed near")
-    expect(summary).toContain("not fully verified — `` boom `@octocat` ``")
+    // One code span; the reason's own backticks are dropped, so nothing in it can close the span.
+    expect(summary).toContain("not fully verified — `boom @octocat`")
   })
 })
 
@@ -1222,7 +1223,15 @@ describe("Python models and the SQL PII check", () => {
       scope: ACTION_SCOPE,
     })
     expect(env.engineErrors).toBeUndefined()
-    expect(env.scope?.unverified).toBeUndefined()
+    // Only the equivalence the engine could not decide is listed (abstained,
+    // which does not hold back approval).
+    expect(env.scope?.unverified).toEqual([
+      {
+        path: "models/events.py",
+        reason: "equivalence could not be proven (no schema or unsupported SQL); verify with a data-diff",
+        kind: "abstained",
+      },
+    ])
   }, 30000)
 
   test("a changed Python model is not marked not-fully-verified for it", async () => {
@@ -1378,11 +1387,16 @@ describe.skipIf(process.platform === "win32")("network fetches of the target bra
       execFileSync("ps", ["-axo", "command"]).toString().split("\n").filter((l) => l.trim() === `sleep ${marker}`).length
     // The host's own handler keeps the process alive, so the fetch must settle by itself.
     const host = () => {}
+    // Other modules loaded in the same test process may have their own SIGINT handlers (one
+    // exits the process): set them aside so the emitted signal reaches only this test's.
+    const others = process.listeners("SIGINT")
+    for (const l of others) process.removeListener("SIGINT", l)
     process.on("SIGINT", host)
     const savedPath = process.env.PATH
     process.env.PATH = `${bin.path}${path.delimiter}${savedPath}`
+    let pending: Promise<{ result: unknown; log: string }> | undefined
     try {
-      const pending = captureLog(() => resolveHeadRef("origin/feature", tmp.path, 60000).catch((e: Error) => e))
+      pending = captureLog(() => resolveHeadRef("origin/feature", tmp.path, 60000).catch((e: Error) => e))
       for (let i = 0; i < 100 && running() === 0; i++) await new Promise((resolve) => setTimeout(resolve, 50))
       expect(running()).toBe(1)
       process.emit("SIGINT", "SIGINT")
@@ -1393,8 +1407,18 @@ describe.skipIf(process.platform === "win32")("network fetches of the target bra
       expect(running()).toBe(0)
       expect(process.listenerCount("SIGINT")).toBe(1)
     } finally {
+      // A failed assertion must not leave the fetch pending or its sleep running:
+      // interrupt it (a no-op once it settled), wait for it, then kill leftovers.
+      process.emit("SIGINT", "SIGINT")
+      await pending?.catch(() => undefined)
+      try {
+        execFileSync("pkill", ["-f", `sleep ${marker}`])
+      } catch {
+        // Nothing left to kill.
+      }
       process.env.PATH = savedPath
       process.removeListener("SIGINT", host)
+      for (const l of others) process.on("SIGINT", l)
     }
   }, 20000)
 
@@ -1402,7 +1426,7 @@ describe.skipIf(process.platform === "win32")("network fetches of the target bra
     await using origin = await tmpdir({ git: true })
     await using clone = await tmpdir()
     await using bin = await tmpdir()
-    const g = (cwd: string, ...a: string[]) => execFileSync("git", a, { cwd }).toString().trim()
+    const g = (cwd: string, ...a: string[]) => execFileSync("git", ["-c", "commit.gpgsign=false", ...a], { cwd }).toString().trim()
     const main = g(origin.path, "rev-parse", "--abbrev-ref", "HEAD")
     g(origin.path, "checkout", "-q", "-b", "pr")
     for (const n of [1, 2]) {
@@ -1427,6 +1451,69 @@ describe.skipIf(process.platform === "win32")("network fetches of the target bra
       ).rejects.toThrow(/not available locally \(git fetch timed out after 0\.5 s\)/)
     } finally {
       process.env.PATH = savedPath
+    }
+  }, 20000)
+
+  test("SIGINT while deepening the head stops the deepen loop", async () => {
+    await using origin = await tmpdir({ git: true })
+    await using clone = await tmpdir()
+    await using bin = await tmpdir()
+    const g = (cwd: string, ...a: string[]) => execFileSync("git", ["-c", "commit.gpgsign=false", ...a], { cwd }).toString().trim()
+    const main = g(origin.path, "rev-parse", "--abbrev-ref", "HEAD")
+    g(origin.path, "checkout", "-q", "-b", "pr")
+    for (const n of [1, 2]) {
+      writeFileSync(path.join(origin.path, `f${n}.sql`), `select ${n}\n`)
+      g(origin.path, "add", "-A")
+      g(origin.path, "commit", "-qm", `pr ${n}`)
+    }
+    execFileSync("git", ["clone", "-q", "--depth", "1", "--branch", "pr", `file://${origin.path}`, clone.path])
+    const realGit = execFileSync("which", ["git"]).toString().trim()
+    const calls = path.join(bin.path, "fetches.log")
+    const marker = `26.${process.pid % 1000}${Math.floor(Math.random() * 1000)}`
+    // Every fetch is logged; the head deepen (last argument: the head's SHA) stalls.
+    writeFileSync(
+      path.join(bin.path, "git"),
+      `#!/bin/sh\nif [ "$1" = fetch ]; then eval last=\\\${$#}; echo "$last" >> "${calls}"; if [ \${#last} -eq 40 ]; then sleep ${marker} & wait; exit 1; fi; fi\nexec "${realGit}" "$@"\n`,
+    )
+    chmodSync(path.join(bin.path, "git"), 0o755)
+    const running = () =>
+      execFileSync("ps", ["-axo", "command"]).toString().split("\n").filter((l) => l.trim() === `sleep ${marker}`).length
+    // The host's own handler keeps the process alive, so only the rejection can stop the loop.
+    const host = () => {}
+    // Other modules loaded in the same test process may have their own SIGINT handlers (one
+    // exits the process): set them aside so the emitted signal reaches only this test's.
+    const others = process.listeners("SIGINT")
+    for (const l of others) process.removeListener("SIGINT", l)
+    process.on("SIGINT", host)
+    const savedPath = process.env.PATH
+    process.env.PATH = `${bin.path}${path.delimiter}${savedPath}`
+    let pending: Promise<unknown> | undefined
+    try {
+      pending = resolveReviewBase({ cwd: clone.path, env: { GITHUB_BASE_REF: main }, fetchTimeoutMs: 15000 }).catch(
+        (e: Error) => e,
+      )
+      for (let i = 0; i < 100 && running() === 0; i++) await new Promise((resolve) => setTimeout(resolve, 50))
+      expect(running()).toBe(1)
+      process.emit("SIGINT", "SIGINT")
+      const err = await pending
+      expect(err).toBeInstanceOf(FetchInterrupted)
+      expect((err as Error).message).toBe("git fetch interrupted by SIGINT")
+      await new Promise((resolve) => setTimeout(resolve, 300))
+      // The interrupted head deepen was the last fetch: no further depth was tried.
+      const lines = readFileSync(calls, "utf8").trim().split("\n")
+      expect(lines.at(-1)).toHaveLength(40)
+      expect(lines.filter((l) => l.length === 40)).toHaveLength(1)
+    } finally {
+      process.emit("SIGINT", "SIGINT")
+      await pending
+      try {
+        execFileSync("pkill", ["-f", `sleep ${marker}`])
+      } catch {
+        // Nothing left to kill.
+      }
+      process.env.PATH = savedPath
+      process.removeListener("SIGINT", host)
+      for (const l of others) process.on("SIGINT", l)
     }
   }, 20000)
 
