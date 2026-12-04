@@ -51,7 +51,7 @@ const TOK = ["plc", "hldr", "0000", "abcd", "ef12", "3456", "7890"].join("")
 const FAKE_MODEL = { providerID: "fake", id: "verifier", api: { npm: "x" }, cost: {} } as any
 
 const git = (cwd: string, ...a: string[]) =>
-  execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", "-c", "core.fsmonitor=false", ...a], {
+  execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", "-c", "core.fsmonitor=false", "-c", "commit.gpgsign=false", ...a], {
     cwd,
     stdio: "pipe",
   })
@@ -484,9 +484,9 @@ describe("what the verifier prompt sends", () => {
     const msg = buildVerifyMessage("t", [
       { id: "c1", finding: aiFinding({ file: "seeds/people.csv", startLine: 5, endLine: 5 }), diff: seedDiff, kind: "seed" },
     ])
-    // The header and at most three changed rows, as the finder gets them; never an unchanged row.
+    // The header and row counts, as the finder gets them; no data row, changed or not.
     expect(msg).toContain("id,name")
-    expect(msg).toContain("-r1,old1")
+    expect(msg).not.toContain("r1,old1")
     for (let i = 0; i < 8; i++) expect(msg).not.toContain(`same${i}`)
     expect(msg).not.toContain("new2")
   })

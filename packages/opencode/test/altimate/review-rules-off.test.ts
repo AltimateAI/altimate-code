@@ -229,6 +229,20 @@ describe("orchestrator: listed rules behave like `off` on AI-reviewed files", ()
     )
   })
 
+  test("a file the model saw cut to fit: everything is posted there, and the note names it", async () => {
+    const all = ["dbt-patterns:leading-wildcard", "rule-catalog:bq-select-star-replace", "rule-catalog:full-outer-join"]
+    const env = await review([["models/marts/m.sql", NOISY_SQL]], {
+      lane: async (input) => ({
+        findings: [],
+        status: { state: "ok", model: "fake/m", truncated: ["models/marts/m.sql"] },
+        reviewedPaths: input.files.map((f) => f.path),
+      }),
+    })
+    expect(rules(env.findings)).toEqual(all)
+    expect(env.withheld?.some((w) => w.reason === "not_posted")).toBeFalsy()
+    expect(renderSummary(env)).toContain("The advisory AI saw 1 file(s) cut to fit its input")
+  })
+
   test("a file the lane did not review, a failed lane and a skipped lane: everything is posted", async () => {
     const all = ["dbt-patterns:leading-wildcard", "rule-catalog:bq-select-star-replace", "rule-catalog:full-outer-join"]
     expect(rules((await review([["models/marts/m.sql", NOISY_SQL]], { lane: laneOk([]) })).findings)).toEqual(all)
@@ -304,5 +318,55 @@ describe("orchestrator: listed rules behave like `off` on AI-reviewed files", ()
     expect(md).toContain("The not-posted rule list file could not be used; every rule finding is posted. See the job log for details.")
     expect(md).not.toContain("nonexistent-dir-x")
     expect(stderr.mock.calls.map((c) => String(c[0])).join("")).toContain("check=rules_off_file")
+  })
+})
+
+describe("model-written text is masked before it is posted or signed", () => {
+  test("a credential the model echoes in an AI finding reaches neither the comment nor the envelope", async () => {
+    const bearer = "Bearer " + "eyJ" + "a".repeat(20) + "." + "b".repeat(24) + "." + "c".repeat(20)
+    const url = "postgres://svc:" + "pw" + "9".repeat(12) + "@db.internal/prod"
+    const { makeFinding } = await import("../../src/altimate/review/finding")
+    const ai = makeFinding({
+      severity: "warning",
+      category: "sql_correctness",
+      title: `m: hard-coded ${bearer}`,
+      body: `The model connects with ${url} and sends ${bearer}.`,
+      file: "models/marts/m.sql",
+      startLine: 2,
+      confidence: "medium",
+      evidence: { tool: "ai-review", result: {} },
+      suggestion: { startLine: 2, endLine: 2, replacement: `select '${bearer}' as t` },
+    } as any)
+    const env = await review([["models/marts/m.sql", "select 1 as id\nselect 2"]], {
+      lane: async (input) => ({ findings: [ai], status: { state: "ok", model: "fake/m" }, reviewedPaths: input.files.map((f) => f.path) }),
+    })
+    const posted = env.findings.find((f) => f.evidence?.tool === "ai-review")!
+    expect(posted).toBeDefined()
+    expect(posted.suggestion).toBeUndefined()
+    const all = JSON.stringify(env) + renderSummary(env, { maxChars: Infinity })
+    expect(all).not.toContain("a".repeat(20))
+    expect(all).not.toContain("9".repeat(12))
+  })
+})
+
+describe("a context card that cannot be built", () => {
+  test("is a fixed note in the AI status; the lane still runs", async () => {
+    const stderr = spyOn(process.stderr, "write").mockImplementation((() => true) as any)
+    const env = await runReview({
+      changedFiles: [file("models/marts/m.sql", "select 1 as id")],
+      config: { ...DEFAULT_REVIEW_CONFIG },
+      rubric: DEFAULT_RUBRIC,
+      mode: "comment",
+      runner: { ...runner(), modelCard: async () => Promise.reject(new Error("card exploded")) } as ReviewRunner,
+      forceTier: "full",
+      getContent: async (_p: string, side: string) => (side === "old" ? "select 1" : "select 1 as id"),
+      getCompiled: async (_p: string, side: string) => (side === "old" ? "select 1" : "select 1 as id"),
+      aiReview: laneOk(),
+      aiContextCard: true,
+    } as any).finally(() => stderr.mockRestore())
+    expect(env.ai?.state).toBe("ok")
+    expect(env.ai?.cardsFailed).toBe(1)
+    expect(renderSummary(env, { allowSilent: false })).toContain("1 dbt context card(s) could not be built")
+    expect(JSON.stringify(env)).not.toContain("card exploded")
   })
 })

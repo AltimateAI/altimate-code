@@ -1420,7 +1420,7 @@ describe.skipIf(process.platform === "win32")("network fetches of the target bra
     await using origin = await tmpdir({ git: true })
     await using clone = await tmpdir()
     await using bin = await tmpdir()
-    const g = (cwd: string, ...a: string[]) => execFileSync("git", a, { cwd }).toString().trim()
+    const g = (cwd: string, ...a: string[]) => execFileSync("git", ["-c", "commit.gpgsign=false", ...a], { cwd }).toString().trim()
     const main = g(origin.path, "rev-parse", "--abbrev-ref", "HEAD")
     g(origin.path, "checkout", "-q", "-b", "pr")
     for (const n of [1, 2]) {
@@ -1452,7 +1452,7 @@ describe.skipIf(process.platform === "win32")("network fetches of the target bra
     await using origin = await tmpdir({ git: true })
     await using clone = await tmpdir()
     await using bin = await tmpdir()
-    const g = (cwd: string, ...a: string[]) => execFileSync("git", a, { cwd }).toString().trim()
+    const g = (cwd: string, ...a: string[]) => execFileSync("git", ["-c", "commit.gpgsign=false", ...a], { cwd }).toString().trim()
     const main = g(origin.path, "rev-parse", "--abbrev-ref", "HEAD")
     g(origin.path, "checkout", "-q", "-b", "pr")
     for (const n of [1, 2]) {

@@ -116,7 +116,8 @@ interface CardSource {
  * Pass only the files the lane sends. Never throws: a card that cannot be built is
  * left out and its error goes to the job log only.
  */
-export async function attachContextCards(files: AiReviewFile[], runner: CardSource): Promise<void> {
+/** Returns how many files' cards could not be built (the error is in the job log only). */
+export async function attachContextCards(files: AiReviewFile[], runner: CardSource): Promise<number> {
   const changedModels = files.filter((f) => MODEL_KINDS.has(f.kind ?? "model_sql")).map((f) => f.model)
   const cardsFor = async (f: AiReviewFile): Promise<ContextCard[]> => {
     const kind = f.kind ?? "model_sql"
@@ -138,14 +139,17 @@ export async function attachContextCards(files: AiReviewFile[], runner: CardSour
     const cards = await Promise.all(names.map(async (name) => ({ name, model: await runner.modelCard?.(name) })))
     return cards.flatMap((c) => (c.model ? [{ name: c.model.name ?? c.name, model: c.model }] : []))
   }
+  let failed = 0
   await Promise.all(
     files.map(async (f) => {
       const cards = await cardsFor(f).catch((err) => {
         reportFailure("ai_error", { check: "context_card", path: f.path }, err)
+        failed++
         return []
       })
       const text = renderContextCard(cards)
       if (text) f.card = text
     }),
   )
+  return failed
 }

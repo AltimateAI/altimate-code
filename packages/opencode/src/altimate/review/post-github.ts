@@ -149,14 +149,17 @@ async function authenticatedLogin(octo: Octokit): Promise<string | undefined> {
 }
 
 type ListedReview = { id: number; body?: string | null; state?: string; user?: { login?: string } | null }
-type ListedComment = { body?: string | null; user?: { login?: string } | null }
+type ListedComment = { body?: string | null; user?: { login?: string } | null; line?: number | null }
 
 /** What this tool already has on the PR, read from content its own account posted. */
 function ownState(login: string | undefined, reviewComments: ListedComment[], reviews: ListedReview[]) {
   if (!login) return { posted: new Set<string>(), lastHeadline: undefined, blockStands: false }
   // Only this bot's own comments count: a marker anyone else posts (or quotes)
-  // must not suppress a finding.
-  const posted = postedFindingIds(reviewComments.filter((c) => c.user?.login === login).map((c) => c.body))
+  // must not suppress a finding. An outdated comment (GitHub reports no `line` once a later
+  // commit moved or removed it) no longer shows on the diff: its finding is posted again.
+  const posted = postedFindingIds(
+    reviewComments.filter((c) => c.user?.login === login && c.line !== null).map((c) => c.body),
+  )
   // Reviews are listed oldest first; only this bot's own marked reviews count.
   const mine = reviews.filter((r) => r.user?.login === login && BOT_REVIEW_RE.test(r.body ?? ""))
   // A reviewer's latest approve or request-changes review is their standing
@@ -174,6 +177,10 @@ const BLOCK_STANDS =
   "this tool never dismisses or replaces a review. " +
   "A maintainer can dismiss it once the findings are resolved."
 const BLOCK_STANDS_CLEAN = " This run found nothing blocking."
+const BLOCK_MAY_STAND =
+  "A request for changes carrying this tool's marker, from an account this run cannot confirm as its own, is in place on this pull request; " +
+  "if this tool posted it, it still stands. This tool never dismisses or replaces a review. " +
+  "Set `ALTIMATE_REVIEW_BOT_LOGIN` to the account this tool posts as; a maintainer can dismiss the request once the findings are resolved."
 const REVIEWS_UNREAD =
   "Earlier reviews on this PR could not be read, so an earlier request for changes from this tool may still be in place. " +
   "A maintainer can dismiss it once the findings are resolved."
@@ -233,14 +240,26 @@ export async function postGitHubReview(
   // summary this run writes.
   const markers = existing.filter((c) => c.body?.includes(REVIEW_MARKER))
   let selfLogin = target.botLogin
+  // The Actions fallback is a guess: an app token in Actions posts as the app, not as
+  // `github-actions[bot]`.
+  let loginGuessed = false
   if (!selfLogin && markers.length) {
     try {
-      selfLogin = (await authenticatedLogin(octo)) ?? (target.actions ? ACTIONS_BOT_LOGIN : undefined)
+      const fromUser = await authenticatedLogin(octo)
+      selfLogin = fromUser ?? (target.actions ? ACTIONS_BOT_LOGIN : undefined)
+      loginGuessed = !fromUser && !!selfLogin
     } catch (e) {
       throw new Error(postFailure("users.getAuthenticated", e))
     }
   }
   let own = ownState(selfLogin, reviewComments, reviews)
+  // With a guessed account, a marked request for changes standing from another account may be
+  // this tool's own: the run is never silent and says so.
+  const blockMayStand =
+    loginGuessed &&
+    [...new Set(reviews.map((r) => r.user?.login).filter((l): l is string => !!l && l !== selfLogin))].some(
+      (login) => ownState(login, [], reviews).blockStands,
+    )
 
   // 2. Whether a request for changes from this tool may still stand. It only
   //    decides whether the run may be silent and what the summary says.
@@ -250,7 +269,9 @@ export async function postGitHubReview(
       ? REVIEWS_UNREAD
       : own.blockStands && VCS_EVENT[env.verdict] !== "REQUEST_CHANGES"
         ? BLOCK_STANDS + (complete && env.verdict === "APPROVE" ? BLOCK_STANDS_CLEAN : "")
-        : undefined
+        : blockMayStand && VCS_EVENT[env.verdict] !== "REQUEST_CHANGES"
+          ? BLOCK_MAY_STAND
+          : undefined
   const render = (
     allowSilent: boolean,
     extra: { commentable?: typeof commentable; inline?: boolean; onPr?: Set<string> } = {},
@@ -266,12 +287,15 @@ export async function postGitHubReview(
   // Silent only when nothing of ours can be standing: with an unknown account
   // and a marked review on the PR, the run posts so the account becomes known.
   const ownUnknown = !selfLogin && reviews.some((r) => BOT_REVIEW_RE.test(r.body ?? ""))
-  const silent = render(true) === "" && !own.blockStands && !ownUnknown && !reviewsUnread
+  const silent = render(true) === "" && !own.blockStands && !ownUnknown && !reviewsUnread && !blockMayStand
 
   // 3. Upsert the summary comment. A silent clean run still overwrites an
   //    earlier summary so it does not keep showing findings that are gone.
   const candidates = selfLogin ? markers.filter((c) => c.user?.login === selfLogin) : []
-  let summary = render(false)
+  // Until this run's inline comments have landed, the summary carries their findings in full:
+  // pointers only for comments already on the PR. Switched to pointers once the review lands.
+  const firstPass = () => render(false, { onPr: new Set(own.posted) })
+  let summary = firstPass()
   let botLogin = selfLogin
   const writeSummary = async (body: string) => {
     let upserted: { data: { id: number; user?: { login?: string } | null } } | undefined
@@ -304,7 +328,7 @@ export async function postGitHubReview(
     // The account became known from the comment this run wrote: read what it
     // already has on the PR, and re-render the summary if that changes it.
     own = ownState(botLogin, reviewComments, reviews)
-    const again = render(false)
+    const again = firstPass()
     if (again !== summary) {
       summary = again
       await writeSummary(summary)
@@ -363,12 +387,17 @@ export async function postGitHubReview(
     })
   // Rewrite the summary after inline comments were dropped, so every finding
   // that is not on the PR as a comment is listed there in full.
+  // A failed rewrite is reported (`postError`); the summary then still lists every finding of
+  // this run in full, so none loses its text.
   const rewriteSummary = async (extra: Parameters<typeof render>[1]) => {
     if (result.summaryCommentId === undefined) return
+    const body = render(false, extra)
+    if (body === summary) return
     try {
-      await writeSummary(render(false, extra))
-    } catch {
-      /* the failure is in the job log; the review below still records the verdict */
+      await writeSummary(body)
+      summary = body
+    } catch (e) {
+      result.postError ??= e instanceof Error ? e.message : String(e)
     }
   }
 
@@ -376,6 +405,8 @@ export async function postGitHubReview(
     const r = await create(event, comments)
     result.reviewId = r.data.id
     result.event = event
+    // The inline comments landed: their findings become pointers in the summary.
+    if (comments.length) await rewriteSummary({})
     return result
   } catch (e: any) {
     const isPositioning = isPositioningError(e)

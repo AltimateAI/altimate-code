@@ -12,6 +12,7 @@ import {
   repeatGroupId,
   publicEvidence,
   SEVERITY_ORDER,
+  ruleId,
 } from "./finding"
 import {
   type ChangedFile,
@@ -224,7 +225,7 @@ export interface CheckResult {
   ran?: boolean
   /** A relation the SQL reads has no documented columns (manifest-derived schema): its column references were not verified. */
   unresolvedColumns?: boolean
-  /** The manifest-derived schema has yml columns without `data_type` (typed as text for the engine). */
+  /** A planner type error came only from yml columns without `data_type` that the SQL reads (typed as text for the engine); the runner dropped it. */
   untypedColumns?: boolean
 }
 
@@ -668,7 +669,7 @@ function lineageBreakageLane(file: ChangedFile & { kind: string }, impact: Impac
         category: "lineage_breakage",
         title: `Model ${model} ${file.status} — ${total} downstream consumer${total !== 1 ? "s" : ""}`,
         body:
-          `\`${model}\` is ${file.status} but ${total} downstream model${total !== 1 ? "s" : ""}` +
+          `${inlineCode(model)} is ${file.status} but ${total} downstream model${total !== 1 ? "s" : ""}` +
           ` (+${impact.testCount} test${impact.testCount !== 1 ? "s" : ""}) still depend on it.` +
           (degraded ? "\n\n_No manifest available — verify the blast radius locally._" : ""),
         file: file.path,
@@ -739,7 +740,7 @@ async function semanticChangeLane(
           ? `${model}: rewrite is NOT row-equivalent — ${total} downstream consumer${total !== 1 ? "s" : ""} affected`
           : `${model}: rewrite is NOT row-equivalent`,
       body:
-        `\`${model}\` is described as a refactor but produces different results:\n` +
+        `${inlineCode(model)} is described as a refactor but produces different results:\n` +
         (diffs.length ? diffs.map((d) => `- ${d}`).join("\n") : "- output differs") +
         `\n\nConfidence: ${eq.confidence ?? "medium"}.`,
       file: file.path,
@@ -806,7 +807,9 @@ async function qualityLane(
   // parsing comparison lives in the AST engine, not this plumbing layer.
   const check = await runner.check(sql, dialect, oldSql)
   if (check.unresolvedColumns) report?.abstain?.(UNRESOLVED_COLUMNS_REASON)
-  let untypedListed = false
+  // A planner type error over yml columns with no `data_type` that this model reads is a gap
+  // in what the review knows (it typed them as text), not a fault: listed, with the fix.
+  if (check.untypedColumns) report?.abstain?.(UNTYPED_COLUMNS_REASON)
   for (const issue of check.issues ?? []) {
     // dbt-context tuning of the generic core lint ("what NOT to flag"):
     // dbt models are SELECT definitions, not standalone queries — a missing
@@ -822,18 +825,13 @@ async function qualityLane(
     // Injection rules target queries assembled from user input; a model's UNION or
     // comment is ordinary SQL.
     if (INJECTION_RULE.test(rule)) continue
-    // The engine's planner covers less than the warehouses do: a type it can't coerce or a
-    // feature it doesn't implement is a gap in the engine, not an error in the model. It is
-    // not clean either: it is an engine error (the run cannot approve), with no engine text
-    // in public output. Unresolved columns and tables are kept.
     const msg = String(issue.message ?? "")
-    if (rule === "validate" && ENGINE_LIMIT_MESSAGE.test(msg)) {
-      // Over yml columns with no `data_type` the planner's type error is a gap in what the
-      // review knows (it typed them as text), not a fault: listed, with the fix.
-      if (check.untypedColumns && PLANNING_ERROR.test(msg)) {
-        if (!untypedListed) report?.abstain?.(UNTYPED_COLUMNS_REASON)
-        untypedListed = true
-      } else report?.engineError(msg)
+    // A feature the engine does not implement is a gap in the engine, not an error in the
+    // model. It is not clean either: an engine error (the run cannot approve), with no engine
+    // text in public output. Every other planner message describes the query (a column
+    // missing from GROUP BY, UNION arity, a type mismatch) and stays a finding, as on main.
+    if (rule === "validate" && ENGINE_GAP_MESSAGE.test(msg)) {
+      report?.engineError(msg)
       continue
     }
     // SQL that does not parse (syntax or tokenization) would fail in the warehouse too: a
@@ -879,6 +877,24 @@ async function qualityLane(
   return findings
 }
 
+/** An AI finding with its model-written text masked (`maskForAi`) before it is posted or
+ *  signed: the model can echo a credential it saw. A suggested replacement that masking would
+ *  change is dropped rather than offered with a placeholder in it. */
+function maskedAiFinding(f: Finding): Finding {
+  const suggestion = f.suggestion && maskForAi(f.suggestion.replacement) === f.suggestion.replacement ? f.suggestion : undefined
+  const { suggestion: _drop, ...rest } = f
+  // A rule id that could carry words of a title masking changed falls back to the category id
+  // the lane and a replay set.
+  const title = maskForAi(f.title)!
+  return {
+    ...rest,
+    title,
+    body: maskForAi(f.body)!,
+    rule: title === f.title ? f.rule : ruleId("ai-review", f.category),
+    ...(suggestion ? { suggestion } : {}),
+  }
+}
+
 /**
  * Lexical lane — reserved-word aliases + dialect operators, detected by the
  * compiled core's `review_lexical_scan` over the raw ADDED diff lines (these
@@ -891,9 +907,19 @@ export const UNTYPED_COLUMNS_REASON =
 export const UNRESOLVED_COLUMNS_REASON =
   "column references were not checked: a relation this model reads has no columns documented in yml"
 const SYNTAX_MESSAGE = /^syntax error|\bsql parser error\b|\b(parse|syntax) error at line \d|\btokeni[sz]ation error\b|\bfailed to parse\b/i
-const ENGINE_LIMIT_MESSAGE = /^(error during planning|execution error|this feature is not implemented)/i
-/** The engine's planner rejected the SQL (a type it could not coerce, say). */
-export const PLANNING_ERROR = /^error during planning\b/i
+const ENGINE_GAP_MESSAGE = /^this feature is not implemented\b/i
+/** A planner type error the engine reports for a text (`Utf8`) value: what a yml column with
+ *  no `data_type` becomes. Arity and other planner errors do not match. */
+export function isUntypedTypeError(message: string): boolean {
+  return isTypeError(message) && /\butf8\b/i.test(message)
+}
+/** A planner error about the types of the values a function or operator received. */
+export function isTypeError(message: string): boolean {
+  return (
+    /^error during planning\b/i.test(message) &&
+    /\b(cannot coerce|coercion failed|fail to find the coerced type|no function matches)\b/i.test(message)
+  )
+}
 
 async function lexicalLane(file: ChangedFile & { kind: string }, runner: ReviewRunner): Promise<Finding[]> {
   if (!runner.lexicalScan || file.status === "deleted") return []
@@ -976,8 +1002,8 @@ async function columnBreakageLane(
         title: `${model}: could not check its downstream models for removed columns`,
         body:
           `The head's output columns could not be resolved, so whether this change removes a column that ` +
-          `${consumers.map((c) => `\`${c.name}\``).join(", ")} still read${consumers.length === 1 ? "s" : ""} could not be decided. ` +
-          `Confirm the model still outputs: ${[...oldCols].map((c) => `\`${c}\``).join(", ")}.`,
+          `${ticks(consumers.map((c) => c.name))} still read${consumers.length === 1 ? "s" : ""} could not be decided. ` +
+          `Confirm the model still outputs: ${ticks([...oldCols])}.`,
         file: file.path,
         model,
         // `unknown`: an undecided result never counts toward the warning pattern.
@@ -1008,7 +1034,7 @@ async function columnBreakageLane(
   if (!brokenBy.size) return []
 
   const detail = [...brokenBy.entries()]
-    .map(([col, models]) => `\`${col}\` → ${[...models].map((m) => `\`${m}\``).join(", ")}`)
+    .map(([col, models]) => `${inlineCode(col)} → ${ticks([...models])}`)
     .join("; ")
   return [
     makeFinding({
@@ -1361,12 +1387,14 @@ const CONSUMER_REMOVED = "dbt.manifest:removed-columns-declared-consumers"
  * warning), the warning is folded into the critical finding, which names the declared
  * consumers too. The critical one decides the verdict either way; it is the one posted.
  */
-export function foldConsumerDuplicates(findings: Finding[]): Finding[] {
+export function foldConsumerDuplicates(findings: Finding[], shown: (f: Finding) => boolean = () => true): Finding[] {
   const removedOf = (f: Finding) => {
     const r = (f.evidence?.result as { removed?: unknown } | undefined)?.removed
     return Array.isArray(r) ? r.map(String) : []
   }
-  const lineage = new Map(findings.filter((f) => f.rule === LINEAGE_REMOVED).map((f) => [f.file, f]))
+  // Only into a lineage finding that is shown: a lineage rule set to `off` must not take the
+  // declared-consumer finding (another rule) out of the comment with it.
+  const lineage = new Map(findings.filter((f) => f.rule === LINEAGE_REMOVED && shown(f)).map((f) => [f.file, f]))
   if (!lineage.size) return findings
   const folded = new Map<string, Finding>()
   const out = findings.filter((f) => {
@@ -1538,7 +1566,7 @@ async function dataDiffLane(
       category: "semantic_change",
       title: `${model}: data-diff shows output rows change vs base`,
       body:
-        `Run against the warehouse, this change produces a different result than the base on key \`${keys[0]}\`: ` +
+        `Run against the warehouse, this change produces a different result than the base on key ${inlineCode(String(keys[0]))}: ` +
         `${base} only-in-base, ${head} only-in-head, ${changed} changed` +
         (diff.summary ? ` — ${diff.summary}` : "") +
         `. Confirm the data impact is intended.`,
@@ -1623,7 +1651,7 @@ async function topologyEquivalenceLane(
     // Proven equivalent → the merge is safe; stay silent (never nitpick what's proven).
     if (eq.decided && eq.equivalent) continue
 
-    const replacedNames = replaced.map((d) => `\`${modelNameFromPath(d.path)}\``).join(", ")
+    const replacedNames = ticks(replaced.map((d) => modelNameFromPath(d.path)))
     const diffs = (eq.differences ?? []).slice(0, 6)
     const detail = eq.decided
       ? `the merged model is **NOT row-equivalent** to \`UNION ALL\` of the replaced models` +
@@ -1636,7 +1664,7 @@ async function topologyEquivalenceLane(
         category: "semantic_change",
         title: `${wName}: merges ${replaced.length} models — not proven equivalent`,
         body:
-          `\`${wName}\` replaces ${replacedNames}. This is a TOPOLOGY refactor (the new model has ` +
+          `${inlineCode(wName)} replaces ${replacedNames}. This is a TOPOLOGY refactor (the new model has ` +
           `no 1:1 base), so model-level equivalence can't check it directly. Composing the replaced ` +
           `models as \`UNION ALL\`, ${detail}\n\n` +
           `_The \`UNION ALL\` composition is inferred — if the replaced models were combined differently ` +
@@ -1692,7 +1720,7 @@ async function grainMismatchLane(ctx: ModelContext, runner: ReviewRunner): Promi
       category: "sql_correctness",
       title: `${model}: grain key conflicts with declared uniqueness`,
       body:
-        `\`${model}\` is ${how} [${actual.join(", ")}], but it declares uniqueness on ` +
+        `${inlineCode(model)} is ${how} [${actual.join(", ")}], but it declares uniqueness on ` +
         `[${pk.join(", ")}] (contract / unique test). Column(s) [${extra.join(", ")}] are in the ` +
         `grain but not the declared key, so the model can emit multiple rows per declared key — ` +
         `the uniqueness test will fail or the dedup keeps the wrong row. Align the GROUP BY / ` +
@@ -1731,7 +1759,7 @@ async function missingGrainTestLane(ctx: ModelContext, runner: ReviewRunner): Pr
       category: "test_coverage",
       title: `${model}: new model has no uniqueness/grain test`,
       body:
-        `\`${model}\` is a new grain-bearing model but declares no \`unique\` / ` +
+        `${inlineCode(model)} is a new grain-bearing model but declares no \`unique\` / ` +
         `\`unique_combination_of_columns\` test (and no contract primary key). Without a grain ` +
         `assertion, a fan-out or wrong-dedup bug silently doubles rows and no test catches it. ` +
         `Add a uniqueness test on the model's grain so the contract is enforced in CI.`,
@@ -2225,15 +2253,15 @@ async function siblingConsistencyLane(ctxs: ModelContext[], runner: ReviewRunner
       const key = `${m.file}|${u}`
       if (seen.has(key)) continue
       seen.add(key)
-      const others = models.filter((x) => x.file !== m.file).map((x) => `\`${x.model}\``)
+      const others = models.filter((x) => x.file !== m.file).map((x) => inlineCode(x.model))
       out.push(
         makeFinding({
           severity: clampSeverity("sql_correctness", "warning", "medium"),
           category: "sql_correctness",
-          title: `${m.model}: filters \`${u}\` differently from sibling model(s)`,
+          title: `${m.model}: filters ${inlineCode(u)} differently from sibling model(s)`,
           body:
-            `\`${m.model}\` reads \`${u}\` but does not filter it on [${missing.join(", ")}], while sibling ` +
-            `model(s) ${others.join(", ")} (also reading \`${u}\` in this PR) do. A missing row filter silently ` +
+            `${inlineCode(m.model)} reads ${inlineCode(u)} but does not filter it on [${missing.join(", ")}], while sibling ` +
+            `model(s) ${others.join(", ")} (also reading ${inlineCode(u)} in this PR) do. A missing row filter silently ` +
             `leaks rows. Confirm the difference is intentional, or apply the same predicate.`,
           file: m.file,
           model: m.model,
@@ -2333,11 +2361,11 @@ async function piiClassifyLane(
       makeFinding({
         severity: clampSeverity("pii_exposure", severity, highConfidence ? "high" : "medium"),
         category: "pii_exposure",
-        title: `${model}: exposes ${p.classification} column \`${p.column}\``,
+        title: `${model}: exposes ${p.classification} column ${inlineCode(p.column)}`,
         body:
-          `This change surfaces a **${p.classification}**-classified column \`${p.column}\` ` +
+          `This change surfaces a **${p.classification}**-classified column ${inlineCode(p.column)} ` +
           `(confidence ${(p.confidence * 100).toFixed(0)}%). Confirm masking / access policy before merging to a non-restricted schema` +
-          (p.masking ? `; suggested masking: \`${p.masking}\`.` : ".") +
+          (p.masking ? `; suggested masking: ${inlineCode(p.masking)}.` : ".") +
           (unanalysed ? PII_UNDECIDED_BASE_UNANALYSED : ""),
         file: file.path,
         model,
@@ -2400,7 +2428,7 @@ function piiLaneFinding(
       category: "pii_exposure",
       title: `${model}: exposes PII column${columns.length !== 1 ? "s" : ""} (${columns.join(", ")})`,
       body:
-        `This model surfaces PII-classified column(s): ${columns.map((c) => `\`${c}\``).join(", ")}.` +
+        `This model surfaces PII-classified column(s): ${ticks(columns)}.` +
         ` Confirm masking/access policy before merging to a non-restricted schema.` +
         (undecided ? undecidedWhy : ""),
       file: file.path,
@@ -2802,12 +2830,11 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   // bypass whenever the forced tier matched the classifier's result.
   const tier = input.forceTier ?? classifiedTier
   const tierForced = input.forceTier !== undefined
+  // Sorted: the envelope and the comment must not depend on the order the files arrived in.
+  const classifierReasons = [...tierResult.reasons].sort()
   const tierReasons = tierForced
-    ? [
-        `forced via --force-tier=${input.forceTier} (classifier said ${classifiedTier})`,
-        ...tierResult.reasons,
-      ]
-    : tierResult.reasons
+    ? [`forced via --force-tier=${input.forceTier} (classifier said ${classifiedTier})`, ...classifierReasons]
+    : classifierReasons
 
   const reviewers = knownReviewers(input.config.reviewers).lanes
   const lanes = new Set(reviewers.length ? reviewers : TIER_LANES[tier])
@@ -3316,8 +3343,10 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     const sets = await Promise.all(
       snapshots.map(async (file) => {
         try {
-          const [oldSql, newSql] = await Promise.all([getContent?.(file.oldPath ?? file.path, "old"), getContent?.(file.path, "new")])
-          // A side that could not be read leaves the snapshot not reviewed, not clean.
+          // A side that could not be read (or whose read threw) leaves the snapshot not reviewed,
+          // not clean: an unreadable file, never an internal error.
+          const read = (p: string, side: "old" | "new") => Promise.resolve(getContent?.(p, side)).catch(() => undefined)
+          const [oldSql, newSql] = await Promise.all([read(file.oldPath ?? file.path, "old"), read(file.path, "new")])
           if (getContent) {
             if (oldSql === undefined) failedFile(file, undefined, "base")
             if (newSql === undefined) failedFile(file, undefined, "head")
@@ -3367,8 +3396,20 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
         })
         return []
       }
-      for (const path of new Set(hits.map((h) => h.path)))
-        if (!texts.has(path)) texts.set(path, (await Promise.resolve(getContent?.(path, "new")).catch(() => undefined)) ?? "")
+      for (const path of new Set(hits.map((h) => h.path))) {
+        if (texts.has(path)) continue
+        const text = await Promise.resolve(getContent?.(path, "new")).catch(() => undefined)
+        // A variant that cannot be read leaves its keywords unknown: listed, not read as empty.
+        if (text === undefined) {
+          unverified.push({
+            path: file.path,
+            reason: "a variant of this macro's `adapter.dispatch` could not be read, so the keywords it passes were not checked",
+            kind: "abstained",
+          })
+          return []
+        }
+        texts.set(path, text)
+      }
     }
     return dispatchKwargFindings(file, newSql, (name) => [...texts.values()].flatMap((t) => dispatchVariants(t, name)))
   }
@@ -3761,7 +3802,7 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   // The regex portability catalog defers to core for these (single source);
   // regex still covers functions core didn't flag (dialect-suppressed / not in
   // core's set) plus reserved words / types / operators that L033 doesn't do.
-  const flat = foldConsumerDuplicates(all.flat())
+  const flat = foldConsumerDuplicates(all.flat(), (f) => ruleTier(f.rule, input.config.rules, dialect) !== "off")
   // An undecided (unknown-confidence) finding never stands in for another: it
   // may not block, so a regex twin it dropped could hide a blocking exposure.
   const schemaPiiFiles = new Set(
@@ -4101,14 +4142,32 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   } else if (!input.aiReview) {
     aiStatus = { state: "skipped", reason: input.aiDisabledReason ?? "disabled" }
   } else {
-    const aiFiles: AiReviewFile[] = [...ctxByPath.values()].map((ctx) => ({
-      path: ctx.file.path,
-      status: ctx.file.status,
-      model: modelNameFromPath(ctx.file.path),
-      kind: ctx.file.kind,
-      diff: ctx.file.diff,
-      sql: ctx.engineNewSql ?? ctx.newSql,
-    }))
+    // Never sent to the provider by any lane, whatever its kind: a file that is a symlink or
+    // resolves through one (a working-tree read follows it, so its content can be another file's:
+    // `profiles.yml`, a key), a file renamed from a credential name, and a file whose content
+    // holds key material. Listed in `ai.notSent`; the deterministic lanes read them as before.
+    const notSent = new Set<string>()
+    const sendable = async (f: { path: string; oldPath?: string }, texts: Array<string | undefined>) => {
+      const withheld =
+        (!!f.oldPath && mayHoldCredentials(f.oldPath)) ||
+        texts.some((t) => holdsCredentials(t)) ||
+        (!!input.isSymlink && (await input.isSymlink(f.path).catch(() => true)))
+      if (withheld) notSent.add(f.path)
+      return !withheld
+    }
+    const aiFiles: AiReviewFile[] = []
+    for (const ctx of ctxByPath.values()) {
+      const sql = ctx.engineNewSql ?? ctx.newSql
+      if (!(await sendable(ctx.file, [ctx.file.diff, sql, ctx.newSql]))) continue
+      aiFiles.push({
+        path: ctx.file.path,
+        status: ctx.file.status,
+        model: modelNameFromPath(ctx.file.path),
+        kind: ctx.file.kind,
+        diff: ctx.file.diff,
+        sql,
+      })
+    }
     // Macros, data tests, snapshots, yml and seeds carry defects no model diff shows.
     // Seeds go as a diff only: the full CSV is data, not logic. Their text is masked
     // (URL userinfo, credential-shaped values) before it leaves for the provider.
@@ -4122,9 +4181,9 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     const contents = await Promise.all(
       supporting.map((f) => (f.kind === "seed" ? undefined : getContent?.(f.path, "new")?.catch(() => undefined))),
     )
-    supporting.forEach((f, i) =>
-      aiFiles.push({ path: f.path, status: f.status, model: modelNameFromPath(f.path), kind: f.kind, diff: maskForAi(f.diff), sql: maskForAi(contents[i]) }),
-    )
+    for (const [i, f] of supporting.entries())
+      if (await sendable(f, [f.diff, contents[i]]))
+        aiFiles.push({ path: f.path, status: f.status, model: modelNameFromPath(f.path), kind: f.kind, diff: maskForAi(f.diff), sql: maskForAi(contents[i]) })
     // Opt-in kinds no rule lane reads (`otherFiles`, `pythonFiles`; both off by default): masked
     // (`maskOptInFile`, stricter than for dbt files) and new side only, the diff's added and
     // context lines and the head content, so a PR that removes a secret from such a file does
@@ -4170,10 +4229,9 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
         }),
       ),
     )
-    optIn.forEach(({ f, kind }, i) => {
+    for (const [i, { f, kind }] of optIn.entries()) {
       const sql = optInContents[i]
-      // A file whose content holds a private or service-account key is never sent.
-      if (holdsCredentials(sql) || holdsCredentials(f.diff)) return
+      if (!(await sendable(f, [f.diff, sql]))) continue
       aiFiles.push({
         path: f.path,
         status: f.status,
@@ -4182,7 +4240,7 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
         diff: maskOptInFile(newSideDiff(f.diff)),
         sql: maskOptInFile(sql),
       })
-    })
+    }
     // Engine calls the AI lane makes (context cards, verifier tools) are
     // advisory: a failure there is the lane's, never an engine error of the
     // review, so it cannot make the run unapprovable. Counted here and taken
@@ -4191,7 +4249,7 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     // Cards only for the files the lane will send (its file cap, or the
     // per-kind quotas in coverage mode); coverage is marked after it answers.
     const laneFiles = aiLaneFiles(aiFiles, input.aiSwitches)
-    if (input.aiContextCard && anyManifest) await attachContextCards(laneFiles, input.runner)
+    const cardsFailed = input.aiContextCard && anyManifest ? await attachContextCards(laneFiles, input.runner) : 0
     const context = input.aiGraphContext ? await aiGraphContext(aiFiles.map((f) => f.path), input.runner, getContent) : undefined
     // Paths of the files the PR changes, for the test-gap list and the verifier's test files:
     // never the user's exclusions or a credential-named file.
@@ -4218,6 +4276,7 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
           grepFiles: input.grepFiles,
           isSymlink: input.isSymlink,
           prTestFiles: prFiles,
+          pythonTests: switchOn("pythonFiles", input.aiSwitches),
           readFile: async (p, side) => getContent?.(p, side),
           ...(input.conventions?.length ? { conventions: conventionTexts(input.conventions) } : {}),
           compiledSql: async (p, side) => {
@@ -4285,7 +4344,7 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
       const deterministicIds = new Set(merged.map((f) => f.id))
       for (const f of aiFindings) {
         if (deterministicIds.has(f.id)) continue
-        merged.push(f.severity === "critical" ? { ...f, severity: "warning" } : f)
+        merged.push(maskedAiFinding(f.severity === "critical" ? { ...f, severity: "warning" } : f))
       }
     } catch (err) {
       // A failed AI lane must never fail the review — but it must say so.
@@ -4295,6 +4354,9 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     } finally {
       clearTimeout(laneTimer)
     }
+    if (notSent.size && aiStatus) aiStatus = { ...aiStatus, notSent: [...notSent].sort() }
+    // Only for a lane that sent something: a skipped lane used no card.
+    if (cardsFailed && aiStatus && aiStatus.state !== "skipped") aiStatus = { ...aiStatus, cardsFailed }
     // Every convention file found at the base commit, loaded or skipped, whatever the lane did.
     if (input.conventionRecords?.length && aiStatus) aiStatus = { ...aiStatus, conventions: input.conventionRecords }
     aiEngineFailures = engineFailureDelta(failuresBefore, engineFailureCounts(input.runner))
@@ -4310,7 +4372,11 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   )
   const minSev = SEVERITY_ORDER[input.config.severityThreshold]
   // The not-posted list applies only where the AI lane reviewed the file (a call that answered).
-  if (aiStatus?.state === "ok" && input.rulesOff?.ids.size) notPostedOn = new Set(aiReviewed)
+  // A file the model saw cut is not one it reviewed whole: the list does not apply there.
+  if (aiStatus?.state === "ok" && input.rulesOff?.ids.size) {
+    const cut = new Set(aiStatus.truncated ?? [])
+    notPostedOn = new Set([...aiReviewed].filter((p) => !cut.has(p)))
+  }
   // A line the model names is checked against the file's diff before it may be posted inline: a
   // line outside every hunk (or past the end of the file) keeps its place in the summary only.
   const hunkLines = new Map(scopedFiles.map((f) => [f.path, scanDiffLines(f.diff).commentable]))
@@ -4333,7 +4399,8 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   // sent (an AI finding never merges into a rule finding's comment, see
   // `mergeRepeats`), nor a file whose name or text can hold credentials (the
   // AI lane's screen).
-  const screenedOut = (p: string) => mayHoldCredentials(p) || (laneText.get(p) ?? []).some((t) => holdsCredentials(t))
+  const screenedOut = (p: string) =>
+    mayHoldCredentials(p) || !!aiStatus?.notSent?.includes(p) || (laneText.get(p) ?? []).some((t) => holdsCredentials(t))
   const ruleCandidates = findings.filter(
     (f) => findingOrigin(f) === "catalog" && f.severity !== "critical" && !screenedOut(f.file),
   )
@@ -4447,7 +4514,7 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
 
   // Coverage ledger: every changed file the review did not look at, and why.
   // First reason per path wins; `unverified` entries are always kept.
-  const sortedUnverified = unverified.sort((a, b) => a.path.localeCompare(b.path))
+  const sortedUnverified = unverified.sort((a, b) => a.path.localeCompare(b.path) || (a.reason < b.reason ? -1 : a.reason > b.reason ? 1 : 0))
   // An outside-project file the AI lane reviewed is not "outside the dbt project, not reviewed".
   const aiReviewedSet = new Set(aiReviewedOutside)
   const inputNotReviewed = (input.scope?.notReviewed ?? []).filter((n) => !aiReviewedSet.has(n.path))
@@ -4467,7 +4534,9 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
       : []),
   ]
   const seen = new Set<string>()
-  const notReviewed = ledger.filter((e) => !seen.has(e.path) && !!seen.add(e.path))
+  const byPathReason = (a: NotReviewed, b: NotReviewed) =>
+    a.path < b.path ? -1 : a.path > b.path ? 1 : a.reason < b.reason ? -1 : a.reason > b.reason ? 1 : 0
+  const notReviewed = ledger.filter((e) => !seen.has(e.path) && !!seen.add(e.path)).sort(byPathReason)
   notReviewed.push(...sortedUnverified)
   const envelope = buildEnvelope({
     engineErrors: engineErrors.length ? engineErrors : undefined,

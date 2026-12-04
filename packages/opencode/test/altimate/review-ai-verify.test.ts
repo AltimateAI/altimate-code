@@ -1142,15 +1142,33 @@ describe("runAiVerify: the bounded tool loop", () => {
       }),
     )
     expect(await defs.read_file.run({ path: "transform/integration_tests/models/test_override.sql" })).toBe("1: select 1")
-    expect(await defs.read_file.run({ path: "transform/tests/unit/test_fct.py" })).toBe("1: select 1")
-    // The old side of a test file is not readable: a removed secret stays out.
-    expect(await defs.read_file.run({ path: "transform/tests/unit/test_fct.py", side: "old" })).toStartWith("not available: the old side")
-    for (const p of ["transform/deploy/docker-compose.yml", "airflow/tests/test_load.py", ".github/workflows/ci.yml", "transform/tests/.env.test"])
+    // A Python test is an opt-in file: not readable with `pythonFiles` off (the default).
+    for (const p of ["transform/deploy/docker-compose.yml", "airflow/tests/test_load.py", ".github/workflows/ci.yml", "transform/tests/.env.test", "transform/tests/unit/test_fct.py"])
       expect(await defs.read_file.run({ path: p })).toStartWith("not available: outside review scope")
-    expect(read).toEqual([
-      ["transform/integration_tests/models/test_override.sql", "new"],
-      ["transform/tests/unit/test_fct.py", "new"],
-    ])
+    expect(read).toEqual([["transform/integration_tests/models/test_override.sql", "new"]])
+  })
+
+  test("PR test files: dbt files only; a Python test only with `pythonFiles` on, masked as an opt-in file", async () => {
+    const token = "TOKEN = " + JSON.stringify("Ab9" + "x".repeat(10) + "Zq7" + "y".repeat(10))
+    const ev = (pythonTests: boolean) =>
+      verifierTools(
+        evidence({
+          files: [FILE],
+          prTestFiles: ["tests/fixtures/u.txt", "tests/run_test.sh", "tests/data.json", "tests/test_x.py", "tests/assert_x.yml"],
+          pythonTests,
+          readFile: async () => token,
+        }),
+      )
+    const off = ev(false)
+    for (const p of ["tests/fixtures/u.txt", "tests/run_test.sh", "tests/data.json", "tests/test_x.py"])
+      expect(await off.read_file.run({ path: p })).toStartWith("not available: outside review scope")
+    expect(await off.read_file.run({ path: "tests/assert_x.yml" })).toStartWith("1: ")
+    const on = ev(true)
+    const py = await on.read_file.run({ path: "tests/test_x.py" })
+    expect(py).toStartWith("1: ")
+    expect(py).not.toContain("x".repeat(10))
+    // The old side of a test file is not readable: a removed secret stays out.
+    expect(await on.read_file.run({ path: "tests/test_x.py", side: "old" })).toStartWith("not available: the old side")
   })
 
   test("a test-coverage candidate lists the PR's readable test files, one sanitised path per line; other candidates don't", () => {

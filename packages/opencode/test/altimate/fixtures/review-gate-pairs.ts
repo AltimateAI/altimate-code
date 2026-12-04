@@ -40,6 +40,22 @@ const typo = (k: number) => {
   }
   return { base, head }
 }
+// A model that drops a column from GROUP BY but still selects it: fails on every warehouse.
+const NONAGG = (n: number) => MART(n).replace("    customer_id,\n", "    customer_id,\n    status,\n")
+// `misc` has one yml column without `data_type`; no model under review reads it.
+const UNTYPED_ELSEWHERE = YML + "  - name: misc\n    columns:\n      - name: code\n        data_type: varchar\n      - name: label\n"
+const MISC = "select 'a' as code, 'b' as label\n"
+// `stg_orders.amount` documented without `data_type`.
+const AMOUNT_UNTYPED = YML.replace("      - name: amount\n        data_type: numeric\n", "      - name: amount\n")
+const groupBy = (k: number, yml: string) => {
+  const base: Record<string, string> = { ...common, "models/schema.yml": yml, "models/marts/misc.sql": MISC }
+  const head: Record<string, string> = {}
+  for (let i = 0; i < k; i++) {
+    base[`models/marts/r${i}.sql`] = MART(i)
+    head[`models/marts/r${i}.sql`] = NONAGG(i)
+  }
+  return { base, head }
+}
 const predicates = (k: number) => {
   const base: Record<string, string> = { ...common }
   const head: Record<string, string> = {}
@@ -81,6 +97,25 @@ export const GATE_PAIRS: GatePair[] = [
     branch: "APPROVE",
     why: "manifest-only \"table not found\" dropped; the model is listed as not fully verified (round1/unlisted-changes.md)",
   },
+  { id: "column missing from GROUP BY, one model", ...groupBy(1, YML), main: "COMMENT", branch: "COMMENT" },
+  { id: "column missing from GROUP BY, three models", ...groupBy(3, YML), main: "REQUEST_CHANGES", branch: "REQUEST_CHANGES" },
+  { id: "column missing from GROUP BY, one model, an unrelated yml column untyped", ...groupBy(1, UNTYPED_ELSEWHERE), main: "COMMENT", branch: "COMMENT" },
+  { id: "column missing from GROUP BY, three models, an unrelated yml column untyped", ...groupBy(3, UNTYPED_ELSEWHERE), main: "REQUEST_CHANGES", branch: "REQUEST_CHANGES" },
+  {
+    id: "column missing from GROUP BY next to a sum of an untyped column",
+    base: { ...common, "models/schema.yml": AMOUNT_UNTYPED, "models/marts/rev.sql": REV() },
+    head: { "models/marts/rev.sql": REV().replace("    customer_id,\n", "    customer_id,\n    status,\n") },
+    main: "COMMENT",
+    branch: "COMMENT",
+  },
+  {
+    id: "sum of a column documented without data_type",
+    base: { ...common, "models/schema.yml": AMOUNT_UNTYPED, "models/marts/rev.sql": REV() },
+    head: { "models/marts/rev.sql": REV().replace("    sum(amount) as revenue\n", "    sum(amount) as revenue,\n    count(*) as orders\n") },
+    main: "COMMENT",
+    branch: "APPROVE",
+    why: "a planner type error over a yml column without `data_type` is listed as not fully verified (round1/unlisted-changes.md)",
+  },
 ]
 
 /** dbt-like compile of the pairs' Jinja (refs and sources to Snowflake relations). */
@@ -99,7 +134,8 @@ function manifest(files: Record<string, string>): unknown {
   const columnsOf = (name: string) => {
     const block = yml.split(/\n  - name: /).find((b) => b.startsWith(name + "\n"))
     const cols: Record<string, unknown> = {}
-    for (const m of (block ?? "").matchAll(/- name: (\w+)\n\s+data_type: (\w+)/g)) cols[m[1]] = { name: m[1], data_type: m[2] }
+    for (const m of (block ?? "").matchAll(/- name: (\w+)(?:\n\s+data_type: (\w+))?/g))
+      cols[m[1]] = m[2] ? { name: m[1], data_type: m[2] } : { name: m[1] }
     return cols
   }
   for (const [p, sql] of Object.entries(files)) {

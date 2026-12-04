@@ -265,6 +265,12 @@ async function listBlobs(gitRoot: string, head?: string): Promise<string[]> {
  * unusable pattern in `invalid`. Reasons are fixed sentences: a git or file
  * system error goes to the job log through `reportFailure`, never into them.
  */
+/** A list file larger than this is not scanned: a configured pattern can take time that grows
+ *  with the square of the text it scans. */
+export const CONSUMER_LIST_FILE_MAX_CHARS = 128_000
+/** All list files of one side are scanned within this time; the rest are not scanned. */
+export const CONSUMER_LIST_SCAN_MS = 20_000
+
 export async function loadConsumerLists(opts: {
   configs: ConsumerColumnListConfig[]
   gitRoot: string
@@ -272,7 +278,12 @@ export async function loadConsumerLists(opts: {
   read: (repoRelPath: string) => Promise<string | undefined>
   /** Which side of the PR is read, for the job log. */
   side?: "head" | "base"
+  /** Overrides for tests. */
+  maxChars?: number
+  scanMs?: number
 }): Promise<ConsumerListLoad> {
+  const maxChars = opts.maxChars ?? CONSUMER_LIST_FILE_MAX_CHARS
+  const deadline = Date.now() + (opts.scanMs ?? CONSUMER_LIST_SCAN_MS)
   const lists: ConsumerColumnList[] = []
   const invalid: string[] = []
   const side = opts.side ?? "head"
@@ -315,7 +326,14 @@ export async function loadConsumerLists(opts: {
       continue
     }
     if (!files.length) invalid.push(`${entry}: the files pattern matches no file`)
+    // Files over the size cap or past the scan budget: the check abstains on them (listed).
+    let oversized = 0
+    let late = 0
     for (const file of files) {
+      if (Date.now() > deadline) {
+        late++
+        continue
+      }
       let content: string | undefined
       let readError: unknown
       try {
@@ -331,8 +349,15 @@ export async function loadConsumerLists(opts: {
         fail("consumerColumnLists.read", "a list file could not be read, so its lists were not checked; see the job log", readError, file)
         continue
       }
+      if (content.length > maxChars) {
+        oversized++
+        continue
+      }
       for (const l of findColumnLists(content, re, { model: cfg.model })) lists.push({ path: file, model: cfg.model, content, ...l })
     }
+    if (oversized)
+      invalid.push(`${entry}: ${oversized} matched file(s) over ${Math.round(maxChars / 1000)} KB were not scanned, so their lists were not checked`)
+    if (late) invalid.push(`${entry}: ${late} matched file(s) were not scanned within the time budget, so their lists were not checked`)
   }
   const errors = [...failures].map(([method, f]) => ({ method, ...f, category: "file_unreadable" as const }))
   return { lists, errors, invalid }

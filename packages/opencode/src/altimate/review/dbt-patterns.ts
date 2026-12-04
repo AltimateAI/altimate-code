@@ -5,6 +5,10 @@ import { type Finding, type Severity, type ReviewCategory, makeFinding } from ".
 import { type ChangedFile, fileKind, walkDiffLines } from "./diff-filter"
 import { type Rubric, clampSeverity, exclusionReason } from "./rubric"
 import { evaluateCatalog, selectItemColumns, stripLiterals, type CatalogContext } from "./rule-catalog"
+import { codeSpan } from "./format"
+
+/** A name or value from the PR as one inline code span (whitespace and control characters folded). */
+const cs = (x: unknown) => codeSpan(String(x).replace(/[\u0000-\u001f\u007f\s]+/g, " ").trim())
 
 /** Local copy to avoid a cycle with orchestrate.ts. */
 function modelNameFromPath(p: string): string {
@@ -373,9 +377,9 @@ const detectDedupLoadTimestamp: Detector = (c) => {
     return makeFinding({
       severity: "suggestion",
       category: "dedup",
-      title: `${c.model}: dedup ordered only by load timestamp \`${col}\``,
+      title: `${c.model}: dedup ordered only by load timestamp ${cs(col)}`,
       body:
-        `\`row_number()\` is ordered only by \`${col}\`. Rows loaded in the same batch share it, so which version survives is ` +
+        `\`row_number()\` is ordered only by ${cs(col)}. Rows loaded in the same batch share it, so which version survives is ` +
         "arbitrary and can change between runs. Order by the source's own change time first and add a unique tie-breaker.",
       file: c.file.path,
       model: c.model,
@@ -1922,16 +1926,16 @@ export function detectSchemaYmlPatterns(
     const title = attributed
       ? `${filename}: ${r.test} test removed from ${locKey}`
       : modelLevel
-        ? `${filename}: model-level ${r.test} test removed from \`${r.model}\``
+        ? `${filename}: model-level ${r.test} test removed from ${cs(r.model)}`
         : `${filename}: ${r.test} data test removed`
 
     let bodyLead: string
     if (attributed) {
-      bodyLead = `The \`${r.test}\` data test was removed from column \`${r.column}\` on model \`${r.model}\`. `
+      bodyLead = `The ${cs(r.test)} data test was removed from column ${cs(r.column)} on model ${cs(r.model)}. `
     } else if (modelLevel) {
-      bodyLead = `A model-level \`${r.test}\` test was removed from \`${r.model}\`. `
+      bodyLead = `A model-level ${cs(r.test)} test was removed from ${cs(r.model)}. `
     } else {
-      bodyLead = `A \`${r.test}\` data test was removed from this schema file. `
+      bodyLead = `A ${cs(r.test)} data test was removed from this schema file. `
     }
     let bodyRationale: string
     if (isUniquenessSignal) {
@@ -1941,7 +1945,7 @@ export function detectSchemaYmlPatterns(
         `the test, or explicitly document why the grain no longer needs to be unique on this column.`
     } else if (notNullOnLikelyPK) {
       bodyRationale =
-        `Removing \`not_null\` on what looks like an identifier column (\`${r.column}\`) means nulls ` +
+        `Removing \`not_null\` on what looks like an identifier column (${cs(r.column)}) means nulls ` +
         `will slip through into downstream joins and aggregates. Restore the test unless the column ` +
         `is genuinely nullable now.`
     } else {
@@ -1961,7 +1965,7 @@ export function detectSchemaYmlPatterns(
       summaryEmitted = true
       const distinctModels = [...new Set(removals.map((x) => x.model).filter(Boolean))]
       const modelClause = distinctModels.length
-        ? ` on model(s) ${distinctModels.map((m) => `\`${m}\``).join(", ")}`
+        ? ` on model(s) ${distinctModels.map((m) => cs(m)).join(", ")}`
         : ""
       // Scoped to THIS schema file — the removals loop counts the current
       // file's removals only, not the PR's aggregate. Wording was previously
@@ -2021,15 +2025,15 @@ export function detectSchemaYmlPatterns(
   for (const g of grainGaps) {
     const filename = file.path.split("/").pop()
     const recommendation = g.contractEnforced
-      ? `Add \`constraints: [{type: not_null}]\` to \`${g.column}\` on \`${g.model}\` (contract is \`enforced: true\` so the constraint is enforced at write-time).`
-      : `Add \`not_null\` to \`${g.column}\`'s \`data_tests:\` on \`${g.model}\` (contract is not enforced, so a \`constraints:\` entry would be inert — use a data_test).`
+      ? `Add \`constraints: [{type: not_null}]\` to ${cs(g.column)} on ${cs(g.model)} (contract is \`enforced: true\` so the constraint is enforced at write-time).`
+      : `Add \`not_null\` to ${cs(g.column)}'s \`data_tests:\` on ${cs(g.model)} (contract is not enforced, so a \`constraints:\` entry would be inert — use a data_test).`
     findings.push(
       makeFinding({
         severity: "suggestion",
         category: "test_coverage",
-        title: `${filename}: grain column \`${g.column}\` in unique_combination_of_columns lacks \`not_null\` on \`${g.model}\``,
+        title: `${filename}: grain column ${cs(g.column)} in unique_combination_of_columns lacks \`not_null\` on ${cs(g.model)}`,
         body:
-          `The \`unique_combination_of_columns\` test on \`${g.model}\` names \`${g.column}\` as a grain key, but no \`not_null\` ` +
+          `The \`unique_combination_of_columns\` test on ${cs(g.model)} names ${cs(g.column)} as a grain key, but no \`not_null\` ` +
           `coverage is declared for it (either as a \`constraints:\` entry on a contracted model, or as a \`data_tests: [not_null]\` ` +
           `on a view). The uniqueness test still catches duplicates (rows with NULL keys group together), but nothing stops NULL ` +
           `grain keys themselves, and as an incremental \`unique_key\` a NULL never matches on merge, so those rows are re-inserted every run. ` +

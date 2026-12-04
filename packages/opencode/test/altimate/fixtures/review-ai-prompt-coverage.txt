@@ -251,8 +251,7 @@ models:
 ### seeds/codes.csv (modified, seed CSV)
 Diff:
 ```diff
-+US,United States
-
+… (seed data rows omitted: 1 changed and 0 unchanged row(s) not sent; 1 row(s) added and 0 removed in this diff)
 ```
 
 ### dbt_project.yml (modified, project config)
@@ -549,8 +548,7 @@ models:
 ### seeds/codes.csv (modified, seed CSV)
 Diff:
 ```diff
-+US,United States
-
+… (seed data rows omitted: 1 changed and 0 unchanged row(s) not sent; 1 row(s) added and 0 removed in this diff)
 ```
 
 ### dbt_project.yml (modified, project config)

@@ -529,7 +529,7 @@ export async function incrementalFindings(input: IncrementalInput): Promise<Find
   if (gap && (isNew || /contract|on_table_exists|materialized/i.test(addedText)))
     out.push(
       finding(input, "non-atomic-table-replace", "suggestion", "materialization", "table is unavailable while it rebuilds",
-        `On ${input.dialect}, \`on_table_exists='${cfg.onTableExists}'\` ${gap}. ` +
+        `On ${input.dialect}, ${inlineCode(`on_table_exists='${cfg.onTableExists}'`)} ${gap}. ` +
           `Readers outside dbt${input.hasExposures ? " (this model has exposures)" : ""} can hit that window; ` +
           "`on_table_exists='rename'` swaps the table in at the end.",
         addedLine(/on_table_exists|contract|materialized/i)),
@@ -567,7 +567,7 @@ export function snapshotFindings(input: {
   const strategy = (after.strategy !== undefined ? unquote(after.strategy) : String(input.manifestConfig?.strategy ?? "")).toLowerCase()
   if (changed.length)
     out.push(
-      finding(input, "snapshot-tracking-change", "warning", "materialization", `snapshot ${changed.map((k) => `\`${k}\``).join(" and ")} changed`, TRACKING_BODY),
+      finding(input, "snapshot-tracking-change", "warning", "materialization", `snapshot ${changed.map(inlineCode).join(" and ")} changed`, TRACKING_BODY),
     )
   else if (strategy === "check" && bodyTokens(input.oldSql) !== bodyTokens(input.newSql)) {
     const mentioned = PLAN_RE.test(input.prText) && !blocks("snapshot-logic-no-plan", input.blockingRules)
@@ -630,7 +630,7 @@ export function snapshotYmlFindings(
     if (changed.length)
       out.push(
         finding({ file, model: name }, "snapshot-tracking-change", "warning", "materialization",
-          `snapshot ${changed.map((k) => `\`${k}\``).join(" and ")} changed`, TRACKING_BODY),
+          `snapshot ${changed.map(inlineCode).join(" and ")} changed`, TRACKING_BODY),
       )
   }
   return out

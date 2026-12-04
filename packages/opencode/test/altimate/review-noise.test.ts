@@ -858,7 +858,8 @@ describe("postGitHubReview", () => {
       ],
     })
     const r = await postGitHubReview(env, { ...target, actions: true }, octo)
-    expect(summaryCalls).toEqual(["update 42"])
+    // The summary is edited twice: in full until the inline review lands, then with pointers.
+    expect(summaryCalls).toEqual(["update 42", "update 42"])
     expect(r.inlineSkippedAsPosted).toBe(1)
     expect(reviewCalls[0].comments.map((c: { path: string; line: number }) => `${c.path}:${c.line}`)).toEqual(["models/late.sql:5"])
     // This bot's latest review on page two carries the same headline: no new review.
@@ -998,19 +999,20 @@ describe("postGitHubReview", () => {
     }
     const app = fakeOcto(planted)
     const r = await postGitHubReview(env, target, app.octo)
-    expect(app.summaryCalls).toEqual(["create"])
+    // Created in full; edited to pointers once the inline review landed.
+    expect(app.summaryCalls).toEqual(["create", "update 1"])
     expect(r.inlineSkippedAsPosted).toBe(0)
     expect(app.reviewCalls[0].comments.map((c: { line: number }) => c.line)).toEqual([3])
     // A PAT run: only the authenticated account's summary is updated.
     const pat = fakeOcto({ ...planted, self: "local-dev" })
     await postGitHubReview(env, target, pat.octo)
-    expect(pat.summaryCalls).toEqual(["create"])
+    expect(pat.summaryCalls).toEqual(["create", "update 1"])
     const own = fakeOcto({
       issueComments: [{ id: 8, body: `${REVIEW_MARKER}\nmine`, user: { login: "local-dev", type: "User" } }],
       self: "local-dev",
     })
     await postGitHubReview(env, target, own.octo)
-    expect(own.summaryCalls).toEqual(["update 8"])
+    expect(own.summaryCalls).toEqual(["update 8", "update 8"])
   })
 
   test("a transient `/user` failure retries once, then fails the post rather than duplicating the summary", async () => {
@@ -1019,7 +1021,7 @@ describe("postGitHubReview", () => {
     // One 502, then the PAT's own login: its summary is updated in place.
     const once = fakeOcto({ ...mine, selfErrors: [502] })
     await postGitHubReview(env, target, once.octo)
-    expect(once.summaryCalls).toEqual(["update 8"])
+    expect(once.summaryCalls).toEqual(["update 8", "update 8"])
     // Two failures: nothing is created or posted.
     const twice = fakeOcto({ ...mine, selfErrors: [502, 503] })
     await expect(postGitHubReview(env, target, twice.octo)).rejects.toThrow()
@@ -1037,22 +1039,22 @@ describe("postGitHubReview", () => {
     // other bot's marker is left alone, and its finding markers suppress nothing.
     const alone = fakeOcto({ issueComments: [other], reviewComments: [{ body: first.body, user: { login: "other-app[bot]" } }] })
     const r = await postGitHubReview(env, actions, alone.octo)
-    expect(alone.summaryCalls).toEqual(["create"])
+    expect(alone.summaryCalls).toEqual(["create", "update 1"])
     expect(r.inlineSkippedAsPosted).toBe(0)
     expect(alone.reviewCalls[0].comments.map((c: { line: number }) => c.line)).toEqual([3])
     // The other bot's marker first, this bot's own after it: only this bot's is updated.
     const both = fakeOcto({ issueComments: [other, mine] })
     expect((await postGitHubReview(env, actions, both.octo)).summaryCommentId).toBe(6)
-    expect(both.summaryCalls).toEqual(["update 6"])
+    expect(both.summaryCalls).toEqual(["update 6", "update 6"])
     // An app token outside Actions without `ALTIMATE_REVIEW_BOT_LOGIN`: the account
     // is unknown, so no marker is adopted and a new summary is created.
     const unknown = fakeOcto({ issueComments: [other, mine] })
     await postGitHubReview(env, target, unknown.octo)
-    expect(unknown.summaryCalls).toEqual(["create"])
+    expect(unknown.summaryCalls).toEqual(["create", "update 1"])
     // With the account set explicitly, its marker is updated and `/user` is not read.
     const app = fakeOcto({ issueComments: [mine, { ...other, id: 7 }] })
     await postGitHubReview(env, { ...target, botLogin: "other-app[bot]" }, app.octo)
-    expect(app.summaryCalls).toEqual(["update 7"])
+    expect(app.summaryCalls).toEqual(["update 7", "update 7"])
     expect(app.selfCalls.count).toBe(0)
   })
 
@@ -1062,10 +1064,10 @@ describe("postGitHubReview", () => {
     const actions = { ...target, actions: true }
     const next = fakeOcto({ issueComments: [marker(5), marker(6)], refuse: [5] })
     expect((await postGitHubReview(env, actions, next.octo)).summaryCommentId).toBe(6)
-    expect(next.summaryCalls).toEqual(["update 5", "update 6"])
+    expect(next.summaryCalls).toEqual(["update 5", "update 6", "update 6"])
     const none = fakeOcto({ issueComments: [marker(5)], refuse: [5] })
     expect((await postGitHubReview(env, actions, none.octo)).summaryCommentId).toBe(1)
-    expect(none.summaryCalls).toEqual(["update 5", "create"])
+    expect(none.summaryCalls).toEqual(["update 5", "create", "update 1"])
   })
 
   test("without a summary marker on the PR, `/user` is not read and its failure cannot lose the review", async () => {
@@ -1073,7 +1075,7 @@ describe("postGitHubReview", () => {
     const pat = fakeOcto({ self: "local-dev", selfErrors: [502, 503] })
     await postGitHubReview(env, target, pat.octo)
     expect(pat.selfCalls.count).toBe(0)
-    expect(pat.summaryCalls).toEqual(["create"])
+    expect(pat.summaryCalls).toEqual(["create", "update 1"])
     expect(pat.reviewCalls).toHaveLength(1)
   })
 
@@ -1538,6 +1540,9 @@ describe("per-rule tiers", () => {
     // Another file, or another column: both reports stay.
     expect(foldConsumerDuplicates([consumer("models/other.sql", ["last_name"]), lineage])).toHaveLength(2)
     expect(foldConsumerDuplicates([consumer("models/dim.sql", ["email"]), lineage])).toHaveLength(2)
+    // A lineage finding that is not shown (its rule set to `off`) takes nothing with it.
+    const hidden = foldConsumerDuplicates([consumer("models/dim.sql", ["last_name"]), lineage], (f) => f.rule !== lineage.rule)
+    expect(hidden.map((f) => f.rule).sort()).toEqual(["altimate-core.column-lineage:removed-columns", "dbt.manifest:removed-columns-declared-consumers"])
   })
 
   test("`~` (Postgres regex match) is off only where it is valid", () => {

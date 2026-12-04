@@ -352,6 +352,10 @@ describe("join keys", () => {
     expect(joinTargets(sales, lines).map((t) => t.aggregated)).toEqual([undefined])
     // An unqualified aggregate argument could be either side's: not marked.
     expect(joinTargets(spine("days.date_day").replace("count(o.order_id)", "count(order_id)"), lines).map((t) => t.aggregated)).toEqual([undefined])
+    // An aggregate with no column (`count(*)`, `count(1)`, `sum(1)`) or one this check does not
+    // read counts the multiplied rows: not marked.
+    for (const extra of ["count(*) as rows_n", "count(1) as rows_n", "sum(1) as rows_n", "stddev(days.date_day) as s", "countif(days.date_day > 0) as c"])
+      expect([extra, joinTargets(spine("days.date_day").replace("count(o.order_id) as n", `count(o.order_id) as n, ${extra}`), lines).map((t) => t.aggregated)]).toEqual([extra, [undefined]])
     // A GROUP BY in another block (a CTE) does not count.
     const cte = `with x as (select a, count(*) from t group by a)\nselect * from e\nleft join {{ ref('orders') }} as o on e.id = o.customer_id`
     expect(joinTargets(cte, lines).map((t) => t.aggregated)).toEqual([undefined])
@@ -819,9 +823,9 @@ describe("no error text from this PR's checks reaches the comment, the envelope 
   // failure writes (an unreadable side logs its category and file, not the read error).
   // `approvable`: a listed abstention, which does not hold back approval by itself.
   const kinds: Record<string, { logged: boolean; line?: RegExp; approvable?: boolean; run: (m: string) => Promise<any> }> = {
-    "an engine planner gap": {
+    "a feature the engine does not implement": {
       logged: true,
-      run: (m) => run({ files: [model], runner: { check: async () => ({ issues: [{ rule: "validate", severity: "error", message: `Error during planning: ${m}` }], ran: true }) } as any }),
+      run: (m) => run({ files: [model], runner: { check: async () => ({ issues: [{ rule: "validate", severity: "error", message: `This feature is not implemented: ${m}` }], ran: true }) } as any }),
     },
     "SQL that does not parse": {
       logged: false,
@@ -1004,6 +1008,21 @@ describe("adapter.dispatch variants when the repository cannot be searched", () 
     expect(failed.scope?.unverified?.filter((u) => /adapter\.dispatch/.test(u.reason)).map((u) => u.path)).toEqual(["macros/cents.sql"])
     const ok = await run(async () => [])
     expect(ok.scope?.unverified?.some((u) => /adapter\.dispatch/.test(u.reason)) ?? false).toBe(false)
+  })
+
+  test("a variant the search found but that cannot be read is listed, never read as empty", async () => {
+    const macro = "{% macro cents(col) %}{{ return(adapter.dispatch('cents')(col=col, scale=2)) }}{% endmacro %}\n"
+    const env = await runReview({
+      changedFiles: [{ path: "macros/cents.sql", status: "added", diff: plus(macro) }],
+      config: { ...DEFAULT_REVIEW_CONFIG, dialect: "snowflake", reviewers: ["dbt_patterns"] },
+      rubric: DEFAULT_RUBRIC,
+      mode: "comment",
+      runner: stubRunner as unknown as ReviewRunner,
+      getContent: async (f: string, side: string) => (f === "macros/cents.sql" && side === "new" ? macro : undefined),
+      projectFiles: async () => ["macros/cents.sql", "macros/snowflake__cents.sql"],
+      grepFiles: async () => [{ path: "macros/snowflake__cents.sql", line: 1, text: "{% macro snowflake__cents(" }],
+    } as Parameters<typeof runReview>[0])
+    expect(env.scope?.unverified?.filter((u) => /variant of this macro/.test(u.reason)).map((u) => u.path)).toEqual(["macros/cents.sql"])
   })
 })
 

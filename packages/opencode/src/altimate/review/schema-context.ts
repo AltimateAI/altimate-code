@@ -87,6 +87,36 @@ export async function buildCatalogSchemaContext(catalogPath: string): Promise<Sc
   return buildReviewSchemaContext(nodes)
 }
 
+const IDENT_PART = String.raw`(?:[\w$]+|"[^"]*"|\x60[^\x60]*\x60|\[[^\]]*\])`
+const IDENT_PART_G = new RegExp(IDENT_PART, "g")
+const RELATION_REF =new RegExp(String.raw`\b(?:from|join)\s+(${IDENT_PART}(?:\s*\.\s*${IDENT_PART})*)`, "gi")
+const unquote = (part: string) => part.trim().replace(/^["\x60[]|["\x60\]]$/g, "").toLowerCase()
+
+/**
+ * Yml columns without a `data_type` that `sql` both reads from a relation it names after
+ * FROM/JOIN and mentions by name. Such a column is typed as text in the schema context, so
+ * the engine's planner can reject valid SQL over it. Relations the scan does not see (comma
+ * joins, say) are not counted: the caller then keeps the engine's message, as on main.
+ */
+export function untypedColumnsRead(sql: string, schema: { tables?: SchemaContext["tables"] } | undefined): string[] {
+  const tables = schema?.tables ?? {}
+  if (!Object.keys(tables).length) return []
+  const byKey = new Map(Object.entries(tables).map(([k, t]) => [k.toLowerCase(), t] as const))
+  const code = sql.replace(/--[^\n]*|\/\*[\s\S]*?\*\/|'(?:[^']|'')*'/g, " ")
+  const words = new Set((code.replace(/["\x60[\]]/g, " ").toLowerCase().match(/[\w$]+/g) ?? []) as string[])
+  const out = new Set<string>()
+  for (const m of code.matchAll(RELATION_REF)) {
+    const parts = [...m[1].matchAll(IDENT_PART_G)].map((p) => unquote(p[0]))
+    for (let n = Math.min(parts.length, 3); n >= 1; n--) {
+      const table = byKey.get(parts.slice(-n).join("."))
+      if (!table) continue
+      for (const c of table.columns) if (!c.type && words.has(c.name.toLowerCase())) out.add(c.name.toLowerCase())
+      break
+    }
+  }
+  return [...out].sort()
+}
+
 export function buildReviewSchemaContext(...nodeGroups: Array<SchemaNode[] | undefined>): SchemaContext | undefined {
   const tables: SchemaContext["tables"] = {}
   // Track which table identity (`db.schema.name`) owns each lookup key — bare

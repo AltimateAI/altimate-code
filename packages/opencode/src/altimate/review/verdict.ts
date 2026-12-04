@@ -418,6 +418,13 @@ export const VerdictEnvelope = z.object({
         .optional(),
       /** Sendable files the coverage quotas kept from the model (the deterministic lanes are unaffected). */
       unsent: z.array(z.string()).optional(),
+      /** Changed files never sent to the AI provider: a symlink (working tree), a file renamed from a
+       *  credential name, or content holding key material. The deterministic lanes are unaffected. */
+      notSent: z.array(z.string()).optional(),
+      /** Reviewed files the model saw cut to fit: the not-posted list does not apply to them. */
+      truncated: z.array(z.string()).optional(),
+      /** Files whose dbt context card could not be built: sent without one. */
+      cardsFailed: z.number().int().nonnegative().optional(),
       /** Calls that failed (threw, timed out, or answered without a usable finding). */
       failedCalls: z.number().int().nonnegative().optional(),
       /** A call's answer held more findings than the core parser keeps (8 per call); the rest were dropped. */

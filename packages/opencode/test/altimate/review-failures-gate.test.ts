@@ -1012,12 +1012,11 @@ describe("posting: dedup and no repeat reviews", () => {
     const r = await postGitHubReview(env, target, client)
     expect(r.inlineFellBack).toBe(true)
     expect(calls.createReview[1].comments).toBeUndefined()
-    // First post: a one-line inline pointer. After the fallback: the full body.
-    expect(calls.createComment[0].body).toContain("### Inline (1)")
-    expect(calls.createComment[0].body).not.toContain("remove the debug sample before merge")
-    expect(calls.updateComment).toHaveLength(1)
-    expect(calls.updateComment[0].body).not.toContain("### Inline")
-    expect(calls.updateComment[0].body).toContain("remove the debug sample before merge")
+    // The summary carries the full body until an inline review lands; none did, so it is never
+    // switched to a pointer.
+    expect(calls.createComment[0].body).not.toContain("### Inline")
+    expect(calls.createComment[0].body).toContain("remove the debug sample before merge")
+    for (const u of calls.updateComment) expect(u.body).toContain("remove the debug sample before merge")
   })
 
   test("findings already on the PR are not re-posted, and with nothing new no review is added", async () => {
@@ -1041,7 +1040,10 @@ describe("posting: dedup and no repeat reviews", () => {
     expect(r.inlineSkippedAsPosted).toBe(1)
     expect(r.reviewSkipped).toBe(true)
     expect(calls.createReview).toHaveLength(0)
-    expect(calls.createComment.length + calls.updateComment.length).toBe(1)
+    // One summary comment, edited once more when the account learned from it shows the finding
+    // is already on the PR (its full text becomes a pointer). No review is added.
+    expect(calls.createComment.length).toBe(1)
+    expect(calls.createComment.length + calls.updateComment.length).toBeLessThanOrEqual(2)
   })
 
   test("a silent clean run makes no write calls", async () => {

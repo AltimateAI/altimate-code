@@ -978,6 +978,19 @@ describe("no error text from these checks reaches the comment, the envelope or t
     expect(log).toContain("altimate review: file_unreadable file=snapshots/s.sql side=head")
   })
 
+  test("a snapshot base read that throws (a git error) is an unreadable file, not an internal error: exit 0/2, not 3", async () => {
+    const { env, log } = await captured(() =>
+      snapshotReview({}, async (_f, side) => {
+        if (side === "old") throw Object.assign(new Error("fatal: bad object"), { cmd: "git show" })
+        return snap("['a', 'b']")
+      }),
+    )
+    expect(env.scope?.unverified?.map((u: any) => [u.kind, u.category])).toEqual([["failed", "file_unreadable"]])
+    expect(env.internalFailure).toBeFalsy()
+    expect(env.verdict).not.toBe("APPROVE")
+    expect(log).toContain("altimate review: file_unreadable file=snapshots/s.sql side=base")
+  })
+
   test("a yml snapshot the YAML parser rejects is listed with a fixed sentence, never the parser's message", async () => {
     const m = marker()
     // The parser quotes the offending line in its message.

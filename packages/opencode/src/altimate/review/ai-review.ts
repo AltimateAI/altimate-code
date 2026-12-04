@@ -46,9 +46,7 @@ const COVERAGE_FULL_DIFF_FILE_CHARS = 2_000
 /** Default per-call size under coverage (~30k tokens): 30 quota files at up to ~22k chars each would
  *  otherwise make one ~660k-char call that overruns common context windows. */
 const COVERAGE_BATCH_CHARS = 120_000
-/** Changed rows of a seed diff sent at most: seed rows can be personal data. */
-const SEED_SAMPLE_ROWS = 3
-/** Characters of a seed's header or sample row sent at most. */
+/** Characters of a seed's header sent at most. */
 const SEED_ROW_CHARS = 300
 /** Focused batching defaults under the `focused` switch (on by default). */
 const FOCUS_DEFAULTS: AiFocusBudget = { minFiles: 7, batchFiles: 5, maxBatches: 4 }
@@ -390,10 +388,9 @@ interface SectionStats {
 }
 
 /**
- * A seed's diff as sent: the CSV header (line 1, when the diff shows it) and
- * at most three changed rows; the other rows are counted, never sent, since
- * seed rows can be personal data. A diff with at most three data rows is
- * returned as it is.
+ * A seed's diff as sent: the CSV header (line 1, when the diff shows it) and a
+ * count of the rows added and removed. No data row is sent, added or removed:
+ * seed rows can be personal data or keys.
  */
 export function seedDiffExcerpt(diff: string): { text: string } & Omit<SectionStats, "truncated"> & { rowsOmitted: number } {
   const lines = diff.replace(/\n$/, "").split("\n")
@@ -424,8 +421,8 @@ export function seedDiffExcerpt(diff: string): { text: string } & Omit<SectionSt
     if (kind !== "+") oldLn++
   }
   const data = rows.filter((r) => !r.header)
-  if (data.length <= SEED_SAMPLE_ROWS) return { text: diff, hunksSent: hunkCount, hunksTotal: hunkCount, rowsOmitted: 0 }
-  const kept = new Set<Row>([...rows.filter((r) => r.header), ...data.filter((r) => r.changed).slice(0, SEED_SAMPLE_ROWS)])
+  if (!data.length) return { text: diff, hunksSent: hunkCount, hunksTotal: hunkCount, rowsOmitted: 0 }
+  const kept = new Set<Row>(rows.filter((r) => r.header))
   const clip = (t: string) => (t.length > SEED_ROW_CHARS ? t.slice(0, SEED_ROW_CHARS) + "…" : t)
   const out = [...preamble]
   let lastHunk = -2
@@ -891,6 +888,12 @@ export interface AiLaneStatus {
    *  Files only the AI lane reads (other/analysis, Python) are not listed, unless a deterministic
    *  lane checked them (`checkedPaths`): the coverage ledger has the rest. */
   unsent?: string[]
+  /** Changed files never sent to the provider (symlink, renamed from a credential name, key material). */
+  notSent?: string[]
+  /** Reviewed files the model saw cut to fit (later hunks or file text left out). */
+  truncated?: string[]
+  /** Files whose dbt context card could not be built (sent without one). */
+  cardsFailed?: number
   /** Calls that failed (threw, timed out, or answered without a usable finding); set when any did. */
   failedCalls?: number
   /** A call's answer held more findings than the core parser keeps per call; the rest were dropped. */
@@ -1379,6 +1382,9 @@ async function runAiLane(input: AiReviewInput, deps: AiReviewDeps, laneSignal: A
       return done([], { state: failed[0].state, reason: failed[0].reason, model: modelLabel, ...spent, ...failedCalls, ...(unreviewed.length ? { unreviewed } : {}) })
     const reason = failed.length ? `${failed.length} of ${results.length} calls failed: ${failed[0].reason}` : undefined
     const reviewedPaths = batches.flatMap((b, i) => (results[i].state === "ok" ? b.map((f) => f.path) : []))
+    // Files the model saw cut (later hunks or file text left out): reviewed, but not whole.
+    const cut = new Set(plan.input.filter((r) => r.truncated).map((r) => r.path))
+    const truncated = reviewedPaths.filter((p) => cut.has(p)).sort()
     const cappedCalls = results.filter((r) => r.state === "ok" && r.capped).length
     // Try to refute each finding with dbt evidence (the `verify` switch). Never throws.
     let verifier: VerifierStatus | undefined
@@ -1401,6 +1407,7 @@ async function runAiLane(input: AiReviewInput, deps: AiReviewDeps, laneSignal: A
         ...failedCalls,
         ...(cappedCalls ? { capped: true } : {}),
         ...(unreviewed.length ? { unreviewed } : {}),
+        ...(truncated.length ? { truncated } : {}),
         ...(verifier ? { verifier } : {}),
       }),
       reviewedPaths,

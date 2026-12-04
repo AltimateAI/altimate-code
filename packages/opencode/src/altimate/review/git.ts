@@ -347,8 +347,8 @@ export async function grepMatchesAt(cwd: string, ref: string | undefined, patter
  * Fixed-string matches of `pattern` in tracked text files at `ref` (the working
  * tree when omitted) under the repo-root-relative `pathspecs`, at most
  * `maxHits`, bounded by a timeout. Never throws: no match returns `[]`; a git
- * failure or a timeout returns what was found, or undefined when that is nothing,
- * so a failed search never reads as "no matches".
+ * failure or a timeout returns undefined, even with some hits, so a search that
+ * did not finish never reads as complete.
  */
 export async function grepFixedAt(
   gitRoot: string,
@@ -382,13 +382,13 @@ export async function grepFixedAt(
     hits.push({ path: m[1], line: Number(m[2]), text: m[3].slice(0, 300) })
     if (hits.length >= maxHits) break
   }
-  return failed && !hits.length ? undefined : hits
+  return failed ? undefined : hits
 }
 
 /**
  * `grepFixedAt` over exactly these repo-relative files (literal pathspecs, in
  * chunks so a large project stays under the argument limit), at most
- * `maxHits` in all. Undefined when a chunk failed and nothing was found.
+ * `maxHits` in all. Undefined when any chunk failed.
  */
 export async function grepFixedInFiles(
   gitRoot: string,
@@ -405,7 +405,7 @@ export async function grepFixedInFiles(
     if (!chunk) failed = true
     else hits.push(...chunk.slice(0, maxHits - hits.length))
   }
-  return failed && !hits.length ? undefined : hits
+  return failed ? undefined : hits
 }
 
 /** Whether a repo-relative path is a symlink or resolves through one (working tree). */

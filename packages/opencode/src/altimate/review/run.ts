@@ -38,6 +38,7 @@ import { type LoadConventionsInput, type LoadedConventions, conventionLogLines, 
 import { reportFailure } from "./failure"
 import type { ReviewMode, VerdictEnvelope } from "./verdict"
 import type { ChangedFile } from "./diff-filter"
+import { codeSpan } from "./format"
 
 /** How long past a shortened AI lane deadline the review waits for the lane (as orchestrate does by default). */
 const AI_LANE_GUARD_MS = 60_000
@@ -235,7 +236,7 @@ async function staleFor(manifestMtime: number, f: ChangedFile, fsRoot: string): 
   // Deleted / renamed files no longer exist at their old path on disk, so
   // stat would fail. The manifest still references them though, so the
   // metadata is stale by definition — fire immediately.
-  if (f.status === "deleted" || f.status === "renamed") return `${f.status} \`${f.path}\` is a manifest-affecting path`
+  if (f.status === "deleted" || f.status === "renamed") return `${f.status} ${codeSpan(f.path)} is a manifest-affecting path`
 
   // `changed` paths are repo-root relative (from `git diff --name-status`),
   // so root at the git top-level rather than the caller's cwd. When the

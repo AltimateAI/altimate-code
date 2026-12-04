@@ -6,7 +6,7 @@ import { Installation } from "../../installation"
 import { prContextFromEnv, reviewPullRequest } from "../../altimate/review/run"
 import { reviewAllProjects } from "../../altimate/review/multi-project"
 import { renderSummary } from "../../altimate/review/format"
-import { postGitHubReview, resolveGitHubTarget } from "../../altimate/review/post-github"
+import { type PostResult, postGitHubReview, resolveGitHubTarget } from "../../altimate/review/post-github"
 // altimate_change — review feature telemetry
 import { classifyPostOutcome, emitReviewPostOutcome, emitReviewRun } from "../../altimate/review/telemetry"
 import type { ReviewMode, VerdictEnvelope } from "../../altimate/review/verdict"
@@ -197,35 +197,7 @@ export const ReviewCommand = cmd({
             }
             emitPostOnce(classifyPostOutcome(r), postDuration())
             const where = `${target.owner}/${target.repo}#${target.prNumber}`
-            if (r.postError) {
-              // `postError` is fixed text; the GitHub error itself is in the job log.
-              UI.println(
-                r.reviewId === undefined
-                  ? `⚠️  Posted the summary comment to ${where}, but the review event failed: ${r.postError}`
-                  : `⚠️  Posted the review to ${where} without its inline comments: ${r.postError}`,
-              )
-            } else {
-              UI.println(
-                `Posted review to ${where}` +
-                  (r.inlineFellBack ? " (inline comments could not be posted; the summary lists every finding in full)" : "") +
-                  (r.inlineDropped
-                    ? ` (${r.inlineDropped} inline comment(s) on files without a known patch dropped; listed in full in the summary)`
-                    : "") +
-                  (r.inlineSkippedAsPosted ? ` (${r.inlineSkippedAsPosted} inline already on the PR)` : "") +
-                  (r.silent
-                    ? r.summaryWritten
-                      ? " (clean run: earlier summary updated; no review posted)"
-                      : " (clean run: nothing to post)"
-                    : r.reviewSkipped
-                      ? " (summary updated; no new review needed)"
-                      : "") +
-                  (r.reviewsUnread
-                    ? " (earlier reviews could not be read)"
-                    : r.ownBlockStands
-                      ? " (an earlier request for changes from this tool is still in place)"
-                      : ""),
-              )
-            }
+            UI.println(postOutcomeLine(r, where))
           }
         }
       } finally {
@@ -253,4 +225,25 @@ export function reviewExitCode(env: Pick<VerdictEnvelope, "mode" | "verdict" | "
   if (env.internalFailure) return EXIT_INTERNAL_FAILURE
   if (env.mode === "gate" && env.verdict === "REQUEST_CHANGES") return EXIT_BLOCKED
   return 0
+}
+
+/** The one line the CLI prints after posting. `postError` is fixed text; the GitHub error itself is in the job log. */
+export function postOutcomeLine(r: PostResult, where: string): string {
+  if (r.postError)
+    return r.reviewId === undefined
+      ? `⚠️  Posted the summary comment to ${where}, but the review event failed: ${r.postError}`
+      : `⚠️  Posted the review to ${where}, but part of the post failed (inline comments or the summary update): ${r.postError}`
+  if (r.silent && !r.summaryWritten) return `Nothing posted to ${where} (clean run)`
+  return (
+    `Posted review to ${where}` +
+    (r.inlineFellBack ? " (inline comments could not be posted; the summary lists every finding in full)" : "") +
+    (r.inlineDropped ? ` (${r.inlineDropped} inline comment(s) on files without a known patch dropped; listed in full in the summary)` : "") +
+    (r.inlineSkippedAsPosted ? ` (${r.inlineSkippedAsPosted} inline already on the PR)` : "") +
+    (r.silent ? " (clean run: earlier summary updated; no review posted)" : r.reviewSkipped ? " (summary updated; no new review needed)" : "") +
+    (r.reviewsUnread
+      ? " (earlier reviews could not be read)"
+      : r.ownBlockStands
+        ? " (an earlier request for changes from this tool is still in place)"
+        : "")
+  )
 }

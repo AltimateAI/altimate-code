@@ -507,14 +507,26 @@ describe("engine check results in a dbt model", () => {
     const quote = await review([{ rule: "unbalanced_quote", message: "Unbalanced string quote (possible injection breakout)" }])
     expect(quote.map((f) => f.title)).toEqual(["m: unbalanced_quote"])
   })
-  test("an engine planner gap is no finding but an engine error with a fixed reason, so the run does not approve", async () => {
-    const env = await run([
-      { rule: "validate", message: "Error during planning: Cannot coerce arithmetic expression Int64 * Interval(MonthDayNano)" },
-      { rule: "validate", message: "This feature is not implemented: Arrays with unspecified type is not supported" },
-    ])
+  test("a planner message about the query stays a warning, as on main", async () => {
+    const messages = [
+      "Error during planning: Projection references non-aggregate values: Expression t.status could not be resolved from available columns: t.country",
+      "Error during planning: UNION queries have different number of columns",
+      "Error during planning: Cannot coerce arithmetic expression Int64 * Interval(MonthDayNano) to valid types",
+      "Execution error: division by zero",
+    ]
+    const env = await run(messages.map((message) => ({ rule: "validate", message })))
+    // Merged for display; each one counts toward the verdict.
+    const shown = env.findings.filter((f) => f.evidence?.tool === "altimate_core.check")
+    for (const m of messages) expect(shown.some((f) => f.severity === "warning" && f.body.includes(m))).toBe(true)
+    expect(env.summary.warning).toBe(messages.length)
+    expect(env.engineErrors ?? []).toEqual([])
+    expect(env.idealVerdict).toBe("REQUEST_CHANGES")
+  })
+  test("a feature the engine does not implement is no finding but an engine error with a fixed reason, so the run does not approve", async () => {
+    const env = await run([{ rule: "validate", message: "This feature is not implemented: Arrays with unspecified type is not supported" }])
     expect(env.findings.filter((f) => f.evidence?.tool === "altimate_core.check")).toHaveLength(0)
     expect(env.engineErrors?.map((e) => [e.method, e.count, e.category, e.reason])).toEqual([
-      ["check", 2, "engine_error", "The engine call check failed. See the job log for details."],
+      ["check", 1, "engine_error", "The engine call check failed. See the job log for details."],
     ])
     expect(env.verdict).toBe("COMMENT")
     // An engine gap is not a fault in the review: the CLI exits as for any COMMENT.

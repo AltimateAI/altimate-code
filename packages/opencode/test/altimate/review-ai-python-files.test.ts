@@ -476,14 +476,14 @@ describe("outside-project Python files the AI lane reviewed are not listed as no
 
   test("lane failed: still listed as outside the project, not reviewed", async () => {
     const env = await run("error")
-    expect(env.scope?.notReviewed?.map((n) => n.path)).toEqual(["airflow/load.py", "README.md"])
+    expect(env.scope?.notReviewed?.map((n) => n.path)).toEqual(["README.md", "airflow/load.py"])
     expect(env.scope?.aiReviewedOutside).toBeUndefined()
     expect(env.scope?.outOfScopeFiles).toBe(2)
   })
 
   test("its call failed while others answered: still listed as outside the project, not reviewed", async () => {
     const env = await run("partial")
-    expect(env.scope?.notReviewed?.map((n) => n.path)).toEqual(["airflow/load.py", "README.md"])
+    expect(env.scope?.notReviewed?.map((n) => n.path)).toEqual(["README.md", "airflow/load.py"])
     expect(env.scope?.aiReviewedOutside).toBeUndefined()
   })
 

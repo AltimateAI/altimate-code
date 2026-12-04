@@ -980,7 +980,7 @@ export function modelConfigFindings(
         "suggestion",
         "materialization",
         `\`unique_key\` has no effect on a ${materialized}`,
-        `\`unique_key\` only drives incremental merges; on a \`${materialized}\` it neither deduplicates nor checks anything. Add a \`unique\` / \`unique_combination_of_columns\` test to enforce it.`,
+        `\`unique_key\` only drives incremental merges; on a ${codeSpan(materialized)} it neither deduplicates nor checks anything. Add a \`unique\` / \`unique_combination_of_columns\` test to enforce it.`,
         addedLine(file, /\bunique_key\b/),
       ),
     )
@@ -1204,6 +1204,10 @@ function blankNested(s: string): string {
 }
 
 const AGGREGATE_CALL = /\b(?:count|count_if|sum|avg|min|max|median|any_value|array_agg|listagg|string_agg|group_concat)\s*\(/gi
+/** Aggregates `aggregatedAway` does not read: one of them in the select list may count the
+ *  multiplied rows, so the join is not known to be grouped away. */
+const OTHER_AGGREGATE_CALL =
+  /\b(?:countif|stddev\w*|variance|var_\w+|approx_\w+|percentile_\w+|corr|covar_\w+|bool_and|bool_or|logical_and|logical_or|every|bit_and|bit_or|bit_xor|hll_\w+|kurtosis|skew\w*|mode|product|arbitrary|first|last|first_value|last_value|object_agg|array_union_agg|max_by|min_by|arg_max|arg_min|regr_\w+|collect_list|collect_set)\s*\(/i
 
 /** True when the block around `index` aggregates the joined rows back to the other side's
  *  grain: a GROUP BY whose keys are named and none reads `alias`, and aggregates whose
@@ -1227,6 +1231,7 @@ function aggregatedAway(sql: string, index: number, alias: string): boolean {
   if (own.test(keys)) return false
   // Every aggregate in the select list reads only the joined side, and one does read it.
   const list = block.slice(sel.index + sel[0].length, from.index)
+  if (OTHER_AGGREGATE_CALL.test(list.replace(/'(?:[^']|'')*'/g, "''"))) return false
   let readsJoined = false
   for (const m of list.matchAll(AGGREGATE_CALL)) {
     const args = parenBody(list, m.index! + m[0].length - 1).replace(/'(?:[^']|'')*'/g, "''")
@@ -1235,7 +1240,9 @@ function aggregatedAway(sql: string, index: number, alias: string): boolean {
     // An unqualified column could be either side's.
     if (/\b[A-Za-z_]\w*\b(?!\s*\()/.test(bare)) return false
     if (refs.some((r) => r !== alias)) return false
-    if (refs.length) readsJoined = true
+    // No column at all (`count(*)`, `count(1)`, `sum(1)`): it counts the multiplied rows.
+    if (!refs.length) return false
+    readsJoined = true
   }
   return readsJoined
 }

@@ -162,14 +162,14 @@ describe("what reaches the AI provider", () => {
         expect(prompt).not.toContain(PII.name)
         const seed = /### seeds\/people\.csv[\s\S]*?```diff\n([\s\S]*?)\n```/.exec(prompt)?.[1]
         if (seed !== undefined) {
-          // The header and at most three data rows; the rest are counted.
+          // The header only; every data row is counted, none is sent.
           const dataRows = seed.split("\n").filter((l) => /^[+-]/.test(l))
-          expect(dataRows.length).toBeLessThanOrEqual(3)
+          expect(dataRows).toEqual([])
           expect(seed).toContain(" id,name,email")
-          expect(seed).toContain("seed data rows omitted: 298 changed and 0 unchanged row(s) not sent; 301 row(s) added and 0 removed")
+          expect(seed).toContain("seed data rows omitted: 301 changed and 0 unchanged row(s) not sent; 301 row(s) added and 0 removed")
           expect(seed.length).toBeLessThanOrEqual(6_000)
           const rec = envelope.ai?.input?.find((r) => r.path === "seeds/people.csv")
-          if (rec) expect(rec).toMatchObject({ truncated: true, rowsOmitted: 298 })
+          if (rec) expect(rec).toMatchObject({ truncated: true, rowsOmitted: 301 })
         }
         if (mode !== "default") {
           // Coverage sends the supporting files the default cap leaves out, masked.
@@ -184,14 +184,19 @@ describe("what reaches the AI provider", () => {
         expect(prompt).not.toContain("### .env")
       })
 
-  test("seed excerpt: a small seed diff goes as it is; a large one keeps the header and three changed rows", () => {
-    const small = "@@ -1,2 +1,2 @@\n code,name\n-US,USA\n+US,United States\n"
-    expect(seedDiffExcerpt(small)).toMatchObject({ text: small, rowsOmitted: 0 })
+  test("seed excerpt: the header and counts only; no data row, added or removed, is sent", () => {
+    const small = seedDiffExcerpt("@@ -1,2 +1,2 @@\n code,name\n-US,USA\n+US,United States\n")
+    expect(small.text).toBe(
+      "@@ -1,2 +1,2 @@\n code,name\n… (seed data rows omitted: 2 changed and 0 unchanged row(s) not sent; 1 row(s) added and 1 removed in this diff)",
+    )
+    expect(small).toMatchObject({ rowsOmitted: 2 })
+    // A header-only change goes as it is.
+    expect(seedDiffExcerpt("@@ -1 +1 @@\n-a,b\n+a,b,c\n").text).toBe("@@ -1 +1 @@\n-a,b\n+a,b,c\n")
     const big = seedDiffExcerpt("@@ -10,5 +10,5 @@\n a,1\n-b,2\n+b,3\n c,4\n+d,5\n+e,6\n")
     expect(big.text).toBe(
-      "@@ -10,5 +10,5 @@\n-b,2\n+b,3\n+d,5\n… (seed data rows omitted: 1 changed and 2 unchanged row(s) not sent; 3 row(s) added and 1 removed in this diff)",
+      "… (seed data rows omitted: 4 changed and 2 unchanged row(s) not sent; 3 row(s) added and 1 removed in this diff)",
     )
-    expect(big).toMatchObject({ rowsOmitted: 3, hunksSent: 0, hunksTotal: 1 })
+    expect(big).toMatchObject({ rowsOmitted: 6, hunksSent: 0, hunksTotal: 1 })
     // Seed content is never sent, even when an input carries it.
     const f: AiReviewFile = { path: "seeds/s.csv", status: "added", model: "s", kind: "seed", diff: "+a\n", sql: `a\n${PII.email}\n` }
     expect(planAiInput({ grounding: [], files: [f] }, {}).messages[0]).not.toContain(PII.email)

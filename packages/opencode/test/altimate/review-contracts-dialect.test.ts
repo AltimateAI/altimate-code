@@ -1518,3 +1518,29 @@ describe("dialect packs apply to their own engine", () => {
     expect(spark()).toHaveLength(2)
   })
 })
+
+describe("consumer column lists: bounded scan", () => {
+  test("a list file over the size cap, or past the time budget, is not scanned and is listed; the scan stays fast", async () => {
+    await using tmp = await tmpdir()
+    const gitc = (...a: string[]) => execFileSync("git", ["-c", "commit.gpgsign=false", ...a], { cwd: tmp.path, env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" } })
+    await fs.mkdir(path.join(tmp.path, "loaders"), { recursive: true })
+    // A quadratic shape for the documented pattern.
+    const big = "COLUMNS=[a,".repeat(40_000)
+    await fs.writeFile(path.join(tmp.path, "loaders/big.py"), big)
+    await fs.writeFile(path.join(tmp.path, "loaders/small.py"), 'COLUMNS = ["id", "amount"]\n')
+    gitc("init", "-q")
+    gitc("add", "-A")
+    gitc("commit", "-qm", "x")
+    const read = async (p: string) => fs.readFile(path.join(tmp.path, p), "utf8")
+    const configs = [{ files: "loaders/**", pattern: "COLUMNS\\s*=\\s*\\[([^\\]]*)\\]", model: "fct" }]
+    const t0 = Date.now()
+    const load = await loadConsumerLists({ configs, gitRoot: tmp.path, read })
+    expect(Date.now() - t0).toBeLessThan(5_000)
+    expect(load.lists.map((l) => [l.path, l.columns])).toEqual([["loaders/small.py", ["id", "amount"]]])
+    expect(load.invalid).toEqual(["entry 1: 1 matched file(s) over 128 KB were not scanned, so their lists were not checked"])
+    expect(load.errors).toEqual([])
+    const late = await loadConsumerLists({ configs, gitRoot: tmp.path, read, scanMs: -1 })
+    expect(late.lists).toEqual([])
+    expect(late.invalid).toEqual(["entry 1: 2 matched file(s) were not scanned within the time budget, so their lists were not checked"])
+  }, 30_000)
+})

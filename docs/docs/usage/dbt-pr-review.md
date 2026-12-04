@@ -355,7 +355,9 @@ rather than risk editing another bot's comment. Inside Actions, an App token wit
 the variable is treated as `github-actions[bot]`: it never finds the summary it
 posted earlier and adds a new one on every run, and if the PR already has a
 `github-actions[bot]` summary it updates that one and no longer recognises its own
-inline comments, so they are posted again. Set `ALTIMATE_REVIEW_BOT_LOGIN` whenever
+inline comments, so they are posted again. A request for changes carrying this
+tool's marker from another account then keeps a clean run from being silent, and
+the summary says it may still be in place. Set `ALTIMATE_REVIEW_BOT_LOGIN` whenever
 the review posts with an App token.
 
 ### AI lane defaults, cost and opt-ins
@@ -465,11 +467,13 @@ What its tools can read:
   children inside the project's dbt directories. No other changed file,
   nothing outside the dbt project, and never seed data: no tool reads a seed or
   any `.csv` file (changed or a parent), and a seed finding's batch carries the
-  finder's seed excerpt (header and at most three changed rows) instead of its diff;
+  finder's seed excerpt (the CSV header and row counts, no data row) instead of its diff;
 - the head side (never the old side) of test files the PR changes inside the dbt
   project and named like tests (`tests/`, `test/`, `integration_tests/`,
-  `test_*.py`, `*_test.*`, `*.spec.*`), so a test-coverage finding can be checked;
-  a batch with such a finding lists their paths;
+  `test_*.py`, `*_test.*`, `*.spec.*`), so a test-coverage finding can be checked:
+  `.sql`, `.yml` and `.yaml` files only, and a `.py` test only when `pythonFiles`
+  is on (masked as strictly as other opt-in files); never data files or scripts.
+  A batch with such a finding lists their paths;
 - the old side only of dbt models, macros, tests, snapshots and yml files;
 - for project search, tracked `.sql`, `.yml`, `.yaml` and `.md` files under the
   dbt model, macro, snapshot, test and seed directories (not analyses; `.py` only
@@ -510,8 +514,9 @@ finding still counts exactly as it would if it were posted.
 
 **The not-posted list.** 19 rule types whose findings were almost never real
 defects when judged on replayed public dbt PRs, with the AI lane reviewing the
-same PRs, are not posted on a file the AI lane reviewed (sent in a call that
-answered). On any other file, or when the lane is off, skipped or failed, they are
+same PRs, are not posted on a file the AI lane reviewed whole (sent in a call
+that answered, not cut to fit its input; a file sent cut is named in the
+comment). On any other file, or when the lane is off, skipped or failed, they are
 posted as before. The list holds no engine rule and no rule the `summary` tier
 keeps because it produced a real catch; **engine PII findings are always
 shown**. The one PII rule on it is the catalog's `select-pii-columns` name match,
@@ -539,13 +544,19 @@ shipped list is `NOISY_RULES_OFF` in `src/altimate/review/rules-off.ts`.
 **The rule verifier.** After the AI lane answered, the pattern-rule (`catalog`)
 findings the review would post go to the AI verifier, which tries to refute each
 one. A finding is hidden **only** when the verifier refutes it with evidence that
-cites a tool result from the same batch (the PR description does not count).
+cites a tool whose call in the same batch returned a result and touched that
+finding's file (its path, or its model name, in the call or the result); the PR
+description does not count.
 Confirmed, unverifiable, no verdict, a refutation without evidence, a batch that
 made no tool call, a failed, garbage or timed-out answer: the finding is posted as
 before. Engine findings, critical findings and AI findings are never sent and
 never hidden. `ai: { verifyRules: false }` (or
 `ALTIMATE_REVIEW_AI_VERIFY_RULES=0`, or `verify: false`) turns it off.
 
+- **What is posted from the model:** AI finding titles and bodies, and the
+  verifier's list of dropped findings, are masked like supporting files before
+  they are posted or signed; a suggested replacement that masking would change
+  is dropped. A context card that cannot be built is a note in the comment.
 - **What it sends** to the AI provider: the PR title, each finding's title and
   body (masked like supporting files), file,
   line, category and severity, and the diff hunk around it (model SQL as the
@@ -687,7 +698,7 @@ characters removed.
 | The engine's findings (grounding) | yes | yes | no |
 | Model SQL (diff and compiled or raw SQL) | quota, hunks and windows | 20 files, 6,000 chars per section | no |
 | Macros, tests, snapshots, yml, `packages.yml`, `dbt_project.yml` | quota | within the 20-file cap | yes |
-| Seeds | CSV header, at most three changed rows, row counts; other rows never | same | yes |
+| Seeds | CSV header and row counts; no data row, added or removed | same | yes |
 | Manifest metadata (cards) | names, types, test names, config fields | same | yes |
 | The verifier's prompt and tool results | the AI findings, their diff hunks, and what its tools read (dbt files only, see above) | same | yes, except model SQL |
 | The rule verifier's prompt and tool results | pattern-rule finding titles and bodies, their diff hunks, the PR title, and what its tools read (same allowlist) | same | yes, except model SQL hunks |
@@ -716,8 +727,14 @@ followed by `:` or `=`, and any word of 20 or more characters that has a digit
 and either both letter cases or a `+`, `/` or `=`.
 
 **Never sent:** credential-named files (`profiles.yml`, `.env*`, `*.pem`,
-`*.key`, `id_rsa*`, `credentials*`, `secrets*`, `.netrc`, `.pgpass`), the other
-rows of a changed seed, git metadata (commit messages, authors), environment
+`*.key`, `id_rsa*`, `credentials*`, `secrets*`, `.netrc`, `.pgpass`); in a
+working-tree review, a changed file that is a symlink or sits under a symlinked
+directory (its content could be another file's, such as a `profiles.yml` a CI
+step writes); a file renamed from a credential-named file; any changed file,
+model SQL included, whose diff or content holds a private key or a
+service-account key. Those files are listed in the comment as never sent to the
+AI (`ai.notSent` in the envelope); the deterministic checks still read them. Also
+never sent: the other rows of a changed seed, git metadata (commit messages, authors), environment
 variable values, and error text. An unchanged seed that a changed model reads is
 sent as its CSV header and row count only when `ALTIMATE_REVIEW_AI_GRAPH=1` is
 set; its rows are never sent.
@@ -926,7 +943,12 @@ Both are read from the base branch, like the rest of the policy.
   tool already posted on the PR count, so findings over the budget are not
   posted on later pushes either; they are listed in full in the summary.
   Findings below `inlineSeverityFloor` (default `warning`, so suggestions) stay
-  in the summary. The summary lists inline findings as one-line pointers.
+  in the summary. The summary lists inline findings as one-line pointers once
+  the inline review has landed; until then, and if it fails, they are listed in
+  full. A failed summary update is reported. An inline comment GitHub marks
+  outdated (a later commit moved its line) is posted again on the current line.
+  The "Not reviewed" list comes after the findings and gets the room they leave
+  in the comment; the most severe finding is always shown.
 - **Clean runs post nothing** by default (`silentWhenClean: true`): an
   approval with no findings, no lint-only banner and no coverage note adds no
   comment and no review; the CI check records the run. A summary from an
@@ -956,18 +978,34 @@ Notes on a few rules:
   `catalog.json`), a missing column is reported when every relation the model
   reads has columns documented in yml (as before). A relation with no documented
   columns is not reported as missing; the model is listed as not fully verified
-  (*column references were not checked*). A planner type error over yml columns
-  without `data_type` (`sum` of a column the review had to type as text) is
-  listed with the fix (*add `data_type` to those columns in yml*), not counted
-  as an engine failure.
+  (*column references were not checked*). Planner errors that describe the query
+  (a column missing from `GROUP BY`, `UNION` branches with different column
+  counts, a type mismatch) are warnings, as before. One exception: the model
+  names a yml column without `data_type` from a relation it reads (the review
+  has to type such a column as text), and the planner reports a type error over
+  text. The review then checks the SQL again with those columns typed as numbers.
+  An error that is still there is reported. If none is left, or the new typing
+  causes its own type error, the model is listed with the fix (*add `data_type`
+  to those columns in yml*). A yml column without `data_type` elsewhere in the
+  project changes nothing. A feature the engine does not implement is an engine
+  failure: it holds back approval and is not a finding.
 - `dbt-project-rules:doc-block-missing` and
   `dbt-project-rules:dispatch-kwarg-not-in-variant`: when the repository search
   they need fails or times out, the file is listed as not fully verified, never
   read as clean.
 - `dbt.manifest:left-join-key-not-unique`: silent when the joined rows are
   grouped back to the other side's grain (a date spine `LEFT JOIN` facts, then
-  `GROUP BY` the spine) and when the PR only reformats or moves an existing join
-  (same joined model, same keys).
+  `GROUP BY` the spine, every aggregate reading a joined column) and when the PR
+  only reformats or moves an existing join (same joined model, same keys). An
+  aggregate over no column (`count(*)`, `sum(1)`) or one the check does not know
+  (`stddev`, `countif`, …) counts the multiplied rows, so the rule still fires.
+- `dbt-project-rules:dispatch-kwarg-not-in-variant`: a search that fails or times
+  out, even after some matches, and a variant file that cannot be read, list the
+  macro as not fully verified.
+- `dbt.manifest:removed-columns-declared-consumers` folds into the lineage
+  finding for the same column only when that lineage finding is shown; with
+  `altimate-core.column-lineage:removed-columns` set to `off` it is posted on its
+  own.
 
 <details>
 <summary>All rule ids</summary>
@@ -1343,7 +1381,9 @@ system message is only in the job log. A pattern that is not a valid regex, or
 has no capture group, is listed by its entry number (`entry 2: the pattern is
 not a valid regular expression`), never quoted; it and a list the base branch
 had that the PR's head no longer yields are listed without holding back
-approval. A list of another model (another `model`, or another identifier) with
+approval. A matched file over 128 KB, or any file left when the 20-second scan
+budget runs out, is not scanned; it is listed the same way, by entry number,
+never read as having no list. A list of another model (another `model`, or another identifier) with
 the same columns never stands in for a removed one. When the review gets its
 files from a CI provider rather than git, there is no base to compare with, and
 that is listed too. An entry whose `files` glob matches no file is listed as not fully
@@ -1376,8 +1416,13 @@ verified on every run until the entry is fixed or removed.
 - **Model-written text is plain text:** an AI finding's title and body are shown
   as written, with no markdown or HTML of the model's: every markdown character
   is escaped, each line of the model's text is its own paragraph, and an `@name`
-  cannot ping anyone. A bare URL can still become a link. The terminal output
-  prints the text as written.
+  cannot ping anyone. A bare URL is shown as written but never becomes a link
+  (in the tool's own text too). The terminal output prints the text as written,
+  without control characters.
+- **Names and values in code spans:** names, paths and values from the PR are
+  printed as code spans. A line break inside one (a lone carriage return
+  included) is folded into a space, control characters are dropped, and a
+  shortened body or note is never cut inside a code span.
 - **Pre-existing findings:** a finding from a whole-file check (the rule
   catalog, regex patterns, the lexical scan) on a line the PR did not add is
   listed in a collapsed "Pre-existing" block. It does not count toward the
@@ -1892,8 +1937,8 @@ across 12 dialects all plan; anything still unrecognized stays *undecidable*, ne
    runs **after** the deterministic lanes, grounded in their findings, and adds
    advisory contextual comments (intent, naming, business logic, test coverage).
    It sees every changed dbt file, not only models: macros, singular data tests,
-   snapshots, schema/source yml, seeds (the CSV header and at most three changed
-   rows) and project config such as `packages.yml` and `dbt_project.yml`, each
+   snapshots, schema/source yml, seeds (the CSV header and row counts only, no
+   data row) and project config such as `packages.yml` and `dbt_project.yml`, each
    labeled with its role, under per-kind quotas (models 12, macros 8, tests 4,
    yml 6; with `coverage` off, one 20-file cap applies instead). Related files are
    reviewed together, with manifest context where a manifest has facts for the
@@ -1907,7 +1952,7 @@ across 12 dialects all plan; anything still unrecognized stays *undecidable*, ne
    values such as `password:` or `token:`); model SQL is sent as is. Connection
    profiles (`profiles.yml`) are never sent. The masking is best-effort (see
    [What is sent](#focused-ai-batches-and-the-test-gap-instruction) for the exact shapes it
-   covers): an AWS key id, a Stripe key or another unlisted token in a seed row, a
+   covers): an AWS key id, a Stripe key or another unlisted token in a yml value, a
    test comment or a macro default is not recognised, and an ordinary word after
    `Basic` or `Authorization:` can be masked. A package `git:` URL is printed as
    its host only. Findings are clamped to ≤ warning

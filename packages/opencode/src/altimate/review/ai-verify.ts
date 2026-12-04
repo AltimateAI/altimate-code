@@ -26,6 +26,7 @@ import {
   holdsCredentials,
   jsonArrays,
   maskForAi,
+  maskOptInFile,
   mayHoldCredentials,
   promptPathList,
   seedDiffExcerpt,
@@ -77,6 +78,8 @@ export interface AiVerifyEvidence {
    *  `integration_tests/` models or Python tests: readable on the head side when under the
    *  dbt project and named like a test (`isTestPath`), so a test-coverage claim can be checked. */
   prTestFiles?: string[]
+  /** The `pythonFiles` switch: a PR test written in Python is readable only when it is on. */
+  pythonTests?: boolean
   /** Base-commit text of the team convention files the finder was given, by repo-relative
    *  path: a separate, read-only source for `read_file` (masked like every tool result). It
    *  does not widen `verifierPaths`; a PR's edit to such a file is never served. */
@@ -736,8 +739,9 @@ export function applyTriage(
           id: f.id,
           file: f.file,
           ...(f.startLine ? { startLine: f.startLine } : {}),
-          title: f.title,
-          body: f.body.slice(0, DROPPED_BODY_MAX),
+          // Model-written text: masked like any text that came back from the provider.
+          title: maskForAi(f.title)!,
+          body: maskForAi(f.body.slice(0, DROPPED_BODY_MAX))!,
           category: f.category,
           severity: f.severity,
           decision,
@@ -935,13 +939,17 @@ export function isTestPath(p: string): boolean {
   return TEST_PATH.test(p)
 }
 
-/** The PR's test files the verifier may read (head side): inside the dbt project, named like a test, not credential-named. */
-export function readableTestFiles(ev: Pick<AiVerifyEvidence, "prTestFiles" | "projectRoot">): string[] {
+/** The PR's test files the verifier may read (head side): inside the dbt project, named like a test, not
+ *  credential-named, and dbt files only (`.sql`, `.yml`, `.yaml`); a `.py` test only with `pythonFiles` on
+ *  (its text then masked as an opt-in file). Never data files or scripts. */
+export function readableTestFiles(ev: Pick<AiVerifyEvidence, "prTestFiles" | "projectRoot" | "pythonTests">): string[] {
   const root = ev.projectRoot ? ev.projectRoot.replace(/^\.?\/+/, "").replace(/\/+$/, "") + "/" : ""
   const out = new Set<string>()
+  const typeOk = (p: string) => /\.(sql|ya?ml)$/i.test(p) || (!!ev.pythonTests && /\.py$/i.test(p))
   for (const p of ev.prTestFiles ?? []) {
     const clean = cleanPath(p)
-    if (clean && (!root || clean.startsWith(root)) && isTestPath(clean.slice(root.length)) && !mayHoldCredentials(clean)) out.add(clean)
+    if (clean && (!root || clean.startsWith(root)) && isTestPath(clean.slice(root.length)) && typeOk(clean) && !mayHoldCredentials(clean))
+      out.add(clean)
   }
   return [...out]
 }
@@ -1019,6 +1027,7 @@ export function verifierPaths(ev: AiVerifyEvidence, graph: Graph = { parents: []
       return globRegex(g)
     },
     root,
+    headOnly,
   }
 }
 
@@ -1071,8 +1080,10 @@ export function verifierTools(
         }
         const a = await allowed(path, s)
         if ("refusal" in a) return a.refusal
-        const text = await ev.readFile(a.path, s)
-        if (holdsCredentials(text)) return NA(`${a.path} holds a key and is not readable`)
+        const raw = await ev.readFile(a.path, s)
+        if (holdsCredentials(raw)) return NA(`${a.path} holds a key and is not readable`)
+        // A PR test in Python is an opt-in file: masked as strictly as the lane masks one.
+        const text = paths.headOnly.has(a.path) && /\.py$/i.test(a.path) ? maskOptInFile(raw) : raw
         return numberedSlice(text, start as number, end as number) ?? NA(`${a.path} does not exist on that side`)
       },
     },
@@ -1267,6 +1278,8 @@ interface BatchOutcome {
   toolCalls: number
   /** Tools whose call returned a result (not "not available") in this batch. */
   evidenceTools?: Set<string>
+  /** Each such call: its tool, and its input and result as text (what it touched). */
+  evidenceCalls?: Array<{ tool: string; text: string }>
 }
 
 /**
@@ -1299,7 +1312,7 @@ async function verifyBatch(
 ): Promise<BatchOutcome> {
   const stage = ctx.stage ?? "verifier"
   const messages: ModelMessage[] = [{ role: "user", content: message }]
-  const out: BatchOutcome = { verdicts: new Map(), state: "ok", turns: 0, toolCalls: 0, evidenceTools: new Set() }
+  const out: BatchOutcome = { verdicts: new Map(), state: "ok", turns: 0, toolCalls: 0, evidenceTools: new Set(), evidenceCalls: [] }
   let tokens = 0
   let toolChars = 0
   let rounds = 0
@@ -1362,7 +1375,10 @@ async function verifyBatch(
             : NA(`at most ${VERIFY_MAX_CALLS_PER_ROUND} tool calls per round`)
         if (i < VERIFY_MAX_CALLS_PER_ROUND) out.toolCalls++
         // The PR description is the author's text, not evidence about the code.
-        if (!result.startsWith(NA("")) && call.toolName !== "pr_description") out.evidenceTools!.add(call.toolName)
+        if (!result.startsWith(NA("")) && result !== TOOL_FAILED && result.trim() && call.toolName !== "pr_description") {
+          out.evidenceTools!.add(call.toolName)
+          out.evidenceCalls!.push({ tool: call.toolName, text: `${JSON.stringify(call.input ?? {})}\n${result}` })
+        }
         toolChars += result.length
         results.push(result)
       }
@@ -1398,18 +1414,28 @@ function ruleRecords(
     b.idx.forEach((i, j) => {
       const m = answered ? o.verdicts.get(b.ids[j]) : undefined
       const tools = (m?.toolsUsed ?? []).filter((t) => o.evidenceTools?.has(t))
+      // Grounded per finding: a call of a tool the answer cites returned a result and touched
+      // this finding's file (its path, or its model name in the call or the result).
+      const touched = (o.evidenceCalls ?? []).some((c) => tools.includes(c.tool) && touchesFile(c.text, findings[i].file))
       verdicts[i] = {
         id: findings[i].id,
         verdict: m?.verdict ?? null,
         evidence: m?.evidence ?? "",
         toolsUsed: tools,
         batch: k,
-        grounded: m?.verdict === "refuted" && !!m.evidence.trim() && o.toolCalls > 0 && tools.length > 0,
+        grounded: m?.verdict === "refuted" && !!m.evidence.trim() && o.toolCalls > 0 && tools.length > 0 && touched,
       }
     })
   })
   const records = outcomes.map((o, k) => ({ findings: batches[k].idx.length, state: o.state, turns: o.turns, toolCalls: o.toolCalls }))
   return { verdicts, batches: records }
+}
+
+/** Whether a tool call's input or result names `file`: its path, or its model name as a word. */
+function touchesFile(text: string, file: string): boolean {
+  if (text.includes(file)) return true
+  const model = (file.split("/").pop() ?? "").replace(/\.[^.]+$/, "")
+  return !!model && new RegExp(`(^|[^\\w])${model.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}([^\\w]|$)`, "i").test(text)
 }
 
 /** Why a verifier batch got no verdicts in time (fixed text). */

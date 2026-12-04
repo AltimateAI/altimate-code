@@ -612,9 +612,9 @@ export function mergeProjectEnvelopes(runs: ProjectRun[]): VerdictEnvelope {
     engineErrors: engineErrors.size ? [...engineErrors.values()] : undefined,
     internalFailure: internalFailure ? true : undefined,
     withheld: withheld.size ? [...withheld.values()] : undefined,
-    // A project whose hidden findings decide its verdict may decide the merged one: said so
-    // unless no project reports a decisive hidden finding.
-    withheldDecides: withheld.size ? envs.some((e) => e.withheldDecides !== false && (e.withheld ?? []).some((w) => w.verdict > 0)) : undefined,
+    // Hidden findings decide the merged verdict only when every project at the worst verdict
+    // owes it to its own hidden findings; a project there that does not keeps it without them.
+    withheldDecides: withheld.size ? withheldDecidesMerged(envs) : undefined,
     policy: mergePolicy(envs),
     scope: {
       baseRef: lead.scope?.baseRef,
@@ -658,6 +658,12 @@ function mergePolicy(envs: VerdictEnvelope[]): VerdictEnvelope["policy"] {
  *  project's own reason, which is fixed text (`failure.ts`, lane constants). */
 const projectReason = (root: string, reason: string) => `${projectLabel(root)}: ${reason}`
 
+function withheldDecidesMerged(envs: VerdictEnvelope[]): boolean {
+  const top = envs.map((e) => e.idealVerdict).reduce((a, b) => (VERDICT_RANK[b] > VERDICT_RANK[a] ? b : a))
+  const decides = (e: VerdictEnvelope) => e.withheldDecides !== false && (e.withheld ?? []).some((w) => w.verdict > 0)
+  return envs.filter((e) => e.idealVerdict === top).every(decides)
+}
+
 function mergeAi(runs: ProjectRun[]): VerdictEnvelope["ai"] {
   const lanes = runs.filter((r) => r.env.ai)
   if (!lanes.length) return undefined
@@ -681,6 +687,8 @@ function mergeAi(runs: ProjectRun[]): VerdictEnvelope["ai"] {
   const reason = laneReason && lanes.length > 1 ? projectReason(reasonLane!.root, laneReason) : laneReason
   const input = ais.some((a) => a.input) ? ais.flatMap((a) => a.input ?? []) : undefined
   const unsent = ais.flatMap((a) => a.unsent ?? [])
+  const notSent = ais.flatMap((a) => a.notSent ?? []).sort()
+  const truncated = ais.flatMap((a) => a.truncated ?? []).sort()
   const unreviewed = ais.flatMap((a) => a.unreviewed ?? [])
   // Each project loads the conventions above its own files: the union, once per record.
   const seenConv = new Set<string>()
@@ -702,6 +710,9 @@ function mergeAi(runs: ProjectRun[]): VerdictEnvelope["ai"] {
     durationMs: sumOf(ais.map((a) => a.durationMs)),
     input,
     unsent: unsent.length ? unsent : undefined,
+    notSent: notSent.length ? notSent : undefined,
+    truncated: truncated.length ? truncated : undefined,
+    cardsFailed: sumOf(ais.map((a) => a.cardsFailed)),
     unreviewed: unreviewed.length ? unreviewed : undefined,
     conventions: conventions.length ? conventions : undefined,
     verifier: mergeVerifier(lanes.map((r) => ({ root: r.root, v: r.env.ai!.verifier }))),

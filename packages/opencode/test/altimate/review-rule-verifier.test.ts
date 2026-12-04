@@ -119,6 +119,14 @@ describe("rulesOnly: only a refutation grounded in a tool result of its batch ma
     }
   })
 
+  test("grounded per finding: a tool call that touched only another file grounds nothing for this one", async () => {
+    const other = rule(2, { file: "models/marts/zzz_orders.sql", model: "zzz_orders", title: "zzz_orders: rule 2" })
+    const s = await verify([rule(1), other], withTool("refuted").llm)
+    const byFile = Object.fromEntries((s.verdicts ?? []).map((v) => [v.id, v.grounded]))
+    expect(byFile[rule(1).id]).toBe(true)
+    expect(byFile[other.id]).toBe(false)
+  })
+
   test("16 and 40 findings: the budget leaves no tool round, so no call is made and nothing can be hidden", async () => {
     for (const n of [16, 40]) {
       const r = withTool("refuted")
@@ -452,11 +460,11 @@ describe("the comment says what the rule verifier did", () => {
   test("ran: given, sent, not posted, posted, without a verdict", async () => {
     const env = await review(MIX, { verifier: VERIFIERS[1][1]() })
     expect(ruleVerifierNote(env)).toBe(
-      "The rule verifier was given 3 rule finding(s) (3 sent to the model): 3 not posted (refuted with a tool result), 0 posted, 0 of them without a verdict. Hidden findings still count toward the verdict.",
+      "The rule verifier was given 3 rule finding(s), repeats of a rule in one file counted once (3 sent to the model): 3 not posted (refuted with a tool result), 0 posted, 0 of them without a verdict. Hidden findings still count toward the verdict.",
     )
     const confirm = await review(MIX, { verifier: realVerifier(direct("unverifiable")) })
     expect(ruleVerifierNote(confirm)).toBe(
-      "The rule verifier was given 3 rule finding(s) (3 sent to the model): 0 not posted (refuted with a tool result), 3 posted, 0 of them without a verdict. Hidden findings still count toward the verdict.",
+      "The rule verifier was given 3 rule finding(s), repeats of a rule in one file counted once (3 sent to the model): 0 not posted (refuted with a tool result), 3 posted, 0 of them without a verdict. Hidden findings still count toward the verdict.",
     )
     expect(renderSummary(confirm)).toContain(ruleVerifierNote(confirm)!)
   })

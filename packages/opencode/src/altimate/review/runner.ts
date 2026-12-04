@@ -6,8 +6,8 @@ import { columnReach } from "../native/dbt/column-reach"
 import { isRootPackage } from "../native/dbt/graph"
 import { isExistenceError } from "../native/existence-error"
 import type { CheckResult, EquivalenceResult, GradeResult, ImpactResult, ReviewRunner } from "./orchestrate"
-import { PLANNING_ERROR } from "./orchestrate"
-import { buildReviewSchemaContext, type SchemaContext } from "./schema-context"
+import { isTypeError, isUntypedTypeError } from "./orchestrate"
+import { buildReviewSchemaContext, untypedColumnsRead, type SchemaContext } from "./schema-context"
 import { logDetail, reportFailure, type FailureFacts } from "./failure"
 import type { MacroCard, ModelCard } from "./ai-context-card"
 import { maskForAi } from "./ai-review"
@@ -308,6 +308,22 @@ export interface DispatcherRunnerOptions {
   schemaContext?: Record<string, any>
 }
 
+/** The type the re-check gives yml columns without `data_type` (the engine reports it as `Float64`). */
+const RETYPE_AS = "double"
+const RETYPED_TYPE = /\bfloat64\b/i
+
+/** `schema` with the untyped columns named in `columns` given `type`. */
+function retypeColumns(schema: SchemaContext, columns: string[], type: string): SchemaContext {
+  const names = new Set(columns)
+  const tables = Object.fromEntries(
+    Object.entries(schema.tables).map(([k, t]) => [
+      k,
+      { ...t, columns: t.columns.map((c) => (!c.type && names.has(c.name.toLowerCase()) ? { ...c, type } : c)) },
+    ]),
+  )
+  return { ...schema, tables }
+}
+
 export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRunner {
   const checkCache = new Map<string, CheckResult>()
   // Engine calls that threw, by method → first reason. Each method still
@@ -459,18 +475,35 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
       // every relation resolved, i.e. against documented columns: that error is
       // kept. With an unresolved relation the column references were not
       // checked at all: the check abstains on them (`unresolvedColumns`).
-      const validationErrors = hasTables ? asArray(data.validation?.errors) : []
+      let validationErrors = hasTables ? asArray(data.validation?.errors) : []
       const manifestSchema = !opts.schemaContext
       const tableMissing = validationErrors.some((e: any) => existenceKind(e) === "table")
       const unresolvedColumns = manifestSchema && tableMissing
       // A manifest-derived schema types a yml column without `data_type` as text, so the
-      // engine's planner can reject valid SQL over it (`sum` of a text column). That is a gap
-      // in what the review knows, not an engine fault: `untypedColumns` lets the lane abstain.
-      const untypedColumns =
-        manifestSchema &&
-        Object.values((schema?.tables ?? {}) as Record<string, { columns?: Array<{ type?: unknown }> }>).some((t) =>
-          (t?.columns ?? []).some((c) => !c?.type),
-        )
+      // engine's planner can reject valid SQL over it (`sum` of a text column), and it stops
+      // there, before any other error in the query. Only columns of relations THIS SQL reads,
+      // and that it names, count. The SQL is checked again with those columns typed as numbers:
+      // an error that survives is about the query and is kept (a missing GROUP BY column, say);
+      // when none survives, or the new typing causes its own type error, the type error is a gap
+      // in what the review knows: dropped, and `untypedColumns` lets the lane list it.
+      const untypedRead = manifestSchema ? untypedColumnsRead(sql, schema as SchemaContext | undefined) : []
+      const typeErrors = validationErrors.filter((e: any) => isUntypedTypeError(String(e?.message ?? "")))
+      let untypedColumns = false
+      if (untypedRead.length && typeErrors.length) {
+        // A re-check that fails leaves the engine's first answer standing, as on main.
+        const again = await callCore("altimate_core.check", {
+          sql,
+          schema_context: { ...retypeColumns(schema as SchemaContext, untypedRead, RETYPE_AS), dialect },
+          base_sql: baseSql,
+        }).catch(() => undefined)
+        const againErrors = again ? asArray<any>((again.data as any)?.validation?.errors) : typeErrors
+        const artefact = (e: any) => isTypeError(String(e?.message ?? "")) && RETYPED_TYPE.test(String(e?.message ?? ""))
+        const kept = againErrors.filter((e) => !artefact(e))
+        const rest = validationErrors.filter((e) => !typeErrors.includes(e))
+        const seen = new Set(rest.map((e: any) => String(e?.message ?? "")))
+        validationErrors = rest.concat(kept.filter((e) => !seen.has(String(e?.message ?? ""))))
+        untypedColumns = kept.length === 0 || kept.length < againErrors.length
+      }
       const rawIssues = asArray(data.lint?.findings)
         .concat(
           validationErrors
@@ -524,7 +557,7 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
       // also an engine fault. The rest of the composite result still stands.
       const piiError = (data.pii as any)?.parse_error
       const piiAbstained = !!piiError
-      if (piiError && !isParseFailure(String(piiError)) && !(untypedColumns && PLANNING_ERROR.test(String(piiError))))
+      if (piiError && !isParseFailure(String(piiError)) && !(untypedRead.length && isUntypedTypeError(String(piiError))))
         fail("check", new Error(String(piiError)))
       // ran=true: the core parsed and analyzed the SQL (even if zero issues).
       // This lets the orchestrator defer structural checks to the AST lint.

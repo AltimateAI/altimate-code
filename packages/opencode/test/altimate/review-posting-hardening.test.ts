@@ -459,7 +459,8 @@ describe("model and PR text in the comment is inert", () => {
       ["\\`@octocat <img src=x>`", /@&#8203;octocat &lt;img/],
       ["```a`b\n@octocat <img src=x>\n```", /^&#96;&#96;&#96;a&#96;b\n@&#8203;octocat &lt;img src=x>\n&#96;&#96;&#96;$/],
       ["&#64;octocat", /^&amp;#64;octocat$/],
-      ["[x](https://evil.example) ![i](u)", /^&#91;x\]\(https:\/\/evil\.example\) !&#91;i\]\(u\)$/],
+      // A bare URL holds an entity in `://`, so it renders as written but never autolinks.
+      ["[x](https://evil.example) ![i](u)", /^&#91;x\]\(https:&#47;\/evil\.example\) !&#91;i\]\(u\)$/],
       ["Title\n===\nmore\n---", /^Title\n\\===\nmore\n\\---$/],
       ["~~~\n@kept <b>\n~~~", /^~~~\n@kept <b>\n~~~$/],
     ]
@@ -818,5 +819,61 @@ describe("model-written text is plain text on GitHub", () => {
     expect(detBody).toContain("`a.id` &lt;> `b.id`")
     // The terminal rendering stays raw.
     expect(renderSummary(env, { terminal: true, maxChars: Infinity, inline: false })).toContain("where a.id <> b.id and a.k_1 = 'x'")
+  })
+})
+
+describe("posting when the account or GitHub is unsure", () => {
+  const summaryOf = (calls: Array<[string, any]>) =>
+    calls.filter((c) => c[0] === "createComment" || c[0] === "updateComment").at(-1)?.[1].body as string | undefined
+  test("Actions without a known login: a marked request for changes by another account keeps a clean run from going silent", async () => {
+    const env = buildEnvelope({ findings: [], tier: "lite", mode: "gate", ai: { state: "ok" }, policy: posting(true) })
+    const app = "my-app[bot]"
+    const c = fakeClient({
+      comments: [{ id: 5, body: `${REVIEW_MARKER}\nold`, user: { login: app } }],
+      reviews: [{ ...ownBlock, user: { login: app } }],
+    })
+    // An app token cannot read `/user`.
+    c.octo.rest.users.getAuthenticated = async () => {
+      throw Object.assign(new Error("Resource not accessible by integration"), { status: 403 })
+    }
+    const r = await postGitHubReview(env, { token: "placeholder", owner: "o", repo: "r", prNumber: 7, actions: true } as any, c.octo)
+    expect(r.silent).toBeFalsy()
+    expect(summaryOf(c.calls)).toContain("from an account this run cannot confirm as its own")
+    expect(c.reviews().every((x) => x.event !== "APPROVE")).toBe(true)
+    expect(c.calls.some((x) => /dismiss/i.test(x[0]))).toBe(false)
+  })
+
+  test("the summary keeps every finding in full until the inline review lands, then points to it", async () => {
+    const env = buildEnvelope({ findings: [warn("m: a", { body: "BODY_A detail" })], tier: "lite", mode: "comment" })
+    const c = fakeClient({ files: [{ filename: "models/m.sql", patch: DIFF }] })
+    await postGitHubReview(env, target, c.octo)
+    const writes = c.calls.filter((x) => x[0] === "createComment" || x[0] === "updateComment").map((x) => x[1].body as string)
+    const reviewAt = c.calls.findIndex((x) => x[0] === "createReview")
+    const before = c.calls.slice(0, reviewAt).filter((x) => x[0] === "createComment" || x[0] === "updateComment")
+    expect(before.at(-1)![1].body).toContain("BODY_A detail")
+    expect(writes.at(-1)).toContain("### Inline (1)")
+    expect(writes.at(-1)).not.toContain("BODY_A detail")
+  })
+
+  test("inline review and summary rewrite both failing: the bodies stay in the summary and the failure is reported", async () => {
+    const env = buildEnvelope({ findings: [warn("m: a", { body: "BODY_A detail" })], tier: "lite", mode: "comment" })
+    const c = fakeClient({
+      files: [{ filename: "models/m.sql", patch: DIFF }],
+      createReview: (n) => (n === 1 ? Object.assign(new Error("Server Error"), { status: 500 }) : undefined),
+      fail: { updateComment: Object.assign(new Error("Bad Gateway"), { status: 502 }) },
+    })
+    const stderr = spyOn(process.stderr, "write").mockImplementation((() => true) as any)
+    const r = await postGitHubReview(env, target, c.octo).finally(() => stderr.mockRestore())
+    expect(summaryOf(c.calls.filter((x) => x[0] === "createComment"))).toContain("BODY_A detail")
+    expect(r.postError).toBeTruthy()
+  })
+
+  test("a pointer is never kept for an inline comment GitHub marks outdated: the finding is posted again", async () => {
+    const env = buildEnvelope({ findings: [warn("m: a", { body: "BODY_A detail" })], tier: "lite", mode: "comment" })
+    const outdated = { body: `old ${findingMarker(env.findings[0].id)}`, user: { login: BOT }, line: null }
+    const c = fakeClient({ files: [{ filename: "models/m.sql", patch: DIFF }], reviewComments: [outdated] })
+    const r = await postGitHubReview(env, target, c.octo)
+    expect(r.inlineSkippedAsPosted).toBe(0)
+    expect(c.reviews()[0].comments).toHaveLength(1)
   })
 })

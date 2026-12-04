@@ -31,7 +31,7 @@ async function mkTempRepo(): Promise<{ root: string; sub: string }> {
   await exec("git", ["config", "user.email", "t@test"], { cwd: root })
   await exec("git", ["config", "user.name", "t"], { cwd: root })
   await exec("git", ["add", "."], { cwd: root })
-  await exec("git", ["commit", "-qm", "seed"], { cwd: root })
+  await exec("git", ["-c", "commit.gpgsign=false", "commit", "-qm", "seed"], { cwd: root })
   return { root, sub }
 }
 
