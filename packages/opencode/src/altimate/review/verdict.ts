@@ -1,7 +1,36 @@
 import z from "zod"
 import { createHmac, createHash } from "node:crypto"
-import { Finding, type Severity, catalogRuleId, findingOrigin, normalizeRuleId } from "./finding"
+import { Finding, ReviewCategory, Severity, catalogRuleId, findingOrigin, normalizeRuleId } from "./finding"
 import { Rubric, DEFAULT_RUBRIC, blockingCategories } from "./rubric"
+
+/** Where a convention came from (the file format); the envelope schema accepts only these. */
+export const CONVENTION_SOURCES = [
+  "altimate",
+  "review_md",
+  "agents_md",
+  "claude_md",
+  "coderabbit",
+  "cursor",
+  "cursorrules",
+  "copilot",
+  "contributing",
+] as const
+
+/** Why a convention file (or one entry of it) was not given to the finder. */
+export const CONVENTION_SKIP_REASONS = [
+  /** A symlink at the base commit. */
+  "symlink",
+  /** The file holds key material (a private or service-account key). */
+  "key_material",
+  /** The YAML file does not parse. */
+  "invalid_yaml",
+  /** Past the total character cap over all conventions. */
+  "over_total_cap",
+  /** git could not read the file at the base commit. */
+  "unreadable",
+  /** A glob with too many brace alternatives, or past the total glob cap. */
+  "glob_too_complex",
+] as const
 
 /**
  * The verdict contract — the signed, replayable artifact that is altimate's
@@ -26,7 +55,7 @@ export type ReviewMode = z.infer<typeof ReviewMode>
  * An `APPROVE` verdict posts a **COMMENT** review event, NOT a GitHub "APPROVE".
  * The reviewer is a bot: it must never submit a formal approval that could
  * satisfy branch protection / required reviews and let a PR merge without human
- * sign-off (matching CodeRabbit/Greptile/etc., which comment but never approve).
+ * sign-off (review bots comment but never approve).
  * The "approved — no findings" outcome is conveyed in the comment body instead.
  * `REQUEST_CHANGES` still maps through (in `gate` mode it blocks; `comment` mode
  * softens it to COMMENT via {@link applyMode}).
@@ -56,8 +85,13 @@ export function provenNewPii(f: Pick<Finding, "category" | "evidence">): boolean
  *
  *  One catalog finding counts without being named: a PII twin the review
  *  proved new against a base it could not compile (`provenNewPii`). The engine
- *  cannot decide that case, and an unreported new SSN is the costlier error. */
+ *  cannot decide that case, and an unreported new SSN is the costlier error.
+ *
+ *  A finding marked `preExisting` never counts: only the whole-file scanning
+ *  lanes (catalog, regex, lexical) mark findings so, and the PR did not
+ *  introduce them. Engine findings are diff-scoped and never marked. */
 export function verdictEligible(f: Finding, rubric: Rubric = DEFAULT_RUBRIC): boolean {
+  if (f.preExisting) return false
   const origin = findingOrigin(f)
   if (origin === "engine") return true
   if (origin === "ai") return false
@@ -117,7 +151,8 @@ export type EngineVersions = z.infer<typeof EngineVersions>
 
 /** The kind of a failure, as public output shows it (see `failure.ts`):
  *  an engine call failed; the review's own code threw; a side of a changed file
- *  could not be read; `git fetch` failed or ran out of time; the AI lane failed. */
+ *  could not be read; `git fetch` failed or ran out of time; the AI lane failed;
+ *  a GitHub API call made while posting the review failed. */
 export const FailureCategory = z.enum([
   "engine_error",
   "internal_error",
@@ -125,8 +160,25 @@ export const FailureCategory = z.enum([
   "git_fetch_failed",
   "git_fetch_timeout",
   "ai_error",
+  "post_failed",
 ])
 export type FailureCategory = z.infer<typeof FailureCategory>
+
+/** How findings reach the PR: at most `inlineBudget` new inline comments per
+ *  run, none below `inlineSeverityFloor`, and no comment at all on a clean run
+ *  when `silentWhenClean` is set. */
+export const PostingPolicy = z.object({
+  inlineBudget: z.number().int().min(0),
+  inlineSeverityFloor: Severity,
+  silentWhenClean: z.boolean(),
+})
+export type PostingPolicy = z.infer<typeof PostingPolicy>
+
+export const DEFAULT_POSTING_POLICY: PostingPolicy = {
+  inlineBudget: 10,
+  inlineSeverityFloor: "warning",
+  silentWhenClean: true,
+}
 
 /** What the review looked at: the resolved base, and files it deliberately
  *  did not review. Signed with the rest of the envelope so a verdict computed
@@ -141,8 +193,11 @@ export const ReviewScope = z.object({
     .optional(),
   /** dbt project directory relative to the repository root ("" = root). */
   projectRoot: z.string().optional(),
-  /** Changed files outside the dbt project: counted, not reviewed. */
+  /** Changed files outside the dbt project: counted; no deterministic check covers them. */
   outOfScopeFiles: z.number().int().nonnegative().optional(),
+  /** Of those, the files the advisory AI lane reviewed (opt-in `pythonFiles`): not listed in
+   *  `notReviewed`, still counted in `outOfScopeFiles`. */
+  aiReviewedOutside: z.array(z.string()).optional(),
   /** Non-model renames with unchanged content, name, role and layer (pure moves): not re-reviewed. */
   movedUnchangedFiles: z.number().int().nonnegative().optional(),
   /** Changed models the manifest marks disabled: dbt does not build them, so
@@ -165,8 +220,52 @@ export const ReviewScope = z.object({
       }),
     )
     .optional(),
+  /** Every changed file the review did not look at (excluded, outside the
+   *  project, moved, not a dbt file, no check at this tier, no manifest), with
+   *  the reason; also repeats the `unverified` entries. */
+  /** Optional (no default) so an envelope from an older release still verifies after a parse. */
+  notReviewed: z.array(z.object({ path: z.string(), reason: z.string() })).optional(),
+  /** Multi-project review (`--all-projects`): each dbt project the PR touches
+   *  (projects are taken from the base commit), its changed-file count and its
+   *  own verdict. Empty when the PR touches no project. */
+  projects: z
+    .array(
+      z.object({
+        root: z.string(),
+        files: z.number().int().nonnegative(),
+        verdict: Verdict,
+        mode: ReviewMode.optional(),
+        /** The project's own manifest and policy (the top level keeps one only when all agree). */
+        manifestHash: z.string().optional(),
+        policyHash: z.string().optional(),
+        /** `budget`: not reviewed, the run's time budget ran out before it started;
+         *  `not_checked_out`: not reviewed, the head commit has the project but the checked-out
+         *  tree does not; `failed`: its review threw. Each keeps the run from approving. */
+        status: z.enum(["budget", "failed", "not_checked_out"]).optional(),
+        /** The project does not exist at the base commit (this PR adds it). */
+        added: z.literal(true).optional(),
+        /** This PR removes (or moves away) the project's directory: nothing was reviewed in it. */
+        removed: z.literal(true).optional(),
+        /** Reviewed without a manifest (lint-only). */
+        lintOnly: z.literal(true).optional(),
+      }),
+    )
+    .optional(),
 })
 export type ReviewScope = z.infer<typeof ReviewScope>
+
+/** Tokens spent by model calls (`input` excludes cached tokens). */
+/** Why a finding was not posted (see `withheld`). */
+export const WithheldReason = z.enum(["rule_off", "not_posted", "refuted"])
+export type WithheldReason = z.infer<typeof WithheldReason>
+
+const AiTokensSchema = z.object({
+  input: z.number().nonnegative(),
+  inputTotal: z.number().nonnegative(),
+  output: z.number().nonnegative(),
+  reasoning: z.number().nonnegative(),
+  cacheRead: z.number().nonnegative(),
+})
 
 export const VerdictEnvelope = z.object({
   version: z.literal("1"),
@@ -217,6 +316,44 @@ export const VerdictEnvelope = z.object({
    *  review failed, a lane that threw). The CLI then exits non-zero in every
    *  mode, as an uncaught exception did before these were caught and reported. */
   internalFailure: z.literal(true).optional(),
+  /** Findings not posted, per rule and reason: `rule_off` (`rules:` or the
+   *  default tier table sets the rule `off`), `not_posted` (the rule is on the
+   *  not-posted list and the AI lane reviewed the file, rules-off.ts) or
+   *  `refuted` (the rule verifier refuted it with a tool result). `verdict` is
+   *  how many of them still count toward the verdict: hiding a finding never
+   *  removes it from the verdict. `findings` lists every one. */
+  withheld: z
+    .array(
+      z.object({
+        rule: z.string(),
+        /** Absent on envelopes from older releases: `rule_off`. */
+        reason: WithheldReason.optional(),
+        count: z.number().int().positive(),
+        verdict: z.number().int().nonnegative(),
+        /** Where the verdict-counting ones are (`file` or `file:line`), at most five. */
+        at: z.array(z.string()).optional(),
+        /** `rule_off` from the default tier table, not from a `rules:` entry. Absent on
+         *  envelopes from older releases. */
+        byDefault: z.literal(true).optional(),
+        /** Every withheld finding of this rule and reason. */
+        findings: z
+          .array(
+            z.object({
+              id: z.string(),
+              file: z.string(),
+              line: z.number().int().positive().optional(),
+              severity: Severity,
+              /** Counts toward the verdict (verdict-eligible). */
+              verdict: z.boolean(),
+            }),
+          )
+          .optional(),
+      }),
+    )
+    .optional(),
+  /** Whether the hidden (withheld) findings change the verdict: false when the verdict is the
+   *  same without them. Absent on envelopes from older releases and when nothing is hidden. */
+  withheldDecides: z.boolean().optional(),
   /** The review policy applied: from the base branch, the working tree, or
    *  defaults; its hash; and settings the PR changes but that were not applied. */
   policy: z
@@ -224,6 +361,9 @@ export const VerdictEnvelope = z.object({
       source: z.enum(["base", "working_tree", "default"]),
       hash: z.string(),
       changedInPr: z.array(z.string()).optional(),
+      /** Posting policy applied to this run (see PostingPolicy). Absent on
+       *  envelopes from older releases; renderers then use the defaults. */
+      posting: PostingPolicy.optional(),
     })
     .optional(),
   /** Advisory AI lane outcome: ran, skipped, timed out or failed, and why. */
@@ -233,6 +373,207 @@ export const VerdictEnvelope = z.object({
       reason: z.string().optional(),
       model: z.string().optional(),
       durationMs: z.number().int().nonnegative().optional(),
+      /** Tokens spent by the lane's model calls (`input` excludes cached tokens). */
+      tokens: AiTokensSchema.optional(),
+      /** Estimated USD cost from the model's price table. */
+      cost: z.number().nonnegative().optional(),
+      calls: z.number().int().nonnegative().optional(),
+      /** Multi-project review (`--all-projects`): each project's AI lane state. */
+      projects: z
+        .array(
+          z.object({
+            root: z.string(),
+            state: z.string(),
+            reason: z.string().optional(),
+            calls: z.number().int().nonnegative().optional(),
+          }),
+        )
+        .optional(),
+      /** Generator findings replayed from an earlier envelope: tokens, cost and calls are that run's. */
+      replayed: z.boolean().optional(),
+      /** The replayed envelope did not list every generator finding. */
+      replayIncomplete: z.boolean().optional(),
+      /** What each file sent to the model carried (coverage, focused batching, context cards or dry run). */
+      input: z
+        .array(
+          z.object({
+            path: z.string(),
+            kind: z.string(),
+            chars: z.number().int().nonnegative(),
+            truncated: z.boolean(),
+            hunksSent: z.number().int().nonnegative(),
+            hunksTotal: z.number().int().nonnegative(),
+            card: z.boolean(),
+            /** The file had a card, left out for the per-call card budget. */
+            cardOmitted: z.boolean().optional(),
+            /** Seed data rows not sent. */
+            rowsOmitted: z.number().int().nonnegative().optional(),
+            /** Index of the call that carried the file (focused batching only). */
+            batch: z.number().int().nonnegative().optional(),
+            /** The call that carried the file failed: the AI did not review it. */
+            failed: z.boolean().optional(),
+            /** Convention paths the call carried (first file of each call that carried any). */
+            conventions: z.array(z.string()).optional(),
+          }),
+        )
+        .optional(),
+      /** Sendable files the coverage quotas kept from the model (the deterministic lanes are unaffected). */
+      unsent: z.array(z.string()).optional(),
+      /** Changed files never sent to the AI provider: a symlink (working tree), a file renamed from a
+       *  credential name, content holding key material, or a file whose read or link check failed
+       *  (`not_screened`). The deterministic lanes are unaffected. */
+      notSent: z.array(z.string()).optional(),
+      /** The same files, each with the fixed reason it was withheld. */
+      notSentReasons: z
+        .array(z.object({ path: z.string(), reason: z.enum(["symlink", "credential_name", "key_material", "not_screened"]) }))
+        .optional(),
+      /** Reviewed files the model saw cut to fit: the not-posted list does not apply to them. */
+      truncated: z.array(z.string()).optional(),
+      /** Files whose dbt context card could not be built: sent without one. */
+      cardsFailed: z.number().int().nonnegative().optional(),
+      /** Calls that failed (threw, timed out, or answered without a usable finding). */
+      failedCalls: z.number().int().nonnegative().optional(),
+      /** A call's answer held more findings than the core parser keeps (8 per call); the rest were dropped. */
+      capped: z.boolean().optional(),
+      /** Findings of usable answers that named a file outside their call: dropped. */
+      foreignDropped: z.number().int().nonnegative().optional(),
+      /** Files in the failed calls (all of them when every call failed): not reviewed by the AI. */
+      unreviewed: z.array(z.string()).optional(),
+      /** Team convention files from the base commit (no text): those given to the finder, and
+       *  those dropped with the reason (`skipped`). */
+      conventions: z
+        .array(
+          z.object({
+            path: z.string(),
+            source: z.enum(CONVENTION_SOURCES),
+            scope: z.string(),
+            globs: z.array(z.string()).optional(),
+            chars: z.number().int().nonnegative(),
+            skipped: z.enum(CONVENTION_SKIP_REASONS).optional(),
+          }),
+        )
+        .optional(),
+      /** The not-posted rule list applied on files the AI lane reviewed (rules-off.ts): its rule
+       *  ids, where it came from, and a fixed-text error when its file could not be used. */
+      notPosted: z
+        .object({
+          source: z.enum(["default", "file"]),
+          rules: z.array(z.string()),
+          error: z.string().optional(),
+        })
+        .optional(),
+      /** The rule verifier (the `verifyRules` switch): what it was given, sent, and hid. Reasons are
+       *  fixed text; `evidence` is masked, capped model text. */
+      ruleVerifier: z
+        .object({
+          state: z.enum(["ok", "skipped", "timeout", "error", "budget"]),
+          reason: z.string().optional(),
+          model: z.string().optional(),
+          durationMs: z.number().int().nonnegative().optional(),
+          tokens: AiTokensSchema.optional(),
+          cost: z.number().nonnegative().optional(),
+          turns: z.number().int().nonnegative(),
+          toolCalls: z.number().int().nonnegative(),
+          toolErrors: z.number().int().nonnegative().optional(),
+          candidates: z.number().int().nonnegative(),
+          sent: z.number().int().nonnegative(),
+          reviewed: z.number().int().nonnegative(),
+          withheld: z.number().int().nonnegative(),
+          verdicts: z
+            .array(
+              z.object({
+                id: z.string(),
+                file: z.string(),
+                rule: z.string().optional(),
+                verdict: z.enum(["confirmed", "refuted", "unverifiable"]).nullable(),
+                evidence: z.string(),
+                toolsUsed: z.array(z.string()),
+                batch: z.number().int().nonnegative().optional(),
+                grounded: z.boolean(),
+              }),
+            )
+            .optional(),
+          batches: z
+            .array(
+              z.object({
+                findings: z.number().int().nonnegative(),
+                state: z.enum(["ok", "timeout", "error", "budget", "not_sent"]),
+                turns: z.number().int().nonnegative(),
+                toolCalls: z.number().int().nonnegative(),
+              }),
+            )
+            .optional(),
+        })
+        .optional(),
+      /** The dbt-grounded verifier (the `verify` switch, on by default): what it kept and dropped. */
+      verifier: z
+        .object({
+          state: z.enum(["ok", "skipped", "timeout", "error", "budget"]),
+          reason: z.string().optional(),
+          durationMs: z.number().int().nonnegative().optional(),
+          tokens: AiTokensSchema.optional(),
+          cost: z.number().nonnegative().optional(),
+          turns: z.number().int().nonnegative().optional(),
+          toolCalls: z.number().int().nonnegative().optional(),
+          reviewed: z.number().int().nonnegative().optional(),
+          kept: z.number().int().nonnegative().optional(),
+          discarded: z.number().int().nonnegative().optional(),
+          summary: z.number().int().nonnegative().optional(),
+          unreviewed: z.number().int().nonnegative().optional(),
+          /** Verifier tool and engine calls that failed (details in the job log). */
+          toolErrors: z.number().int().nonnegative().optional(),
+          /** Discarded findings (at most 20), for auditing the verifier's precision. */
+          dropped: z
+            .array(
+              z.object({
+                id: z.string(),
+                file: z.string(),
+                startLine: z.number().int().positive().optional(),
+                title: z.string(),
+                body: z.string(),
+                category: z.string(),
+                severity: z.string(),
+                decision: z.enum(["keep", "discard", "summary"]),
+                rule: z.string(),
+                verdict: z.string().optional(),
+                claimType: z.string().optional(),
+                evidence: z.string().optional(),
+              }),
+            )
+            .optional(),
+          /** Every AI finding's features, verdict (absent when unreviewed) and outcome, uncapped, for offline re-triage. */
+          decisions: z
+            .array(
+              z.object({
+                id: z.string(),
+                category: ReviewCategory,
+                decision: z.enum(["keep", "discard", "summary"]),
+                rule: z.string(),
+                ts: z.object({
+                  evidenceLineValid: z.boolean().nullable(),
+                  targetsUnchangedCode: z.boolean(),
+                  restatesGrounding: z.boolean(),
+                  possibleDuplicate: z.boolean().optional(),
+                  claimsOtherFile: z.boolean(),
+                  styleOnly: z.boolean(),
+                  lowConfidence: z.boolean(),
+                  hedgedDataDiff: z.boolean(),
+                }),
+                model: z
+                  .object({
+                    claimType: z.enum(["code_fact", "cross_file", "convention", "intent", "test_gap", "speculation"]),
+                    verdict: z.enum(["confirmed", "refuted", "unverifiable"]),
+                    value: z.enum(["actionable", "informational", "nit"]),
+                    requiresAssumedInput: z.boolean(),
+                    toolsUsed: z.array(z.string()),
+                    hasEvidence: z.boolean(),
+                  })
+                  .optional(),
+              }),
+            )
+            .optional(),
+        })
+        .optional(),
     })
     .optional(),
   /** ISO timestamp; injected by the caller (no clock access in pure code). */
@@ -278,6 +619,9 @@ export type VerdictEnvelope = z.infer<typeof VerdictEnvelope>
 
 export interface BuildEnvelopeInput {
   findings: Finding[]
+  /** Every instance before same-rule repeats were merged for display. The verdict
+   *  and severity counts come from this list, so merging never softens the gate. */
+  verdictFindings?: Finding[]
   tier: RiskTier
   mode: ReviewMode
   rubric?: Rubric
@@ -293,16 +637,20 @@ export interface BuildEnvelopeInput {
   tierClassified?: RiskTier
   /** True when mtime signals the manifest predates a change-affecting file. */
   staleManifest?: boolean
-  scope?: ReviewScope
+  scope?: z.input<typeof ReviewScope>
   ai?: VerdictEnvelope["ai"]
   policy?: VerdictEnvelope["policy"]
   engineErrors?: VerdictEnvelope["engineErrors"]
   internalFailure?: boolean
+  withheld?: VerdictEnvelope["withheld"]
+  withheldDecides?: boolean
 }
 
+/** Severity counts for the headline. A pre-existing finding is not counted:
+ *  the PR did not introduce it, and it is listed in its own collapsed block. */
 function summarize(findings: Finding[], degraded: boolean): VerdictEnvelope["summary"] {
   const tally: Record<Severity, number> = { critical: 0, warning: 0, suggestion: 0 }
-  for (const f of findings) tally[f.severity]++
+  for (const f of findings) if (!f.preExisting) tally[f.severity]++
   return { critical: tally.critical, warning: tally.warning, suggestion: tally.suggestion, degraded }
 }
 
@@ -474,7 +822,9 @@ function maskSecretValues(text: string): string {
 // braced one with spaces (the job-log sink in `failure.ts` withholds
 // everything after the first masked value for that reason). It also
 // over-masks: a long absolute file path reads as a blob, and the word after a
-// credential key is taken as its value.
+// credential key is taken as its value. That limits how useful the job log is:
+// long paths are over-masked, so the rest of the line is withheld (a CI
+// runner's path to a compiled model loses its file name).
 
 /** An error as one bounded line, for the job log only. No reason, comment,
  *  envelope or telemetry field carries its output: those hold a failure
@@ -527,9 +877,16 @@ export function errorReason(err: unknown, max = 200): string {
     .slice(0, max)
 }
 
+/** Whether a `scope.notReviewed` reason marks a file outside the dbt project: one project's
+ *  `outside the dbt project (<root>)` (run.ts) or the merge's `outside the dbt projects reviewed`. */
+export function isOutsideProjectReason(reason: string): boolean {
+  return /^outside the dbt project/.test(reason)
+}
+
 /** True when the run itself broke: an engine call failed, a file's review
- *  threw or its content could not be read, or a model had no compiled head SQL
- *  (its engine and PII checks were skipped). Missing findings then mean "not
+ *  threw or its content could not be read, the review's own code threw
+ *  (`internalFailure`), or a model had no compiled head SQL (its engine and PII
+ *  checks were skipped). Missing findings then mean "not
  *  checked", so the run cannot APPROVE. A check that could not parse a model
  *  (`abstained`) is not a broken run: SQL the engine does not support is
  *  common, and blocking every such PR from approval would teach people to
@@ -555,7 +912,8 @@ export function buildEnvelope(input: BuildEnvelopeInput): VerdictEnvelope {
   // An engine failure, a file whose review failed, or a model without compiled
   // head SQL means the run broke: "no findings" is then unknown, not clean, so
   // the verdict cannot be APPROVE.
-  const computed = computeIdealVerdict(input.findings, rubric)
+  const instances = input.verdictFindings ?? input.findings
+  const computed = computeIdealVerdict(instances, rubric)
   const ideal = computed === "APPROVE" && reviewIncomplete(input) ? "COMMENT" : computed
   const verdict = applyMode(ideal, input.mode)
   const degraded = input.degraded ?? input.findings.some((f) => f.degraded)
@@ -569,7 +927,7 @@ export function buildEnvelope(input: BuildEnvelopeInput): VerdictEnvelope {
     tierForced: input.tierForced,
     tierClassified: input.tierClassified,
     findings: input.findings.map((f) => ({ ...f, origin: findingOrigin(f) })),
-    summary: summarize(input.findings, degraded),
+    summary: summarize(instances, degraded),
     engine: EngineVersions.parse(input.engine ?? {}),
     manifestHash: input.manifestHash,
     staleManifest: input.staleManifest ? true : undefined,
@@ -578,6 +936,8 @@ export function buildEnvelope(input: BuildEnvelopeInput): VerdictEnvelope {
     policy: input.policy,
     engineErrors: input.engineErrors,
     internalFailure: input.internalFailure ? true : undefined,
+    withheld: input.withheld?.length ? input.withheld : undefined,
+    withheldDecides: input.withheld?.length ? input.withheldDecides : undefined,
     generatedAt: input.generatedAt,
   })
 }

@@ -1,4 +1,4 @@
-# Example: drop-in dbt PR review for a dbt repo (e.g. altimate-ingestion).
+# Example: drop-in dbt PR review for a dbt repo.
 # Copy to the target repo as `.github/workflows/dbt-pr-review.yml` and adjust the
 # dbt adapter + profiles/secrets to match the warehouse.
 #
@@ -47,6 +47,14 @@ jobs:
       # warehouse (e.g. a malicious macro calling run_query()). Use a
       # LEAST-PRIVILEGE, read-only warehouse role for these credentials so a
       # hostile PR can't read or mutate production data at compile time.
+      # It runs on the same runner as the review step below, which holds the
+      # advisory model key, the token and, when set, the envelope signing key
+      # (`signing_key`). That is not isolation: code it runs
+      # can leave processes running or change files the review step uses
+      # (binaries on PATH, git config, the checkout). With untrusted PR code
+      # (forks, or a repo where not every contributor may see the key), compile
+      # in a separate job without the key and pass the artifacts on (see the
+      # dbt-pr-review docs).
       - name: dbt deps + compile
         env:
           DBT_PROFILES_DIR: ${{ github.workspace }}

@@ -7,9 +7,11 @@ import { errorReason, type FailureCategory } from "./verdict"
  * error: an engine, git, file system or model message can quote a connection
  * string, a row value or a token, and no masking pattern catches every shape.
  * They carry a category from this closed set, structured facts that are not
- * free text, and a fixed sentence written here. (One kind of text is not an
- * error and is not covered: `tierReasons` can carry the validation message for
- * a bad `riskTierPathTokens` value in the base branch's config.) The error
+ * free text, and a fixed sentence written here. One exception, as on main:
+ * `tierReasons` can carry the message of the validation error thrown for a bad
+ * `riskTierPathTokens` value in the base branch's config, and it reaches the
+ * comment and the envelope. That message is config text, not driver or
+ * provider output. The error
  * itself goes to the job log (stderr) through `logDetail`, on a line that
  * starts with the same category, check and file, so a reader can find it. The
  * categories are `FailureCategory` in `verdict.ts`.
@@ -22,7 +24,7 @@ export interface FailureFacts {
   /** The file, repository relative. */
   path?: string
   side?: "head" | "base"
-  /** A known error code (`ENOENT`, `EACCES`) or a process exit code. */
+  /** A known error code (`ENOENT`, `EACCES`), a process exit code, or an HTTP status. */
   code?: string
   /** A time bound that ran out, in seconds. */
   seconds?: number
@@ -54,6 +56,8 @@ function sentence(category: FailureCategory, f: FailureFacts): string {
       return `git fetch timed out${f.seconds !== undefined ? ` after ${f.seconds} s` : ""}`
     case "ai_error":
       return `${AI_STAGE[f.check ?? ""] ?? "the AI review failed"}. ${SEE_LOG}`
+    case "post_failed":
+      return `Posting to GitHub failed${f.check ? ` in ${f.check}` : ""}${f.code ? ` (HTTP ${f.code})` : ""}. ${SEE_LOG}`
   }
 }
 
@@ -62,6 +66,18 @@ const AI_STAGE: Record<string, string> = {
   model: "no usable model",
   answer: "the model's answer could not be parsed",
   request: "the model request failed",
+  verifier: "the AI verifier's model call failed",
+  verifier_answer: "the AI verifier's answer could not be parsed",
+  verifier_tool: "an AI verifier tool failed",
+  rule_verifier: "the rule verifier's model call failed; rule findings are shown unverified",
+  rule_verifier_answer: "the rule verifier's answer could not be parsed; rule findings are shown unverified",
+  rule_verifier_tool: "a rule verifier tool failed",
+  rules_off_file: "the not-posted rule list file could not be used; every rule finding is posted",
+  replay: "the stored AI review could not be replayed",
+  input: "the AI review's input could not be built",
+  context_card: "a context card for the AI review could not be built",
+  conventions: "the team conventions could not be loaded; the AI review runs without them",
+  system_prompt: "the system-prompt file named by ALTIMATE_REVIEW_AI_SYSTEM_PROMPT_FILE could not be used",
 }
 
 /** A Node-style error code, when the error carries a known constant. */
@@ -71,14 +87,23 @@ function knownCode(err: unknown): string | undefined {
 }
 
 const REDACTED = "[REDACTED]"
-const WITHHELD = " (rest withheld: the message holds a credential)"
+const WITHHELD = " (rest withheld after a masked value)"
+
+/** Text for the job log or a terminal with CI workflow commands made inert: the runner reads a
+ *  line whose trimmed start is `::` (`::error …::`, `::add-mask::`) and `##[` anywhere as a
+ *  command. A line ends at LF or CR, and the trim takes any Unicode white space (form feed,
+ *  vertical tab, no-break space, BOM). A zero-width space after the first `:` / the `##` breaks
+ *  both; the text reads the same. */
+export function workflowInert(text: string): string {
+  return text.replace(/(^|[\r\n])([^\S\r\n]*):(?=:)/g, "$1$2:\u200b").replace(/##\[/g, "##\u200b[")
+}
 
 /**
  * An error as text for the job log, which is public in a public repository's
- * CI. It is masked by `errorReason`, and once a credential is found nothing
- * after it is printed: the masker can misjudge where a value ends (a bare
- * value followed by a quoted one with spaces), and the rest of a message that
- * held a credential is not needed to find the failure.
+ * CI. It is masked by `errorReason`, and nothing after the first masked value
+ * is printed: the masker can misjudge where a value ends (a bare value
+ * followed by a quoted one with spaces), and the rest of the message is not
+ * needed to find the failure.
  */
 export function logDetail(err: unknown): string {
   const masked = errorReason(err, 2000)
@@ -111,6 +136,13 @@ export function reportFailure(category: FailureCategory, facts: FailureFacts, er
     : err === undefined
       ? "no further detail"
       : logDetail(err)
-  process.stderr.write(`altimate review: ${category}${where ? ` ${where}` : ""}: ${detail}\n`)
+  process.stderr.write(workflowInert(`altimate review: ${category}${where ? ` ${where}` : ""}: ${detail}`) + "\n")
   return { category, ...all, message: sentence(category, all) }
+}
+
+/** True when some failure is an exception in the review's own code. Decided by
+ *  category, never by which list an entry is in: an engine failure or an
+ *  unreadable file exits as before, whatever collected it. */
+export function hasInternalFailure(entries: ReadonlyArray<{ category?: FailureCategory }>): boolean {
+  return entries.some((e) => e.category === "internal_error")
 }

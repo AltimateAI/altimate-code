@@ -2,9 +2,13 @@ import path from "node:path"
 import YAML from "yaml"
 import { Log } from "@/altimate/util/log"
 import { type Finding, type Severity, type ReviewCategory, makeFinding } from "./finding"
-import { type ChangedFile, fileKind } from "./diff-filter"
+import { type ChangedFile, fileKind, walkDiffLines } from "./diff-filter"
 import { type Rubric, clampSeverity, exclusionReason } from "./rubric"
-import { evaluateCatalog, selectItemColumns, stripLiterals } from "./rule-catalog"
+import { evaluateCatalog, selectItemColumns, stripLiterals, type CatalogContext } from "./rule-catalog"
+import { codeSpan } from "./format"
+
+/** A name or value from the PR as one inline code span (whitespace and control characters folded). */
+const cs = (x: unknown) => codeSpan(String(x).replace(/[\u0000-\u001f\u007f\s]+/g, " ").trim())
 
 /** Local copy to avoid a cycle with orchestrate.ts. */
 function modelNameFromPath(p: string): string {
@@ -124,29 +128,15 @@ const detectClock: Detector = (c) => {
     file: c.file.path,
     model: c.model,
     confidence: "high",
-    evidence: { tool: "dbt-patterns", result: { rule: "clock_in_transform", lines: hits.slice(0, 3) } },
+    evidence: { tool: "dbt-patterns", result: { rule: "clock_in_transform", line: hits[0], lines: hits.slice(0, 3) } },
     ruleKey: "idempotency:clock",
   })
 }
 
-// 4. SELECT * added (warehouse cost + fragility on columnar warehouses).
-const detectSelectStar: Detector = (c) => {
-  const hit = c.added.find((l) => /^\s*select\s+\*/i.test(stripComments(l)) && !/select\s+\*\s+from\s+\{\{/i.test(l))
-  if (!hit) return null
-  return makeFinding({
-    severity: "suggestion",
-    category: "warehouse_cost",
-    title: `${c.model}: SELECT * scans all columns`,
-    body:
-      "`SELECT *` reads every column on a columnar warehouse (Snowflake/BigQuery) and makes the model fragile to " +
-      "upstream column adds. Select only the columns you need.",
-    file: c.file.path,
-    model: c.model,
-    confidence: "high",
-    evidence: { tool: "dbt-patterns", result: { rule: "select_star", line: hit.trim() } },
-    ruleKey: "warehouse_cost:select-star",
-  })
-}
+// 4. SELECT * — covered by the catalog's "SELECT * in final projection" rule, which
+// fires only when the model's final SELECT reads straight from another relation.
+// A `select *` from a CTE or an import CTE is the dbt style-guide idiom, and
+// columnar engines prune the unused columns, so it is not flagged per line.
 
 // 5. LEFT/RIGHT JOIN silently collapsed to INNER by a WHERE/AND on the outer table.
 
@@ -169,15 +159,69 @@ const detectCrossJoin: Detector = (c) => {
   })
 }
 
+const INFLATING_AGGREGATE = /\b(sum|avg)\s*\(|\bcount\s*\(\s*(?!distinct\b)/i
+const NULL_CONSUMING_CALL =
+  /\b(sum|count|avg|min|max|any_value|array_agg|listagg|string_agg|count_if|bool_or|bool_and|coalesce|ifnull|nvl|nullif)\s*\(\s*(distinct\s+)?$/i
+
+/** The SELECT bodies of a query: each CTE body and each UNION branch, split at top level. */
+function selectScopes(sql: string): string[] {
+  const scopes: string[] = []
+  let depth = 0
+  let start = 0
+  const cut = (end: number) => {
+    const s = sql.slice(start, end).trim()
+    if (s) scopes.push(s)
+  }
+  for (let i = 0; i < sql.length; i++) {
+    const ch = sql[i]
+    if (ch === "(") {
+      depth++
+      if (depth === 1 && /\bas\s*$/i.test(sql.slice(Math.max(0, i - 8), i))) {
+        cut(i)
+        start = i + 1
+      }
+    } else if (ch === ")") {
+      if (depth === 1) {
+        cut(i)
+        start = i + 1
+      }
+      depth = Math.max(0, depth - 1)
+    } else if (depth <= 1 && /^\bunion\b/i.test(sql.slice(i, i + 6)) && /\W/.test(sql[i - 1] ?? " ")) {
+      cut(i)
+      start = i + 5
+    }
+  }
+  cut(sql.length)
+  return scopes
+}
+
+/** True when one relation is read twice in a scope's own FROM … JOIN chain. */
+function scopeJoinsItself(scope: string): boolean {
+  // Mask nested parentheses so a subquery's FROM counts as its own scope.
+  let depth = 0
+  let flat = ""
+  for (const ch of scope) {
+    if (ch === "(") depth++
+    if (depth === 0) flat += ch
+    else flat += ch === "\n" ? "\n" : " "
+    if (ch === ")") depth = Math.max(0, depth - 1)
+  }
+  const rels = [...flat.matchAll(/\b(?:from|join)\s+(\{\{[^}]*\}\}|[\w."`]+)/gi)].map((m) => m[1].replace(/\s+/g, "").toLowerCase())
+  return /\bjoin\b/i.test(flat) && rels.some((r, i) => rels.indexOf(r) !== i)
+}
+
 // 7. A new JOIN added into a model that aggregates → likely fan-out inflating SUM/COUNT.
 const detectFanout: Detector = (c) => {
   const sql = stripComments(c.newSql)
-  const aggregates = /\b(sum|count|avg|min|max)\s*\(/i.test(sql) && /\bgroup\s+by\b/i.test(sql)
+  // MIN/MAX and COUNT(DISTINCT …) return the same value however often a row repeats;
+  // only SUM, AVG and a plain COUNT inflate under a fan-out join.
+  const aggregates = INFLATING_AGGREGATE.test(sql) && /\bgroup\s+by\b/i.test(sql)
   if (!aggregates) return null
   const newJoins = c.added.filter((l) => /\bjoin\b/i.test(stripComments(l)) && !/\bcross\s+join\b/i.test(l))
   if (newJoins.length < 1) return null
   return makeFinding({
-    severity: "warning",
+    // A "may": the join's cardinality is unknown here (1 partial match in 254 on replay).
+    severity: "suggestion",
     category: "fanout",
     title: `${c.model}: new join before an aggregate may fan out and inflate metrics`,
     body:
@@ -189,7 +233,7 @@ const detectFanout: Detector = (c) => {
     confidence: "high",
     evidence: {
       tool: "dbt-patterns",
-      result: { rule: "fanout_join", joins: newJoins.map((j) => j.trim()).slice(0, 2) },
+      result: { rule: "fanout_join", line: newJoins[0], joins: newJoins.map((j) => j.trim()).slice(0, 2) },
     },
     ruleKey: "fanout:join-before-agg",
   })
@@ -214,15 +258,92 @@ const detectNotIn: Detector = (c) => {
   })
 }
 
+/** Head-side line numbers of the added lines; undefined when the diff has no hunk headers. */
+function addedLineNumbers(diff: string | undefined): Set<number> | undefined {
+  if (!diff || !/^@@ /m.test(diff)) return undefined
+  const out = new Set<number>()
+  let right = 0
+  let inHunk = false
+  for (const line of diff.split("\n")) {
+    const h = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line)
+    if (h) {
+      right = Number(h[1])
+      inHunk = true
+      continue
+    }
+    if (!inHunk || line.startsWith("\\")) continue
+    if (line.startsWith("+")) out.add(right++)
+    else if (line.startsWith(" ") || line === "") right++
+    else if (!line.startsWith("-")) inHunk = false
+  }
+  return out
+}
+
+/**
+ * `row_number() over (…)` windows in the model, read from the whole file so a
+ * window split across lines is seen whole. A window counts as part of the
+ * change when one of the PR's added lines falls inside its line span (by text
+ * only when the diff carries no hunk headers, and then only for added lines
+ * that themselves hold window syntax).
+ */
+function dedupWindows(c: Ctx): Array<{ spec: string; text: string; line: string }> {
+  // Comments blanked with newlines kept, so offsets map to head line numbers.
+  const sql = c.newSql.replace(/\/\*[\s\S]*?\*\/|--[^\n]*|\{#[\s\S]*?#\}/g, (m) => m.replace(/[^\n]/g, " "))
+  const lineAt = (offset: number) => sql.slice(0, offset).split("\n").length
+  // An added line that is blank once comments are gone (a new `-- note` inside
+  // an existing window) does not touch the window.
+  const lines = sql.split("\n")
+  const headLines = c.newSql.split("\n")
+  const hunkLines = addedLineNumbers(c.file.diff)
+  const addedLines = hunkLines && new Set([...hunkLines].filter((n) => (lines[n - 1] ?? "").trim() !== ""))
+  // Text fallback (diff without hunk headers): only added lines that are part
+  // of a window spec can touch one; a bare identifier elsewhere never does.
+  const squash = (t: string) => t.replace(/\s+/g, " ").trim()
+  const added = c.added
+    .map((raw) => ({ raw, l: squash(stripComments(raw)) }))
+    .filter(({ l }) => l.length >= 3 && /\b(row_number|over|partition\s+by|order\s+by)\b/i.test(l))
+  const out: Array<{ spec: string; text: string; line: string }> = []
+  for (const m of sql.matchAll(/row_number\s*\(\s*\)\s*over\s*\(/gi)) {
+    const open = m.index! + m[0].length - 1
+    let depth = 0
+    let close = -1
+    for (let i = open; i < sql.length; i++) {
+      if (sql[i] === "(") depth++
+      else if (sql[i] === ")" && --depth === 0) {
+        close = i
+        break
+      }
+    }
+    if (close < 0) continue
+    const text = sql.slice(m.index!, close + 1)
+    let line: string | undefined
+    if (addedLines) {
+      // The added line that opens the window, else the first added line inside it.
+      const first = lineAt(m.index!)
+      const last = lineAt(close)
+      const touched = [...addedLines].filter((n) => n >= first && n <= last).sort((a, b) => a - b)
+      if (!touched.length) continue
+      line = headLines[(touched.includes(first) ? first : touched[0]) - 1] ?? ""
+    } else {
+      const inside = added.filter(({ l }) => squash(text).includes(l) || l.includes(squash(text)))
+      if (!inside.length) continue
+      const end = sql.indexOf("\n", m.index!)
+      const opener = sql.slice(sql.lastIndexOf("\n", m.index!) + 1, end < 0 ? undefined : end).trim()
+      line = (added.find(({ l }) => l === squash(opener)) ?? inside[0]).raw
+    }
+    out.push({ spec: sql.slice(open + 1, close).replace(/\s+/g, " ").trim(), text: text.replace(/\s+/g, " "), line })
+  }
+  return out
+}
+
 // 9. Dedup via ROW_NUMBER()/QUALIFY whose ORDER BY has no unique tiebreaker.
 const detectDedupTie: Detector = (c) => {
-  const hit = c.added.find((l) => /row_number\s*\(\s*\)\s*over\s*\(/i.test(stripComments(l)))
-  if (!hit) return null
   // Only flag dedup with NO ORDER BY — that is unambiguously non-deterministic.
   // A present ORDER BY (even single-column) is the developer's deterministic
   // choice and the dbt-recommended pattern; warning "it might not be unique"
   // on every dedup is noise (false positives on the common, correct case).
-  if (/order\s+by/i.test(stripComments(hit))) return null
+  const hit = dedupWindows(c).find((w) => !/order\s+by/i.test(w.spec))
+  if (!hit) return null
   return makeFinding({
     severity: "warning",
     category: "dedup",
@@ -233,16 +354,97 @@ const detectDedupTie: Detector = (c) => {
     file: c.file.path,
     model: c.model,
     confidence: "high",
-    evidence: { tool: "dbt-patterns", result: { rule: "dedup_no_tiebreaker", line: hit.trim() } },
+    evidence: { tool: "dbt-patterns", result: { rule: "dedup_no_tiebreaker", line: hit.line, window: hit.text } },
     ruleKey: "dedup:no-tiebreaker",
   })
+}
+
+// 9b. Dedup ordered ONLY by a load/ingestion timestamp. Rows loaded in one batch
+// share that value, so which version survives is arbitrary (SCD2 versions ranked
+// by `ingestion_timestamp` alone). A business column (`updated_at`) stays
+// silent, and so do loader sync columns (`_fivetran_synced`, `_airbyte_*`):
+// ordering by them is the standard staging idiom and ties are rare per key.
+const LOAD_TS_RE =
+  /^(_?(ingest(ion|ed)?|load(ed)?|etl|extract(ed)?|batch)(_at|_ts|_time|_timestamp|_date|_dt)|_?(ingestion|load|etl|batch)_timestamp|_loaded_at)$/i
+const detectDedupLoadTimestamp: Detector = (c) => {
+  for (const w of dedupWindows(c)) {
+    const order = /order\s+by\s+(.+)$/i.exec(w.spec)?.[1]
+    if (!order) continue
+    const keys = order.split(",").map((k) => k.trim().replace(/\s+(asc|desc)\b.*$/i, "").replace(/\s+nulls\s+(first|last)$/i, ""))
+    if (keys.length !== 1) continue
+    const col = keys[0].split(".").pop()!.replace(/["`]/g, "")
+    if (!LOAD_TS_RE.test(col)) continue
+    return makeFinding({
+      severity: "suggestion",
+      category: "dedup",
+      title: `${c.model}: dedup ordered only by load timestamp ${cs(col)}`,
+      body:
+        `\`row_number()\` is ordered only by ${cs(col)}. Rows loaded in the same batch share it, so which version survives is ` +
+        "arbitrary and can change between runs. Order by the source's own change time first and add a unique tie-breaker.",
+      file: c.file.path,
+      model: c.model,
+      confidence: "high",
+      evidence: { tool: "dbt-patterns", result: { rule: "dedup_load_timestamp_only", line: w.line, window: w.text } },
+      ruleKey: "dedup:load-timestamp-only",
+    })
+  }
+  return null
+}
+
+const NOT_COLUMN = new Set([
+  "year", "month", "day", "week", "quarter", "hour", "minute", "second", "epoch", "dow", "doy", "from", "as", "date", "timestamp",
+  "timestamp_ntz", "timestamp_tz", "datetime", "time", "boolean", "bool", "int", "integer", "bigint", "smallint", "numeric", "decimal",
+  "float", "double", "real", "varchar", "char", "string", "text", "current_date", "current_timestamp", "now", "null", "true", "false",
+  "interval", "with", "zone", "at", "precision",
+])
+// A whole argument that is one bare name is a column unless it is a date part or the clock;
+// type names (`date`, `timestamp`) only act as syntax in the type operand of `cast`.
+const BARE_NOT_COLUMN = new Set([
+  "year", "month", "day", "week", "quarter", "hour", "minute", "second", "epoch", "dow", "doy",
+  "current_date", "current_timestamp", "now", "null", "true", "false",
+])
+
+/** `args` with everything inside nested parentheses blanked, so offsets still line up. */
+const topLevel = (args: string) => {
+  let depth = 0
+  return [...args].map((ch) => (ch === "(" ? (depth++, " ") : ch === ")" ? (depth--, " ") : depth > 0 ? " " : ch)).join("")
+}
+
+/** True when a partition-defeating function in the line wraps a bare column (not a literal, var or clock).
+ *  Exported for tests. */
+export function wrapsColumn(line: string): boolean {
+  const s = line.replace(/'(?:[^']|'')*'/g, "''").replace(/\{\{[\s\S]*?\}\}/g, " ")
+  for (const m of s.matchAll(/\b(extract|date_trunc|date|year|month|cast|trunc)\s*\(/gi)) {
+    let depth = 1
+    let i = (m.index ?? 0) + m[0].length
+    const start = i
+    while (i < s.length && depth > 0) {
+      if (s[i] === "(") depth++
+      else if (s[i] === ")") depth--
+      i++
+    }
+    let args = s.slice(start, i - 1)
+    const fn = m[1].toLowerCase()
+    const cut = fn === "cast" ? topLevel(args).search(/\sas\s/i) : fn === "extract" ? topLevel(args).search(/\sfrom\s/i) : -1
+    if (cut >= 0) args = fn === "cast" ? args.slice(0, cut) : args.slice(cut + 5)
+    const top = topLevel(args)
+    let from = 0
+    for (const at of [...[...top.matchAll(/,/g)].map((x) => x.index!), args.length]) {
+      const bare = /^\s*([a-z_]\w*(?:\.[a-z_]\w*)*)\s*$/i.exec(args.slice(from, at))?.[1]
+      if (bare && !BARE_NOT_COLUMN.has(bare.split(".").pop()!.toLowerCase())) return true
+      from = at + 1
+    }
+    const idents = [...args.matchAll(/(?<![\w.'])([a-z_][\w]*(?:\.[a-z_][\w]*)*)(?!\s*\()/gi)].map((x) => x[1].toLowerCase())
+    if (idents.some((x) => !NOT_COLUMN.has(x.split(".").pop()!))) return true
+  }
+  return false
 }
 
 // 11. Function/cast wrapped around a column in an added WHERE — defeats partition pruning.
 const detectPartitionFunction: Detector = (c) => {
   const hit = c.added.find((l) => {
     const s = stripComments(l)
-    return /^\s*(where|and)\b/i.test(s) && /\b(extract|date_trunc|date|year|month|cast|trunc)\s*\(/i.test(s)
+    return /^\s*(where|and)\b/i.test(s) && wrapsColumn(s)
   })
   if (!hit) return null
   return makeFinding({
@@ -273,6 +475,7 @@ const detectCountDistinct: Detector = (c) => {
   const addedDistinct = c.added.some(hasCountDistinct)
   const removedPlain = c.removed.some(hasPlainCount)
   if (!((removedDistinct && addedPlain) || (addedDistinct && removedPlain))) return null
+  const line = c.added.find(removedDistinct && addedPlain ? hasPlainCount : hasCountDistinct)
   return makeFinding({
     severity: "warning",
     category: "sql_correctness",
@@ -283,7 +486,7 @@ const detectCountDistinct: Detector = (c) => {
     file: c.file.path,
     model: c.model,
     confidence: "high",
-    evidence: { tool: "dbt-patterns", result: { rule: "count_distinct_change" } },
+    evidence: { tool: "dbt-patterns", result: { rule: "count_distinct_change", line } },
     ruleKey: "sql_correctness:count-distinct",
   })
 }
@@ -550,8 +753,14 @@ const detectHavingNoGroupBy: Detector = (c) => {
 // 34. CASE expression with no ELSE → silent NULLs for unmatched rows.
 const detectCaseNoElse: Detector = (c) => {
   const joined = stripComments(c.added.join("\n"))
-  const m = /\bcase\b[\s\S]*?\bend\b/i.exec(joined)
-  if (!m || /\belse\b/i.test(m[0])) return null
+  // NULL for unmatched rows is the point of a CASE inside an aggregate or a null-handling
+  // call: the `max(case when k = 'x' then v end)` pivot, `count(case when … then 1 end)`,
+  // `coalesce(case … end, fallback)`. Only a bare CASE leaks NULLs unintentionally.
+  const bare = [...joined.matchAll(/\bcase\b[\s\S]*?\bend\b/gi)].find(
+    (m) => !/\belse\b/i.test(m[0]) && !NULL_CONSUMING_CALL.test(joined.slice(0, m.index)),
+  )
+  if (!bare) return null
+  const head = bare[0].split("\n")[0].trim()
   return pattern(
     c,
     "sql_correctness",
@@ -559,6 +768,7 @@ const detectCaseNoElse: Detector = (c) => {
     "case-no-else",
     "CASE without ELSE returns NULL for unmatched rows",
     "A `CASE` expression with no `ELSE` silently yields NULL for any unmatched row, which can skew downstream metrics. Add an explicit `ELSE`.",
+    c.added.find((l) => stripComments(l).includes(head)),
   )
 }
 
@@ -594,12 +804,14 @@ const detectNaturalJoin: Detector = (c) => {
 
 // 38. Self-join: same ref()/source() appears 2+ times.
 const detectSelfJoin: Detector = (c) => {
-  if (!addedHit(c, /\bjoin\b/i)) return null
-  const refs = [...stripComments(c.newSql).matchAll(/\{\{\s*(ref|source)\([^)]*\)\s*\}\}/gi)].map((m) =>
-    m[0].replace(/\s+/g, ""),
+  const hit = addedHit(c, /\bjoin\b/i)
+  if (!hit) return null
+  // A self-join reads one relation twice in the same FROM … JOIN chain. The same ref in two
+  // CTEs, or in two UNION branches, is two separate reads, not a self-join.
+  const sql = stripComments(c.newSql).replace(/\{\{\s*(ref|source)\s*\(([^)]*)\)\s*\}\}/gi, (_, kind, args) =>
+    `__${kind}_${String(args).replace(/\W+/g, "_")}__`.toLowerCase(),
   )
-  const dup = refs.find((r, i) => refs.indexOf(r) !== i)
-  if (!dup) return null
+  if (!selectScopes(sql).some(scopeJoinsItself)) return null
   return pattern(
     c,
     "join_risk",
@@ -607,12 +819,32 @@ const detectSelfJoin: Detector = (c) => {
     "self-join",
     "self-join detected — verify it can't fan out",
     "The same relation is joined to itself. Self-joins are easy to get wrong (missing grain predicate → fan-out). Confirm the join keys keep it one-to-one.",
+    hit,
   )
 }
 
 // 39. Window function without PARTITION BY (whole-table window — often unintended).
 const detectWindowNoPartition: Detector = (c) => {
-  const hit = c.added.find((l) => /\bover\s*\(/i.test(stripComments(l)) && !/partition\s+by/i.test(l))
+  // Read each OVER clause whole: `over (` on one line and `partition by` on the next is partitioned.
+  const changed = c.added.map((l) => stripComments(l).trim()).filter((l) => /\bover\s*\(/i.test(l))
+  const whole = stripComments(c.newSql ?? "")
+  const sql = /\bover\s*\(/i.test(whole) ? whole : changed.join("\n")
+  const unpartitioned = [...sql.matchAll(/\bover\s*\(/gi)].some((m) => {
+    const open = m.index! + m[0].length - 1
+    let depth = 0
+    let end = sql.length
+    for (let i = open; i < sql.length; i++) {
+      if (sql[i] === "(") depth++
+      else if (sql[i] === ")" && --depth === 0) {
+        end = i
+        break
+      }
+    }
+    const lineStart = sql.lastIndexOf("\n", m.index!) + 1
+    const head = sql.slice(lineStart, open + 1).trim()
+    return changed.some((l) => l.includes(head)) && !/partition\s+by/i.test(sql.slice(open, end))
+  })
+  const hit = unpartitioned ? c.added.find((l) => stripComments(l).trim() === changed[0]) : undefined
   if (!hit) return null
   return pattern(
     c,
@@ -627,7 +859,8 @@ const detectWindowNoPartition: Detector = (c) => {
 
 // 40. BETWEEN on a timestamp/date — inclusive upper bound off-by-one.
 const detectBetweenTimestamp: Detector = (c) => {
-  const hit = c.added.find((l) => /\bbetween\b/i.test(stripComments(l)) && /(_at|_ts|date|timestamp|_time)\b/i.test(l))
+  // On a DATE column BETWEEN is the right inclusive range; the off-by-one needs a time part.
+  const hit = c.added.find((l) => /\b[\w.]*(_at|_ts|timestamp|datetime|_time)\s+between\b/i.test(stripComments(l)))
   if (!hit) return null
   return pattern(
     c,
@@ -712,6 +945,7 @@ const detectOffsetNoOrder: Detector = (c) => {
 const detectMultiCountDistinct: Detector = (c) => {
   const count = (stripComments(c.added.join("\n")).match(/count\s*\(\s*distinct/gi) || []).length
   if (count < 2) return null
+  const hit = addedHit(c, /count\s*\(\s*distinct/i)
   return pattern(
     c,
     "warehouse_cost",
@@ -719,16 +953,190 @@ const detectMultiCountDistinct: Detector = (c) => {
     "multi-count-distinct",
     `${count} COUNT(DISTINCT …) in one query is expensive`,
     "Multiple `COUNT(DISTINCT …)` each need their own sort/hash; on large tables this is a major cost. Consider APPROX_COUNT_DISTINCT or pre-aggregation where exactness isn't required.",
+    hit,
   )
+}
+
+/** A redundant join predicate as written (whitespace collapsed) and the head lines it spans. */
+export interface RedundantPredicate {
+  text: string
+  firstLine: number
+  lastLine: number
+}
+
+const JOIN_TYPE_GAP = /^\s*(?:(?:natural|inner|left|right|full|cross)\s+)?(?:outer\s+)?$/i
+const JOIN_CLAUSE_END = /^(?:join|where|group\s+by|order\s+by|qualify|having|union|limit|window|left|right|inner|full|cross|natural|lateral|select|from)\b|^;/i
+
+/**
+ * Normalised equality/comparison predicate: whitespace dropped and lowercased outside quoted
+ * literals (literal contents stay exact, so `'X'` and `'x'` differ), `a=b` with sides sorted.
+ */
+function predKey(p: string): string {
+  const t = p
+    .split(/('(?:[^']|'')*')/)
+    .map((part, i) => (i % 2 ? part : part.replace(/\s+/g, "").toLowerCase()))
+    .join("")
+  const eq = /^([^=<>!]+)=([^=<>!]+)$/.exec(t)
+  return eq ? [eq[1], eq[2]].sort().join("=") : t
+}
+
+/**
+ * Predicates in a JOIN's ON clause that an earlier INNER join of the same join chain already states
+ * and that don't reference the newly joined relation: the inner join already dropped every row they
+ * would reject, so they filter nothing. (After a LEFT join the same predicate is not redundant: the
+ * left join keeps the rows it rejects.) Literals are compared as written. Returns each such
+ * predicate as written (whitespace collapsed).
+ */
+export function redundantJoinPredicates(sql: string): RedundantPredicate[] {
+  // Literal text stays (`= 'a'` and `= 'b'` differ); `and`/parens inside a literal are rare enough here.
+  // Every replacement keeps the line breaks it removes, so offsets map to the file's lines.
+  const keepLines = (rep: string) => (m: string) => rep + m.replace(/[^\n]/g, "")
+  const s = sql
+    .replace(/\/\*[\s\S]*?\*\//g, keepLines(" "))
+    .replace(/--[^\n]*/g, " ")
+    .replace(/\{#[\s\S]*?#\}/g, keepLines(" "))
+    .replace(/\{\{[\s\S]*?\}\}/g, keepLines("__jinja__"))
+    .replace(/\{%[\s\S]*?%\}/g, keepLines(" "))
+  const lineAt = (offset: number) => s.slice(0, offset).split("\n").length
+  const joins: {
+    alias?: string
+    preds: { raw: string; key: string; first: number; last: number }[]
+    start: number
+    end: number
+    inner: boolean
+    /** RIGHT/FULL join: re-introduces rows an earlier inner join dropped. */
+    outer: boolean
+  }[] = []
+  for (const m of s.matchAll(/\bjoin\b/gi)) {
+    const before = s.slice(Math.max(0, m.index! - 20), m.index)
+    const inner = !/\b(left|right|full|cross|natural|outer)\s+(?:outer\s+)?$/i.test(before)
+    const outer = /\b(right|full)\s+(?:outer\s+)?$/i.test(before)
+    let i = m.index! + 4
+    const rest = s.slice(i)
+    let rel = /^\s*(\S+)/.exec(rest)
+    if (rest.trimStart().startsWith("(")) {
+      const open = i + rest.indexOf("(")
+      let depth = 0
+      for (i = open; i < s.length; i++) {
+        if (s[i] === "(") depth++
+        else if (s[i] === ")" && --depth === 0) break
+      }
+      i++
+      rel = null
+    } else if (rel) i += rel[0].length
+    const tail = /^\s+(?:as\s+)?(\w+)\s+on\b/i.exec(s.slice(i)) ?? /^\s+on\b/i.exec(s.slice(i))
+    if (!tail) {
+      // A join with no ON (`cross join params as p`): step over its alias so the chain continues.
+      const bare = /^\s+(?:as\s+)?(?!(?:natural|inner|left|right|full|cross|outer|join|lateral|on|using|where|group|order|qualify|having|union|limit|window|select|from)\b)\w+\b/i.exec(s.slice(i))
+      joins.push({ preds: [], start: m.index!, end: i + (bare?.[0].length ?? 0), inner, outer })
+      continue
+    }
+    const fallback = rel?.[1].split(".").pop()?.toLowerCase()
+    const alias = tail[1] && tail[1].toLowerCase() !== "on" ? tail[1].toLowerCase() : fallback
+    // An unaliased table function (`join unnest(a.arr) on ...`) has no name to qualify columns with,
+    // so which predicates reference it is unknown: abstain for this join.
+    if (!alias || !/^\w+$/.test(alias)) {
+      joins.push({ preds: [], start: m.index!, end: i, inner, outer })
+      continue
+    }
+    let j = i + tail[0].length
+    const onStart = j
+    let depth = 0
+    for (; j < s.length; j++) {
+      const ch = s[j]
+      if (ch === "(") depth++
+      else if (ch === ")") {
+        if (depth === 0) break
+        depth--
+      } else if (depth === 0 && /\W/.test(s[j - 1]) && JOIN_CLAUSE_END.test(s.slice(j, j + 12))) break
+    }
+    const clause = s.slice(onStart, j)
+    const preds = /\bor\b/i.test(clause)
+      ? []
+      : topLevelAnd(clause)
+          .map(({ text: raw, start }) => ({
+            raw: raw.replace(/\s+/g, " ").trim(),
+            key: predKey(raw),
+            first: lineAt(onStart + start),
+            last: lineAt(onStart + start + raw.length),
+          }))
+          .filter((p) => p.key)
+    joins.push({ alias, preds, start: m.index!, end: j, inner, outer })
+  }
+  const out: RedundantPredicate[] = []
+  let seen: Set<string> = new Set()
+  for (let k = 0; k < joins.length; k++) {
+    const prev = joins[k - 1]
+    // A join nested inside a parenthesised relation starts before `prev.end`: not a chain link.
+    const chained = prev && prev.end <= joins[k].start && JOIN_TYPE_GAP.test(s.slice(prev.end, joins[k].start))
+    if (!chained || joins[k].outer) seen = new Set()
+    const { alias, preds } = joins[k]
+    const ownRef = alias ? new RegExp(`\\b${alias}\\.`, "i") : undefined
+    for (const p of preds)
+      if (chained && seen.has(p.key) && /=/.test(p.key) && !ownRef?.test(p.raw)) out.push({ text: p.raw, firstLine: p.first, lastLine: p.last })
+    if (joins[k].inner) for (const p of preds) seen.add(p.key)
+  }
+  return out
+}
+
+/** Split a predicate list on top-level AND: each part trimmed, with its offset in `clause`. */
+function topLevelAnd(clause: string): { text: string; start: number }[] {
+  const parts: { text: string; start: number }[] = []
+  let depth = 0
+  let last = 0
+  const push = (end: number) => {
+    const raw = clause.slice(last, end)
+    const text = raw.trim()
+    if (text) parts.push({ text, start: last + raw.indexOf(text) })
+  }
+  for (const m of clause.matchAll(/[()]|\band\b/gi)) {
+    if (m[0] === "(") depth++
+    else if (m[0] === ")") depth--
+    else if (depth === 0) {
+      push(m.index!)
+      last = m.index! + m[0].length
+    }
+  }
+  push(clause.length)
+  return parts
+}
+
+// 46. A join predicate an earlier INNER join of the same chain already states. Anchored on the
+// redundant predicate's own line, which this change must add (an older redundant predicate is not
+// blamed on an unrelated added line).
+const detectRedundantJoinPredicate: Detector = (c) => {
+  if (!c.added.some((l) => /=/.test(l))) return null
+  const numbered = addedLineNumbers(c.file.diff)
+  const added = [...walkDiffLines(c.file.diff)].filter((r) => r.kind === "+")
+  const sqlLines = c.newSql.split("\n")
+  for (const pred of redundantJoinPredicates(c.newSql)) {
+    // Without hunk headers, an added line with the same text as one of the predicate's own lines.
+    const own = new Set(sqlLines.slice(pred.firstLine - 1, pred.lastLine).map((l) => l.trim()))
+    const hit = numbered
+      ? added.find((r) => r.line >= pred.firstLine && r.line <= pred.lastLine)
+      : c.added.filter((l) => own.has(l.trim())).map((text) => ({ text, line: undefined }))[0]
+    if (!hit) continue
+    const f = pattern(
+      c,
+      "sql_quality",
+      "suggestion",
+      "redundant-join-predicate",
+      "join repeats a predicate an earlier join already applies",
+      `This predicate doesn't involve the relation this join adds and is already in an earlier join's ON clause, so it filters nothing. Remove it, or compare the joined relation's own column if that was the intent.`,
+      hit.text,
+    )
+    return hit.line === undefined ? f : { ...f, startLine: hit.line, endLine: hit.line }
+  }
+  return null
 }
 
 const MODEL_DETECTORS: Detector[] = [
   detectClock,
-  detectSelectStar,
   detectCrossJoin,
   detectFanout,
   detectNotIn,
   detectDedupTie,
+  detectDedupLoadTimestamp,
   detectPartitionFunction,
   detectCountDistinct,
   detectPiiIntoMart,
@@ -756,10 +1164,74 @@ const MODEL_DETECTORS: Detector[] = [
   detectBooleanPrecedence,
   detectOffsetNoOrder,
   detectMultiCountDistinct,
+  detectRedundantJoinPredicate,
 ]
 
+/**
+ * A changed macro: the catalog rules marked `macros`, and `var('x')` read with no
+ * default when `x` isn't set in dbt_project.yml (in a package, every project that
+ * doesn't set it fails to compile).
+ */
+export const ADAPTERS = ["bigquery", "snowflake", "databricks", "spark", "redshift", "postgres", "trino", "athena", "duckdb", "exasol", "synapse", "sqlserver", "fabric", "oracle", "clickhouse", "presto"]
+
+/** The adapter a macro file is specific to, from its directory or its macros' `<adapter>__` prefix. */
+function macroAdapter(p: string, sql: string): string | undefined {
+  const seg = p.toLowerCase().split("/").find((s) => ADAPTERS.includes(s))
+  if (seg) return seg
+  const names = [...sql.matchAll(/\{%-?\s*macro\s+(\w+?)__\w+/g)].map((m) => m[1].toLowerCase())
+  return names.length && names.every((n) => n === names[0]) && ADAPTERS.includes(names[0]) ? names[0] : undefined
+}
+
+export function detectMacroPatterns(
+  file: ChangedFile,
+  newSql: string,
+  rubric: Rubric,
+  projectVars: Set<string>,
+  catalogCtx?: CatalogContext,
+): Finding[] {
+  if (fileKind(file) !== "macro" || file.status === "deleted") return []
+  const { added, removed } = splitDiff(file.diff)
+  // An adapter's own variant (`macros/…/bigquery/x.sql`, `{% macro bigquery__x %}`) runs only on that
+  // adapter, so portability advice applies only where that adapter lacks the construct.
+  const adapter = macroAdapter(file.path, newSql)
+  const out = evaluateCatalog(file, newSql, added, removed, rubric, catalogCtx).filter((f) => {
+    if (!adapter || f.evidence?.tool !== "rule-catalog" || (f.evidence.result as { portability?: boolean })?.portability !== true) return true
+    const worksOn = (f.evidence.result as { worksOn?: string[] }).worksOn
+    return !!worksOn && !worksOn.includes(adapter)
+  })
+  const model = modelNameFromPath(file.path)
+  const seen = new Set<string>()
+  for (const line of added) {
+    for (const m of stripComments(line).matchAll(/\bvar\(\s*['"]([\w.]+)['"]\s*\)/g)) {
+      const name = m[1]
+      const esc = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+      if (seen.has(name) || projectVars.has(name) || new RegExp(`var\\(\\s*['"]${esc}['"]\\s*,`).test(newSql)) continue
+      seen.add(name)
+      out.push(
+        makeFinding({
+          severity: "suggestion",
+          category: "materialization",
+          title: `${model}: var('${name}') read with no default in a macro`,
+          body: `\`var('${name}')\` has no default and isn't set in dbt_project.yml, so any project that calls this macro without setting it fails to compile. Pass a default: \`var('${name}', <default>)\`.`,
+          file: file.path,
+          model,
+          confidence: "high",
+          evidence: { tool: "dbt-patterns", result: { rule: "macro-var-no-default", var: name, line } },
+          ruleKey: `materialization:macro-var-no-default`,
+        }),
+      )
+    }
+  }
+  return out.filter((f) => !exclusionReason(f, rubric))
+}
+
 /** Run the dbt anti-pattern detectors over a changed MODEL file. */
-export function detectModelPatterns(file: ChangedFile, newSql: string | undefined, rubric: Rubric): Finding[] {
+export function detectModelPatterns(
+  file: ChangedFile,
+  newSql: string | undefined,
+  rubric: Rubric,
+  catalogCtx?: CatalogContext,
+): Finding[] {
   const kind = fileKind(file)
   if (!isModelSql(kind) || file.status === "deleted" || !newSql) return []
   const { added, removed } = splitDiff(file.diff)
@@ -778,7 +1250,7 @@ export function detectModelPatterns(file: ChangedFile, newSql: string | undefine
       out.push({ ...f, severity: clampSeverity(f.category, f.severity, f.confidence) })
   }
   // Declarative rule catalog (data-driven checks) complements the programmatic detectors.
-  out.push(...evaluateCatalog(file, newSql, added, removed, rubric))
+  out.push(...evaluateCatalog(file, newSql, added, removed, rubric, catalogCtx))
   return out.filter((f) => !exclusionReason(f, rubric))
 }
 
@@ -802,7 +1274,9 @@ export function detectModelPatterns(file: ChangedFile, newSql: string | undefine
  * (column is empty string for model-level tests). Yields nothing when the
  * document isn't shaped like a schema.yml.
  */
-function extractTestOccurrences(doc: unknown): Set<string> {
+/** `declared`, when given, collects every column each entity declares in the
+ *  yml (tested or not), keyed like the occurrence entity. */
+function extractTestOccurrences(doc: unknown, declared?: Map<string, Set<string>>): Set<string> {
   const out = new Set<string>()
   if (!doc || typeof doc !== "object") return out
   const d = doc as Record<string, unknown>
@@ -836,7 +1310,7 @@ function extractTestOccurrences(doc: unknown): Set<string> {
         if (n === "relationships" && t && typeof t === "object") {
           const args = (t as Record<string, unknown>)[name]
           // dbt 1.10.5+ nests test args under `arguments:`; earlier versions
-          // put them at the top level of the test's value map (cubic-review P3).
+          // put them at the top level of the test's value map.
           const argsObj =
             args && typeof args === "object" ? (args as Record<string, unknown>) : undefined
           const nested =
@@ -864,6 +1338,10 @@ function extractTestOccurrences(doc: unknown): Set<string> {
         const c = col as Record<string, unknown>
         const cname = typeof c.name === "string" ? c.name : undefined
         if (!cname) continue
+        if (declared) {
+          if (!declared.has(entityName)) declared.set(entityName, new Set())
+          declared.get(entityName)!.add(cname)
+        }
         emitTests(entityName, cname, c.tests)
         emitTests(entityName, cname, c.data_tests)
       }
@@ -922,8 +1400,7 @@ function extractTestOccurrences(doc: unknown): Set<string> {
  * A `dbt_utils.unique_combination_of_columns` test names N columns as the
  * declared grain. If any grain column lacks `not_null` coverage, a NULL
  * grain-key silently passes the uniqueness test — the guardrail is toothless.
- * `DBT_GUIDELINES.md` in the corpus repo states this as a hard rule; kilo
- * catches it, we didn't.
+ * `DBT_GUIDELINES.md` in the corpus repo states this as a hard rule.
  *
  * Coverage sources (either counts):
  *  - `constraints: [{type: not_null}]` on the column — enforced by the
@@ -953,8 +1430,7 @@ export interface GrainKeyGap {
  * miss vector when omitted. Sources declare table-level `columns:` + tests
  * on their `tables[]` entries, so we descend one level. Seeds are covered
  * for symmetry with `extractTestOccurrences` — grain-key tests on a seed
- * are rare but legal (altimate-harness-bot review, PR #1029
- * dbt-patterns.ts:963).
+ * are rare but legal.
  */
 function iterateGrainEntities(d: Record<string, unknown>): Array<{ name: string; body: Record<string, unknown> }> {
   const out: Array<{ name: string; body: Record<string, unknown> }> = []
@@ -972,7 +1448,7 @@ function iterateGrainEntities(d: Record<string, unknown>): Array<{ name: string;
   // `name` + `columns` + `tests`/`data_tests`, matching the model shape.
   // Qualify with the enclosing source name (`<source>.<table>`) so two
   // sources with a table of the same name don't conflate in change-scoping
-  // OR finding fingerprint (cubic-review P2 on PR #1029).
+  // OR finding fingerprint.
   const sources = d.sources
   if (Array.isArray(sources)) {
     for (const s of sources) {
@@ -998,8 +1474,7 @@ function iterateGrainEntities(d: Record<string, unknown>): Array<{ name: string;
  * scope grain-gap findings to entities whose grain declaration actually
  * changed between the base and head of the PR — otherwise a housekeeping
  * edit (adding a description, bumping a meta tag) surfaces every
- * pre-existing gap in the file and trains reviewers to suppress the rule
- * (altimate-harness-bot review, PR #1029 dbt-patterns.ts:1099).
+ * pre-existing gap in the file and trains reviewers to suppress the rule.
  */
 function extractGrainDeclarations(doc: unknown): Map<string, Set<string>> {
   const out = new Map<string, Set<string>>()
@@ -1107,7 +1582,7 @@ function extractGrainKeyGaps(doc: unknown): GrainKeyGap[] {
       mm.contract && typeof mm.contract === "object" ? (mm.contract as Record<string, unknown>) : undefined
     const contractEnforced = cfgContract?.enforced === true || topContract?.enforced === true
 
-    // Coverage per column, split by mechanism (per codex R20 S1 review):
+    // Coverage per column, split by mechanism:
     //  - constraint coverage counts ONLY when `contract.enforced == true`.
     //    On non-contracted models, `constraints: [{type: not_null}]` is
     //    documentation-only and not enforced by the database. Requiring
@@ -1182,8 +1657,7 @@ function extractGrainKeyGaps(doc: unknown): GrainKeyGap[] {
 
     // Find grain declarations in this model's model-level tests / data_tests.
     // Restrict to `unique_combination_of_columns` and
-    // `dbt_utils.unique_combination_of_columns` exactly (per codex R20 S1
-    // review) — `endsWith` would over-match `not_unique_combination_of_columns`
+    // `dbt_utils.unique_combination_of_columns` exactly — `endsWith` would over-match `not_unique_combination_of_columns`
     // and third-party macros that share the suffix.
     // Supports both dbt shapes:
     //   pre-1.9: `- dbt_utils.unique_combination_of_columns: {combination_of_columns: [...]}`
@@ -1254,6 +1728,14 @@ export interface SchemaYmlDetectContent {
   newContent?: string
 }
 
+/** What the job log may say about a YAML parse error: its code and position, never its
+ *  message (which quotes the source line). */
+function yamlErrorFacts(err: unknown): Record<string, unknown> | undefined {
+  if (!(err instanceof Error)) return undefined
+  const e = err as Error & { code?: unknown; linePos?: Array<{ line?: number; col?: number }> }
+  return { error: typeof e.code === "string" ? e.code : e.name, line: e.linePos?.[0]?.line, col: e.linePos?.[0]?.col }
+}
+
 /**
  * Detect removed data tests in a schema.yml diff.
  *
@@ -1294,7 +1776,7 @@ export function detectSchemaYmlPatterns(
   // Deleting a whole schema.yml removes every test declared in it — arguably
   // a bigger removal than dropping a single test. Treat the new side as empty
   // and diff the old document against `{}` so every prior test surfaces as a
-  // removal (cubic-review P2). Requires `oldContent` from the caller.
+  // removal. Requires `oldContent` from the caller.
   const isDeletedFile = file.status === "deleted"
 
   // PREFERRED: structural YAML diff when we have both sides' content.
@@ -1328,10 +1810,12 @@ export function detectSchemaYmlPatterns(
       } catch (err) {
         // Debug telemetry: YAML parsers can trip on Jinja injected into a
         // schema.yml or on non-ASCII quirks; log so failures are diagnosable
-        // rather than silently demoting to the fallback path.
+        // rather than silently demoting to the fallback path. The parser's
+        // message quotes the offending source line, so only its code and
+        // position are logged.
         Log.create({ service: "review", tag: "detectSchemaYmlPatterns" }).warn(
           `YAML.parse failed on new content of ${file.path}; falling back to diff-only detection`,
-          err instanceof Error ? { error: err.message } : undefined,
+          yamlErrorFacts(err),
         )
         newDoc = undefined
       }
@@ -1342,7 +1826,7 @@ export function detectSchemaYmlPatterns(
       } catch (err) {
         Log.create({ service: "review", tag: "detectSchemaYmlPatterns" }).warn(
           `YAML.parse failed on old content of ${file.path}; falling back to diff-only detection`,
-          err instanceof Error ? { error: err.message } : undefined,
+          yamlErrorFacts(err),
         )
         oldDoc = undefined
       }
@@ -1357,17 +1841,36 @@ export function detectSchemaYmlPatterns(
       ? oldDoc !== undefined
       : newDoc !== undefined && (isAddedFile || oldDoc !== undefined)
     if (canCommit) {
-      const oldSet = extractTestOccurrences(oldDoc ?? {})
-      const newSet = extractTestOccurrences(isDeletedFile ? {} : newDoc)
+      const oldCols = new Map<string, Set<string>>()
+      const newCols = new Map<string, Set<string>>()
+      const oldSet = extractTestOccurrences(oldDoc ?? {}, oldCols)
+      const newSet = extractTestOccurrences(isDeletedFile ? {} : newDoc, newCols)
+      // A test that moved with a column rename is not a removal: the old column
+      // is no longer declared in the yml and exactly one newly declared column
+      // on the same model carries the same test. Column existence comes from
+      // the yml's `columns:` lists, not from which columns still have tests.
+      // The pairing is one-to-one: the dropped column must also be the only
+      // dropped column on that model that carried the test.
+      const undeclaredWith = (set: Set<string>, cols: Map<string, Set<string>>, model: string, testField: string) =>
+        [...set].filter((k) => {
+          const [mod, col, tf] = k.split("\x00")
+          return mod === model && tf === testField && !!col && !cols.get(model)?.has(col)
+        }).length
+      const movedTo = (model: string, column: string, testField: string) =>
+        !!column &&
+        !newCols.get(model)?.has(column) &&
+        undeclaredWith(newSet, oldCols, model, testField) === 1 &&
+        undeclaredWith(oldSet, newCols, model, testField) === 1
       for (const key of oldSet) {
         if (newSet.has(key)) continue
         const [model, column, testField] = key.split("\x00")
+        if (movedTo(model, column, testField)) continue
         // `testField` may carry a `\x01<to>\x02<field>` discriminator for
         // `relationships` tests so multiple relationships on the same column
         // don't collapse to one removal (MINOR #4). Strip it for display;
         // retain the internal `\x02` separator in `testTag` for the ruleKey
         // — a colon-joined form would collide when either arg contains `:`
-        // (e.g. `to='a:b'` vs `field='b:c'`, codex R20 review minor).
+        // (e.g. `to='a:b'` vs `field='b:c'`).
         // ruleKey is hashed for fingerprinting; control chars survive.
         const [test, tagPayload] = testField.split("\x01")
         const testTag = tagPayload ?? ""
@@ -1381,8 +1884,7 @@ export function detectSchemaYmlPatterns(
       // (`combination_of_columns` set) actually changed between the base
       // and head of this PR. A housekeeping edit — adding a description,
       // bumping a meta tag — must not surface pre-existing gaps on
-      // unrelated entities; that trains reviewers to suppress the rule
-      // (altimate-harness-bot review, PR #1029 dbt-patterns.ts:1099).
+      // unrelated entities; that trains reviewers to suppress the rule.
       // When there's no old side (added file), every entity counts as
       // changed and every gap surfaces.
       if (!isDeletedFile && newDoc !== undefined) {
@@ -1452,16 +1954,16 @@ export function detectSchemaYmlPatterns(
     const title = attributed
       ? `${filename}: ${r.test} test removed from ${locKey}`
       : modelLevel
-        ? `${filename}: model-level ${r.test} test removed from \`${r.model}\``
+        ? `${filename}: model-level ${r.test} test removed from ${cs(r.model)}`
         : `${filename}: ${r.test} data test removed`
 
     let bodyLead: string
     if (attributed) {
-      bodyLead = `The \`${r.test}\` data test was removed from column \`${r.column}\` on model \`${r.model}\`. `
+      bodyLead = `The ${cs(r.test)} data test was removed from column ${cs(r.column)} on model ${cs(r.model)}. `
     } else if (modelLevel) {
-      bodyLead = `A model-level \`${r.test}\` test was removed from \`${r.model}\`. `
+      bodyLead = `A model-level ${cs(r.test)} test was removed from ${cs(r.model)}. `
     } else {
-      bodyLead = `A \`${r.test}\` data test was removed from this schema file. `
+      bodyLead = `A ${cs(r.test)} data test was removed from this schema file. `
     }
     let bodyRationale: string
     if (isUniquenessSignal) {
@@ -1471,7 +1973,7 @@ export function detectSchemaYmlPatterns(
         `the test, or explicitly document why the grain no longer needs to be unique on this column.`
     } else if (notNullOnLikelyPK) {
       bodyRationale =
-        `Removing \`not_null\` on what looks like an identifier column (\`${r.column}\`) means nulls ` +
+        `Removing \`not_null\` on what looks like an identifier column (${cs(r.column)}) means nulls ` +
         `will slip through into downstream joins and aggregates. Restore the test unless the column ` +
         `is genuinely nullable now.`
     } else {
@@ -1491,7 +1993,7 @@ export function detectSchemaYmlPatterns(
       summaryEmitted = true
       const distinctModels = [...new Set(removals.map((x) => x.model).filter(Boolean))]
       const modelClause = distinctModels.length
-        ? ` on model(s) ${distinctModels.map((m) => `\`${m}\``).join(", ")}`
+        ? ` on model(s) ${distinctModels.map((m) => cs(m)).join(", ")}`
         : ""
       // Scoped to THIS schema file — the removals loop counts the current
       // file's removals only, not the PR's aggregate. Wording was previously
@@ -1517,7 +2019,7 @@ export function detectSchemaYmlPatterns(
         file: file.path,
         // Surface the extracted attribution on the top-level Finding so
         // downstream consumers (dedupe, formatting, telemetry) see it —
-        // not just inside `evidence.result` (cubic-review P3).
+        // not just inside `evidence.result`.
         model: r.model || undefined,
         column: r.column || undefined,
         confidence: "high",
@@ -1551,18 +2053,19 @@ export function detectSchemaYmlPatterns(
   for (const g of grainGaps) {
     const filename = file.path.split("/").pop()
     const recommendation = g.contractEnforced
-      ? `Add \`constraints: [{type: not_null}]\` to \`${g.column}\` on \`${g.model}\` (contract is \`enforced: true\` so the constraint is enforced at write-time).`
-      : `Add \`not_null\` to \`${g.column}\`'s \`data_tests:\` on \`${g.model}\` (contract is not enforced, so a \`constraints:\` entry would be inert — use a data_test).`
+      ? `Add \`constraints: [{type: not_null}]\` to ${cs(g.column)} on ${cs(g.model)} (contract is \`enforced: true\` so the constraint is enforced at write-time).`
+      : `Add \`not_null\` to ${cs(g.column)}'s \`data_tests:\` on ${cs(g.model)} (contract is not enforced, so a \`constraints:\` entry would be inert — use a data_test).`
     findings.push(
       makeFinding({
-        severity: clampSeverity("test_coverage", "warning", "high"),
+        severity: "suggestion",
         category: "test_coverage",
-        title: `${filename}: grain column \`${g.column}\` in unique_combination_of_columns lacks \`not_null\` on \`${g.model}\``,
+        title: `${filename}: grain column ${cs(g.column)} in unique_combination_of_columns lacks \`not_null\` on ${cs(g.model)}`,
         body:
-          `The \`unique_combination_of_columns\` test on \`${g.model}\` names \`${g.column}\` as a grain key, but no \`not_null\` ` +
+          `The \`unique_combination_of_columns\` test on ${cs(g.model)} names ${cs(g.column)} as a grain key, but no \`not_null\` ` +
           `coverage is declared for it (either as a \`constraints:\` entry on a contracted model, or as a \`data_tests: [not_null]\` ` +
-          `on a view). A NULL grain-key value silently passes the uniqueness test, so a fan-out or duplicate bug can ship without ` +
-          `any test catching it. ${recommendation}`,
+          `on a view). The uniqueness test still catches duplicates (rows with NULL keys group together), but nothing stops NULL ` +
+          `grain keys themselves, and as an incremental \`unique_key\` a NULL never matches on merge, so those rows are re-inserted every run. ` +
+          `${recommendation}`,
         file: file.path,
         model: g.model,
         column: g.column,

@@ -1668,9 +1668,44 @@ export namespace Telemetry {
         /** Advisory AI lane outcome: ok | skipped | timeout | error. */
         ai_state?: string
         ai_duration_ms?: number
+        /** AI lane tokens: input (including cached) plus output. Output includes reasoning. */
+        ai_tokens_total?: number
+        ai_tokens_input?: number
+        ai_tokens_output?: number
+        /** Estimated USD cost of the AI lane from the model's price table. */
+        ai_cost?: number
+        /** Model calls the AI lane made. */
+        ai_calls?: number
+        /** Calls of the AI lane that failed (a partial failure when fewer than `ai_calls`). */
+        ai_calls_failed?: number
+        /** The AI lane replayed stored generator findings: its tokens, cost and calls are from that earlier run. */
+        ai_replayed?: boolean
+        /** Opt-in AI verifier outcome: ok | skipped | timeout | error | budget. */
+        ai_verify_state?: string
+        /** Verifier tokens: input (including cached) plus output, across batches and tool rounds. */
+        ai_verify_tokens_total?: number
+        ai_verify_tool_calls?: number
+        /** AI findings the verifier kept and discarded; `kept` includes those moved to the summary (summary and unreviewed counts are not emitted). */
+        ai_verify_kept?: number
+        ai_verify_discarded?: number
+        /** The rule verifier's run (`verifyRules`): state, tokens (input incl. cached plus output), cost, findings sent. */
+        ai_rule_verify_state?: string
+        ai_rule_verify_tokens_total?: number
+        ai_rule_verify_cost?: number
+        ai_rule_verify_sent?: number
+        /** Rule findings not posted: on the not-posted list (AI-reviewed files), refuted by the rule verifier. */
+        rules_not_posted?: number
+        rules_refuted?: number
         /** Where the review base came from (flag, github_event, default_branch, …). */
         base_source?: string
+        /** Changed files outside the dbt project that no deterministic check covered. Its meaning is unchanged:
+         *  outside files the AI lane reviewed are still counted here (see `ai_reviewed_outside_files`). */
         out_of_scope_files?: number
+        /** `--all-projects` runs only: the number of dbt projects the PR touched (absent on a
+         *  single-project run). The token, cost, file and finding counts are then sums over them. */
+        projects?: number
+        /** Of `out_of_scope_files`, those the AI lane reviewed (`pythonFiles`, opt-in; 0 by default). */
+        ai_reviewed_outside_files?: number
         /** Engine calls that threw during the review (their checks did not run). */
         engine_errors?: number
         stale_manifest?: boolean

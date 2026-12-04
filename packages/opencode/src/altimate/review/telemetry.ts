@@ -123,8 +123,33 @@ export function emitReviewRun(input: {
       incomplete: reviewIncomplete(env),
       ai_state: env.ai?.state,
       ai_duration_ms: env.ai?.durationMs,
+      ai_tokens_total: env.ai?.tokens ? env.ai.tokens.inputTotal + env.ai.tokens.output : undefined,
+      ai_tokens_input: env.ai?.tokens?.inputTotal,
+      ai_tokens_output: env.ai?.tokens?.output,
+      ai_cost: env.ai?.cost,
+      ai_calls: env.ai?.calls,
+      ai_calls_failed: env.ai?.failedCalls,
+      ai_replayed: env.ai?.replayed,
+      ai_verify_state: env.ai?.verifier?.state,
+      ai_verify_tokens_total: env.ai?.verifier?.tokens
+        ? env.ai.verifier.tokens.inputTotal + env.ai.verifier.tokens.output
+        : undefined,
+      ai_verify_tool_calls: env.ai?.verifier?.toolCalls,
+      ai_verify_kept: env.ai?.verifier?.kept,
+      ai_verify_discarded: env.ai?.verifier?.discarded,
+      ai_rule_verify_state: env.ai?.ruleVerifier?.state,
+      ai_rule_verify_tokens_total: env.ai?.ruleVerifier?.tokens
+        ? env.ai.ruleVerifier.tokens.inputTotal + env.ai.ruleVerifier.tokens.output
+        : undefined,
+      ai_rule_verify_cost: env.ai?.ruleVerifier?.cost,
+      ai_rule_verify_sent: env.ai?.ruleVerifier?.sent,
+      rules_not_posted: withheldCount(env, "not_posted"),
+      rules_refuted: withheldCount(env, "refuted"),
       base_source: env.scope?.baseSource,
       out_of_scope_files: env.scope?.outOfScopeFiles ?? 0,
+      // `--all-projects` runs only: how many dbt projects the PR touched (absent on a single-project run).
+      projects: env.scope?.projects?.length,
+      ai_reviewed_outside_files: env.scope?.aiReviewedOutside?.length ?? 0,
       engine_errors: env.engineErrors?.reduce((n, e) => n + e.count, 0) ?? 0,
       stale_manifest: env.staleManifest === true,
       critical: env.summary.critical,
@@ -163,3 +188,9 @@ export function emitReviewPostOutcome(input: {
   }
 }
 // altimate_change end
+
+/** Hidden instances for one reason, or undefined when there are none. */
+function withheldCount(env: VerdictEnvelope, reason: "not_posted" | "refuted"): number | undefined {
+  const n = (env.withheld ?? []).filter((w) => w.reason === reason).reduce((k, w) => k + w.count, 0)
+  return n || undefined
+}

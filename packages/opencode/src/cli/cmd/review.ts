@@ -2,10 +2,12 @@ import { promises as fs } from "node:fs"
 import { UI } from "../ui"
 import { cmd } from "./cmd"
 import { bootstrap } from "../bootstrap"
+import { CliError } from "../effect-cmd"
 import { Installation } from "../../installation"
 import { prContextFromEnv, reviewPullRequest } from "../../altimate/review/run"
+import { reviewAllProjects } from "../../altimate/review/multi-project"
 import { renderSummary } from "../../altimate/review/format"
-import { postGitHubReview, resolveGitHubTarget } from "../../altimate/review/post-github"
+import { type PostResult, postGitHubReview, resolveGitHubTarget } from "../../altimate/review/post-github"
 // altimate_change — review feature telemetry
 import { classifyPostOutcome, emitReviewPostOutcome, emitReviewRun } from "../../altimate/review/telemetry"
 import type { ReviewMode, VerdictEnvelope } from "../../altimate/review/verdict"
@@ -70,6 +72,14 @@ export const ReviewCommand = cmd({
         type: "string",
         describe: "provider/model for the advisory AI lane (default: the configured default model)",
       })
+      .option("all-projects", {
+        type: "boolean",
+        default: false,
+        describe:
+          "review every dbt project the PR changes (mono-repo; projects as on the base branch) and emit one merged " +
+          "verdict / one comment; --manifest then applies only to the project that contains it, or, when it lies " +
+          "outside every project, to the project the command runs in (--cwd)",
+      })
       .option("cwd", { type: "string", describe: "project directory (default: current dir)" }),
   async handler(args) {
     const cwd = (args.cwd as string) || process.cwd()
@@ -100,7 +110,8 @@ export const ReviewCommand = cmd({
       const prContext = await prContextFromEnv()
       let env
       try {
-        env = await reviewPullRequest({
+        const review = args.allProjects === true ? reviewAllProjects : reviewPullRequest
+        env = await review({
           ...prContext,
           aiModel: args.aiModel as string | undefined,
           cwd,
@@ -154,7 +165,7 @@ export const ReviewCommand = cmd({
           process.stdout.write(JSON.stringify(env, null, 2) + "\n")
         } else {
           // Local output is complete; the size budget applies to the posted comment.
-          process.stdout.write(renderSummary(env, { maxChars: Infinity }) + "\n")
+          process.stdout.write(renderSummary(env, { maxChars: Infinity, inline: false, allowSilent: false, terminal: true }) + "\n")
         }
 
         if (args.post) {
@@ -187,23 +198,11 @@ export const ReviewCommand = cmd({
             }
             emitPostOnce(classifyPostOutcome(r), postDuration())
             const where = `${target.owner}/${target.repo}#${target.prNumber}`
-            if (r.postError) {
-              UI.println(
-                r.reviewId !== undefined
-                  ? `⚠️  Posted the review to ${where} without its inline comments: ${r.postError}`
-                  : `⚠️  Posted the summary comment to ${where}, but the review event failed: ${r.postError}`,
-              )
-            } else {
-              UI.println(
-                `Posted review to ${where}` +
-                  (r.inlineFellBack ? " (inline comments fell back to summary-only)" : "") +
-                  (r.inlineDropped ? ` (${r.inlineDropped} inline comment(s) on files without a known patch dropped)` : "") +
-                  (r.inlineSkippedAsPosted ? ` (${r.inlineSkippedAsPosted} inline already on the PR)` : "") +
-                  (r.reviewSkipped ? " (summary updated; no new review needed)" : ""),
-              )
-            }
+            UI.println(postOutcomeLine(r, where))
           }
         }
+      } catch (err) {
+        throw publicationError(err, env)
       } finally {
         // Anything that threw between the completed review and the post attempt — a bad
         // `--output` path, a stdout write error. Latched, so a real outcome always wins.
@@ -217,6 +216,16 @@ export const ReviewCommand = cmd({
   },
 })
 
+/**
+ * The error to throw when writing `--output`, printing or posting fails after the review
+ * completed. Exit code precedence: 3 (the review hit an internal failure) wins over 1 (the
+ * write or post failed), which wins over 2 (gate mode blocks). The error itself is printed.
+ */
+export function publicationError(err: unknown, env: Pick<VerdictEnvelope, "mode" | "verdict" | "internalFailure">): unknown {
+  if (reviewExitCode(env) !== EXIT_INTERNAL_FAILURE) return err
+  return new CliError({ message: err instanceof Error ? err.message : String(err), exitCode: EXIT_INTERNAL_FAILURE })
+}
+
 /** Exit code when the review hit an internal exception (see `internalFailure`). */
 export const EXIT_INTERNAL_FAILURE = 3
 /** Exit code in gate mode when the verdict blocks. */
@@ -229,4 +238,28 @@ export function reviewExitCode(env: Pick<VerdictEnvelope, "mode" | "verdict" | "
   if (env.internalFailure) return EXIT_INTERNAL_FAILURE
   if (env.mode === "gate" && env.verdict === "REQUEST_CHANGES") return EXIT_BLOCKED
   return 0
+}
+
+/** The one line the CLI prints after posting. `postError` is fixed text; the GitHub error itself is in the job log. */
+export function postOutcomeLine(r: PostResult, where: string): string {
+  if (r.postError)
+    return r.reviewId !== undefined
+      ? `⚠️  Posted the review to ${where}, but part of the post failed (inline comments or the summary update): ${r.postError}`
+      : r.silent || r.reviewSkipped
+        ? // No review event was attempted: the failure is a later summary update.
+          `⚠️  Updated the summary comment on ${where}, but a later summary update failed: ${r.postError}`
+        : `⚠️  Posted the summary comment to ${where}, but the review event failed: ${r.postError}`
+  if (r.silent && !r.summaryWritten) return `Nothing posted to ${where} (clean run)`
+  return (
+    (r.silent ? `Updated the summary on ${where} (clean run; no review posted)` : `Posted review to ${where}`) +
+    (r.inlineFellBack ? " (inline comments could not be posted; the summary lists every finding in full)" : "") +
+    (r.inlineDropped ? ` (${r.inlineDropped} inline comment(s) on files without a known patch dropped; listed in full in the summary)` : "") +
+    (r.inlineSkippedAsPosted ? ` (${r.inlineSkippedAsPosted} inline already on the PR)` : "") +
+    (r.silent ? "" : r.reviewSkipped ? " (summary updated; no new review needed)" : "") +
+    (r.reviewsUnread
+      ? " (earlier reviews could not be read)"
+      : r.ownBlockStands
+        ? " (an earlier request for changes from this tool is still in place)"
+        : "")
+  )
 }

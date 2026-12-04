@@ -1,26 +1,38 @@
 import { Octokit } from "@octokit/rest"
 import { promises as fs } from "node:fs"
-import { type VerdictEnvelope, VCS_EVENT } from "./verdict"
+import { type VerdictEnvelope, VCS_EVENT, reviewIncomplete } from "./verdict"
 import {
   commentableLines,
   inlineComments,
+  inlineEligible,
   postedFindingIds,
+  postingPolicy,
   renderSummary,
   REVIEW_MARKER,
   verdictHeadline,
 } from "./format"
+import { reportFailure } from "./failure"
 
 /**
  * Post a verdict envelope to a GitHub pull request: an upserted summary comment
  * (deduped by the review marker, so re-reviews update in place) plus a single
  * batched review with inline comments. The review event is never a formal
  * GitHub APPROVE (a bot approval could satisfy branch protection): an APPROVE
- * verdict posts COMMENT. In `comment` mode REQUEST_CHANGES is also softened to
- * COMMENT; in `gate` mode REQUEST_CHANGES maps through as a blocking review.
+ * verdict posts COMMENT. In `comment` mode REQUEST_CHANGES is softened to
+ * COMMENT upstream; in `gate` mode it maps through as a blocking review. No
+ * review is ever dismissed or replaced.
+ *
+ * A clean run under `silentWhenClean` posts nothing, unless an earlier summary
+ * needs replacing, or a request for changes from this tool may still stand
+ * (its own latest decisive review requested changes, or the reviews could not
+ * be read): the summary then says so. That check only changes the summary,
+ * never the verdict, the review event or the exit code.
  *
  * Self-contained (uses GITHUB_TOKEN) so it works from CI without the GitHub App
  * flow. Defensive: inline comments outside the diff fall back to an event-only
- * review rather than failing the job.
+ * review rather than failing the job. GitHub API error text never reaches the
+ * PR or the result: failures carry fixed text, and the detail goes to the job
+ * log through `reportFailure`.
  */
 
 export interface GitHubTarget {
@@ -62,14 +74,20 @@ export async function resolveGitHubTarget(): Promise<GitHubTarget | undefined> {
 
 export interface PostResult {
   summaryCommentId?: number
+  /** True when a summary comment was created or updated by this run. */
+  summaryWritten?: boolean
   reviewId?: number
+  /** The review event posted. */
+  event?: "COMMENT" | "REQUEST_CHANGES"
   /** True when every inline comment was dropped after a 422 positioning error
-   *  (the review was posted without them). */
+   *  (the review was posted without them; the summary lists them in full). */
   inlineFellBack: boolean
   /** Inline comments dropped after a positioning 422 when the retry with only
-   *  the comments on files with a known patch succeeded. */
+   *  the comments on files with a known patch succeeded (the summary lists the
+   *  dropped findings in full). */
   inlineDropped?: number
-  /** Set when the review event could not be posted for a non-positioning reason. */
+  /** Fixed text when the review event could not be posted for a
+   *  non-positioning reason; the error itself is in the job log. */
   postError?: string
   /** Inline comments not re-posted because the same finding is already on the PR. */
   inlineSkippedAsPosted?: number
@@ -77,6 +95,15 @@ export interface PostResult {
    *  blocking, and this bot's latest review already carries the same headline
    *  (the summary comment was updated). */
   reviewSkipped?: boolean
+  /** True when a clean run under `silentWhenClean` posted no review (and no
+   *  summary, unless one from an earlier run needed replacing). Implies `reviewSkipped`. */
+  silent?: boolean
+  /** True when this tool's own latest decisive review on the PR requested
+   *  changes, so that request still stands; the summary says so. */
+  ownBlockStands?: boolean
+  /** True when the PR's reviews could not be read, so whether an earlier
+   *  request for changes stands is unknown; the summary says so. */
+  reviewsUnread?: boolean
 }
 
 /** Only a 422 that is actually about line POSITIONING justifies silently
@@ -88,14 +115,17 @@ function isPositioningError(e: any): boolean {
   return status === 422 && /(position|\bline\b|diff|commit)/.test(detail)
 }
 
-function describeError(e: any): string {
-  return `${e?.status ?? e?.response?.status ?? ""} ${e?.message ?? e}`.trim()
-}
-
-/** Headline of a review this bot posted (see verdictHeadline). */
+/** Headline of a review this tool posted (see verdictHeadline): the marker a
+ *  review must carry, besides the bot's own login, to count as this tool's. */
 const BOT_REVIEW_RE = /(Approved|Reviewed with comments|Changes requested)\b.*\((trivial|lite|full) tier/
 
 const statusOf = (e: any): number | undefined => e?.status ?? e?.response?.status
+
+/** Record a GitHub API failure: masked detail to the job log, fixed text back. */
+function postFailure(check: string, e: unknown): string {
+  const status = statusOf(e)
+  return reportFailure("post_failed", { check, ...(status ? { code: String(status) } : {}) }, e).message
+}
 
 /** Wait before retrying a transient `/user` failure, so a 429 or a brief 5xx can clear. */
 const SELF_RETRY_DELAY_MS = 1000
@@ -118,6 +148,48 @@ async function authenticatedLogin(octo: Octokit): Promise<string | undefined> {
   }
 }
 
+type ListedReview = { id: number; body?: string | null; state?: string; user?: { login?: string } | null }
+type ListedComment = { body?: string | null; user?: { login?: string } | null; line?: number | null }
+
+/** What this tool already has on the PR, read from content its own account posted. */
+function ownState(login: string | undefined, reviewComments: ListedComment[], reviews: ListedReview[]) {
+  if (!login) return { posted: new Set<string>(), outdated: new Set<string>(), lastHeadline: undefined, blockStands: false }
+  // Only this bot's own comments count: a marker anyone else posts (or quotes)
+  // must not suppress a finding. An outdated comment (GitHub reports no `line` once a later
+  // commit moved or removed it) no longer shows on the diff: its finding is posted again.
+  const posted = postedFindingIds(
+    reviewComments.filter((c) => c.user?.login === login && c.line !== null).map((c) => c.body),
+  )
+  // Still on the PR, so still counted toward the inline budget.
+  const outdated = postedFindingIds(
+    reviewComments.filter((c) => c.user?.login === login && c.line === null).map((c) => c.body),
+  )
+  // Reviews are listed oldest first; only this bot's own marked reviews count.
+  const mine = reviews.filter((r) => r.user?.login === login && BOT_REVIEW_RE.test(r.body ?? ""))
+  // A reviewer's latest approve or request-changes review is their standing
+  // decision; a COMMENT review does not change it, a dismissal ends it.
+  const decisive = mine.filter((r) => r.state === "APPROVED" || r.state === "CHANGES_REQUESTED" || r.state === "DISMISSED")
+  return {
+    posted,
+    outdated,
+    lastHeadline: mine.at(-1)?.body?.trim(),
+    blockStands: decisive.at(-1)?.state === "CHANGES_REQUESTED",
+  }
+}
+
+const BLOCK_STANDS =
+  "An earlier request for changes from this tool on this pull request is still in place (with several dbt projects in the repository, it may belong to another project); " +
+  "this tool never dismisses or replaces a review. " +
+  "A maintainer can dismiss it once the findings are resolved."
+const BLOCK_STANDS_CLEAN = " This run found nothing blocking."
+const BLOCK_MAY_STAND =
+  "A request for changes carrying this tool's marker, from an account this run cannot confirm as its own, is in place on this pull request; " +
+  "if this tool posted it, it still stands. This tool never dismisses or replaces a review. " +
+  "Set `ALTIMATE_REVIEW_BOT_LOGIN` to the account this tool posts as; a maintainer can dismiss the request once the findings are resolved."
+const REVIEWS_UNREAD =
+  "Earlier reviews on this PR could not be read, so an earlier request for changes from this tool may still be in place. " +
+  "A maintainer can dismiss it once the findings are resolved."
+
 export async function postGitHubReview(
   env: VerdictEnvelope,
   target: GitHubTarget,
@@ -126,76 +198,28 @@ export async function postGitHubReview(
   const { owner, repo, prNumber } = target
   const result: PostResult = { inlineFellBack: false }
 
-  // 1. Upsert the summary comment (dedup by marker). Paginate ALL comments —
-  //    on a busy PR the prior marker comment can be past the first page, and
-  //    missing it would post a duplicate summary on every rerun.
-  const summary = renderSummary(env)
-  const existing = await octo.paginate(octo.rest.issues.listComments, {
-    owner,
-    repo,
-    issue_number: prNumber,
-    per_page: 100,
-  })
-  // Only a summary this token's own account posted is ours to update: anyone
-  // can post the marker, and a token with write access may be able to edit a
-  // comment another account posted, so the account is decided before writing:
-  // `ALTIMATE_REVIEW_BOT_LOGIN` when set, else the `/user` login (a PAT), else
-  // `github-actions[bot]` for a token in Actions that cannot read `/user`. A
-  // transient `/user` failure is retried once, then fails the post. With no
-  // known account (an app token outside Actions without the override) no
-  // marker comment is adopted and a new summary is created each run: a
-  // duplicate summary is recoverable, overwriting another bot's comment and
-  // taking its finding markers as ours is not. With no marker comment at all
-  // there is nothing to decide, so `/user` is not read.
-  const markers = existing.filter((c) => c.body?.includes(REVIEW_MARKER))
-  let selfLogin = target.botLogin
-  if (!selfLogin && markers.length) selfLogin = (await authenticatedLogin(octo)) ?? (target.actions ? ACTIONS_BOT_LOGIN : undefined)
-  const candidates = selfLogin ? markers.filter((c) => c.user?.login === selfLogin) : []
-  let upserted: { data: { id: number; user?: { login?: string } | null } } | undefined
-  for (const c of candidates) {
-    try {
-      upserted = await octo.rest.issues.updateComment({ owner, repo, comment_id: c.id, body: summary })
-      break
-    } catch (e: any) {
-      // A comment this token may not edit after all (403) or one deleted
-      // meanwhile (404): try the next candidate, else create a new summary.
-      const status = statusOf(e)
-      if (status !== 403 && status !== 404) throw e
-    }
-  }
-  upserted ??= await octo.rest.issues.createComment({ owner, repo, issue_number: prNumber, body: summary })
-  result.summaryCommentId = upserted.data.id
-  // The account this token posts as: the summary comment's author.
-  const botLogin = upserted.data.user?.login ?? selfLogin
-
-  // 2. Post a review. `env.verdict` arrives already mode-gated from
-  //    buildEnvelope (comment mode softened REQUEST_CHANGES → COMMENT upstream);
-  //    this map only translates verdict → GitHub event. APPROVE always maps to a
-  //    COMMENT event — the bot must never submit a formal GitHub approval.
-  const event = VCS_EVENT[env.verdict]
-  const reviewBody = verdictHeadline(env)
-
-  // Rerun dedup: a finding already commented inline (same fingerprint, which
-  // ignores line numbers) is not posted again on the next push.
-  let posted = new Set<string>()
-  let lastBotHeadline: string | undefined
+  // 1. Read what is on the PR. Paginate ALL comments: on a busy PR the prior
+  //    marker comment can be past the first page, and missing it would post a
+  //    duplicate summary on every rerun. Without the comment list nothing can
+  //    be upserted safely, so that failure fails the post (with fixed text).
+  let existing: Array<ListedComment & { id: number }>
   try {
-    const [reviewComments, reviews] = await Promise.all([
-      octo.paginate(octo.rest.pulls.listReviewComments, { owner, repo, pull_number: prNumber, per_page: 100 }),
-      octo.paginate(octo.rest.pulls.listReviews, { owner, repo, pull_number: prNumber, per_page: 100 }),
-    ])
-    // Only this bot's own comments count: a marker anyone else posts (or quotes)
-    // must not suppress a finding. Unknown bot login: dedup nothing.
-    posted = postedFindingIds(reviewComments.filter((c) => !!botLogin && c.user?.login === botLogin).map((c) => c.body))
-    // Reviews are listed oldest first; only this bot's own latest review counts.
-    const mine = botLogin
-      ? reviews.filter((r) => r.user?.login === botLogin && BOT_REVIEW_RE.test(r.body ?? ""))
-      : []
-    lastBotHeadline = mine.at(-1)?.body?.trim()
-  } catch {
-    /* listing failed: post everything rather than nothing */
+    existing = await octo.paginate(octo.rest.issues.listComments, { owner, repo, issue_number: prNumber, per_page: 100 })
+  } catch (e) {
+    throw new Error(postFailure("issues.listComments", e))
   }
-
+  // A listing that fails posts everything rather than nothing.
+  let reviewsUnread = false
+  const list = <T>(check: string, fn: any): Promise<T[]> =>
+    (octo.paginate(fn, { owner, repo, pull_number: prNumber, per_page: 100 }) as Promise<T[]>).catch((e: unknown) => {
+      postFailure(check, e)
+      if (check === "pulls.listReviews") reviewsUnread = true
+      return []
+    })
+  const [reviewComments, reviews] = await Promise.all([
+    list<ListedComment>("pulls.listReviewComments", octo.rest.pulls.listReviewComments),
+    list<ListedReview>("pulls.listReviews", octo.rest.pulls.listReviews),
+  ])
   // Inline comments only on lines GitHub accepts (inside the PR's diff hunks),
   // and only on files the PR lists. If the file list can't be read, or a file
   // has no `patch` (GitHub omits it for large diffs), post those lines and rely
@@ -204,19 +228,154 @@ export async function postGitHubReview(
   try {
     const files = await octo.paginate(octo.rest.pulls.listFiles, { owner, repo, pull_number: prNumber, per_page: 100 })
     commentable = new Map(files.map((f) => [f.filename, f.patch ? commentableLines(f.patch) : undefined]))
-  } catch {
-    /* fall back to the positioning retry below */
+  } catch (e) {
+    postFailure("pulls.listFiles", e)
   }
-  // One pass: the eligible comments, less those this bot already posted.
-  const eligible = inlineComments(env, new Set(), commentable)
-  const comments = eligible.filter((c) => ![...postedFindingIds([c.body])].some((id) => posted.has(id)))
-  result.inlineSkippedAsPosted = eligible.length - comments.length
+
+  // Only content this token's own account posted is ours: anyone can post the
+  // markers, and a token with write access may be able to edit a comment
+  // another account posted, so the account is decided before writing:
+  // `ALTIMATE_REVIEW_BOT_LOGIN` when set, else the `/user` login (a PAT), else
+  // `github-actions[bot]` for a token in Actions that cannot read `/user`. A
+  // transient `/user` failure is retried once, then fails the post. With no
+  // known account (an app token outside Actions without the override) nothing
+  // on the PR is adopted as ours before this run writes; the summary it writes
+  // then names the account. With no marker comment at all there is no summary
+  // to adopt, so `/user` is not read and the account is learned from the
+  // summary this run writes.
+  const markers = existing.filter((c) => c.body?.includes(REVIEW_MARKER))
+  let selfLogin = target.botLogin
+  // The Actions fallback is a guess: an app token in Actions posts as the app, not as
+  // `github-actions[bot]`.
+  let loginGuessed = false
+  if (!selfLogin && markers.length) {
+    try {
+      const fromUser = await authenticatedLogin(octo)
+      selfLogin = fromUser ?? (target.actions ? ACTIONS_BOT_LOGIN : undefined)
+      loginGuessed = !fromUser && !!selfLogin
+    } catch (e) {
+      throw new Error(postFailure("users.getAuthenticated", e))
+    }
+  }
+  let own = ownState(selfLogin, reviewComments, reviews)
+  // With a guessed account, a marked request for changes standing from another account may be
+  // this tool's own: the run is never silent and says so.
+  const blockMayStand =
+    loginGuessed &&
+    [...new Set(reviews.map((r) => r.user?.login).filter((l): l is string => !!l && l !== selfLogin))].some(
+      (login) => ownState(login, [], reviews).blockStands,
+    )
+
+  // 2. Whether a request for changes from this tool may still stand. It only
+  //    decides whether the run may be silent and what the summary says.
+  const complete = !reviewIncomplete(env)
+  const priorBlockNote = () =>
+    reviewsUnread
+      ? REVIEWS_UNREAD
+      : own.blockStands && VCS_EVENT[env.verdict] !== "REQUEST_CHANGES"
+        ? BLOCK_STANDS + (complete && env.verdict === "APPROVE" ? BLOCK_STANDS_CLEAN : "")
+        : blockMayStand && VCS_EVENT[env.verdict] !== "REQUEST_CHANGES"
+          ? BLOCK_MAY_STAND
+          : undefined
+  const render = (
+    allowSilent: boolean,
+    extra: { commentable?: typeof commentable; inline?: boolean; onPr?: Set<string> } = {},
+  ) =>
+    renderSummary(env, {
+      alreadyPosted: own.posted,
+      outdated: own.outdated,
+      commentable: extra.commentable ?? commentable,
+      inline: extra.inline,
+      onPr: extra.onPr,
+      allowSilent,
+      priorBlockNote: priorBlockNote(),
+    })
+  // Silent only when nothing of ours can be standing: with an unknown account
+  // and a marked review on the PR, the run posts so the account becomes known.
+  const ownUnknown = !selfLogin && reviews.some((r) => BOT_REVIEW_RE.test(r.body ?? ""))
+  // 3. Upsert the summary comment. A silent clean run still overwrites an
+  //    earlier summary so it does not keep showing findings that are gone.
+  const candidates = selfLogin ? markers.filter((c) => c.user?.login === selfLogin) : []
+  // A guessed account that owns none of the marked summaries: one of them may be this tool's
+  // under its real account, so a clean run writes a new summary instead of leaving it standing.
+  const guessMissed = loginGuessed && markers.length > 0 && candidates.length === 0
+  const silent =
+    render(true) === "" && !own.blockStands && !ownUnknown && !reviewsUnread && !blockMayStand && !guessMissed
+  // Until this run's inline comments have landed, the summary carries their findings in full:
+  // pointers only for comments already on the PR. Switched to pointers once the review lands.
+  const firstPass = () => render(false, { onPr: new Set(own.posted) })
+  let summary = firstPass()
+  let botLogin = selfLogin
+  const writeSummary = async (body: string) => {
+    let upserted: { data: { id: number; user?: { login?: string } | null } } | undefined
+    try {
+      if (result.summaryCommentId !== undefined) {
+        upserted = await octo.rest.issues.updateComment({ owner, repo, comment_id: result.summaryCommentId, body })
+      } else {
+        for (const c of candidates) {
+          try {
+            upserted = await octo.rest.issues.updateComment({ owner, repo, comment_id: c.id, body })
+            break
+          } catch (e: any) {
+            // A comment this token may not edit after all (403) or one deleted
+            // meanwhile (404): try the next candidate, else create a new summary.
+            const status = statusOf(e)
+            if (status !== 403 && status !== 404) throw e
+          }
+        }
+        upserted ??= await octo.rest.issues.createComment({ owner, repo, issue_number: prNumber, body })
+      }
+    } catch (e) {
+      throw new Error(postFailure("issues.upsertComment", e))
+    }
+    result.summaryCommentId = upserted.data.id
+    result.summaryWritten = true
+    // An unknown or guessed account is replaced by the author of the summary this run wrote.
+    if (!selfLogin || loginGuessed) botLogin = upserted.data.user?.login ?? botLogin
+  }
+  if (!silent || candidates.length) await writeSummary(summary)
+  if (botLogin && botLogin !== selfLogin) {
+    // The account became known (or the guess was corrected) from the comment this run wrote:
+    // read what it already has on the PR, and re-render the summary if that changes it. That
+    // second write failing does not stop the review: the first summary stands.
+    own = ownState(botLogin, reviewComments, reviews)
+    const again = firstPass()
+    if (again !== summary) {
+      try {
+        await writeSummary(again)
+        summary = again
+      } catch (e) {
+        result.postError = e instanceof Error ? e.message : String(e)
+      }
+    }
+  }
+
+  if (silent) {
+    // A silent clean run adds no review: the check status records the run.
+    result.silent = true
+    result.reviewSkipped = true
+    return result
+  }
+
+  // 4. Post a review. `env.verdict` arrives already mode-gated from
+  //    buildEnvelope; VCS_EVENT translates verdict → GitHub event. APPROVE
+  //    always maps to a COMMENT event.
+  const event: PostResult["event"] = VCS_EVENT[env.verdict]
+  const reviewBody = verdictHeadline(env)
+  if (own.blockStands) result.ownBlockStands = true
+  if (reviewsUnread) result.reviewsUnread = true
+
+  const { comments, posted: postedNow, folded: foldedNow } = inlineComments(env, own.posted, commentable, own.outdated)
+  const posting = postingPolicy(env)
+  result.inlineSkippedAsPosted = env.findings.filter(
+    (f) => inlineEligible(f, posting, commentable) && own.posted.has(f.id),
+  ).length
 
   // Nothing new inline, not blocking, and this bot's latest review already says
   // the same thing: the updated summary comment covers it; another identical
   // timeline entry per push is noise. A blocking verdict always posts, and a
   // changed headline (e.g. after "Changes requested") posts a new review.
-  if (!comments.length && event === "COMMENT" && lastBotHeadline === reviewBody) {
+  if (!comments.length && event === "COMMENT" && own.lastHeadline === reviewBody) {
     result.reviewSkipped = true
     return result
   }
@@ -231,63 +390,87 @@ export async function postGitHubReview(
     /* fall back to default head resolution */
   }
 
-  try {
-    const r = await octo.rest.pulls.createReview({
+  const create = (ev: "COMMENT" | "REQUEST_CHANGES", withComments?: typeof comments) =>
+    octo.rest.pulls.createReview({
       owner,
       repo,
       pull_number: prNumber,
       commit_id: commitId,
-      event,
+      event: ev,
       body: reviewBody,
-      comments: comments.length ? comments : undefined,
+      comments: withComments?.length ? withComments : undefined,
     })
+  // Rewrite the summary after inline comments were dropped, so every finding
+  // that is not on the PR as a comment is listed there in full.
+  // A failed rewrite is reported (`postError`); the summary then still lists every finding of
+  // this run in full, so none loses its text.
+  const rewriteSummary = async (extra: Parameters<typeof render>[1]) => {
+    if (result.summaryCommentId === undefined) return
+    const body = render(false, extra)
+    if (body === summary) return
+    try {
+      await writeSummary(body)
+      summary = body
+    } catch (e) {
+      result.postError ??= e instanceof Error ? e.message : String(e)
+    }
+  }
+
+  try {
+    const r = await create(event, comments)
     result.reviewId = r.data.id
+    result.event = event
+    // The inline comments landed: their findings become pointers in the summary.
+    if (comments.length) await rewriteSummary({})
+    return result
   } catch (e: any) {
+    const isPositioning = isPositioningError(e)
     // Only a line-positioning error (422 Unprocessable) justifies dropping the
     // inline comments — anchoring outside the diff hunk. Other errors (auth,
     // can't-approve-own-PR, 5xx) should NOT masquerade as "lines outside diff",
-    // so we still retry event-only but record the real reason.
-    const isPositioning = isPositioningError(e)
+    // so we still retry event-only but record the failure.
     result.inlineFellBack = isPositioning
-    result.postError = isPositioning ? undefined : describeError(e)
+    if (isPositioning) postFailure("pulls.createReview", e)
+    else result.postError = postFailure("pulls.createReview", e)
     // Lines on files without a known hunk (no `patch`) are the likely cause of a
     // positioning 422: retry once with only the comments on verified files
     // before dropping every inline comment.
     const verified = isPositioning && commentable ? comments.filter((c) => commentable!.get(c.path)) : []
     if (verified.length && verified.length < comments.length) {
       try {
-        const r = await octo.rest.pulls.createReview({
-          owner,
-          repo,
-          pull_number: prNumber,
-          commit_id: commitId,
-          event,
-          body: reviewBody,
-          comments: verified,
-        })
+        const r = await create(event, verified)
         result.reviewId = r.data.id
+        result.event = event
         result.inlineFellBack = false
         result.inlineDropped = comments.length - verified.length
+        // Only the comments that landed (and earlier ones) are pointers; every
+        // dropped finding renders in full in the summary.
+        const onPr = new Set(own.posted)
+        // A landed lead carries the findings folded into it: they are on the PR too.
+        comments.forEach((c, i) => {
+          if (!commentable!.get(c.path)) return
+          onPr.add(postedNow[i].id)
+          for (const f of foldedNow) if (f.groupedInto === postedNow[i].id) onPr.add(f.id)
+        })
+        await rewriteSummary({ onPr })
         return result
       } catch (e3: any) {
         // Another positioning 422 falls through to the event-only review; any
         // other failure is recorded even if that review then succeeds.
-        if (!isPositioningError(e3)) result.postError = describeError(e3)
+        if (isPositioningError(e3)) postFailure("pulls.createReview", e3)
+        else result.postError = postFailure("pulls.createReview", e3)
       }
     }
+    // The summary listed inline findings as one-line pointers; with the inline
+    // comments gone, rewrite it with every finding in full so none loses its body.
+    if (comments.length) await rewriteSummary({ inline: false })
     try {
-      const r = await octo.rest.pulls.createReview({
-        owner,
-        repo,
-        pull_number: prNumber,
-        commit_id: commitId,
-        event,
-        body: reviewBody,
-      })
+      const r = await create(event)
       result.reviewId = r.data.id
+      result.event = event
     } catch (e2: any) {
       // Summary comment already landed; don't fail CI on a review-post error.
-      result.postError = describeError(e2)
+      result.postError = postFailure("pulls.createReview", e2)
     }
   }
   return result

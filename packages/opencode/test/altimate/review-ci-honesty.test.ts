@@ -7,9 +7,9 @@ import { DEFAULT_REVIEW_CONFIG } from "../../src/altimate/review/config"
 import { DEFAULT_RUBRIC } from "../../src/altimate/review/rubric"
 import { makeFinding } from "../../src/altimate/review/finding"
 import { aiTimeoutMs } from "../../src/altimate/review/ai-review"
-import { coverageNotes, renderSummary } from "../../src/altimate/review/format"
+import { coverageNotes, ledgerBlock, renderSummary } from "../../src/altimate/review/format"
 import { prContextFromEnv } from "../../src/altimate/review/run"
-import { verifyEnvelope } from "../../src/altimate/review/verdict"
+import { buildEnvelope, signEnvelope, verifyEnvelope, VerdictEnvelope } from "../../src/altimate/review/verdict"
 
 /**
  * The PR comment must be honest about what was checked: a manifest-backed run
@@ -54,13 +54,12 @@ function review(extra: Partial<Parameters<typeof runReview>[0]> = {}) {
 }
 
 describe("lint-only banner", () => {
-  test("an undecidable finding on a manifest-backed run does not flip the run to lint-only", async () => {
+  test("undecidable equivalence on a manifest-backed run goes to the ledger, not lint-only", async () => {
     const env = await review()
-    expect(env.findings.some((f) => f.degraded)).toBe(true)
+    expect(env.findings.some((f) => f.rule === "altimate-core.equivalence:undecided")).toBe(false)
     expect(env.summary.degraded).toBe(false)
-    const md = renderSummary(env)
-    expect(md).not.toContain("Lint-only run")
-    expect(md).toContain("could not be decided by the engine")
+    expect(env.scope?.notReviewed?.some((n) => n.reason.startsWith("equivalence could not be proven"))).toBe(true)
+    expect(renderSummary(env)).not.toContain("Lint-only run")
   })
 
   test("no manifest for the changed models is still lint-only", async () => {
@@ -92,6 +91,7 @@ describe("advisory AI lane status", () => {
 
   test("a timeout is surfaced, signed, and never blocks", async () => {
     const env = await review({
+      isSymlink: async () => false,
       aiReview: async () => ({ findings: [], status: { state: "timeout", reason: "no answer within 75 s", durationMs: 75000 } }),
     })
     expect(env.ai?.state).toBe("timeout")
@@ -101,6 +101,7 @@ describe("advisory AI lane status", () => {
 
   test("a throwing lane becomes an error status instead of vanishing", async () => {
     const env = await review({
+      isSymlink: async () => false,
       aiReview: async () => {
         throw new Error("provider exploded")
       },
@@ -113,6 +114,7 @@ describe("advisory AI lane status", () => {
     let sawModel: string | undefined
     const env = await review({
       aiModel: "anthropic/claude-sonnet-5-5",
+      isSymlink: async () => false,
       aiReview: async (input) => {
         sawModel = input.model
         return {
@@ -142,7 +144,7 @@ describe("advisory AI lane status", () => {
   })
 
   test("legacy lanes returning a bare findings array still work", async () => {
-    const env = await review({ aiReview: async () => [] })
+    const env = await review({ aiReview: async () => [], isSymlink: async () => false })
     expect(env.ai?.state).toBe("ok")
   })
 
@@ -179,6 +181,7 @@ describe("PR title and description reach the intent check", () => {
     await review({
       prTitle: "Add fct_orders",
       prBody: "grain: order_id",
+      isSymlink: async () => false,
       aiReview: async (input) => {
         seen = { prTitle: input.prTitle, prBody: input.prBody }
         return []
@@ -203,6 +206,7 @@ describe("an AI-lane error reaches the comment as fixed text, its message only t
     let env
     try {
       env = await review({
+        isSymlink: async () => false,
         aiReview: async () => {
           throw err
         },
@@ -218,7 +222,7 @@ describe("an AI-lane error reaches the comment as fixed text, its message only t
     const line = logged.find((l) => l.startsWith("altimate review: ai_error check=request:"))
     expect(line).toContain(marker)
     expect(line).not.toContain(pass)
-    expect(line).toContain("(rest withheld: the message holds a credential)")
+    expect(line).toContain("(rest withheld after a masked value)")
     expect(line).not.toContain("and more")
   })
 })
@@ -239,5 +243,215 @@ describe("unverified models are listed per reason", () => {
     expect(notes.find((n) => n.includes("models/a.sql"))).toContain("for the base")
     expect(notes.find((n) => n.includes("models/b.sql"))).toContain("for the head")
     expect(notes.find((n) => n.includes("models/a.sql"))).not.toContain("models/b.sql")
+  })
+})
+
+describe("silent clean runs", () => {
+  const clean = (silentWhenClean?: boolean) =>
+    buildEnvelope({
+      findings: [],
+      tier: "lite",
+      mode: "comment",
+      policy:
+        silentWhenClean === undefined
+          ? undefined
+          : { source: "base", hash: "h", posting: { inlineBudget: 10, inlineSeverityFloor: "warning", silentWhenClean } },
+    })
+
+  test("a clean run renders nothing by default and under silentWhenClean", () => {
+    expect(renderSummary(clean())).toBe("")
+    expect(renderSummary(clean(true))).toBe("")
+  })
+
+  test("without silentWhenClean a clean run keeps the old text", () => {
+    expect(renderSummary(clean(false))).toContain("No issues found in the changed dbt models.")
+  })
+
+  test("a clean run with something to report about coverage is not silent", () => {
+    const env = buildEnvelope({
+      findings: [],
+      tier: "lite",
+      mode: "comment",
+      ai: { state: "timeout", reason: "no answer within 75 s" },
+    })
+    expect(renderSummary(env)).toContain("Advisory AI review timed out")
+  })
+
+  test("the posting policy is part of the signed envelope", () => {
+    const quiet = signEnvelope(clean(true), "k")
+    expect(quiet.policy?.posting?.silentWhenClean).toBe(true)
+    expect(verifyEnvelope(quiet, "k")).toBe(true)
+    const tampered = { ...quiet, policy: { ...quiet.policy!, posting: { ...quiet.policy!.posting!, inlineBudget: 50 } } }
+    expect(verifyEnvelope(tampered, "k")).toBe(false)
+  })
+
+  test("rendering does not change the envelope", () => {
+    const env = clean(true)
+    const before = JSON.stringify(env)
+    renderSummary(env)
+    expect(JSON.stringify(env)).toBe(before)
+  })
+})
+
+describe("coverage ledger: what the review did not look at", () => {
+  const seedRunner = { ...runner, async manifestAvailable() { return true } } as ReviewRunner
+
+  test("excluded, non-dbt, out-of-root and untouched files are listed with their reasons", async () => {
+    const env = await runReview({
+      changedFiles: [
+        { path: "models/legacy/old.sql", status: "modified", diff: "+select 1\n" },
+        { path: "README.md", status: "modified", diff: "+docs\n" },
+        { path: "seeds/countries.csv", status: "modified", diff: "+fr,France\n" },
+        { path: "analyses/explore.sql", status: "modified", diff: "+select 1\n" },
+      ],
+      config: DEFAULT_REVIEW_CONFIG,
+      rubric: { ...DEFAULT_RUBRIC, exclusions: { ...DEFAULT_RUBRIC.exclusions, excludeGlobs: ["models/legacy/**"] } },
+      mode: "comment",
+      runner: seedRunner,
+      getContent: content,
+      forceTier: "trivial",
+      scope: { notReviewed: [{ path: "other_project/models/x.sql", reason: "outside the dbt project (analytics)" }] },
+    })
+    const reasons = Object.fromEntries(env.scope!.notReviewed!.map((e) => [e.path, e.reason]))
+    expect(reasons).toEqual({
+      "other_project/models/x.sql": "outside the dbt project (analytics)",
+      "models/legacy/old.sql": "excluded by glob models/legacy/**",
+      "README.md": "not a dbt file (extension or generated path)",
+      "analyses/explore.sql": "not a dbt model/macro/test/yml/seed file",
+      "seeds/countries.csv": "no checks run for seed files at the trivial tier",
+    })
+    const md = renderSummary(env)
+    expect(md).toContain("<details><summary>Not reviewed: 5 file(s)</summary>")
+    expect(md).toContain("excluded by glob models/legacy/\\*\\* (1):")
+    expect(md).toContain("- `README.md`")
+  })
+
+  test("a run without a manifest says so for each model", async () => {
+    const env = await review({
+      runner: {
+        ...runner,
+        async manifestAvailable() {
+          return false
+        },
+        async impact() {
+          return { hasManifest: false, severity: "SAFE", directCount: 0, transitiveCount: 0, testCount: 0 }
+        },
+      } as ReviewRunner,
+    })
+    expect(env.scope!.notReviewed).toContainEqual({
+      path: "models/marts/m.sql",
+      reason: "no dbt manifest: lineage, config and graph checks skipped",
+    })
+  })
+
+  test("no manifest note when the runner cannot tell", async () => {
+    const env = await review()
+    expect((env.scope?.notReviewed ?? []).filter((n) => n.reason.includes("manifest"))).toEqual([])
+  })
+
+  test("the ledger replaces the count lines and caps the list", () => {
+    const paths = Array.from({ length: 40 }, (_, i) => `other/f${i}.sql`)
+    const env = {
+      ...signEnvelope(buildEnvelope({ findings: [], tier: "lite", mode: "comment" })),
+      scope: {
+        outOfScopeFiles: 40,
+        notReviewed: paths.map((path) => ({ path, reason: "outside the dbt project (.)" })),
+      },
+    }
+    // The ledger is its own block, after the findings (`ledgerBlock`).
+    const notes = [...coverageNotes(env), ...ledgerBlock(env)].join("\n")
+    expect(notes).not.toContain("changed file(s) outside the dbt project were not reviewed")
+    expect(notes).toContain("Not reviewed: 40 file(s)")
+    expect(notes).toContain("- `other/f29.sql`")
+    expect(notes).not.toContain("- `other/f30.sql`")
+    expect(notes).toContain("… and 10 more")
+  })
+
+  test("moved files in the ledger keep the folder-level config hint", () => {
+    const env = {
+      ...signEnvelope(buildEnvelope({ findings: [], tier: "lite", mode: "comment" })),
+      scope: {
+        movedUnchangedFiles: 1,
+        notReviewed: [{ path: "models/new_home/m.sql", reason: "moved without edits; not re-reviewed" }],
+      },
+    }
+    const notes = [...coverageNotes(env), ...ledgerBlock(env)].join("\n")
+    expect(notes).not.toContain("their SQL was not re-reviewed")
+    expect(notes).toContain("moved without edits; not re-reviewed (1):\n- `models/new_home/m.sql`\n\nFolder-level config")
+    expect(notes).toContain("`+schema`, `+materialized`")
+  })
+
+  test("envelopes from older releases without a ledger still parse and keep the count line", () => {
+    const env = VerdictEnvelope.parse({
+      ...buildEnvelope({ findings: [], tier: "lite", mode: "comment" }),
+      scope: { outOfScopeFiles: 2 },
+    })
+    // No ledger is added by the parse (an added default would break the signature).
+    expect(env.scope!.notReviewed).toBeUndefined()
+    expect(coverageNotes(env).join("\n")).toContain("2 changed file(s) outside the dbt project were not reviewed")
+  })
+})
+
+describe("the Not reviewed ledger and the summary budget", () => {
+  const { makeFinding } = require("../../src/altimate/review/finding")
+  const crit = makeFinding({
+    severity: "critical",
+    category: "lineage_breakage",
+    title: "fct_orders: removed column `customer_id` still read downstream",
+    body: "The column is read by 3 models.",
+    file: "models/marts/fct_orders.sql",
+    confidence: "high",
+    tier: "summary",
+    rule: "altimate-core.column-lineage:removed-columns",
+  } as any)
+  for (const repeat of [2, 3, 6])
+    test(`a long ledger (${repeat}x directory) never pushes out the deciding finding; paths are clipped`, () => {
+      const dir = "docs/" + "very-long-documentation-directory-name/".repeat(repeat)
+      const notReviewed = Array.from({ length: 60 }, (_, i) => ({ path: `${dir}page-${i}-with-a-descriptive-file-name.md`, reason: "not a dbt file (extension or generated path)" }))
+      const env = buildEnvelope({ findings: [crit], tier: "full", mode: "gate", ai: { state: "ok" }, scope: { notReviewed, outOfScopeFiles: 60 } } as any)
+      const md = renderSummary(env, { maxChars: 5000 })
+      expect(md).toContain("removed column")
+      expect(md).not.toMatch(/more finding\(s\) not shown/)
+      expect(md).toContain("<details><summary>Not reviewed: 60 file(s)</summary>")
+      expect(md.indexOf("removed column")).toBeLessThan(md.indexOf("Not reviewed: 60"))
+      expect(md.length).toBeLessThan(5200)
+      for (const line of md.split("\n").filter((l) => l.startsWith("- `docs/"))) expect(line.length).toBeLessThan(110)
+    })
+})
+
+describe("the envelope does not depend on the order of the changed files", () => {
+  test("scope.notReviewed and tierReasons are the same for every order", async () => {
+    const files = [
+      { path: "README.md", status: "modified" as const, diff: "+x\n" },
+      { path: "docs/z.md", status: "modified" as const, diff: "+x\n" },
+      { path: "analyses/explore.sql", status: "modified" as const, diff: "+select 1\n" },
+      { path: "models/legacy/old.sql", status: "modified" as const, diff: "+select 1\n" },
+      { path: "models/marts/a.sql", status: "modified" as const, diff: "+select 2 as id\n" },
+      { path: "models/marts/b.sql", status: "modified" as const, diff: "+select 2 as id\n" },
+      { path: "models/schema.yml", status: "modified" as const, diff: "+version: 2\n" },
+      { path: "seeds/countries.csv", status: "modified" as const, diff: "+a,b\n" },
+    ]
+    const run = (order: typeof files) =>
+      runReview({
+        changedFiles: order,
+        config: DEFAULT_REVIEW_CONFIG,
+        rubric: { ...DEFAULT_RUBRIC, exclusions: { ...DEFAULT_RUBRIC.exclusions, excludeGlobs: ["models/legacy/**"] } },
+        mode: "comment",
+        runner,
+        getContent: content,
+        explainTier: true,
+        scope: {
+          notReviewed: [
+            { path: "other/y.sql", reason: "outside the dbt project (analytics)" },
+            { path: "other/b.sql", reason: "outside the dbt project (analytics)" },
+          ],
+        },
+      } as any)
+    const seen = new Set<string>()
+    for (const perm of [files, [...files].reverse(), [3, 0, 6, 1, 7, 2, 5, 4].map((i) => files[i])]) {
+      const env = await run(perm)
+      seen.add(JSON.stringify([env.scope?.notReviewed, env.tierReasons]))
+    }
+    expect(seen.size).toBe(1)
   })
 })
