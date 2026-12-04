@@ -2,6 +2,9 @@ import { createConnection } from "net"
 import { createServer } from "http"
 import { escapeHtml } from "@/util/html"
 import { OAUTH_CALLBACK_PORT, OAUTH_CALLBACK_PATH, parseRedirectUri } from "./oauth-provider"
+// altimate_change start — upstream_fix: accept MCP OAuth callbacks rewritten from 127.0.0.1 to localhost (anomalyco/opencode#63403)
+import { noteCallbackHost, resetCallbackHost } from "./oauth-provider"
+// altimate_change end
 
 // Current callback server configuration (may differ from defaults if custom redirectUri is used)
 let currentPort = OAUTH_CALLBACK_PORT
@@ -136,6 +139,9 @@ function handleRequest(req: import("http").IncomingMessage, res: import("http").
   clearTimeout(pending.timeout)
   pendingAuths.delete(state)
   cleanupStateIndex(state)
+  // altimate_change start — upstream_fix: accept MCP OAuth callbacks rewritten from 127.0.0.1 to localhost (anomalyco/opencode#63403)
+  noteCallbackHost(currentPort, req.headers.host)
+  // altimate_change end
   pending.resolve(code)
 
   res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" })
@@ -172,6 +178,9 @@ export async function ensureRunning(redirectUri?: string): Promise<void> {
 }
 
 export function waitForCallback(oauthState: string, mcpName?: string): Promise<string> {
+  // altimate_change start — upstream_fix: accept MCP OAuth callbacks rewritten from 127.0.0.1 to localhost (anomalyco/opencode#63403)
+  resetCallbackHost(currentPort)
+  // altimate_change end
   if (mcpName) mcpNameToState.set(mcpName, oauthState)
   return new Promise((resolve, reject) => {
     const timeout = setTimeout(() => {

@@ -1,7 +1,15 @@
 import { test, expect, describe, afterEach } from "bun:test"
 import { createServer } from "net"
 import { McpOAuthCallback } from "../../src/mcp/oauth-callback"
-import { parseRedirectUri } from "../../src/mcp/oauth-provider"
+// altimate_change start — upstream_fix: accept MCP OAuth callbacks rewritten from 127.0.0.1 to localhost (anomalyco/opencode#63403)
+import {
+  McpOAuthProvider,
+  OAUTH_CALLBACK_PATH,
+  parseRedirectUri,
+  resetCallbackHost,
+} from "../../src/mcp/oauth-provider"
+import type { McpAuth } from "../../src/mcp/auth"
+// altimate_change end
 
 // altimate_change — find a free loopback port at runtime. The ensureRunning tests previously hardcoded
 // ports (18000/18001/…), which collide with whatever else is listening on the dev machine (the server
@@ -61,6 +69,29 @@ describe("McpOAuthCallback.ensureRunning", () => {
     expect(await callback).toBe("code")
     expect(McpOAuthCallback.isRunning()).toBe(false)
   })
+
+  // altimate_change start — upstream_fix: accept MCP OAuth callbacks rewritten from 127.0.0.1 to localhost (anomalyco/opencode#63403)
+  test("records a callback that reached localhost so the token exchange uses that redirect", async () => {
+    const port = await freePort()
+    await McpOAuthCallback.ensureRunning(`http://127.0.0.1:${port}${OAUTH_CALLBACK_PATH}`)
+    const provider = new McpOAuthProvider(
+      "test-server",
+      "https://mcp.example.com/mcp",
+      { callbackPort: port },
+      { onRedirect: async () => {} },
+      {} as McpAuth.Interface,
+    )
+    const callback = McpOAuthCallback.waitForCallback("rewritten")
+    expect(provider.redirectUrl).toBe(`http://127.0.0.1:${port}${OAUTH_CALLBACK_PATH}`)
+
+    const response = await fetch(`http://localhost:${port}${OAUTH_CALLBACK_PATH}?code=code&state=rewritten`)
+
+    expect(response.status).toBe(200)
+    expect(await callback).toBe("code")
+    expect(provider.redirectUrl).toBe(`http://localhost:${port}${OAUTH_CALLBACK_PATH}`)
+    resetCallbackHost(port)
+  })
+  // altimate_change end
 
   test("escapes provider error markup in callback HTML", async () => {
     const redirectUri = `http://127.0.0.1:${await freePort()}/custom/callback`
