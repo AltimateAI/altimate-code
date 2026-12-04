@@ -837,7 +837,16 @@ function maskSecretValues(text: string): string {
  *  and stops a value at the first space (`password='a b'` would keep `b'`).
  *  Its credential shapes that apply here are below. */
 export function errorReason(err: unknown, max = 200): string {
-  return maskSecretValues((err instanceof Error ? err.message : String(err)).replace(PEM_KEY_RE, "[REDACTED]"))
+  return maskErrorText(err instanceof Error ? err.message : String(err))
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, max)
+}
+
+/** `errorReason`'s masking with the text's lines and spacing kept, for a caller that cuts
+ *  the result itself (the server's `session.error` text, `clientMessage`). Same limits. */
+export function maskErrorText(text: string): string {
+  return maskSecretValues(text.replace(PEM_KEY_RE, "[REDACTED]"))
     .replace(/((?:proxy-)?authorization\s{0,16}[:=]\s{0,16})(["']?)\S+.*$/gim, "$1$2[REDACTED]")
     // Listed words never let a credential-shaped word after them through
     // (`Bearer token is <value>`, `Bearer credentials for <value>`).
@@ -872,9 +881,6 @@ export function errorReason(err: unknown, max = 200): string {
     // characters is a git commit SHA, which reasons quote and which is public.
     .replace(/\b(?![0-9a-f]{40}\b)[0-9a-f]{32,}\b/gi, "[REDACTED]")
     .replace(/\b(?![0-9a-f]{40}\b)[A-Za-z0-9+/]{40,}={0,2}\b/gi, "[REDACTED]")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, max)
 }
 
 /** Whether a `scope.notReviewed` reason marks a file outside the dbt project: one project's

@@ -66,6 +66,59 @@ describe("clientMessage", () => {
     expect(clientMessage(new Error(""))).toBe(UNEXPECTED)
     expect(clientMessage("    at fn (/a.js:1:2)")).toBe(UNEXPECTED)
   })
+
+  test("masks a connection string and a URL's userinfo on a later line", () => {
+    const err = new Error(
+      "connection failed\nDSN: Driver={ODBC};Server=db.internal;UID=svc;PWD=fake-pw-123;Database=x\n" +
+        "retry with postgres://fake-user:fake-pass@db.internal:5432/app failed",
+    )
+    const msg = clientMessage(err)
+    expect(msg).toBe(
+      "connection failed\nDSN: Driver={ODBC};Server=db.internal;UID=svc;PWD=[REDACTED]\n" +
+        "retry with postgres://[REDACTED]@db.internal:5432/app failed",
+    )
+    expect(msg).not.toContain("fake-pw-123")
+    expect(msg).not.toContain("fake-pass")
+  })
+
+  test("masks absolute paths on any line, quoted ones whole", () => {
+    const err = new Error(
+      "failed to read config\nENOENT: no such file or directory, open '/home/alice/My Project/profiles.yml'\n" +
+        "also tried C:\\Users\\alice\\p.yml, ~/secrets/p.yml and file:///etc/p.yml",
+    )
+    expect(clientMessage(err)).toBe(
+      "failed to read config\nENOENT: no such file or directory, open '[path]'\n" +
+        "also tried [path], [path] and [path]",
+    )
+    // A model id, `and/or` and a URL's own path are not file paths.
+    const plain = "anthropic/claude-x refused: and/or HTTP/1.1 https://api.example.com/v1/messages 401"
+    expect(clientMessage(new Error(plain))).toBe(plain)
+  })
+
+  test("masks a bearer token and an API key", () => {
+    // Built at run time so secret scanners don't read a synthetic token as a real one.
+    const token = ["abcDEF123", "ghiJKL456", "mnoPQR789"].join("")
+    const err = new NamedError.Unknown({
+      message: `request failed: Authorization: Bearer ${token}\napi_key=fake-key-0123456789 rejected\nkey sk-fakefakefake1234 is invalid`,
+    })
+    const msg = clientMessage(err)
+    expect(msg).toBe("request failed: Authorization: [REDACTED]\napi_key=[REDACTED] rejected\nkey sk-[REDACTED] is invalid")
+  })
+
+  test("caps the lines and characters, after masking", () => {
+    const many = Array.from({ length: 30 }, (_, i) => `line ${i}`).join("\n")
+    expect(clientMessage(new Error(many))).toBe(Array.from({ length: 10 }, (_, i) => `line ${i}`).join("\n") + "…")
+    const long = clientMessage(new Error("word ".repeat(400)))
+    expect(long.length).toBeLessThanOrEqual(1_001)
+    expect(long.endsWith("word…")).toBe(true)
+    // A secret past the cut is masked, not split: nothing of it reaches the client.
+    const tail = clientMessage(new Error("x".repeat(990) + " password=fake-secret-value"))
+    expect(tail).not.toContain("fake-s")
+    // A message too long to scan is cut at white space before masking; one with none is not shown.
+    const huge = clientMessage(new Error(("word ".repeat(200) + "\n").repeat(2000) + "password=fake-secret-value"))
+    expect(huge.length).toBeLessThanOrEqual(1_001)
+    expect(clientMessage(new Error("e".repeat(1_000_000)))).toBe(UNEXPECTED)
+  })
 })
 
 test("upstreamStatus is 502 only for an unavailable remote config", () => {
