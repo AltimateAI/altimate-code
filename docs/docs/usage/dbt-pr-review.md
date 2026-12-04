@@ -990,10 +990,12 @@ Both are read from the base branch, like the rest of the policy.
   then the longest glob, then the shipped defaults (from per-rule judging of
   replayed dbt PRs), then `summary`. A glob cannot turn off the engine checks
   for equivalence, lineage, impact, PII, contracts and data-diff; an exact id can.
-- **`off` hides a finding; it never changes the verdict.** A finding that counts
+- **`off` never removes a blocking finding from the verdict; a non-blocking
+  finding that is `off` does not count toward COMMENT.** A finding that counts
   toward the verdict still does when its rule is `off`, and the summary says how
   many such findings there are and which rules. Other `off` findings are
-  counted per rule in one summary line. The envelope's `withheld` field (signed)
+  counted per rule in one summary line, so a run whose only findings are such
+  `off` findings approves. The envelope's `withheld` field (signed)
   has the per-rule counts and lists every hidden finding (file, line, reason).
 - **Join-key regression** (a changed join key, from the structural diff) is the
   one structural check that can block. It is on the `summary` tier by default:
@@ -1024,7 +1026,7 @@ Both are read from the base branch, like the rest of the policy.
 Every rule the review ships, with its severity and its default tier. `inline`
 posts on the diff line (at or above `inlineSeverityFloor`), `summary` keeps it to
 the summary comment, `off` does not post it (a verdict-eligible finding still
-counts, see above). "Not-posted list: yes" means the rule is also hidden on files
+counts; a non-blocking one that is `off` does not count toward COMMENT, see above). "Not-posted list: yes" means the rule is also hidden on files
 the advisory AI lane reviewed ([Fewer low-value rule comments](#fewer-low-value-rule-comments)).
 Only engine-origin rules (`altimate-core.*`, `dbt.manifest:*`, `impact-analysis:*`,
 `schema.detect-pii:*`, `data.diff:*`) count toward REQUEST_CHANGES by default.

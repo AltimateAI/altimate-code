@@ -160,8 +160,9 @@ export const DEFAULT_RULE_TIERS: Record<string, RuleTier> = {
  *  are never off by default: a glob override cannot drop them, only an exact
  *  id. Other engine rules are not on the floor; a few (structural-diff, grain,
  *  source-filters detectors judged mostly wrong) default to `off` in the table
- *  above. `off` only hides a finding: a verdict-eligible one still counts
- *  toward the verdict, and the summary says so (see orchestrate.ts). */
+ *  above. `off` never removes a blocking finding from the verdict (a verdict-eligible one
+ *  still counts, and the summary says so); a non-blocking finding that is `off` does not
+ *  count toward COMMENT (see orchestrate.ts). */
 const ENGINE_FLOOR = [
   "altimate-core.equivalence:",
   "altimate-core.column-lineage:",

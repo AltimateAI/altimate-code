@@ -1045,3 +1045,47 @@ describe("partial post after a positioning 422: folded findings", () => {
     expect(summary).not.toContain("BODY_A detail")
   })
 })
+
+describe("`off` and the verdict", () => {
+  const OLD = "select o.id\nfrom orders o\n"
+  const NEW = "select *\nfrom orders o\n"
+  const STAR = "@@ -1,2 +1,2 @@\n-select o.id\n+select *\n from orders o\n"
+  const run = (rules: Record<string, string> = {}, r: ReviewRunner = runner({ async equivalence() { return { decided: true, equivalent: true } } } as Partial<ReviewRunner>)) =>
+    runReview({
+      changedFiles: [{ path: "models/m.sql", status: "modified", diff: STAR }],
+      config: { ...DEFAULT_REVIEW_CONFIG, dialect: "postgres", rules } as typeof DEFAULT_REVIEW_CONFIG,
+      rubric: DEFAULT_RUBRIC,
+      mode: "gate",
+      runner: r,
+      getContent: async (_p: string, side: string) => (side === "old" ? OLD : NEW),
+      forceTier: "full",
+    })
+
+  test("a non-blocking finding that is `off` does not count toward COMMENT: COMMENT becomes APPROVE, and the envelope lists it", async () => {
+    const shown = await run()
+    expect(shown.verdict).toBe("COMMENT")
+    expect(shown.findings.map((f) => f.rule)).toEqual(["rule-catalog:select-star-in-cte-final"])
+    const off = await run({ "rule-catalog:select-star-in-cte-final": "off" })
+    expect(off.verdict).toBe("APPROVE")
+    expect(off.findings).toEqual([])
+    expect(off.withheld).toEqual([expect.objectContaining({ rule: "rule-catalog:select-star-in-cte-final", reason: "rule_off", count: 1, verdict: 0 })])
+  })
+
+  test("`off` never removes a blocking finding from the verdict", async () => {
+    const joinKey = runner({
+      async equivalence() {
+        return { decided: true, equivalent: true }
+      },
+      async structuralDiff() {
+        return [{ rule: "join_key_regression", code: "SC010", severity: "error", message: "join key changed" }]
+      },
+    } as Partial<ReviewRunner>)
+    const off = await run(
+      { "altimate-core.structural-diff:join-key-regression": "off", "rule-catalog:select-star-in-cte-final": "off" },
+      joinKey,
+    )
+    expect(off.verdict).toBe("REQUEST_CHANGES")
+    expect(off.findings).toEqual([])
+  })
+})
+
