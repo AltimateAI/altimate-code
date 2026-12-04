@@ -158,6 +158,12 @@ describe("function on a column in WHERE", () => {
     expect(run("and date_trunc('day', created_at) = '2024-01-01'")).toHaveLength(1)
     expect(run("and cast(o.created_at as date) = current_date")).toHaveLength(1)
   })
+  test("a column named like a type is still a column; the cast type operand is not", () => {
+    expect(run("where cast(date as timestamp) >= '2024-01-01'")).toHaveLength(1)
+    expect(run("and cast(o.date as date) = current_date")).toHaveLength(1)
+    expect(run("where year(date) = 2024")).toHaveLength(1)
+    expect(run("and ts >= cast(current_date as timestamp)")).toHaveLength(0)
+  })
 })
 
 describe("data test removed vs moved with a column rename", () => {
@@ -182,6 +188,18 @@ models:
   test("a test dropped for real is still reported", () => {
     const dropped = "version: 2\nmodels:\n  - name: dim_ports\n    columns:\n      - name: port_sk\n        data_tests:\n          - not_null\n"
     expect(removed("port_sk", dropped).map((f) => f.title)).toEqual(["_dim.yml: unique test removed from dim_ports.port_sk"])
+  })
+  test("one added test cannot account for two removed ones", () => {
+    const two = "version: 2\nmodels:\n  - name: dim_ports\n    columns:\n      - name: legacy_id\n        data_tests: [unique]\n      - name: export_id\n        data_tests: [unique]\n"
+    const one = "version: 2\nmodels:\n  - name: dim_ports\n    columns:\n      - name: id\n        data_tests: [unique]\n"
+    const fs = detectSchemaYmlPatterns({ path: "models/marts/_dim.yml", status: "modified", diff: undefined }, DEFAULT_RUBRIC, {
+      oldContent: two,
+      newContent: one,
+    }).filter((f) => /test removed/.test(f.title))
+    expect(fs.map((f) => f.title).sort()).toEqual([
+      "_dim.yml: unique test removed from dim_ports.export_id",
+      "_dim.yml: unique test removed from dim_ports.legacy_id",
+    ])
   })
   test("a column that keeps its yml entry but loses its test is a removal, even when another column gains that test", () => {
     const old = "version: 2\nmodels:\n  - name: dim_ports\n    columns:\n      - name: customer_id\n        data_tests:\n          - not_null\n"

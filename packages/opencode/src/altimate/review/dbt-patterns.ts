@@ -397,6 +397,18 @@ const NOT_COLUMN = new Set([
   "float", "double", "real", "varchar", "char", "string", "text", "current_date", "current_timestamp", "now", "null", "true", "false",
   "interval", "with", "zone", "at", "precision",
 ])
+// A whole argument that is one bare name is a column unless it is a date part or the clock;
+// type names (`date`, `timestamp`) only act as syntax in the type operand of `cast`.
+const BARE_NOT_COLUMN = new Set([
+  "year", "month", "day", "week", "quarter", "hour", "minute", "second", "epoch", "dow", "doy",
+  "current_date", "current_timestamp", "now", "null", "true", "false",
+])
+
+/** `args` with everything inside nested parentheses blanked, so offsets still line up. */
+const topLevel = (args: string) => {
+  let depth = 0
+  return [...args].map((ch) => (ch === "(" ? (depth++, " ") : ch === ")" ? (depth--, " ") : depth > 0 ? " " : ch)).join("")
+}
 
 /** True when a partition-defeating function in the line wraps a bare column (not a literal, var or clock). */
 function wrapsColumn(line: string): boolean {
@@ -410,7 +422,17 @@ function wrapsColumn(line: string): boolean {
       else if (s[i] === ")") depth--
       i++
     }
-    const args = s.slice(start, i - 1)
+    let args = s.slice(start, i - 1)
+    const fn = m[1].toLowerCase()
+    const cut = fn === "cast" ? topLevel(args).search(/\sas\s/i) : fn === "extract" ? topLevel(args).search(/\sfrom\s/i) : -1
+    if (cut >= 0) args = fn === "cast" ? args.slice(0, cut) : args.slice(cut + 5)
+    const top = topLevel(args)
+    let from = 0
+    for (const at of [...[...top.matchAll(/,/g)].map((x) => x.index!), args.length]) {
+      const bare = /^\s*([a-z_]\w*(?:\.[a-z_]\w*)*)\s*$/i.exec(args.slice(from, at))?.[1]
+      if (bare && !BARE_NOT_COLUMN.has(bare.split(".").pop()!.toLowerCase())) return true
+      from = at + 1
+    }
     const idents = [...args.matchAll(/(?<![\w.'])([a-z_][\w]*(?:\.[a-z_][\w]*)*)(?!\s*\()/gi)].map((x) => x[1].toLowerCase())
     if (idents.some((x) => !NOT_COLUMN.has(x.split(".").pop()!))) return true
   }
@@ -1826,13 +1848,18 @@ export function detectSchemaYmlPatterns(
       // is no longer declared in the yml and exactly one newly declared column
       // on the same model carries the same test. Column existence comes from
       // the yml's `columns:` lists, not from which columns still have tests.
+      // The pairing is one-to-one: the dropped column must also be the only
+      // dropped column on that model that carried the test.
+      const undeclaredWith = (set: Set<string>, cols: Map<string, Set<string>>, model: string, testField: string) =>
+        [...set].filter((k) => {
+          const [mod, col, tf] = k.split("\x00")
+          return mod === model && tf === testField && !!col && !cols.get(model)?.has(col)
+        }).length
       const movedTo = (model: string, column: string, testField: string) =>
         !!column &&
         !newCols.get(model)?.has(column) &&
-        [...newSet].filter((k) => {
-          const [mod, col, tf] = k.split("\x00")
-          return mod === model && tf === testField && !!col && !oldCols.get(model)?.has(col)
-        }).length === 1
+        undeclaredWith(newSet, oldCols, model, testField) === 1 &&
+        undeclaredWith(oldSet, newCols, model, testField) === 1
       for (const key of oldSet) {
         if (newSet.has(key)) continue
         const [model, column, testField] = key.split("\x00")
