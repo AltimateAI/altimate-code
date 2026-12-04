@@ -307,7 +307,16 @@ default: without the flag the review covers the one project at `--cwd`
   AI lane off have by themselves used the whole budget.
 - **A project the PR removes or moves away** is listed as removed (not
   reviewed), never counted among the reviewed projects; its changed files are
-  listed by their old paths.
+  listed by their old paths. With `--head`, the head commit decides whether a
+  project was removed, not the checked-out tree. A project the head has but the
+  checkout lacks (the PR adds or moves it, and another commit is checked out)
+  is listed as not reviewed and keeps the run from approving.
+- **With `--head`, the PR's own files are read at that commit**: the project's
+  `dbt_project.yml` (where it is and its layout) and what the PR changes in
+  `.altimate/review.yml`. The manifest and compiled SQL describe the checkout,
+  so a changed file whose checkout content is not the head's (another commit
+  checked out, or an uncommitted edit) gets no compiled head SQL, is never
+  exempted as disabled by the manifest, and marks the manifest stale.
 - **The comment** names the projects reviewed (as code spans), those not
   reviewed and those whose review failed; the envelope lists each project with
   its verdict, mode, manifest and policy hash in `scope.projects`, and the

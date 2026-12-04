@@ -239,8 +239,9 @@ export const ReviewScope = z.object({
         manifestHash: z.string().optional(),
         policyHash: z.string().optional(),
         /** `budget`: not reviewed, the run's time budget ran out before it started;
-         *  `failed`: its review threw. Either keeps the run from approving. */
-        status: z.enum(["budget", "failed"]).optional(),
+         *  `unavailable`: not reviewed, the head commit has the project but the checked-out
+         *  tree does not; `failed`: its review threw. Each keeps the run from approving. */
+        status: z.enum(["budget", "failed", "unavailable"]).optional(),
         /** The project does not exist at the base commit (this PR adds it). */
         added: z.literal(true).optional(),
         /** This PR removes (or moves away) the project's directory: nothing was reviewed in it. */

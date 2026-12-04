@@ -53,16 +53,18 @@ const LAYOUT_KEYS: Record<keyof DbtProjectLayout["dirs"], string> = {
  * Read the project's directory layout (`model-paths`, `snapshot-paths`, …)
  * from dbt_project.yml, falling back to dbt's defaults per key. `root` is the
  * project directory relative to the repository root. Undefined when there is
- * no readable dbt_project.yml in `projectDir`.
+ * no readable dbt_project.yml in `projectDir` (or at the head commit, with `read`).
  */
-export async function dbtProjectLayout(projectDir: string, root: string): Promise<DbtProjectLayout | undefined> {
+export async function dbtProjectLayout(
+  projectDir: string,
+  root: string,
+  /** Reader of a file in the project at the head commit (`--head`); default the working tree. */
+  read?: (file: string) => Promise<string | undefined>,
+): Promise<DbtProjectLayout | undefined> {
   for (const f of ["dbt_project.yml", "dbt_project.yaml"]) {
-    let text: string
-    try {
-      text = await fs.readFile(path.join(projectDir, f), "utf8")
-    } catch {
-      continue
-    }
+    // A failed read at the head ref throws: the review must not run on a guessed layout.
+    const text = read ? await read(f) : await fs.readFile(path.join(projectDir, f), "utf8").catch(() => undefined)
+    if (text === undefined) continue
     const layout = parseDbtProjectLayout(text, root)
     if (layout) return layout
   }

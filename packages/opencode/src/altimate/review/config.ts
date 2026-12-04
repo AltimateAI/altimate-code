@@ -294,6 +294,9 @@ async function readFirst(read: (rel: string) => Promise<string | undefined>): Pr
 export async function loadReviewPolicy(opts: {
   cwd: string
   readBase?: (rel: string) => Promise<string | undefined>
+  /** Reader over the head commit (`--head`); default the working tree in `cwd`. Only lists
+   *  what the PR would change. */
+  readHead?: (rel: string) => Promise<string | undefined>
 }): Promise<ReviewPolicy> {
   if (!opts.readBase) {
     const config = await loadReviewConfig(opts.cwd)
@@ -311,19 +314,24 @@ export async function loadReviewPolicy(opts: {
         "(a PR that repairs it is reviewed under the broken base file, so merge it with an admin bypass).",
     )
   }
-  const changedInPr = await headPolicyChanges(opts.cwd, config, baseText)
+  const changedInPr = await headPolicyChanges(opts.cwd, config, baseText, opts.readHead)
   return { config, source: baseText === undefined ? "default" : "base", hash: policyHash(config), changedInPr }
 }
 
 /**
- * Settings the PR's `.altimate/review` file in `dir` (the working tree) changes
- * relative to `applied`. `appliedText` is the applied file's text when it lives
- * in `dir` too: an identical file is then no change, and a missing one reverts
- * to the defaults. Without it, a missing file changes nothing (the applied
+ * Settings the PR's `.altimate/review` file in `dir` changes relative to `applied`, read with
+ * `readHead` (the head commit under `--head`), else from the working tree. `appliedText` is the
+ * applied file's text when it lives in `dir` too: an identical file is then no change, and a
+ * missing one reverts to the defaults. Without it, a missing file changes nothing (the applied
  * policy is inherited from another directory).
  */
-export async function headPolicyChanges(dir: string, applied: ReviewConfig, appliedText?: string): Promise<string[]> {
-  const headText = await readFirst((rel) => fs.readFile(path.join(dir, rel), "utf8").catch(() => undefined))
+export async function headPolicyChanges(
+  dir: string,
+  applied: ReviewConfig,
+  appliedText?: string,
+  readHead?: (rel: string) => Promise<string | undefined>,
+): Promise<string[]> {
+  const headText = await readFirst(readHead ?? ((rel) => fs.readFile(path.join(dir, rel), "utf8").catch(() => undefined)))
   if (headText === appliedText) return []
   try {
     const head = headText === undefined ? structuredClone(DEFAULT_REVIEW_CONFIG) : parseReviewConfig(headText)

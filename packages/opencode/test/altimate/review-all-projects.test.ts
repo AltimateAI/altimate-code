@@ -17,6 +17,7 @@ import {
   owningProject,
   PROJECT_FILE_REASON,
   PROJECT_GONE_REASON,
+  PROJECT_NOT_CHECKED_OUT_REASON,
   reviewAllProjects,
   type ProjectRun,
 } from "../../src/altimate/review/multi-project"
@@ -560,8 +561,10 @@ describe("project names reach the comment only as code spans", () => {
     }
     const args = (await fs.readFile(log, "utf8")).split("\n").filter((a) => a.includes("upload-pack"))
     expect(args.length).toBeGreaterThan(0)
-    // Every argument naming the directory is a `<ref>:<path>` or a `:(top…)` pathspec, never a bare option.
-    for (const a of args) expect(/^:\(top(,literal)?\)/.test(a) || /^[0-9a-f]{40}:/.test(a)).toBe(true)
+    // Every argument naming the directory is a `<ref>:<path>` or a `:(top…)` pathspec, the value of
+    // `--path=` or an absolute path (`hash-object` comparing the checkout with the head), never a bare option.
+    for (const a of args)
+      expect(/^:\(top(,literal)?\)/.test(a) || /^[0-9a-f]{40}:/.test(a) || /^--path=/.test(a) || path.isAbsolute(a)).toBe(true)
     expect(await fs.access(path.join(root, "PWNED")).then(() => true, () => false)).toBe(false)
   }, 60_000)
 })
@@ -1050,4 +1053,90 @@ describe("isOutsideProjectReason", () => {
     expect(reasons.map(isOutsideProjectReason)).toEqual(reasons.map(before))
     expect(reasons.filter(isOutsideProjectReason)).toEqual(reasons.slice(0, 4))
   })
+})
+
+describe("--head is another commit than the checkout: the head tree decides", () => {
+  /** The fixture with the PR on branch `feature`, the checkout back on `main`. */
+  async function onFeature(change: (root: string) => Promise<void>): Promise<{ root: string; base: string }> {
+    const { root, base } = await fixture()
+    await g(root, "checkout", "-q", "-b", "feature")
+    await change(root)
+    await commitAll(root, "pr")
+    await g(root, "checkout", "-q", "main")
+    return { root, base }
+  }
+  const unavailableOf = (env: VerdictEnvelope) =>
+    (env.scope?.unverified ?? []).filter((u) => u.reason === PROJECT_NOT_CHECKED_OUT_REASON)
+
+  test("a project the PR adds is not reviewed and holds back approval (never an abstention)", async () => {
+    const { root, base } = await onFeature(async (r) => {
+      await write(r, "proj_new/dbt_project.yml", PROJECT_YML("proj_new"))
+      await write(r, "proj_new/models/x.sql", "select id from {{ ref('stg') }}\n")
+    })
+    const env = await reviewAllProjects({ cwd: root, base, head: "feature", noAi: true })
+    expect(env.verdict).not.toBe("APPROVE")
+    expect(reviewIncomplete(env)).toBe(true)
+    expect(unavailableOf(env).map((u) => [u.path, u.kind])).toEqual([
+      ["proj_new/dbt_project.yml", "failed"],
+      ["proj_new/models/x.sql", "failed"],
+    ])
+    expect(env.scope?.projects?.find((p) => p.root === "proj_new")).toMatchObject({ status: "unavailable", added: true })
+    expect((env.scope?.notReviewed ?? []).some((n) => n.reason === PROJECT_GONE_REASON)).toBe(false)
+    expect(verifyEnvelope(env)).toBe(true)
+    const md = render(env)
+    expect(md).toContain("`proj_new` (new in this PR) exists at the head commit but not in the checked-out tree")
+    expect(md).not.toContain("Reviewed 1 dbt project: `proj_new`")
+  }, 60_000)
+
+  test("a project the PR removes is removed, even though the checkout still has it", async () => {
+    const { root, base } = await onFeature(async (r) => {
+      await g(r, "rm", "-rq", "proj_b")
+      await write(r, "proj_a/models/orders.sql", "select id, amount, 1 as x from {{ ref('stg') }}\n")
+    })
+    const env = await reviewAllProjects({ cwd: root, base, head: "feature", noAi: true })
+    expect(env.scope?.projects?.find((p) => p.root === "proj_b")?.removed).toBe(true)
+    const gone = (env.scope?.notReviewed ?? []).filter((n) => n.reason === PROJECT_GONE_REASON).map((n) => n.path)
+    expect(gone.length).toBeGreaterThan(0)
+    expect(gone.every((p) => p.startsWith("proj_b/"))).toBe(true)
+    expect(unavailableOf(env)).toEqual([])
+  }, 60_000)
+
+  test("a project the PR moves: the old directory is removed, the new one is not reviewed and holds back approval", async () => {
+    const { root, base } = await onFeature(async (r) => {
+      await g(r, "mv", "proj_a", "proj_z")
+    })
+    const env = await reviewAllProjects({ cwd: root, base, head: "feature", noAi: true })
+    expect(env.scope?.projects?.find((p) => p.root === "proj_a")?.removed).toBe(true)
+    expect(env.scope?.projects?.find((p) => p.root === "proj_z")?.status).toBe("unavailable")
+    expect(unavailableOf(env).length).toBeGreaterThan(0)
+    expect(unavailableOf(env).every((u) => u.path.startsWith("proj_z/") && u.kind === "failed")).toBe(true)
+    expect(env.verdict).not.toBe("APPROVE")
+  }, 60_000)
+
+  test("with the head checked out, the same moved project is reviewed (the guard needs a missing directory)", async () => {
+    const { root, base } = await onFeature(async (r) => {
+      await g(r, "mv", "proj_a", "proj_z")
+    })
+    await g(root, "checkout", "-q", "feature")
+    const env = await reviewAllProjects({ cwd: root, base, head: "feature", noAi: true })
+    expect(unavailableOf(env)).toEqual([])
+    expect(env.scope?.projects?.find((p) => p.root === "proj_z")?.status).toBeUndefined()
+  }, 60_000)
+
+  test("what the PR changes in the review policy is read at the head, in one project and under --all-projects", async () => {
+    const { root, base } = await fixture()
+    await write(root, ".altimate/review.yml", "mode: gate\n")
+    const base2 = await commitAll(root, "policy")
+    await g(root, "checkout", "-q", "-b", "feature")
+    await write(root, ".altimate/review.yml", "mode: comment\n")
+    await write(root, "proj_a/.altimate/review.yml", "mode: comment\n")
+    await write(root, "proj_a/models/orders.sql", "select id, amount, 1 as x from {{ ref('stg') }}\n")
+    await commitAll(root, "pr")
+    await g(root, "checkout", "-q", "main")
+    expect(base2).not.toBe(base)
+    const single = await reviewPullRequest({ cwd: root, base: base2, head: "feature", noAi: true })
+    expect(single.policy?.changedInPr?.length).toBeGreaterThan(0)
+    const all = await reviewAllProjects({ cwd: root, base: base2, head: "feature", noAi: true })
+    expect(all.policy?.changedInPr?.length).toBeGreaterThan(0)
+  }, 60_000)
 })

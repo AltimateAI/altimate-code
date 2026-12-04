@@ -56,6 +56,7 @@ const TIER_RANK: Record<RiskTier, number> = { trivial: 0, lite: 1, full: 2 }
 type AiStatus = NonNullable<VerdictEnvelope["ai"]>
 type VerifierStatus = NonNullable<AiStatus["verifier"]>
 type ProjectEntry = NonNullable<NonNullable<VerdictEnvelope["scope"]>["projects"]>[number]
+type ProjectStatus = NonNullable<ProjectEntry["status"]>
 const AI_STATE_RANK: Record<AiStatus["state"], number> = { skipped: 0, ok: 1, timeout: 2, error: 3 }
 const VERIFIER_STATE_RANK: Record<VerifierStatus["state"], number> = { skipped: 0, ok: 1, budget: 2, timeout: 3, error: 4 }
 /** Most discarded findings kept on the merged verifier record (as on one project's). */
@@ -96,6 +97,10 @@ export const BUDGET_AI_REASON =
 export function minAiLaneMs(laneMs: number = aiLaneTimeoutMs()): number {
   return Math.min(60_000, laneMs / 4)
 }
+/** Fixed reason for the files of a project the head commit has but the checked-out tree lacks
+ *  (`--head` names another commit): there is no directory to run its review in. */
+export const PROJECT_NOT_CHECKED_OUT_REASON =
+  "not reviewed: the dbt project exists at the head commit but not in the checked-out tree; check out the head to review it"
 /** Fixed reason for the files of a project whose review threw. */
 export const PROJECT_FAILED_REASON = "The review of this dbt project hit an internal error. See the job log for details."
 
@@ -388,7 +393,15 @@ export async function reviewAllProjects(
       continue
     }
     const aiOff = !opts.noAi && remaining < minAiLaneMs(Math.min(aiLaneTimeoutMs(), budgetMs))
-    if (!(await stat(path.join(gitRootReal, root)).then((s) => s.isDirectory(), () => false))) {
+    const onDisk = await stat(path.join(gitRootReal, root)).then((s) => s.isDirectory(), () => false)
+    // With `--head`, the head tree decides whether the PR removed the project: the checkout may
+    // be another commit. A project the head has but the checkout lacks has nowhere to run.
+    const atHead = head ? root === "" || headList.some((f) => f.startsWith(root + "/")) : onDisk
+    if (atHead && !onDisk) {
+      runs.push({ ...run, ...placeholder(root, own, "unavailable", opts.mode) })
+      continue
+    }
+    if (!atHead) {
       // The PR removes the project's directory: there is nothing left to run its review in.
       const env = signEnvelope(
         buildEnvelope({ findings: [], tier: "trivial", mode: opts.mode ?? "comment", scope: { projectRoot: root, notReviewed: [] } }),
@@ -429,16 +442,16 @@ export async function reviewAllProjects(
   return withNotes(mergeProjectEnvelopes(runs), notes)
 }
 
-/** The envelope for a project that was not reviewed (`budget`) or whose review threw
- *  (`failed`): its files are listed as failed, so the run cannot approve; a throw also sets
- *  `internalFailure`. */
+/** The envelope for a project that was not reviewed (`budget`: the time budget ran out;
+ *  `unavailable`: the head has it but the checkout does not) or whose review threw (`failed`):
+ *  its files are listed as failed, so the run cannot approve; a throw also sets `internalFailure`. */
 function placeholder(
   root: string,
   own: ChangedFile[],
-  status: "budget" | "failed",
+  status: ProjectStatus,
   mode: ReviewMode | undefined,
-): { env: VerdictEnvelope; status: "budget" | "failed" } {
-  const reason = status === "budget" ? BUDGET_REASON : PROJECT_FAILED_REASON
+): { env: VerdictEnvelope; status: ProjectStatus } {
+  const reason = { budget: BUDGET_REASON, failed: PROJECT_FAILED_REASON, unavailable: PROJECT_NOT_CHECKED_OUT_REASON }[status]
   const unverified = own.map((f) => ({
     path: f.path,
     reason,
@@ -474,8 +487,8 @@ export interface ProjectRun {
   env: VerdictEnvelope
   /** Every path the project's review was given (its own and the files outside every project). */
   received?: string[]
-  /** Not reviewed (`budget`) or its review threw (`failed`). */
-  status?: "budget" | "failed"
+  /** Not reviewed (`budget`, `unavailable`) or its review threw (`failed`). */
+  status?: ProjectStatus
   /** The project does not exist at the base commit. */
   added?: true
   /** The PR removes the project's directory; nothing was reviewed in it. */

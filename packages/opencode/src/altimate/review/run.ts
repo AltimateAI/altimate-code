@@ -206,11 +206,16 @@ export function isManifestAffecting(rel: string): boolean {
  *  manifest still references it, so the metadata is by definition out of date
  *  (a path-only check silently reported clean for deletions and could
  *  false-certify verdicts against ghost models). */
-async function detectStaleManifest(manifestAbs: string, changed: ChangedFile[], fsRoot: string): Promise<boolean> {
+async function detectStaleManifest(
+  manifestAbs: string,
+  changed: ChangedFile[],
+  fsRoot: string,
+  differsFromHead?: (file: string) => Promise<boolean>,
+): Promise<boolean> {
   try {
     const manifestMtime = (await stat(manifestAbs)).mtimeMs
     for (const f of changed) {
-      const why = await staleFor(manifestMtime, f, fsRoot)
+      const why = await staleFor(manifestMtime, f, fsRoot, differsFromHead)
       if (why) {
         process.stderr.write(
           `⚠️  manifest ${manifestAbs} appears stale — ${why}. ` +
@@ -229,7 +234,12 @@ async function detectStaleManifest(manifestAbs: string, changed: ChangedFile[], 
 /** A PR path for a job-log line: one line, no control characters, no workflow command. */
 const logPath = (p: string) => workflowInert(codeSpan(p))
 
-async function staleFor(manifestMtime: number, f: ChangedFile, fsRoot: string): Promise<string | undefined> {
+async function staleFor(
+  manifestMtime: number,
+  f: ChangedFile,
+  fsRoot: string,
+  differsFromHead?: (file: string) => Promise<boolean>,
+): Promise<string | undefined> {
   // For renamed files, the OLD path is what the manifest still knows about;
   // check both sides so both a rename-away and a rename-to a
   // manifest-affecting shape trigger the signal.
@@ -246,6 +256,7 @@ async function staleFor(manifestMtime: number, f: ChangedFile, fsRoot: string): 
   // so root at the git top-level rather than the caller's cwd. When the
   // CLI is invoked from a subdir the naive path.join(cwd, rel) points at
   // a non-existent path and the stale check silently no-ops.
+  if (differsFromHead && (await differsFromHead(f.path))) return `${logPath(f.path)} in the checkout is not the --head version`
   const abs = path.isAbsolute(f.path) ? f.path : path.join(fsRoot, f.path)
   try {
     if ((await stat(abs)).mtimeMs > manifestMtime) return `${logPath(f.path)} was modified after the manifest was written`
@@ -259,7 +270,12 @@ async function staleFor(manifestMtime: number, f: ChangedFile, fsRoot: string): 
  *  readable on disk. Judged by mtime alone, whatever the directory (a project's
  *  `model-paths` can be anything) and whether renamed or added (a manifest
  *  compiled after a move knows the new path). */
-async function filesNewerThanManifest(manifestAbs: string, changed: ChangedFile[], fsRoot: string): Promise<Set<string>> {
+async function filesNewerThanManifest(
+  manifestAbs: string,
+  changed: ChangedFile[],
+  fsRoot: string,
+  differsFromHead?: (file: string) => Promise<boolean>,
+): Promise<Set<string>> {
   const out = new Set<string>()
   let manifestMtime: number
   try {
@@ -269,6 +285,10 @@ async function filesNewerThanManifest(manifestAbs: string, changed: ChangedFile[
   }
   for (const f of changed) {
     if (f.status === "deleted") continue
+    if (differsFromHead && (await differsFromHead(f.path))) {
+      out.add(f.path)
+      continue
+    }
     const abs = path.isAbsolute(f.path) ? f.path : path.join(fsRoot, f.path)
     try {
       if ((await stat(abs)).mtimeMs > manifestMtime) out.add(f.path)
@@ -314,8 +334,13 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
       cwd: dir,
       readBase:
         resolved && dirRel !== undefined ? (rel) => showAtRef(opts.cwd, resolved.sha, path.posix.join(dirRel, rel)) : undefined,
+      readHead: readHeadIn(dirRel),
     })
   }
+  // Under `--head` the PR's own files are read from that commit, never from the checkout,
+  // which may be another commit.
+  const readHeadIn = (dirRel: string | undefined) =>
+    needGit && head && dirRel !== undefined ? (rel: string) => showAtRef(opts.cwd, head, path.posix.join(dirRel, rel)) : undefined
   const policyHere = await policyAt(opts.cwd)
   let policy = policyHere
   for (const dir of opts.policyFallbackDirs ?? []) {
@@ -327,7 +352,9 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
     // what it changes relative to the policy applied (relative to the defaults when
     // no directory has one on the base branch).
     const addedHere =
-      policy.source === "base" ? await headPolicyChanges(opts.cwd, policy.config) : policyHere.changedInPr
+      policy.source === "base"
+        ? await headPolicyChanges(opts.cwd, policy.config, undefined, readHeadIn(await repoRelative(gitRoot, opts.cwd, true)))
+        : policyHere.changedInPr
     policy.changedInPr = [...new Set([...policy.changedInPr, ...addedHere])]
   }
   const config = policy.config
@@ -377,7 +404,7 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
   // The "effective dbt project root" for downstream lookups (dbtProjectName,
   // compiled-SQL resolver, scope). The nearest dbt_project.yml at or above cwd
   // (inside the repo); G3 auto-discovery below may refine it.
-  const project = await findDbtProject(opts.cwd, gitRoot, manifestAbs)
+  const project = await findDbtProject(opts.cwd, gitRoot, manifestAbs, needGit ? head : undefined)
   let dbtRoot = project ?? opts.cwd
   // G3 (Round 18) — auto-discovery when the caller didn't pass `--manifest` and
   // the config-relative resolve above doesn't point at an existing file. Walk
@@ -407,7 +434,7 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
   // when no dbt_project.yml was found or it lies outside the repo: then
   // nothing is scoped out and conventional directory names classify files.
   const projectRootRel = await repoRelative(gitRoot, dbtRoot, project !== undefined || dbtRoot !== opts.cwd)
-  const layout = projectRootRel !== undefined ? await dbtProjectLayout(dbtRoot, projectRootRel) : undefined
+  const layout = projectRootRel !== undefined ? await dbtProjectLayout(dbtRoot, projectRootRel, readHeadIn(projectRootRel)) : undefined
 
   if (resolved && resolved.source !== "flag") {
     process.stderr.write(`ℹ️  review base: ${resolved.ref} (${resolved.source}), merge-base ${resolved.sha.slice(0, 12)}\n`)
@@ -468,7 +495,11 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
   // is limited to files that would materially change the manifest
   // (`isManifestAffecting`), so noise is bounded. Return value is stamped
   // into the signed envelope so downstream auditors see it too.
-  const staleManifest = await detectStaleManifest(manifestAbs, changedFiles, gitRoot)
+  // Under `--head` the manifest and compiled SQL describe the checkout: a changed file whose
+  // checkout content is not the head's is treated as newer than the manifest.
+  const differsFromHead =
+    needGit && head ? async (file: string) => !(await workingTreeMatchesCommit(gitRoot, head, file)) : undefined
+  const staleManifest = await detectStaleManifest(manifestAbs, changedFiles, gitRoot, differsFromHead)
 
   // Resolve the SQL dialect: explicit config wins; otherwise auto-detect from
   // the dbt manifest's `adapter_type` (so a BigQuery/Redshift project isn't
@@ -531,11 +562,11 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
   // whose working-tree file differs from that commit's version has compiled SQL
   // of the wrong version: it is not used, so the model reads as having no
   // compiled head SQL instead of being analysed against another commit's SQL.
-  const checkedOut = head ? await resolveHeadRef("HEAD", opts.cwd).catch(() => undefined) : undefined
+  // The same holds when `--head` is the checked-out commit but the file has uncommitted edits.
   const getCompiled =
-    compiledResolver && head && head !== checkedOut
+    compiledResolver && differsFromHead
       ? async (file: string, side: "old" | "new") => {
-          if (side === "new" && !(await workingTreeMatchesCommit(gitRoot, head, file))) return undefined
+          if (side === "new" && (await differsFromHead(file))) return undefined
           return compiledResolver(file, side)
         }
       : compiledResolver
@@ -543,7 +574,9 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
   // A manifest older than the file may predate the PR enabling the model, so
   // only a current manifest exempts it.
   const disabled = disabledModelPaths(manifestAbs)
-  const newerThanManifest = disabled.size ? await filesNewerThanManifest(manifestAbs, changedFiles, gitRoot) : new Set<string>()
+  const newerThanManifest = disabled.size
+    ? await filesNewerThanManifest(manifestAbs, changedFiles, gitRoot, differsFromHead)
+    : new Set<string>()
   const modelPrefix = pathPrefix ? pathPrefix.replace(/\\/g, "/") + "/" : ""
   const isDisabledModel = (file: string) =>
     !newerThanManifest.has(file) &&
@@ -708,9 +741,20 @@ export async function prContextFromEnv(env: NodeJS.ProcessEnv = process.env): Pr
  * (not above the repo root) holding dbt_project.yml; else the project that
  * owns the configured manifest (`<project>/target/manifest.json`).
  */
-async function findDbtProject(cwd: string, gitRoot: string, manifestAbs: string): Promise<string | undefined> {
+async function findDbtProject(
+  cwd: string,
+  gitRoot: string,
+  manifestAbs: string,
+  head?: string,
+): Promise<string | undefined> {
   const hasProjectFile = async (dir: string) => {
+    // Under `--head`, a directory inside the repository has a project file when the head commit does.
+    const rel = head ? await repoRelative(gitRoot, dir, true) : undefined
     for (const fn of ["dbt_project.yml", "dbt_project.yaml"]) {
+      if (rel !== undefined) {
+        if ((await showAtRef(gitRoot, head!, rel ? `${rel}/${fn}` : fn)) !== undefined) return true
+        continue
+      }
       try {
         await access(path.join(dir, fn))
         return true

@@ -375,7 +375,8 @@ function projectLines(projects: ProjectEntry[]): string[] {
   const removed = projects.filter((p) => p.removed)
   const budget = projects.filter((p) => p.status === "budget")
   const failed = projects.filter((p) => p.status === "failed")
-  if (projects.length < 2 && !budget.length && !failed.length && !projects.some((p) => p.added)) return []
+  const unavailable = projects.filter((p) => p.status === "unavailable")
+  if (projects.length < 2 && !budget.length && !failed.length && !unavailable.length && !projects.some((p) => p.added)) return []
   const out: string[] = []
   if (reviewed.length)
     out.push(`Reviewed ${reviewed.length} dbt project${reviewed.length === 1 ? "" : "s"}: ${listProjects(reviewed)}`, "")
@@ -388,6 +389,11 @@ function projectLines(projects: ProjectEntry[]): string[] {
   if (failed.length)
     out.push(
       `> ℹ️ The review of ${listProjects(failed)} hit an internal error; this verdict is not a clean approval. See the job log for details.`,
+      "",
+    )
+  if (unavailable.length)
+    out.push(
+      `> ℹ️ Not reviewed: ${listProjects(unavailable)} exists at the head commit but not in the checked-out tree; this verdict is not a clean approval.`,
       "",
     )
   return out

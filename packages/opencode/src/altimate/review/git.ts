@@ -705,7 +705,7 @@ export async function resolveHeadRef(ref: string, cwd: string, timeoutMs = FETCH
 export async function workingTreeMatchesCommit(gitRoot: string, commit: string, file: string): Promise<boolean> {
   try {
     const [onDisk, atCommit] = await Promise.all([
-      git(["hash-object", `--path=${file}`, path.join(gitRoot, file)], gitRoot),
+      git(["hash-object", `--path=${file}`, "--", path.join(gitRoot, file)], gitRoot),
       git(["rev-parse", "--verify", "--quiet", `${commit}:${file}`], gitRoot),
     ])
     return onDisk.trim() !== "" && onDisk.trim() === atCommit.trim()

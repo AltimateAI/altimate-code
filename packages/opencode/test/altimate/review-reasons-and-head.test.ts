@@ -382,6 +382,10 @@ describe("the head's compiled SQL is read where dbt wrote it", () => {
     checkOutBase?: boolean
     /** Set `core.autocrlf=true` before anything is committed. */
     autocrlf?: boolean
+    /** Files of the PR commit besides the model (written with it). */
+    headFiles?: Record<string, string>
+    /** Uncommitted edits written to the working tree after the build. */
+    dirty?: Record<string, string>
   }) {
     await using tmp = await tmpdir({ git: true })
     const dir = tmp.path
@@ -404,10 +408,12 @@ describe("the head's compiled SQL is read where dbt wrote it", () => {
       mkdirSync(path.dirname(path.join(dir, opts.renameTo)), { recursive: true })
       g("mv", file, opts.renameTo)
     } else put(file, opts.head ?? "select id\nfrom {{ ref('a') }}\n")
+    for (const [rel, body] of Object.entries(opts.headFiles ?? {})) put(rel, body)
     g("add", "-A")
     g("commit", "-qm", "pr")
     if (opts.checkOutBase) g("checkout", "-q", base)
     for (const [rel, body] of Object.entries(opts.build)) put(rel, body)
+    for (const [rel, body] of Object.entries(opts.dirty ?? {})) put(rel, body)
     if (opts.removedFromWorkTree) unlinkSync(path.join(dir, modelPath))
     if (opts.editedAfterBuild) {
       const later = new Date(Date.now() + 60_000)
@@ -459,6 +465,33 @@ describe("the head's compiled SQL is read where dbt wrote it", () => {
         autocrlf: true,
       }),
     ).toEqual([])
+  }, 60000)
+
+  test("with `--head` checked out, an uncommitted edit makes the model's compiled SQL stale", async () => {
+    const build = {
+      "target/manifest.json": manifest({ "model.demo.m": model("m") }),
+      "target/compiled/demo/models/m.sql": 'select id\nfrom "db"."main"."a"\n',
+    }
+    expect(await review({ build })).toEqual([])
+    expect(await review({ build, dirty: { "models/m.sql": "select id, 2 as x\nfrom {{ ref('a') }}\n" } })).toHaveLength(1)
+  }, 60000)
+
+  test("with `--head` elsewhere, a fresh manifest of the checkout never exempts a model the head enables", async () => {
+    const disabledBase = "{{ config(enabled=false) }}\nselect id from {{ ref('a') }}\n"
+    const build = { "target/manifest.json": manifest({}, { "model.demo.m": [model("m")] }) }
+    // The checkout (the base) has the model disabled and the manifest says so; the head enables it.
+    expect(await review({ base: disabledBase, head: "select id from {{ ref('a') }}\n", checkOutBase: true, build })).toHaveLength(1)
+  }, 60000)
+
+  test("with `--head` elsewhere, the project layout is the head's dbt_project.yml", async () => {
+    // The head moves models to `transforms/`; the checkout (the base) still says `models/`.
+    const unverified = await review({
+      file: "transforms/m.sql",
+      headFiles: { "dbt_project.yml": PROJECT + "model-paths: [transforms]\n" },
+      checkOutBase: true,
+      build: { "target/manifest.json": manifest({ "model.demo.m": { ...model("m"), original_file_path: "transforms/m.sql" } }) },
+    })
+    expect(unverified.map((u) => u.path)).toEqual(["transforms/m.sql"])
   }, 60000)
 
   test("a model the manifest marks disabled is not an uncompiled head", async () => {
