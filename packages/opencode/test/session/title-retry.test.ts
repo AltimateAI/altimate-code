@@ -6,6 +6,10 @@
  * provider's error rather than the SDK's generic "No output generated".
  */
 import { expect, spyOn } from "bun:test"
+import fs from "fs"
+import path from "path"
+import { Global } from "@opencode-ai/core/global"
+import { analyzeLog, parseLog } from "../../src/altimate/debug/report"
 import { Effect, Layer } from "effect"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Session } from "@/session/session"
@@ -158,6 +162,10 @@ it.live(
         })
         expect(LegacySession.isDefaultTitle(session.title)).toBe(true)
 
+        // Where opencode.log stands before the request, so only this test's lines are read back.
+        const logFile = path.join(Global.Path.log, "opencode.log")
+        const logStart = fs.existsSync(logFile) ? fs.statSync(logFile).size : 0
+
         // The provider rejects the first title request; the automatic "E2E Title" answers the next one.
         yield* llm.title(httpError(400, PROVIDER_REJECTION))
         yield* llm.text("first answer")
@@ -183,6 +191,15 @@ it.live(
         })
         expect(typeof failed[0].error_type).toBe("string")
         expect(LegacySession.isDefaultTitle((yield* sessions.get(session.id)).title)).toBe(true)
+
+        // The failure is also in opencode.log, where `debug bundle` reads it: class and status, no message text.
+        const lines = parseLog(fs.readFileSync(logFile).subarray(logStart).toString("utf-8")).filter(
+          (l) => l.message === "small model call failed",
+        )
+        expect(analyzeLog(lines).smallModelFailures).toMatchObject([
+          { purpose: "title", model: "test/test-model", status: "400", count: 1 },
+        ])
+        expect(lines.map((l) => l.raw).join("\n")).not.toContain("Thinking budget")
 
         yield* llm.text("second answer")
         yield* prompt.prompt({

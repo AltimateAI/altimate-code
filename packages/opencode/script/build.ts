@@ -2,6 +2,9 @@
 
 import { $ } from "bun"
 import fs from "fs"
+// altimate_change start — tmpdir for the Solid plugin warm-up build below
+import os from "os"
+// altimate_change end
 import path from "path"
 import { fileURLToPath } from "url"
 import { createRequire } from "node:module"
@@ -19,6 +22,9 @@ import { Script } from "@opencode-ai/script"
 import pkg from "../package.json"
 import { walkInputs } from "./stamp-inputs"
 import { assertUsableCatalog, catalogDiagnosticOrigin, formatCatalogSummary } from "./models-catalog"
+// altimate_change start — resolve the AWS SDK's node entries under the browser condition (aws-node-resolve.ts)
+import { awsNodeResolvePlugin, nodeOnlyStubInputs } from "./aws-node-resolve"
+// altimate_change end
 import { FreeTierUrl } from "../src/altimate/free/url"
 
 // Python engine has been eliminated — all methods run natively in TypeScript.
@@ -500,6 +506,28 @@ function locatePlatformPackageDir(pkgName: string): string {
   const pkgJsonPath = altimateCoreLoaderRequire.resolve(`${pkgName}/package.json`)
   return fs.realpathSync(path.dirname(pkgJsonPath))
 }
+
+// altimate_change start — warm the Solid plugin before the real bundles.
+// The plugin's .tsx loader runs Babel on the JS thread, and Babel requires most of its
+// dependencies lazily on its first transform. Inside `Bun.build` those lookups race the
+// bundle thread, which resolves the same symlinked `node_modules/.bun` entries for the
+// copy of @babel/core this binary embeds (via @opentui/solid/runtime-plugin-support).
+// Bun 1.3.14's resolver fills each entry's kind without a lock, so either side can read a
+// package directory as a file: `EISDIR reading ".../node_modules/@babel/traverse"`, on a
+// random target. One throwaway transform here, in a build that resolves nothing, does
+// those lookups first. Bun 1.4 locks that lookup; this block can go once we build on it.
+{
+  const warmDir = fs.mkdtempSync(path.join(os.tmpdir(), "altimate-solid-warm-"))
+  try {
+    const warmEntry = path.join(warmDir, "warm.tsx")
+    fs.writeFileSync(warmEntry, "export const Warm = (props: { n: number }) => <box>{props.n}</box>\n")
+    await Bun.build({ entrypoints: [warmEntry], plugins: [solidPlugin], target: "bun", external: ["*"] })
+  } finally {
+    fs.rmSync(warmDir, { recursive: true, force: true })
+  }
+}
+// altimate_change end
+
 for (const item of targets) {
   const name = [
     pkg.name,
@@ -596,10 +624,14 @@ for (const item of targets) {
     },
   }
 
-  await Bun.build({
+  // altimate_change — keep the result: its metafile feeds the node-only stub check below
+  const bundled = await Bun.build({
     conditions: ["browser"],
     tsconfig: "./tsconfig.json",
-    plugins: [solidPlugin, altimateCoreResolverPlugin],
+    // altimate_change start — awsNodeResolvePlugin: the AWS SDK's node entries, not its browser stubs
+    plugins: [solidPlugin, altimateCoreResolverPlugin, awsNodeResolvePlugin],
+    metafile: true,
+    // altimate_change end
     sourcemap: "external",
     // IMPORTANT: Without code splitting, Bun inlines dynamic import() targets
     // into the main chunk. Any external require() in those targets will fail
@@ -635,6 +667,18 @@ for (const item of targets) {
       OTUI_TREE_SITTER_WORKER_PATH: bunfsRoot + workerRelativePath,
     },
   })
+
+  // altimate_change start — refuse a build that bundled a node-only stub (aws-node-resolve.ts)
+  // A browser entry's stub in place of a node export fails only at run time, on the path that calls it (the
+  // Bedrock credential chain did).
+  const stubbed = nodeOnlyStubInputs(bundled.metafile)
+  if (stubbed.length > 0) {
+    throw new Error(
+      `${name}: ${stubbed.length} bundled module(s) carry a Symbol.for("node-only") stub, so a package resolved to ` +
+        `its browser entry. Add it to NODE_RESOLVED_PACKAGES in script/aws-node-resolve.ts:\n${stubbed.join("\n")}`,
+    )
+  }
+  // altimate_change end
 
   // Staging dir is no longer needed once Bun has embedded the shim + .node.
   await $`rm -rf dist/${name}/.altimate-core-staged`

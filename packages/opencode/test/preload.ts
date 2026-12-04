@@ -50,6 +50,12 @@ process.env["ALTIMATE_DISABLE_WORKSPACE"] = "1"
 // keychain); tests must never write there. Credential-store tests inject a backend instead.
 process.env["ALTIMATE_CODE_DISABLE_OS_CREDENTIAL_STORE"] = "1"
 // altimate_change end
+// altimate_change start — a test that writes a tool or plugin file into a config dir makes the
+// app start a real `npm install` of `@opencode-ai/plugin` there, in this process and not awaited.
+// It outlives the test: several pile up, starve the event loop, and the tests that run next time
+// out. Tests that check the install itself clear this and inject an installer.
+process.env["ALTIMATE_DISABLE_DEPENDENCY_INSTALL"] = "1"
+// altimate_change end
 
 // Set test home directory to isolate tests from user's actual home directory
 // This prevents tests from picking up real user configs/skills from ~/.claude/skills
