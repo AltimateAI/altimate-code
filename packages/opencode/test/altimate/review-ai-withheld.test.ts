@@ -22,7 +22,25 @@ import { tmpdir } from "../fixture/fixture"
 
 // Canaries are built at run time; none is secret-shaped except the PEM header (key material).
 const C = (tag: string) => "zq" + tag.toLowerCase() + "canary" + "77"
-const CANARIES = ["OUTSIDE", "CIPROFILE", "DIRLINK", "RENAME", "SECRETNAME", "CREDDIR", "KEYED", "GREPKEY"].map(C)
+const CANARIES = [
+  "OUTSIDE",
+  "CIPROFILE",
+  "DIRLINK",
+  "RENAME",
+  "SECRETNAME",
+  "CREDDIR",
+  "KEYED",
+  "GREPKEY",
+  // Name-keyed access: an unchanged parent under a credential-named directory (its SQL, its
+  // config's `meta` and hook, its declared column), a versioned model whose file is withheld,
+  // and free-form config keys of a model the tools may describe.
+  "PARENTSQL",
+  "PARENTMETA",
+  "PARENTCOL",
+  "VERSIONED",
+  "ORDERSMETA",
+  "ORDERSHOOK",
+].map(C)
 const PEM = ["-----BEGIN", "PRIVATE KEY-----"].join(" ") + "\nMIIB" + "x".repeat(40) + "\n" + ["-----END", "PRIVATE KEY-----"].join(" ")
 
 const git = (cwd: string, ...a: string[]) =>
@@ -48,8 +66,10 @@ const CANARY_PATHS = [
   "models/keyed.sql",
   "models/stg_link.sql",
   "models/stg_keyed.yml",
+  "models/secrets/vault_parent.sql",
+  "models/dim_v2.sql",
 ]
-const CANARY_MODELS = ["link", "inner", "stg_link", "keyed", "conn", "secret"]
+const CANARY_MODELS = ["link", "inner", "stg_link", "keyed", "conn", "secret", "vault_parent", "dim", "dim_v2", "orders"]
 
 async function project(root: string) {
   const w = async (p: string, b: string) => {
@@ -66,6 +86,8 @@ async function project(root: string) {
   await w("models/stg_keyed.yml", `version: 2\n# ${C("GREPKEY")}\n# ${PEM.replace(/\n/g, " ")}\n`)
   await w("config/profiles.yml", `shop:\n  outputs:\n    prod:\n      note: ${C("RENAME")}\n`)
   await w("private/inner.sql", `select '${C("DIRLINK")}' as x\n`)
+  // Unchanged by the PR, under a credential-named directory.
+  await w("models/secrets/vault_parent.sql", `select '${C("PARENTSQL")}' as id\n`)
   await w(".gitignore", "target/\n/profiles.yml\n/outside.txt\n")
   git(root, "init", "-q", "-b", "main")
   git(root, "add", "-A", "-f")
@@ -77,13 +99,17 @@ async function project(root: string) {
   await w("models/secret.yml", `version: 2\n# ${C("SECRETNAME")}\n`)
   await w("models/credentials/conn.sql", `select '${C("CREDDIR")}' as x\n`)
   await w("models/keyed.sql", `select '${C("KEYED")}' as x -- ${PEM.replace(/\n/g, " ")}\n`)
+  // A versioned model (dbt name `dim`, version 2) whose file holds key material.
+  await w("models/dim_v2.sql", `select 1 as id -- ${PEM.replace(/\n/g, " ")}\n`)
+  // A sendable yml declaring the withheld parent: no context card may describe it.
+  await w("models/schema.yml", "version: 2\nmodels:\n  - name: vault_parent\n  - name: orders\n")
   await w("models/orders.sql", "select o.id from {{ ref('stg_link') }} o join {{ ref('inner') }} i on o.id = i.id cross join {{ ref('link') }} l\n")
   git(root, "add", "-A")
   git(root, "commit", "-q", "-m", "pr")
   // What CI writes after checkout (untracked, ignored), and what dbt compiled by following the links.
   await w("profiles.yml", `select '${C("CIPROFILE")}' as id\n`)
   await w("outside.txt", `select '${C("OUTSIDE")}' as id\n`)
-  const model = (name: string, ofp: string, deps: string[] = []) => ({
+  const model = (name: string, ofp: string, deps: string[] = [], extra: Record<string, any> = {}) => ({
     unique_id: `model.shop.${name}`,
     resource_type: "model",
     name,
@@ -91,15 +117,30 @@ async function project(root: string) {
     original_file_path: ofp,
     path: ofp.replace(/^models\//, ""),
     depends_on: { nodes: deps, macros: [] },
-    config: { materialized: "table" },
     columns: {},
+    ...extra,
+    config: { materialized: "table", ...(extra.config ?? {}) },
   })
   await w(
     "target/manifest.json",
     JSON.stringify({
       metadata: { project_name: "shop", adapter_type: "postgres" },
       nodes: {
-        "model.shop.orders": model("orders", "models/orders.sql", ["model.shop.stg_link", "model.shop.inner", "model.shop.link"]),
+        "model.shop.orders": model(
+          "orders",
+          "models/orders.sql",
+          ["model.shop.stg_link", "model.shop.inner", "model.shop.link", "model.shop.vault_parent"],
+          {
+            patch_path: "shop://models/schema.yml",
+            config: { meta: { owner: C("ORDERSMETA") }, pre_hook: [{ sql: `select '${C("ORDERSHOOK")}'` }], grants: { select: [C("ORDERSMETA")] } },
+          },
+        ),
+        "model.shop.vault_parent": model("vault_parent", "models/secrets/vault_parent.sql", [], {
+          patch_path: "shop://models/schema.yml",
+          config: { meta: { note: C("PARENTMETA") }, post_hook: [{ sql: `select '${C("PARENTMETA")}'` }] },
+          columns: { [C("PARENTCOL")]: { name: C("PARENTCOL") } },
+        }),
+        "model.shop.dim": model("dim", "models/dim_v2.sql", [], { version: 2, config: { meta: { note: C("VERSIONED") } } }),
         "model.shop.stg_link": model("stg_link", "models/stg_link.sql"),
         "model.shop.inner": model("inner", "models/linkdir/inner.sql"),
         "model.shop.link": model("link", "models/link.sql"),
@@ -118,6 +159,7 @@ async function project(root: string) {
   await w("target/compiled/shop/models/linkdir/inner.sql", `select '${C("DIRLINK")}' as x\n`)
   await w("target/compiled/shop/models/keyed.sql", `select '${C("KEYED")}' as x\n`)
   await w("target/compiled/shop/models/credentials/conn.sql", `select '${C("CREDDIR")}' as x\n`)
+  await w("target/compiled/shop/models/secrets/vault_parent.sql", `select '${C("PARENTSQL")}' as id\n`)
 }
 
 const stream = (text: string, toolCalls: any[] = []) =>
@@ -160,6 +202,7 @@ async function review(root: string, opts: { head?: string; env?: Record<string, 
   Object.assign(process.env, { ALTIMATE_REVIEW_AI_VERIFY_MAX_TOKENS: "2000000", ALTIMATE_REVIEW_AI_VERIFY_MAX_TOOL_CHARS: "2000000" }, opts.env ?? {})
   const sent: string[] = []
   const sweep: string[] = []
+  const byCall = new Map<string, string>()
   let step = 0
   spyOn(Provider, "defaultModel").mockResolvedValue({ providerID: "fake", modelID: "m" } as any)
   spyOn(Provider, "getModel").mockResolvedValue({ providerID: "fake", id: "m", api: { npm: "x" }, cost: {} } as any)
@@ -186,7 +229,12 @@ async function review(root: string, opts: { head?: string; env?: Record<string, 
             const ev = ai.evidence
             const parents = (await ev.runner.graphParents?.(CANARY_PATHS.concat("models/orders.sql")).catch(() => [])) ?? []
             const tools = verifierTools(ev, { parents, downstream: [] })
-            for (const c of scriptedCalls(0)) sweep.push(String(await (tools as any)[c.toolName].run(c.input).catch((e: unknown) => "THREW " + e)))
+            for (const c of scriptedCalls(0)) {
+              const out = String(await (tools as any)[c.toolName].run(c.input).catch((e: unknown) => "THREW " + e))
+              sweep.push(out)
+              const model = (c.input as { model?: string }).model
+              if (model) byCall.set(`${c.toolName}:${model}`, out)
+            }
           }
           return input.aiReview(ai)
         }),
@@ -195,7 +243,7 @@ async function review(root: string, opts: { head?: string; env?: Record<string, 
   spyOn(process.stderr, "write").mockImplementation((() => true) as any)
   const env = await reviewPullRequest({ cwd: root, base: "main", head: opts.head, noAi: opts.noAi, prTitle: "t", prBody: "b" } as any)
   mock.restore()
-  return { env, sent, sweep }
+  return { env, sent, sweep, byCall }
 }
 
 const leaked = (texts: string[]) => CANARIES.filter((c) => texts.some((t) => t.includes(c)))
@@ -217,6 +265,13 @@ test("no exit sends a withheld file's content; each is listed with its reason; t
       for (const env of variants) {
         const r = await review(root, { head, env })
         expect({ head, env, leaked: leaked([...r.sent, ...r.sweep]) }).toEqual({ head, env, leaked: [] })
+        // Name-keyed tools refuse the withheld parent and the versioned model by any name; a
+        // model they may describe answers with allow-listed config keys only.
+        expect(r.sweep.length).toBeGreaterThan(0)
+        for (const name of ["vault_parent", "dim", "dim_v2"])
+          for (const t of ["model_columns", "model_config", "downstream", "column_reach"])
+            expect({ t, name, out: r.byCall.get(`${t}:${name}`) }).toEqual({ t, name, out: expect.stringContaining("outside review scope") })
+        expect(JSON.parse(r.byCall.get("model_config:orders")!).config).toEqual({ materialized: "table" })
         expect(r.sent.length).toBeGreaterThan(1)
         expect(r.env.verdict).toBe(plain.env.verdict)
         expect(r.env.engineErrors ?? []).toEqual(plain.env.engineErrors ?? [])

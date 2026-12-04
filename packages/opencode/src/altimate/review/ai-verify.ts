@@ -73,6 +73,9 @@ export interface AiVerifyEvidence {
   /** Paths whose content may never reach the provider (the orchestrator's `aiScreen`: withheld
    *  files and the old path of a withheld rename). No tool reads, searches or describes them. */
   withheld?: ReadonlySet<string>
+  /** The review's exclusion predicate (the diff filter's `isExcludedPath` with the configured
+   *  globs): no tool reads, searches or describes an excluded path. */
+  excluded?(path: string): boolean
   prTitle?: string
   prBody?: string
   /** Head-side line numbers each changed file adds (see `addedLinesByFile`). */
@@ -902,6 +905,35 @@ interface VerifyTool {
 
 const NA = (why: string) => `not available: ${why}`
 const json = (v: unknown) => JSON.stringify(v)
+/** A read that threw (told apart from a file absent on that side). */
+const FAILED_READ = Symbol("failed read")
+
+/** Model config keys a tool may return: how the model builds, never hooks, `meta`, `grants`,
+ *  `vars` or any other free-form key. */
+const CONFIG_KEYS = [
+  "materialized",
+  "unique_key",
+  "incremental_strategy",
+  "on_schema_change",
+  "partition_by",
+  "cluster_by",
+  "sort",
+  "dist",
+  "strategy",
+  "check_cols",
+  "updated_at",
+  "full_refresh",
+  "enabled",
+] as const
+/** `config` cut to `CONFIG_KEYS` (and `contract.enforced`); undefined stays undefined. */
+export function allowedConfig(config: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
+  if (!config) return undefined
+  const out: Record<string, unknown> = {}
+  for (const k of CONFIG_KEYS) if (config[k] !== undefined) out[k] = config[k]
+  const contract = config.contract as { enforced?: unknown } | undefined
+  if (contract && typeof contract === "object" && typeof contract.enforced === "boolean") out.contract = { enforced: contract.enforced }
+  return out
+}
 
 /** dbt file kinds whose old side the verifier may read (a dbt model, macro, test, snapshot or yml). */
 const OLD_SIDE_KINDS = new Set<string | undefined>([undefined, "model_sql", "python_model", "macro", "test", "snapshot", "schema_yml", "source_yml"])
@@ -945,13 +977,15 @@ export function isTestPath(p: string): boolean {
 /** The PR's test files the verifier may read (head side): inside the dbt project, named like a test, not
  *  credential-named, and dbt files only (`.sql`, `.yml`, `.yaml`); a `.py` test only with `pythonFiles` on
  *  (its text then masked as an opt-in file). Never data files or scripts. */
-export function readableTestFiles(ev: Pick<AiVerifyEvidence, "prTestFiles" | "projectRoot" | "pythonTests" | "withheld">): string[] {
+export function readableTestFiles(
+  ev: Pick<AiVerifyEvidence, "prTestFiles" | "projectRoot" | "pythonTests" | "withheld" | "excluded">,
+): string[] {
   const root = ev.projectRoot ? ev.projectRoot.replace(/^\.?\/+/, "").replace(/\/+$/, "") + "/" : ""
   const out = new Set<string>()
   const typeOk = (p: string) => /\.(sql|ya?ml)$/i.test(p) || (!!ev.pythonTests && /\.py$/i.test(p))
   for (const p of ev.prTestFiles ?? []) {
     const clean = cleanPath(p)
-    if (clean && (!root || clean.startsWith(root)) && isTestPath(clean.slice(root.length)) && typeOk(clean) && !mayHoldCredentials(clean) && !ev.withheld?.has(clean))
+    if (clean && (!root || clean.startsWith(root)) && isTestPath(clean.slice(root.length)) && typeOk(clean) && !mayHoldCredentials(clean) && !ev.withheld?.has(clean) && !ev.excluded?.(clean))
       out.add(clean)
   }
   return [...out]
@@ -996,6 +1030,7 @@ export function verifierPaths(ev: AiVerifyEvidence, graph: Graph = { parents: []
   const inProject = (p: string) => !root || p.startsWith(root)
   const kindOf = new Map<string, string | undefined>(ev.files.map((f) => [f.path, f.kind]))
   const withheld = ev.withheld ?? new Set<string>()
+  const excluded = (p: string) => !!ev.excluded?.(p)
   const readable = new Set<string>()
   for (const f of ev.files) if (inProject(f.path) && !mayHoldCredentials(f.path) && !isSeedData(f.path, f.kind)) readable.add(f.path)
   for (const p of [...graph.parents.map((x) => x.path), ...graph.downstream.map((x) => x.path)]) {
@@ -1006,11 +1041,12 @@ export function verifierPaths(ev: AiVerifyEvidence, graph: Graph = { parents: []
   const headOnly = new Set(readableTestFiles(ev).filter((p) => !readable.has(p) && !isSeedData(p)))
   for (const p of headOnly) readable.add(p)
   for (const p of withheld) readable.delete(p)
+  for (const p of [...readable]) if (excluded(p)) readable.delete(p)
   const list = [...readable]
   /** The allowed path a tool argument names (repo- or project-relative), or undefined. */
   const resolve = (p: unknown): string | undefined => {
     const want = cleanPath(p)
-    if (!want || withheld.has(want)) return undefined
+    if (!want || withheld.has(want) || excluded(want)) return undefined
     if (readable.has(want)) return want
     const hits = list.filter((a) => a.endsWith("/" + want))
     return hits.length === 1 ? hits[0] : undefined
@@ -1021,7 +1057,10 @@ export function verifierPaths(ev: AiVerifyEvidence, graph: Graph = { parents: []
   // Analyses are not built and often hold ad-hoc literals: the project search skips them.
   const grepDirs = [...dirs.model, ...dirs.macro, ...dirs.snapshot, ...dirs.test, ...dirs.seed]
   const grepOk = (p: string) =>
-    !mayHoldCredentials(p) && !withheld.has(p) && (GREP_EXT.test(p) ? under(p, grepDirs) : /\.py$/i.test(p) && under(p, dirs.model))
+    !mayHoldCredentials(p) &&
+    !withheld.has(p) &&
+    !excluded(p) &&
+    (GREP_EXT.test(p) ? under(p, grepDirs) : /\.py$/i.test(p) && under(p, dirs.model))
   return {
     resolve,
     oldSideOk,
@@ -1054,14 +1093,40 @@ export function verifierTools(
     if (ev.isSymlink && (await ev.isSymlink(path))) return { refusal: scope }
     return { path }
   }
-  /** A refusal when a model name belongs to a withheld file or resolves to a symlink. */
+  /** The one screen for a file a tool describes by name, the same as the path tools': in scope
+   *  and not withheld or excluded (`resolve`, exact path), no credential name in any directory,
+   *  not a symlink, no key material in its head text. */
+  const fileOk = async (p: string): Promise<boolean> => {
+    const want = cleanPath(p)
+    if (!want || paths.resolve(want) !== want || mayHoldCredentials(want)) return false
+    if (ev.isSymlink && (await ev.isSymlink(want))) return false
+    const text: string | undefined | typeof FAILED_READ = await ev.readFile(want, "new").catch(() => FAILED_READ)
+    return typeof text !== "symbol" && !holdsCredentials(text)
+  }
+  /** Every repo-relative file a model name can mean: the manifest's `original_file_path` of each
+   *  node with that name or versioned name, and the lane's or graph's file of that name. */
+  const filesOf = async (name: string): Promise<string[]> => {
+    const fromManifest = (await ev.runner.modelFiles?.(name)) ?? []
+    const known = [
+      ...ev.files.filter((f) => f.model === name).map((f) => f.path),
+      ...graph.parents.filter((x) => x.name === name).map((x) => x.path),
+      ...graph.downstream.filter((d) => d.name === name).map((d) => d.path),
+    ]
+    const all = [...fromManifest.map((p) => paths.root + p.replace(/^\.?\/+/, "")), ...known]
+    return [...new Set(all.map(cleanPath).filter((p): p is string => !!p))]
+  }
+  /** A refusal unless a model name resolves to files and every one passes `fileOk`. */
   const modelRefusal = async (name: string): Promise<string | undefined> => {
     if (paths.withheldModel(name)) return scope
-    const p =
-      ev.files.find((f) => f.model === name)?.path ??
-      graph.parents.find((x) => x.name === name)?.path ??
-      graph.downstream.find((d) => d.name === name)?.path
-    return p && ev.isSymlink && (await ev.isSymlink(p)) ? scope : undefined
+    const files = await filesOf(name)
+    if (!files.length) return scope
+    for (const p of files) if (!(await fileOk(p))) return scope
+    return undefined
+  }
+  /** Names a tool may list in its answer (children, readers): those that pass `modelRefusal`. */
+  const shownNames = async (names: string[]): Promise<Set<string>> => {
+    const ok = await Promise.all([...new Set(names)].map(async (n) => [n, !(await modelRefusal(n))] as const))
+    return new Set(ok.filter(([, v]) => v).map(([n]) => n))
   }
   const modelPath = (name: string): string | undefined => {
     const p =
@@ -1119,12 +1184,12 @@ export function verifierTools(
       input: z.object({ model: z.string() }),
       async run({ model }) {
         const name = String(model)
-        const refused = await modelRefusal(name)
-        if (refused) return refused
         const source = graph.parents.find(
           (p) => p.kind === "source" && (p.name === name || p.name.endsWith("." + name)),
         )
-        if (source) return json({ source: source.name, columns: source.columns ?? [] })
+        if (source) return (await fileOk(source.path)) ? json({ source: source.name, columns: source.columns ?? [] }) : scope
+        const refused = await modelRefusal(name)
+        if (refused) return refused
         const path = modelPath(name)
         const sql = path && !(ev.isSymlink && (await ev.isSymlink(path))) ? noKey(await ev.compiledSql(path, "new")) : undefined
         const lineage = sql && ev.runner.columnLineage ? await ev.runner.columnLineage(sql, ev.dialect ?? "") : []
@@ -1144,10 +1209,14 @@ export function verifierTools(
         if (!ev.runner.columnReach) return NA("no dbt manifest")
         const r = await ev.runner.columnReach(String(model), String(column), ev.dialect)
         if (!r) return NA(`${model} is not in the manifest`)
+        // Readers are named only when their own files pass the same screen.
+        const shown = await shownNames([...r.models, ...r.uncertain, ...r.untraced].map((m) => m.name))
+        const hidden = [...r.models, ...r.uncertain, ...r.untraced].filter((m) => !shown.has(m.name)).length
         return json({
-          readers: r.models.map((m) => ({ model: m.name, as: m.columns })),
-          uncertain: r.uncertain.map((m) => ({ model: m.name, reason: m.reason })),
-          untraced: r.untraced.map((m) => m.name),
+          readers: r.models.filter((m) => shown.has(m.name)).map((m) => ({ model: m.name, as: m.columns })),
+          uncertain: r.uncertain.filter((m) => shown.has(m.name)).map((m) => ({ model: m.name, reason: m.reason })),
+          untraced: r.untraced.filter((m) => shown.has(m.name)).map((m) => m.name),
+          ...(hidden ? { notShown: hidden } : {}),
           exposures: r.exposures.map((e) => e.label),
           uncertainExposures: r.uncertain_exposures.map((e) => e.label),
           truncated: r.truncated,
@@ -1167,7 +1236,7 @@ export function verifierTools(
           ev.runner.declaredPrimaryKey?.(name),
         ])
         if (!config && !uniqueKeys?.length && !primaryKey) return NA(`${name} is not in the manifest`)
-        return json({ config, uniqueKeys: uniqueKeys ?? [], primaryKey })
+        return json({ config: allowedConfig(config), uniqueKeys: uniqueKeys ?? [], primaryKey })
       },
     },
     downstream: {
@@ -1183,7 +1252,10 @@ export function verifierTools(
           ev.runner.modelConsumers?.(name),
         ])
         if (!consumers && !models?.length) return NA(`${name} is not in the manifest`)
-        return json({ models: (models ?? []).map((m) => m.name), ...(consumers ?? {}) })
+        const shown = await shownNames((models ?? []).map((m) => m.name))
+        const listed = (models ?? []).filter((m) => shown.has(m.name)).map((m) => m.name)
+        const hidden = (models ?? []).length - listed.length
+        return json({ models: listed, ...(hidden ? { notShown: hidden } : {}), ...(consumers ?? {}) })
       },
     },
     equivalence: {
@@ -1194,7 +1266,9 @@ export function verifierTools(
         if ("refusal" in a) return a.refusal
         const [oldSql, newSql] = await Promise.all([ev.compiledSql(a.path, "old"), ev.compiledSql(a.path, "new")])
         if (!oldSql || !newSql) return NA(`${a.path} has no compiled ${oldSql ? "head" : "base"} SQL`)
-        return json(await ev.runner.equivalence(oldSql, newSql, ev.dialect))
+        const r = await ev.runner.equivalence(oldSql, newSql, ev.dialect)
+        // An undecided comparison is no evidence: answered as not available, so it cannot ground a verdict.
+        return (r as { decided?: boolean } | undefined)?.decided === false ? NA("the engine could not decide equivalence") : json(r)
       },
     },
     grain: {
@@ -1232,7 +1306,11 @@ export function verifierTools(
         // A file whose text holds key material is left out whole, not line by line.
         const hitFiles = [...new Set(hits.map((h) => h.path))].filter((p) => files.includes(p))
         const keyed = new Set<string>()
-        for (const p of hitFiles) if (holdsCredentials(await ev.readFile(p, "new").catch(() => undefined))) keyed.add(p)
+        // A file whose read fails cannot be screened: left out like a keyed one.
+        for (const p of hitFiles) {
+          const text: string | undefined | typeof FAILED_READ = await ev.readFile(p, "new").catch(() => FAILED_READ)
+          if (typeof text === "symbol" || holdsCredentials(text)) keyed.add(p)
+        }
         const shown = hits.filter(
           (h) => files.includes(h.path) && !keyed.has(h.path) && !/PRIVATE KEY|^\s*[A-Za-z0-9+/=]{48,}\s*$/.test(h.text),
         )
@@ -1265,7 +1343,10 @@ async function runToolCall(
   const args = def.input.safeParse(call.input ?? {})
   if (!args.success) return NA(`invalid input for ${call.toolName}: ${args.error.issues[0]?.message ?? "bad input"}`)
   try {
-    return clampOutput(maskForAi(await def.run(args.data))!)
+    const out = await def.run(args.data)
+    // Every serialized result, whatever the tool: one holding key material is never sent.
+    if (holdsCredentials(out)) return NA("the result holds key material and is not shown")
+    return clampOutput(maskForAi(out)!)
   } catch (err) {
     onError()
     reportFailure("ai_error", { check: `${stage}_tool` }, err)

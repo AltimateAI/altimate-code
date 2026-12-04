@@ -884,8 +884,9 @@ describe("dbt manifest context card (opt-in ALTIMATE_REVIEW_AI_CONTEXT_CARD=1)",
     async manifestAvailable() {
       return true
     },
+    // The real runner names the node's file: a card is screened by it before it is sent.
     async modelCard(name: string) {
-      return name === "m" ? card : undefined
+      return name === "m" ? { ...card, path: "models/marts/m.sql" } : undefined
     },
     async macroCard(name: string) {
       return { name, callers: ["m"], variants: [] }
@@ -965,6 +966,7 @@ describe("dbt manifest context card (opt-in ALTIMATE_REVIEW_AI_CONTEXT_CARD=1)",
     const r = createDispatcherRunner({ manifestPath })
     expect(await r.modelCard!("fct")).toEqual({
       name: "fct",
+      path: "models/marts/fct.sql",
       resourceType: "model",
       materialized: "incremental",
       uniqueKey: "order_id, line",

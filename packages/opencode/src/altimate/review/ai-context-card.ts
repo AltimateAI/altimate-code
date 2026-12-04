@@ -5,13 +5,16 @@
 // sent to the AI reviewer carries a short block of manifest facts the diff does
 // not show — materialization and keys, parents and children, declared columns
 // and their tests, sibling models; for a macro, its callers and adapter variants.
-import type { AiReviewFile } from "./ai-review"
+import { type AiReviewFile, holdsCredentials } from "./ai-review"
 import { reportFailure } from "./failure"
 
 /** Manifest facts about one model, snapshot or seed. */
 export interface ModelCard {
   /** The node's name in the manifest (a seed's name has no `.csv`). */
   name?: string
+  /** The node's `original_file_path` (project-relative): the file the card describes, screened
+   *  before the card is sent. Never rendered. */
+  path?: string
   resourceType: string
   materialized?: string
   uniqueKey?: string
@@ -109,21 +112,37 @@ interface CardSource {
   graphParents?(paths: string[]): Promise<Array<{ kind: string; name: string }>>
 }
 
+/** The screen a model card passes before it is sent: the project root (repo-relative) and the
+ *  check on the repo-relative file the card describes (the orchestrator's `AiScreen.pathOk`). */
+export interface CardScreen {
+  root?: string
+  ok(path: string): Promise<boolean>
+}
+
 /**
  * Attach a rendered card to each file the manifest knows: models, snapshots and
  * seeds get their own card, macros theirs, a yml or singular test the cards of the
  * models it declares (`patch_path`) or tests (at most 3). Files without facts get none.
- * Pass only the files the lane sends. Never throws: a card that cannot be built is
- * left out and its error goes to the job log only.
+ * Pass only the files the lane sends. With `screen`, a model card is sent only when the
+ * file it describes passes it (a model whose file is withheld, excluded, credential-named,
+ * a symlink or holds key material gets no card), and no card text holding key material is
+ * sent. Never throws: a card that cannot be built is left out and its error goes to the job
+ * log only. Returns how many files' cards could not be built.
  */
-/** Returns how many files' cards could not be built (the error is in the job log only). */
-export async function attachContextCards(files: AiReviewFile[], runner: CardSource): Promise<number> {
+export async function attachContextCards(files: AiReviewFile[], runner: CardSource, screen?: CardScreen): Promise<number> {
+  const prefix = screen?.root ? screen.root.replace(/^\.?\/+/, "").replace(/\/+$/, "") + "/" : ""
+  /** The model card's own file passes the screen (the lane file itself when the node names none). */
+  const cardOk = async (model: ModelCard, own?: string) => {
+    if (!screen) return true
+    const p = model.path ? prefix + model.path.replace(/\\/g, "/").replace(/^\.?\/+/, "") : own
+    return !!p && (await screen.ok(p))
+  }
   const changedModels = files.filter((f) => MODEL_KINDS.has(f.kind ?? "model_sql")).map((f) => f.model)
   const cardsFor = async (f: AiReviewFile): Promise<ContextCard[]> => {
     const kind = f.kind ?? "model_sql"
     if (MODEL_KINDS.has(kind)) {
       const model = await runner.modelCard?.(f.model, { path: f.path })
-      return model ? [{ name: model.name ?? f.model, model }] : []
+      return model && (await cardOk(model, f.path)) ? [{ name: model.name ?? f.model, model }] : []
     }
     if (kind === "macro") {
       const macro = await runner.macroCard?.(f.model, { path: f.path, changedModels })
@@ -136,7 +155,12 @@ export async function attachContextCards(files: AiReviewFile[], runner: CardSour
     ])
     const tested = (parents ?? []).filter((p) => p.kind === "model").map((p) => p.name)
     const names = [...new Set([...(declared ?? []), ...tested])].slice(0, 3)
-    const cards = await Promise.all(names.map(async (name) => ({ name, model: await runner.modelCard?.(name) })))
+    const cards = await Promise.all(
+      names.map(async (name) => {
+        const model = await runner.modelCard?.(name)
+        return { name, model: model && (await cardOk(model)) ? model : undefined }
+      }),
+    )
     return cards.flatMap((c) => (c.model ? [{ name: c.model.name ?? c.name, model: c.model }] : []))
   }
   let failed = 0
@@ -148,7 +172,7 @@ export async function attachContextCards(files: AiReviewFile[], runner: CardSour
         return []
       })
       const text = renderContextCard(cards)
-      if (text) f.card = text
+      if (text && !holdsCredentials(text)) f.card = text
     }),
   )
   return failed

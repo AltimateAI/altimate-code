@@ -819,6 +819,23 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
       }
     },
 
+    async modelFiles(name: string): Promise<string[] | undefined> {
+      try {
+        const raw = loadRawManifest(opts.manifestPath)
+        if (!raw) return undefined
+        const out = new Set<string>()
+        for (const [id, n] of Object.entries<any>(raw.nodes ?? {})) {
+          if (!/^(model|snapshot|seed)\./.test(id) || typeof n?.original_file_path !== "string") continue
+          const versioned = n.version != null && `${n.name}_v${n.version}` === name
+          if (n.name === name || versioned) out.add(n.original_file_path.replace(/\\/g, "/"))
+        }
+        return [...out]
+      } catch (err) {
+        fail("modelFiles", err)
+        return undefined
+      }
+    },
+
     async patchedModels(path: string): Promise<string[]> {
       try {
         const idx = cardIndex(loadRawManifest(opts.manifestPath))
@@ -872,6 +889,7 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
           .map(([, n]) => String(n.name))
         return {
           name: String(node.name ?? name),
+          ...(typeof node.original_file_path === "string" ? { path: node.original_file_path } : {}),
           resourceType: String(node.resource_type ?? uid.split(".")[0]),
           materialized: cardConfigText(config.materialized),
           uniqueKey: cardConfigText(config.unique_key),

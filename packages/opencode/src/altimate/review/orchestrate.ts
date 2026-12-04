@@ -286,6 +286,10 @@ export interface ReviewRunner {
   >
   /** A model's or snapshot's merged dbt `config` from the manifest (project + yml + inline). */
   modelConfig?(name: string): Promise<Record<string, unknown> | undefined>
+  /** Project-relative `original_file_path` of every model, snapshot or seed a name can mean
+   *  (`name`, or `name_v<version>` for a versioned model; every package). Never throws: an
+   *  unreadable manifest gives undefined. */
+  modelFiles?(name: string): Promise<string[] | undefined>
   /** Manifest facts about a model, snapshot or seed for the AI lane's context card: the
    *  node defined in `path` in this project, else by name (this project first). Never throws. */
   modelCard?(name: string, opts?: { path?: string }): Promise<ModelCard | undefined>
@@ -1912,8 +1916,11 @@ export interface AiScreen {
   /** Whether a file may be sent: decided from its name and link first, then from its text
    *  (read only when the name and link allow it). A withheld file is recorded. */
   allow(f: { path: string; oldPath?: string }, texts?: () => Promise<Array<string | undefined>>): Promise<boolean>
-  /** The same decision for a path the lane does not send (a verifier read, a search hit); nothing is recorded. */
+  /** The same decision for a path the lane does not send (a context card's model, a graph
+   *  parent's columns), plus the review's exclusions; nothing is recorded. */
   pathOk(path: string, text?: string): Promise<boolean>
+  /** The review's exclusion predicate (the diff filter's), shared with the verifier's tools. */
+  excluded(path: string): boolean
 }
 
 /**
@@ -1923,7 +1930,8 @@ export interface AiScreen {
  * under one (working tree: the read follows it, and dbt compiled through it; git ref: tree mode
  * 120000), a credential name on the new or the old path, or text holding key material.
  */
-export function aiScreen(isSymlink?: (path: string) => Promise<boolean>): AiScreen {
+export function aiScreen(isSymlink?: (path: string) => Promise<boolean>, excludeGlobs: string[] = []): AiScreen {
+  const excluded = (path: string) => isExcludedPath(path, excludeGlobs)
   const blocked = new Set<string>()
   const reasons = new Map<string, NotSentReason>()
   const links = new Map<string, Promise<boolean>>()
@@ -1954,8 +1962,9 @@ export function aiScreen(isSymlink?: (path: string) => Promise<boolean>): AiScre
       return false
     },
     async pathOk(path, text) {
-      return !blocked.has(path) && !mayHoldCredentials(path) && !(await symlink(path)) && !holdsCredentials(text)
+      return !blocked.has(path) && !excluded(path) && !mayHoldCredentials(path) && !(await symlink(path)) && !holdsCredentials(text)
     },
+    excluded,
   }
 }
 
@@ -1970,8 +1979,12 @@ async function aiGraphContext(
     const parents = await runner.graphParents(paths)
     const out: AiContextFile[] = []
     for (const p of parents) {
+      if (screen.excluded(p.path)) continue
       if (p.kind === "source") {
         if (!p.columns?.length) continue
+        // A source's columns go only when its yml passes the same screen (name, link, key material).
+        const yml = await getContent(p.path, "new").catch(() => undefined)
+        if (!(await screen.pathOk(p.path, yml))) continue
         out.push({ path: p.path, kind: p.kind, name: p.name, forPaths: p.forPaths, content: `columns: ${p.columns.join(", ")}` })
         continue
       }
@@ -4198,7 +4211,7 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   } else {
     // Never sent to the provider by any lane, whatever its kind (`aiScreen`): listed in
     // `ai.notSent` with the reason; the deterministic lanes read these files as before.
-    const screen = aiScreen(input.isSymlink)
+    const screen = aiScreen(input.isSymlink, input.rubric.exclusions.excludeGlobs)
     const sendable = (f: { path: string; oldPath?: string }, texts: Array<string | undefined>) => screen.allow(f, async () => texts)
     const aiFiles: AiReviewFile[] = []
     for (const ctx of ctxByPath.values()) {
@@ -4290,7 +4303,13 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     // Cards only for the files the lane will send (its file cap, or the
     // per-kind quotas in coverage mode); coverage is marked after it answers.
     const laneFiles = aiLaneFiles(aiFiles, input.aiSwitches)
-    const cardsFailed = input.aiContextCard && anyManifest ? await attachContextCards(laneFiles, input.runner) : 0
+    // A card describes a model only when that model's file passes the screen: not withheld, not
+    // excluded, no credential name, not a symlink, no key material.
+    const cardOk = async (path: string) => screen.pathOk(path, await getContent?.(path, "new")?.catch(() => undefined))
+    const cardsFailed =
+      input.aiContextCard && anyManifest
+        ? await attachContextCards(laneFiles, input.runner, { root: input.layout?.root, ok: cardOk })
+        : 0
     const context = input.aiGraphContext ? await aiGraphContext(aiFiles.map((f) => f.path), input.runner, getContent, screen) : undefined
     // Paths of the files the PR changes, for the test-gap list and the verifier's test files:
     // never the user's exclusions or a credential-named file.
@@ -4319,6 +4338,7 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
           grepFiles: input.grepFiles,
           isSymlink: screen.symlink,
           withheld: screen.blocked,
+          excluded: screen.excluded,
           prTestFiles: prFiles,
           pythonTests: switchOn("pythonFiles", input.aiSwitches),
           readFile: async (p, side) => getContent?.(p, side),

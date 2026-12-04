@@ -644,7 +644,11 @@ or seed it lists the materialization, `unique_key`, incremental strategy,
 numeric range bounds), contract enforcement, parents, children, exposures, up to
 25 declared columns with their types and test names, and sibling models. For a
 macro it lists callers and adapter variants (name and file path). For a yml file
-or singular test it lists the cards of the models it declares or tests. A call
+or singular test it lists the cards of the models it declares or tests. A model
+gets a card only when its own file (the manifest's `original_file_path`) passes
+the same screen as a sent file: not withheld, not excluded by `exclude` globs,
+no credential name in any directory, not a symlink, no key material. A card
+whose text holds key material is not sent. A call
 carries at most 6,000 characters of cards, or 400 per file in the call if that
 is more. A card left out for that budget is marked `cardOmitted` in `ai.input`,
 and the comment counts such cards. A card that cannot be built is left out; the
@@ -765,6 +769,22 @@ compiled SQL is sent as dbt wrote it: a value `env_var()` resolved at compile
 time is in it, unmasked like the rest of model SQL. An unchanged seed that a changed model reads is
 sent as its CSV header and row count only when `ALTIMATE_REVIEW_AI_GRAPH=1` is
 set; its rows are never sent.
+
+**By model name.** A verifier tool that takes a model name (`model_columns`,
+`model_config`, `downstream`, `column_reach`) resolves it to every file the
+manifest gives that name (`original_file_path`, versioned models included:
+`orders` and `orders_v2` are the same model) and answers only when each file
+passes the same screen as a path tool: inside the verifier's allowlist, not
+withheld, not excluded, no credential name in any directory, not a symlink, no
+key material. A source's columns need its yml to pass too. `model_config`
+returns only how the model builds (`materialized`, `unique_key`,
+`incremental_strategy`, `on_schema_change`, `partition_by`, `cluster_by`, `sort`,
+`dist`, the snapshot `strategy`, `check_cols`, `updated_at`, `full_refresh`,
+`enabled`, `contract.enforced`): never hooks, `meta`, `grants` or vars.
+`downstream` and `column_reach` name only the models that pass the screen and
+count the others. No tool result that holds key material is sent. The
+`exclude` globs apply to every tool, project search, related file and card, as
+they do to the changed files.
 
 ### Team conventions
 
