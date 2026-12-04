@@ -781,6 +781,9 @@ export namespace SessionPrompt {
     let structuredOutput: unknown | undefined
 
     let step = 0
+    // altimate_change start — the agent whose system prompt this loop run last traced
+    let systemPromptTracedFor: string | undefined
+    // altimate_change end
     // altimate_change start — the agent's `steps` cap counts model requests only. `step` also
     // counts iterations that run a compaction or a subtask and `continue`, which ended capped
     // agents several requests early.
@@ -2150,11 +2153,12 @@ export namespace SessionPrompt {
       const deferredText: MessageV2.TextPart[] = []
       // altimate_change end
 
-      // altimate_change start - trace system prompt once per loop() call.
-      // The system prompt is functionally identical across steps within a single
-      // loop() invocation (same agent, same environment). Agent switches re-enter
-      // loop() with step reset to 0, so each agent's prompt is traced separately.
-      if (step === 1) {
+      // altimate_change start - trace the system prompt once per agent per loop() call.
+      // It is identical across steps while the agent stays the same, but an agent switch
+      // inside the loop (plan_exit's builder message, a newly queued request) does not
+      // reset `step`, so the switch is detected by name.
+      if (agent.name !== systemPromptTracedFor) {
+        systemPromptTracedFor = agent.name
         Tracer.active?.logSpan({
           name: "system-prompt",
           startTime: Date.now(),
@@ -2162,6 +2166,8 @@ export namespace SessionPrompt {
           input: { agent: agent.name, step },
           output: { parts: system.length, content: system.join("\n\n") },
         })
+      }
+      if (step === 1) {
         // altimate_change start (AI-7519) — emit the parent bootstrap span
         // covering everything from loop() entry to just-before-first-generation.
         // Companion sub-spans (bootstrap.session-get, bootstrap.config-get,
