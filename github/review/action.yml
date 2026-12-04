@@ -32,7 +32,7 @@ inputs:
     required: false
     default: "true"
   dbt_prepare:
-    description: "Build the dbt artifacts the full review uses before reviewing. `none` (default): you build them in earlier steps. `compile`: `dbt compile` on the head, and on the PR's merge-base into `target-base/` (equivalence and lineage proofs). `full`: also `dbt docs generate` for `catalog.json` (complete column types). `compile` needs a profile dbt can load, and many adapters connect while compiling; `full` needs warehouse credentials. A failed `dbt deps` or compile is a warning naming the step that failed, and the review runs without that side's artifacts; a failed head build also skips the base build. The step runs before any model credential is set up, so PR code it runs never has one in its environment, in $GITHUB_ENV or on disk, and the review step refuses to run when the pinned tools or checked config changed. That is not isolation: with untrusted PR code, build the artifacts in a separate job without the key (see the docs)."
+    description: "Build the dbt artifacts the full review uses before reviewing. `none` (default): you build them in earlier steps. `compile`: `dbt compile` on the head, and on the PR's merge-base into `target-base/` (equivalence and lineage proofs). `full`: also `dbt docs generate` for `catalog.json` (complete column types). `compile` needs a profile dbt can load, and many adapters connect while compiling; `full` needs warehouse credentials. A failed `dbt deps` or compile is a warning naming the step that failed, and the review runs without that side's artifacts; a failed head build also skips the base build. The step runs before any model credential is set up, so PR code it runs never has the key in its environment or on disk, and it cannot change the job's $GITHUB_ENV or $GITHUB_PATH. That is not isolation: the code runs on the same runner and can leave processes running or change files (binaries on PATH, git config, the checkout) that the review step then uses. With untrusted PR code (forks, or a repo where not every contributor may see the key), build the artifacts in a separate job without the key and pass them on, or keep `none` (see the docs)."
     required: false
     default: "none"
   dbt_command:
@@ -127,50 +127,6 @@ runs:
       shell: bash
       run: echo "$HOME/.altimate/bin" >> $GITHUB_PATH
 
-    # Before any PR code runs: the absolute path and SHA-256 of `altimate` and `jq`, the hash
-    # tool, $HOME, the checkout's git directory and a fingerprint of the files the review step
-    # would otherwise trust (git config and hooks, altimate's binary and config directories).
-    # Step outputs, not $GITHUB_ENV: a later step cannot change them. The review step checks
-    # every one again and refuses to run when anything differs.
-    - name: Pin the review tools
-      id: pin
-      shell: bash
-      run: |
-        set -euo pipefail
-        # A path with every symlink resolved (portable: no `realpath` or `readlink -f`).
-        resolve() {
-          local p="$1" t
-          while [[ -L "$p" ]]; do
-            t="$(readlink "$p")"
-            if [[ "$t" == /* ]]; then p="$t"; else p="$(dirname "$p")/$t"; fi
-          done
-          printf '%s/%s\n' "$(cd "$(dirname "$p")" && pwd -P)" "$(basename "$p")"
-        }
-        HASH="$(command -v sha256sum || command -v shasum || true)"
-        if [[ -z "$HASH" ]]; then echo "::error::sha256sum or shasum is required to pin the review tools."; exit 1; fi
-        HASH="$(resolve "$HASH")"
-        sha() { if [[ "$HASH" == */shasum ]]; then "$HASH" -a 256 "$1"; else "$HASH" "$1"; fi | cut -d' ' -f1; }
-        # The same text as in the review step (a test keeps them identical).
-        fingerprint() { local d; for d in "${GITDIR:+$GITDIR/config}" "${GITDIR:+$GITDIR/hooks}" "${GITDIR:+$GITDIR/info}" "$HOME/.gitconfig" "$HOME/.config/git" "$HOME/.altimate" "$HOME/.altimate-code" "$HOME/.opencode" "$HOME/.config/altimate-code" "$HOME/.config/opencode" "$HOME/.local/share/altimate-code/bin"; do [[ -n "$d" ]] || continue; if [[ ! -e "$d" && ! -L "$d" ]]; then echo "absent $d"; continue; fi; find "$d" \( -type f -o -type l \) -print | LC_ALL=C sort | while IFS= read -r f; do if [[ -L "$f" ]]; then echo "link $f $(readlink "$f")"; else echo "file $f $(sha "$f")"; fi; done; done | sha /dev/stdin; }
-        ALT="$HOME/.altimate/bin/altimate"
-        [[ -x "$ALT" ]] || ALT="$(command -v altimate || true)"
-        JQ="$(command -v jq || true)"
-        if [[ -z "$ALT" ]]; then echo "::error::altimate is not installed."; exit 1; fi
-        ALT="$(resolve "$ALT")"
-        # jq is needed only to write a model credential; without it the review step refuses one.
-        [[ -z "$JQ" ]] || JQ="$(resolve "$JQ")"
-        GITDIR="$(git -C "${GITHUB_WORKSPACE:-.}" rev-parse --absolute-git-dir 2>/dev/null || true)"
-        {
-          echo "altimate=$ALT"
-          echo "altimate_sha=$(sha "$ALT")"
-          echo "jq=$JQ"
-          echo "jq_sha=$([[ -z "$JQ" ]] || sha "$JQ")"
-          echo "hash=$HASH"
-          echo "home=$HOME"
-          echo "gitdir=$GITDIR"
-          echo "state=$(fingerprint)"
-        } >> "$GITHUB_OUTPUT"
-
     # Check the OPTIONAL advisory LLM lane inputs. Two mutually-exclusive routes:
     #   A) altimate_api_key (+ altimate_instance) → hosted altimate model
     #   B) model (+ model_api_key)               → bring-your-own provider
@@ -209,9 +165,9 @@ runs:
     # (dbt macros, package installs, adapter plugins), so it runs before any model credential
     # exists: no key is in its environment, in $GITHUB_ENV or on disk. That code gets throwaway
     # $GITHUB_ENV / $GITHUB_PATH files, and the real ones are put back as they were when the
-    # step ends. It cannot be made safe against code that keeps running or edits files the
-    # review step does not check: with untrusted PR code, build in a separate job without the
-    # key (see the docs).
+    # step ends. This is not isolation: the code runs on the same runner as the review step and
+    # can leave processes running or change files that step uses (binaries on PATH, git config,
+    # the checkout). With untrusted PR code, build in a separate job without the key (see the docs).
     - name: Prepare dbt artifacts
       if: inputs.dbt_prepare != 'none'
       shell: bash
@@ -242,10 +198,12 @@ runs:
         PATH_SNAP="$(snapshot "$REAL_PATHFILE")"; PATH_SNAP="${PATH_SNAP%x}"
         THROWAWAY="$(mktemp -d "${RUNNER_TEMP:-/tmp}/altimate-review-prepare.XXXXXX" 2>/dev/null || mktemp -d)"
         WT=""
+        # `set +e`: a failing restore neither replaces the status nor skips the other restores.
         finish() {
           local rc=$?
+          set +e
           trap - EXIT
-          if [[ -n "$WT" ]]; then git worktree remove --force "$WT" >/dev/null 2>&1 || true; fi
+          if [[ -n "$WT" ]]; then git worktree remove --force "$WT" >/dev/null 2>&1; fi
           restore_file "$REAL_ENV" "$ENV_WAS" "$ENV_SNAP"
           restore_file "$REAL_PATHFILE" "$PATH_WAS" "$PATH_SNAP"
           rm -rf "$THROWAWAY"
@@ -361,10 +319,7 @@ runs:
         if [[ $RC -ne 0 ]]; then echo "::warning::The base build failed at \`$(failed_step $RC)\`; equivalence will be marked unverified."; fi
 
     - name: Run dbt PR review
-      # A fixed shell: bash by absolute path, a fixed PATH, and none of the variables that make
-      # bash or the dynamic loader run other code, whatever an earlier step wrote to $GITHUB_ENV
-      # or $GITHUB_PATH (both take effect before this script's first line).
-      shell: /usr/bin/env -u BASH_ENV -u ENV -u SHELLOPTS -u BASHOPTS -u CDPATH -u GLOBIGNORE -u LD_PRELOAD -u LD_LIBRARY_PATH -u LD_AUDIT -u DYLD_INSERT_LIBRARIES -u DYLD_LIBRARY_PATH -u DYLD_FALLBACK_LIBRARY_PATH -u DYLD_FRAMEWORK_PATH PATH=/usr/bin:/bin:/usr/sbin:/sbin /bin/bash --noprofile --norc -eo pipefail {0}
+      shell: bash
       # Inputs are passed as ENV (data), never interpolated into the command —
       # `base`/`head` are PR-controllable refs, so building the command string
       # from `${{ }}` would be a shell-injection vector. Build an arg array instead.
@@ -386,68 +341,30 @@ runs:
         IN_ALT_URL: ${{ inputs.altimate_url }}
         IN_MODEL: ${{ inputs.model }}
         IN_MODEL_API_KEY: ${{ inputs.model_api_key }}
-        # What `Pin the review tools` recorded before any PR code ran.
-        PIN_ALT: ${{ steps.pin.outputs.altimate }}
-        PIN_ALT_SHA: ${{ steps.pin.outputs.altimate_sha }}
-        PIN_JQ: ${{ steps.pin.outputs.jq }}
-        PIN_JQ_SHA: ${{ steps.pin.outputs.jq_sha }}
-        PIN_HASH: ${{ steps.pin.outputs.hash }}
-        PIN_HOME: ${{ steps.pin.outputs.home }}
-        PIN_GITDIR: ${{ steps.pin.outputs.gitdir }}
-        PIN_STATE: ${{ steps.pin.outputs.state }}
       run: |
-        # Before the key is touched: no variable that loads code into node, bun, git or the
-        # provider client, or redirects where altimate reads its config.
-        unset NODE_OPTIONS NODE_PATH NODE_TLS_REJECT_UNAUTHORIZED BUN_OPTIONS BUN_INSTALL BUN_CONFIG_REGISTRY \
-          OPENCODE_CONFIG OPENCODE_CONFIG_DIR OPENCODE_TEST_HOME OPENCODE_TEST_STATE_HOME \
-          XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME XDG_STATE_HOME \
-          GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GIT_EXTERNAL_DIFF \
-          GIT_SSH_COMMAND GIT_SSH GIT_EXEC_PATH GIT_DIR GIT_WORK_TREE GIT_ASKPASS SSH_ASKPASS \
-          PYTHONPATH PYTHONSTARTUP PERL5OPT PERL5LIB RUBYOPT PROMPT_COMMAND
-        refuse() {
-          echo "::error::$1 changed after PR code could run in this job, so the review does not run (its credentials would reach that code). Build untrusted PR code in a separate job without the key; see the docs."
-          exit 1
-        }
-        if [[ -z "${PIN_ALT:-}" || -z "${PIN_STATE:-}" || -z "${PIN_HASH:-}" ]]; then
-          echo "::error::The review tools were not pinned before PR code could run (step \`Pin the review tools\`), so the review does not run."
-          exit 1
-        fi
-        # The pinned hash tool: a regular file this user cannot write.
-        if [[ ! -f "$PIN_HASH" || -L "$PIN_HASH" || -w "$PIN_HASH" ]]; then refuse "The hash tool ($PIN_HASH)"; fi
-        sha() { if [[ "$PIN_HASH" == */shasum ]]; then "$PIN_HASH" -a 256 "$1"; else "$PIN_HASH" "$1"; fi | cut -d' ' -f1; }
-        # A pinned tool: the same path, a regular file, not group- or world-writable, the same bytes.
-        verify_tool() { # $1 = path, $2 = sha, $3 = name
-          if [[ ! -f "$1" || -L "$1" ]]; then refuse "$3 ($1)"; fi
-          if [[ -n "$(find "$1" \( -perm -020 -o -perm -002 \) -print)" ]]; then refuse "$3 ($1, group- or world-writable)"; fi
-          if [[ "$(sha "$1")" != "$2" ]]; then refuse "$3 ($1)"; fi
-        }
-        verify_tool "$PIN_ALT" "$PIN_ALT_SHA" "The altimate binary"
-        if [[ -n "${IN_ALT_KEY:-}" || -n "${IN_MODEL:-}" ]]; then
-          if [[ -z "${PIN_JQ:-}" ]]; then echo "::error::jq is required to set up the advisory model's credentials."; exit 1; fi
-          verify_tool "$PIN_JQ" "$PIN_JQ_SHA" "jq"
-        fi
-        if [[ "$HOME" != "$PIN_HOME" ]]; then refuse "HOME"; fi
-        GITDIR="$PIN_GITDIR"
-        # The same text as in the pin step (a test keeps them identical).
-        fingerprint() { local d; for d in "${GITDIR:+$GITDIR/config}" "${GITDIR:+$GITDIR/hooks}" "${GITDIR:+$GITDIR/info}" "$HOME/.gitconfig" "$HOME/.config/git" "$HOME/.altimate" "$HOME/.altimate-code" "$HOME/.opencode" "$HOME/.config/altimate-code" "$HOME/.config/opencode" "$HOME/.local/share/altimate-code/bin"; do [[ -n "$d" ]] || continue; if [[ ! -e "$d" && ! -L "$d" ]]; then echo "absent $d"; continue; fi; find "$d" \( -type f -o -type l \) -print | LC_ALL=C sort | while IFS= read -r f; do if [[ -L "$f" ]]; then echo "link $f $(readlink "$f")"; else echo "file $f $(sha "$f")"; fi; done; done | sha /dev/stdin; }
-        if [[ "$(fingerprint)" != "$PIN_STATE" ]]; then refuse "Git config or hooks, or altimate's binary or config directories,"; fi
-        export PATH="$(dirname "$PIN_ALT"):/usr/bin:/bin:/usr/sbin:/sbin"
+        # Before the key is touched: no variable that loads code into node, bun or a shell this
+        # step starts, or changes which certificates the provider client trusts, and no model
+        # config from the job (route B sets its own below). Proxy settings are kept.
+        unset NODE_OPTIONS BUN_OPTIONS NODE_PATH BASH_ENV ENV LD_PRELOAD LD_LIBRARY_PATH DYLD_INSERT_LIBRARIES \
+          NODE_EXTRA_CA_CERTS SSL_CERT_FILE NODE_TLS_REJECT_UNAUTHORIZED OPENCODE_CONFIG_CONTENT OPENCODE_CONFIG
         # Config files in the PR checkout (opencode.json, .altimate-code/, .opencode/) are PR code too.
         export OPENCODE_DISABLE_PROJECT_CONFIG=1
 
         CONF="$HOME/.altimate/altimate.json"
         SAVED="$CONF.altimate-review-saved"
-        PARKED=0
-        OURS=0
+        MOVED_USER_CONFIG=0
+        WROTE_KEY_FILE=0
         CHILD=""
         # Installed before the first write: the key file goes and the user's own config comes back
         # however the step ends (exit, a failed write, cancellation), and the exit status is kept.
+        # `set +e`: a failing removal or move neither replaces the status nor skips the rest.
         cleanup() {
           local rc=$?
+          set +e
           trap - EXIT INT TERM
-          if [[ -n "$CHILD" ]]; then kill "$CHILD" 2>/dev/null || true; fi
-          if [[ "$OURS" == 1 ]]; then rm -f "$CONF"; fi
-          if [[ "$PARKED" == 1 && -e "$SAVED" ]]; then mv -f "$SAVED" "$CONF"; fi
+          if [[ -n "$CHILD" ]]; then kill "$CHILD" 2>/dev/null; fi
+          if [[ "$WROTE_KEY_FILE" == 1 ]]; then rm -f "$CONF"; fi
+          if [[ "$MOVED_USER_CONFIG" == 1 && -e "$SAVED" ]]; then mv -f "$SAVED" "$CONF"; fi
           exit "$rc"
         }
         trap cleanup EXIT
@@ -460,13 +377,13 @@ runs:
           # one that was there before is put back.
           umask 077
           mkdir -p "$HOME/.altimate"
-          PARKED=1
+          MOVED_USER_CONFIG=1
           if [[ -e "$CONF" ]]; then mv "$CONF" "$SAVED"; fi
-          OURS=1
+          WROTE_KEY_FILE=1
           # Read the API key from the environment inside the jq program rather
           # than passing it via --arg: argv is visible to other processes and
           # is printed verbatim if a user enables ACTIONS_STEP_DEBUG (set -x).
-          "$PIN_JQ" -nc \
+          jq -nc \
             --arg url "${IN_ALT_URL:-https://api.myaltimate.com}" \
             --arg inst "$IN_ALT_INSTANCE" \
             '{altimateUrl:$url, altimateInstanceName:$inst, altimateApiKey:$ENV.IN_ALT_KEY}' \
@@ -475,10 +392,10 @@ runs:
           # Route B — bring-your-own provider/model via inline opencode config, for this command only.
           PROVIDER="${IN_MODEL%%/*}"
           if [[ -n "${IN_MODEL_API_KEY:-}" ]]; then
-            OPENCODE_CONFIG_CONTENT=$("$PIN_JQ" -nc --arg m "$IN_MODEL" --arg p "$PROVIDER" \
+            OPENCODE_CONFIG_CONTENT=$(jq -nc --arg m "$IN_MODEL" --arg p "$PROVIDER" \
               '{model:$m, provider: {($p): {options: {apiKey:$ENV.IN_MODEL_API_KEY}}}}')
           else
-            OPENCODE_CONFIG_CONTENT=$("$PIN_JQ" -nc --arg m "$IN_MODEL" '{model:$m}')
+            OPENCODE_CONFIG_CONTENT=$(jq -nc --arg m "$IN_MODEL" '{model:$m}')
           fi
           export OPENCODE_CONFIG_CONTENT
         fi
@@ -490,7 +407,7 @@ runs:
         [[ "$IN_POST" == "true" ]] && args+=(--post)
         # In the background, so a cancellation runs the cleanup at once (the child is stopped first).
         STATUS=0
-        "$PIN_ALT" review "${args[@]}" &
+        altimate review "${args[@]}" &
         CHILD=$!
         wait "$CHILD" || STATUS=$?
         CHILD=""

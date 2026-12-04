@@ -250,29 +250,28 @@ The action can build these for you with `dbt_prepare` (off by default):
   a config file that is removed when the step ends however it ends
   (cancellation and a failed write included); a config of your own at that path
   is put back.
-- What the review step does not take from the job: it runs `altimate` and `jq`
-  by the absolute paths recorded, with their SHA-256, before any PR code ran
-  (step `Pin the review tools`, as step outputs), and stops with an error when
-  either file changed; it runs `/bin/bash` with a fixed `PATH` and without
-  `BASH_ENV`, `ENV`, `NODE_OPTIONS`, `BUN_OPTIONS`, `LD_*`/`DYLD_*` and the
-  other loader, git and config-location variables; it stops when `$HOME`,
-  the checkout's git config, hooks or `info/`, `~/.gitconfig`, or altimate's
-  binary and config directories changed after the pin; it reads no config
-  file from the PR checkout (`opencode.json`, `.altimate-code/`, `.opencode/`).
-  The preparation gives PR code throwaway `$GITHUB_ENV` / `$GITHUB_PATH` files
-  and puts the real ones back as they were when it ends; it is the action's last
-  step before the review step. On a cache miss, the cache step saves
-  `~/.altimate/bin` when the job ends; GitHub keeps a pull request's cache to
-  that pull request.
-- This is not isolation. PR code runs as the same user in the same job: a
-  process it leaves running, or a file it changes outside the checked
-  locations, can still reach the review step. **With untrusted PR code (fork
-  PRs, outside contributors), build the artifacts in a separate job that has
-  no model key and no write token**, upload them, and run the review in a job
-  that downloads them and never runs PR code (`dbt_prepare: none`). The same
-  holds for a `dbt deps` / `dbt compile` step of your own before the review in
-  one job, and set `persist-credentials: false` on `actions/checkout` there so
-  PR code cannot read the job's token from the git config.
+- What holds: the key is not present while `dbt_prepare` runs, and the
+  preparation cannot change the job's `$GITHUB_ENV` / `$GITHUB_PATH` (PR code
+  gets throwaway files; the real ones are put back as they were when the step
+  ends, and it is the action's last step before the review step). Before it
+  writes the key, the review step drops `NODE_OPTIONS`, `BUN_OPTIONS`,
+  `NODE_PATH`, `BASH_ENV`, `ENV`, `LD_PRELOAD`, `LD_LIBRARY_PATH`,
+  `DYLD_INSERT_LIBRARIES`, `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`,
+  `NODE_TLS_REJECT_UNAUTHORIZED`, `OPENCODE_CONFIG` and a job-level
+  `OPENCODE_CONFIG_CONTENT` (proxy variables are kept), and reads no config file
+  from the PR checkout (`opencode.json`, `.altimate-code/`, `.opencode/`).
+- This is not isolation. Code run by `dbt_prepare` executes on the same runner
+  as the review step: it can leave processes running, or change files the
+  review step then uses (binaries on `PATH`, git config, the checkout). **With
+  untrusted PR code (fork PRs, or a repository where not every contributor may
+  see the model key), run the preparation in a separate job without the key**
+  and pass the artifacts on (upload them, and run the review in a job that
+  downloads them with `dbt_prepare: none`), or keep `dbt_prepare: none`. The
+  same holds for a `dbt deps` / `dbt compile` step of your own before the
+  review in one job; set `persist-credentials: false` on `actions/checkout`
+  there so PR code cannot read the job's token from the git config. On a cache
+  miss, the cache step saves `~/.altimate/bin` when the job ends; GitHub keeps a
+  pull request's cache to that pull request.
 
 To build them yourself, compile the **merge-base**, not the base branch's tip:
 

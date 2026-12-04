@@ -49,37 +49,8 @@ export async function runStep(step: ActionStep, env: Record<string, string | und
   return { stdout, stderr, exitCode }
 }
 
-/** `KEY=value` lines of a `$GITHUB_OUTPUT` file. */
-export async function readOutputs(file: string): Promise<Record<string, string>> {
-  const text = await fs.readFile(file, "utf8").catch(() => "")
-  return Object.fromEntries(
-    text
-      .split("\n")
-      .filter((l) => l.includes("="))
-      .map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)]),
-  )
-}
-
-/** Run `Pin the review tools` with `home` and `PATH` (where `jq`, and `altimate` when not under
- *  `$HOME/.altimate/bin`, are found); returns the review step's `PIN_*` variables. */
-export async function pinTools(home: string, env: Record<string, string | undefined> = {}): Promise<Record<string, string>> {
-  const out = path.join(home, `pin-output-${Math.random().toString(36).slice(2)}`)
-  const r = await runStep(await actionStep("Pin the review tools"), { PATH: process.env.PATH, HOME: home, GITHUB_OUTPUT: out, ...env })
-  if (r.exitCode !== 0) throw new Error(`pin step failed: ${r.stdout}${r.stderr}`)
-  const o = await readOutputs(out)
-  return {
-    PIN_ALT: o.altimate,
-    PIN_ALT_SHA: o.altimate_sha,
-    PIN_JQ: o.jq,
-    PIN_JQ_SHA: o.jq_sha,
-    PIN_HASH: o.hash,
-    PIN_HOME: o.home,
-    PIN_GITDIR: o.gitdir,
-    PIN_STATE: o.state,
-  }
-}
-
-/** A stub `altimate` at `$home/.altimate/bin/altimate` running `body` (bash). */
+/** A stub `altimate` at `$home/.altimate/bin/altimate` running `body` (bash); the action puts that
+ *  directory on `PATH`, so callers do too. */
 export async function stubAltimate(home: string, body: string): Promise<string> {
   const file = path.join(home, ".altimate", "bin", "altimate")
   await fs.mkdir(path.dirname(file), { recursive: true })
