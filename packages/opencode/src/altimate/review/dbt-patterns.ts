@@ -410,8 +410,9 @@ const topLevel = (args: string) => {
   return [...args].map((ch) => (ch === "(" ? (depth++, " ") : ch === ")" ? (depth--, " ") : depth > 0 ? " " : ch)).join("")
 }
 
-/** True when a partition-defeating function in the line wraps a bare column (not a literal, var or clock). */
-function wrapsColumn(line: string): boolean {
+/** True when a partition-defeating function in the line wraps a bare column (not a literal, var or clock).
+ *  Exported for tests. */
+export function wrapsColumn(line: string): boolean {
   const s = line.replace(/'(?:[^']|'')*'/g, "''").replace(/\{\{[\s\S]*?\}\}/g, " ")
   for (const m of s.matchAll(/\b(extract|date_trunc|date|year|month|cast|trunc)\s*\(/gi)) {
     let depth = 1

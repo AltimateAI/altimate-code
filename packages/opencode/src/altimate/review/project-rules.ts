@@ -280,8 +280,9 @@ function signatureBody(text: string, open: number): string {
 }
 
 /** Each `{% macro name(…) %}` / `{% test name(…) %}` with its parameters (name and whether it has a default)
- *  and the head line range of its signature. Defaults may hold calls and lists. */
-function signatures(sql: string | undefined) {
+ *  and the head line range of its signature. Defaults may hold calls, lists and quoted strings
+ *  (with backslash escapes). Exported for tests. */
+export function signatures(sql: string | undefined) {
   const out = new Map<string, { params: { name: string; hasDefault: boolean }[]; first: number; last: number; test: boolean }>()
   const text = sql ?? ""
   for (const m of text.matchAll(/\{%-?\s*(macro|test)\s+([\w.]+)\s*\(/g)) {
@@ -291,11 +292,17 @@ function signatures(sql: string | undefined) {
     let depth = 0
     let quote: string | undefined
     let cur = ""
-    for (const ch of body + ",") {
-      // A comma or bracket inside a quoted default is part of that default.
+    const chars = [...(body + ",")]
+    for (let i = 0; i < chars.length; i++) {
+      const ch = chars[i]
+      // A comma or bracket inside a quoted default is part of that default; so is a character
+      // a backslash escapes there (`'it\'s'`), as `signatureBody` reads it.
       if (quote) {
-        if (ch === quote) quote = undefined
-        cur += ch
+        if (ch === "\\" && i + 1 < chars.length - 1) cur += ch + chars[++i]
+        else {
+          if (ch === quote) quote = undefined
+          cur += ch
+        }
         continue
       }
       if (ch === "'" || ch === '"') quote = ch
