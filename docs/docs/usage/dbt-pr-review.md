@@ -239,8 +239,15 @@ The action can build these for you with `dbt_prepare` (off by default):
   starts with `-` or `+` or contains `:`, preparation is skipped.
 - **`full`:** also runs `dbt docs generate` for `catalog.json` (complete column
   types). That needs warehouse credentials in the profile.
-- A head or base compile that fails is a warning: the review still runs, and the
-  affected models are listed as not verified.
+- A head or base build that fails (`dbt deps` or the compile) is a warning that
+  names the failing step: the review still runs, and the affected models are
+  listed as not verified. A failed `dbt deps` stops that side's compile, and a
+  failed head build also skips the base build.
+- The preparation runs PR-head code (macros, package installs) before any model
+  credential is set up. The advisory model's key reaches only the review step:
+  through its `env:` (never `$GITHUB_ENV`, which every later step of the job
+  sees) and, for `altimate_api_key`, a config file that is removed when the
+  step ends.
 
 To build them yourself, compile the **merge-base**, not the base branch's tip:
 

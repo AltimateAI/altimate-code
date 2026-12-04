@@ -32,7 +32,7 @@ inputs:
     required: false
     default: "true"
   dbt_prepare:
-    description: "Build the dbt artifacts the full review uses before reviewing. `none` (default): you build them in earlier steps. `compile`: `dbt compile` on the head, and on the PR's merge-base into `target-base/` (equivalence and lineage proofs). `full`: also `dbt docs generate` for `catalog.json` (complete column types). `compile` needs a profile dbt can load, and many adapters connect while compiling; `full` needs warehouse credentials. A failed compile is a warning and the review runs without that side's artifacts."
+    description: "Build the dbt artifacts the full review uses before reviewing. `none` (default): you build them in earlier steps. `compile`: `dbt compile` on the head, and on the PR's merge-base into `target-base/` (equivalence and lineage proofs). `full`: also `dbt docs generate` for `catalog.json` (complete column types). `compile` needs a profile dbt can load, and many adapters connect while compiling; `full` needs warehouse credentials. A failed `dbt deps` or compile is a warning naming the step that failed, and the review runs without that side's artifacts; a failed head build also skips the base build. The step runs before any model credential is set up, so PR code it runs cannot read one."
     required: false
     default: "none"
   dbt_command:
@@ -127,59 +127,10 @@ runs:
       shell: bash
       run: echo "$HOME/.altimate/bin" >> $GITHUB_PATH
 
-    # Configure the OPTIONAL advisory LLM lane. Two mutually-exclusive routes:
-    #   A) altimate_api_key (+ altimate_instance) → hosted altimate model
-    #   B) model (+ model_api_key)               → bring-your-own provider
-    # Neither set → the LLM lane self-disables and the review is deterministic-only.
-    - name: Configure advisory reviewer model + credentials
-      shell: bash
-      env:
-        IN_ALT_KEY: ${{ inputs.altimate_api_key }}
-        IN_ALT_INSTANCE: ${{ inputs.altimate_instance }}
-        IN_ALT_URL: ${{ inputs.altimate_url }}
-        IN_MODEL: ${{ inputs.model }}
-        IN_MODEL_API_KEY: ${{ inputs.model_api_key }}
-      run: |
-        set -euo pipefail
-        if [[ -n "${IN_ALT_KEY:-}" ]]; then
-          # Route A — hosted altimate model (altimate-backend).
-          if [[ -z "${IN_ALT_INSTANCE:-}" ]]; then
-            echo "::error::altimate_api_key is set but altimate_instance is empty — provide the tenant/instance name."
-            exit 1
-          fi
-          umask 077
-          mkdir -p "$HOME/.altimate"
-          # Read the API key from the environment inside the jq program rather
-          # than passing it via --arg: argv is visible to other processes and
-          # is printed verbatim if a user enables ACTIONS_STEP_DEBUG (set -x).
-          jq -nc \
-            --arg url "${IN_ALT_URL:-https://api.myaltimate.com}" \
-            --arg inst "$IN_ALT_INSTANCE" \
-            '{altimateUrl:$url, altimateInstanceName:$inst, altimateApiKey:$ENV.IN_ALT_KEY}' \
-            > "$HOME/.altimate/altimate.json"
-          echo "Advisory lane: hosted altimate model (tenant: $IN_ALT_INSTANCE)."
-        elif [[ -n "${IN_MODEL:-}" ]]; then
-          # Route B — bring-your-own provider/model via inline opencode config.
-          PROVIDER="${IN_MODEL%%/*}"
-          if [[ -n "${IN_MODEL_API_KEY:-}" ]]; then
-            CONTENT=$(jq -nc --arg m "$IN_MODEL" --arg p "$PROVIDER" --arg k "$IN_MODEL_API_KEY" \
-              '{model:$m, provider: {($p): {options: {apiKey:$k}}}}')
-          else
-            CONTENT=$(jq -nc --arg m "$IN_MODEL" '{model:$m}')
-          fi
-          echo "OPENCODE_CONFIG_CONTENT=$CONTENT" >> "$GITHUB_ENV"
-          echo "Advisory lane: bring-your-own model ($IN_MODEL)."
-        elif [[ -n "${IN_MODEL_API_KEY:-}" ]]; then
-          # Guard a likely misconfiguration: a key with no model would be silently
-          # ignored and the lane would disable without explanation.
-          echo "::error::model_api_key is set but model is empty — set \`model\` (e.g. anthropic/claude-sonnet-4-6) or use altimate_api_key."
-          exit 1
-        else
-          echo "Advisory lane: no model/credentials provided — running deterministic-only."
-        fi
-
     # Optional: build the head and base artifacts the full-tier review needs.
-    # Inputs are passed as ENV, never interpolated into the script.
+    # Inputs are passed as ENV, never interpolated into the script. It runs PR-head code
+    # (dbt macros, package installs), so it runs before any model credential exists: no
+    # key is in its environment, in $GITHUB_ENV or on disk.
     - name: Prepare dbt artifacts
       if: inputs.dbt_prepare != 'none'
       shell: bash
@@ -224,11 +175,16 @@ runs:
         REL="$(git -C "$PROJECT" rev-parse --show-prefix)"
         PROFILES=()
         [[ -n "${IN_PROFILES:-}" ]] && PROFILES=(--profiles-dir "$(cd "$PROJECT" && cd "$IN_PROFILES" && pwd)")
+        # Called only as `build … || …`, where bash turns `set -e` off: every step is chained
+        # explicitly. Exit 2: `dbt deps` failed (compile not attempted); 1: the compile failed.
         build() { # $1 = project dir, $2 = target path
           ( cd "$1" || exit 1
-            [[ -f packages.yml || -f dependencies.yml ]] && "${DBT[@]}" deps ${PROFILES[@]+"${PROFILES[@]}"}
-            "${DBT[@]}" compile --target-path "$2" ${PROFILES[@]+"${PROFILES[@]}"} )
+            if [[ -f packages.yml || -f dependencies.yml ]]; then
+              "${DBT[@]}" deps ${PROFILES[@]+"${PROFILES[@]}"} || exit 2
+            fi
+            "${DBT[@]}" compile --target-path "$2" ${PROFILES[@]+"${PROFILES[@]}"} || exit 1 )
         }
+        failed_step() { [[ $1 -eq 2 ]] && echo "dbt deps" || echo "dbt compile"; }
         # The head goes next to the manifest (`manifest_path`); the review reads
         # compiled SQL from that directory's `compiled/` first.
         MANIFEST="${IN_MANIFEST:-target/manifest.json}"
@@ -240,8 +196,10 @@ runs:
           rm -rf "$TARGET/compiled"
         fi
         echo "Compiling the head…"
-        if ! build "$PROJECT" "$TARGET"; then
-          echo "::warning::The head compile failed (dbt may need a warehouse connection to compile); the review runs without compiled artifacts."
+        RC=0
+        build "$PROJECT" "$TARGET" || RC=$?
+        if [[ $RC -ne 0 ]]; then
+          echo "::warning::The head build failed at \`$(failed_step $RC)\` (dbt may need a warehouse connection or package access); the review runs without compiled artifacts."
           exit 0
         fi
         if [[ "$IN_PREPARE" == "full" ]]; then
@@ -279,7 +237,41 @@ runs:
           cp "$PROJECT/profiles.yml" "$WT/$REL/profiles.yml"
         fi
         echo "Compiling the base ($BASE @ ${MB:0:12})…"
-        build "$WT/$REL" "$PROJECT/target-base" || echo "::warning::The base compile failed; equivalence will be marked unverified."
+        RC=0
+        build "$WT/$REL" "$PROJECT/target-base" || RC=$?
+        if [[ $RC -ne 0 ]]; then echo "::warning::The base build failed at \`$(failed_step $RC)\`; equivalence will be marked unverified."; fi
+
+    # Check the OPTIONAL advisory LLM lane inputs. Two mutually-exclusive routes:
+    #   A) altimate_api_key (+ altimate_instance) → hosted altimate model
+    #   B) model (+ model_api_key)               → bring-your-own provider
+    # Neither set → the LLM lane self-disables and the review is deterministic-only.
+    # Nothing is written here: the credentials exist only inside the review step (its `env:`
+    # and a config file removed when it ends), never in $GITHUB_ENV, so no later step sees them.
+    - name: Check advisory reviewer model inputs
+      shell: bash
+      env:
+        HAS_ALT_KEY: ${{ inputs.altimate_api_key != '' }}
+        IN_ALT_INSTANCE: ${{ inputs.altimate_instance }}
+        IN_MODEL: ${{ inputs.model }}
+        HAS_MODEL_API_KEY: ${{ inputs.model_api_key != '' }}
+      run: |
+        set -euo pipefail
+        if [[ "$HAS_ALT_KEY" == "true" ]]; then
+          if [[ -z "${IN_ALT_INSTANCE:-}" ]]; then
+            echo "::error::altimate_api_key is set but altimate_instance is empty — provide the tenant/instance name."
+            exit 1
+          fi
+          echo "Advisory lane: hosted altimate model (tenant: $IN_ALT_INSTANCE)."
+        elif [[ -n "${IN_MODEL:-}" ]]; then
+          echo "Advisory lane: bring-your-own model ($IN_MODEL)."
+        elif [[ "$HAS_MODEL_API_KEY" == "true" ]]; then
+          # Guard a likely misconfiguration: a key with no model would be silently
+          # ignored and the lane would disable without explanation.
+          echo "::error::model_api_key is set but model is empty — set \`model\` (e.g. anthropic/claude-sonnet-4-6) or use altimate_api_key."
+          exit 1
+        else
+          echo "Advisory lane: no model/credentials provided — running deterministic-only."
+        fi
 
     - name: Run dbt PR review
       shell: bash
@@ -298,10 +290,52 @@ runs:
         GITHUB_REPOSITORY: ${{ github.repository }}
         GITHUB_EVENT_PATH: ${{ github.event_path }}
         ALTIMATE_REVIEW_SIGNING_KEY: ${{ inputs.signing_key }}
+        # The advisory lane's credentials: in this step's environment only.
+        IN_ALT_KEY: ${{ inputs.altimate_api_key }}
+        IN_ALT_INSTANCE: ${{ inputs.altimate_instance }}
+        IN_ALT_URL: ${{ inputs.altimate_url }}
+        IN_MODEL: ${{ inputs.model }}
+        IN_MODEL_API_KEY: ${{ inputs.model_api_key }}
       run: |
+        CONF="$HOME/.altimate/altimate.json"
+        SAVED="$CONF.altimate-review-saved"
+        WROTE=0
+        if [[ -n "${IN_ALT_KEY:-}" ]]; then
+          # Route A — hosted altimate model. The config file exists only while this step runs;
+          # one that was there before is put back.
+          umask 077
+          mkdir -p "$HOME/.altimate"
+          if [[ -e "$CONF" ]]; then mv "$CONF" "$SAVED"; fi
+          # Read the API key from the environment inside the jq program rather
+          # than passing it via --arg: argv is visible to other processes and
+          # is printed verbatim if a user enables ACTIONS_STEP_DEBUG (set -x).
+          jq -nc \
+            --arg url "${IN_ALT_URL:-https://api.myaltimate.com}" \
+            --arg inst "$IN_ALT_INSTANCE" \
+            '{altimateUrl:$url, altimateInstanceName:$inst, altimateApiKey:$ENV.IN_ALT_KEY}' \
+            > "$CONF"
+          WROTE=1
+        elif [[ -n "${IN_MODEL:-}" ]]; then
+          # Route B — bring-your-own provider/model via inline opencode config, for this command only.
+          PROVIDER="${IN_MODEL%%/*}"
+          if [[ -n "${IN_MODEL_API_KEY:-}" ]]; then
+            OPENCODE_CONFIG_CONTENT=$(jq -nc --arg m "$IN_MODEL" --arg p "$PROVIDER" \
+              '{model:$m, provider: {($p): {options: {apiKey:$ENV.IN_MODEL_API_KEY}}}}')
+          else
+            OPENCODE_CONFIG_CONTENT=$(jq -nc --arg m "$IN_MODEL" '{model:$m}')
+          fi
+          export OPENCODE_CONFIG_CONTENT
+        fi
+        unset IN_ALT_KEY IN_MODEL_API_KEY
         args=(--mode "$IN_MODE" --manifest "$IN_MANIFEST" --severity "$IN_SEVERITY")
         [[ -n "$IN_PROJECT_DIR" && "$IN_PROJECT_DIR" != "." ]] && args+=(--cwd "$IN_PROJECT_DIR")
         [[ -n "$IN_BASE" ]] && args+=(--base "$IN_BASE")
         [[ -n "$IN_HEAD" ]] && args+=(--head "$IN_HEAD")
         [[ "$IN_POST" == "true" ]] && args+=(--post)
-        altimate review "${args[@]}"
+        STATUS=0
+        altimate review "${args[@]}" || STATUS=$?
+        if [[ "$WROTE" == 1 ]]; then
+          rm -f "$CONF"
+          if [[ -e "$SAVED" ]]; then mv "$SAVED" "$CONF"; fi
+        fi
+        exit $STATUS

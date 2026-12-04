@@ -32,7 +32,26 @@ describe("action: dbt_prepare", () => {
     expect(run).toMatch(/git worktree add[^\n]*\|\| \{ echo "::warning::/)
   })
 
-  test("a mismatched head, an empty dbt_command or a failed head compile never builds the wrong artifacts or fails the job", async () => {
+  test("PR code runs before any credential exists, and the key reaches only the review step's environment", async () => {
+    const action = YAML.parse(await fs.readFile(actionPath, "utf8"))
+    const steps: Array<{ name: string; run?: string; env?: Record<string, string> }> = action.runs.steps
+    const at = (name: string) => steps.findIndex((s) => s.name === name)
+    expect(at("Prepare dbt artifacts")).toBeGreaterThan(-1)
+    expect(at("Prepare dbt artifacts")).toBeLessThan(at("Check advisory reviewer model inputs"))
+    expect(at("Check advisory reviewer model inputs")).toBeLessThan(at("Run dbt PR review"))
+    expect(at("Run dbt PR review")).toBe(steps.length - 1)
+    // Nothing goes to $GITHUB_ENV (which every later step of the job would see); only PATH to $GITHUB_PATH.
+    for (const s of steps) expect(s.run ?? "").not.toContain("GITHUB_ENV")
+    // The secret inputs appear raw only in the review step's `env:`; the check sees whether they are set.
+    const secret = /inputs\.(altimate_api_key|model_api_key)/
+    for (const s of steps) {
+      const raw = Object.values(s.env ?? {}).filter((v) => secret.test(v) && !/!= ''/.test(v))
+      expect({ step: s.name, raw: raw.length }).toEqual({ step: s.name, raw: s.name === "Run dbt PR review" ? 2 : 0 })
+      expect(s.run ?? "").not.toMatch(/\$\{\{/)
+    }
+  })
+
+  test("a mismatched head or a failed head compile never builds the wrong artifacts or fails the job; an empty dbt_command is an error", async () => {
     const action = YAML.parse(await fs.readFile(actionPath, "utf8"))
     const prep = (action.runs.steps as Array<{ name: string; run?: string; env?: Record<string, string> }>).find(
       (s) => s.name === "Prepare dbt artifacts",
@@ -43,7 +62,7 @@ describe("action: dbt_prepare", () => {
     expect(run).toMatch(/\$\{#DBT\[@\]\} -eq 0 \]\]; then echo "::error::/)
     // The head check runs before anything is compiled.
     expect(run.indexOf('"$IN_HEAD^{commit}"')).toBeLessThan(run.indexOf('build "$PROJECT"'))
-    expect(run).toMatch(/if ! build "\$PROJECT" "\$TARGET"; then\n\s*echo "::warning::/)
+    expect(run).toMatch(/build "\$PROJECT" "\$TARGET" \|\| RC=\$\?\n\s*if \[\[ \$RC -ne 0 \]\]; then\n\s*echo "::warning::/)
     expect(run).toContain('cp "$PROJECT/profiles.yml" "$WT/$REL/profiles.yml"')
     expect(action.inputs.dbt_prepare.description).not.toContain("usually works offline")
   })
@@ -73,6 +92,8 @@ describe("action: dbt_prepare, run with a stub dbt", () => {
       [
         "#!/usr/bin/env bash",
         "cmd=$1; shift; tp=target",
+        '[[ -n "${DBT_LOG:-}" ]] && echo "$cmd" >> "$DBT_LOG"',
+        '[[ $cmd == deps && -n "${DEPS_FAIL:-}" ]] && exit 1',
         'while [[ $# -gt 0 ]]; do [[ $1 == --target-path ]] && { tp=$2; shift; }; shift; done',
         '[[ $cmd == compile ]] || exit 0',
         '[[ -n "${DBT_FAIL:-}" ]] && exit 1',
@@ -226,5 +247,102 @@ describe("action: dbt_prepare, run with a stub dbt", () => {
     const failed = await repo("failed")
     expect(prepare(failed, { DBT_FAIL: "1", IN_BASE: "main" }).exitCode).toBe(0)
     expect(await resolve(failed, "target/manifest.json")).toEqual({ head: undefined, base: undefined })
+  })
+
+  test("a failed `dbt deps` stops that side's build and the warning names it", async () => {
+    await fs.mkdir(path.join(tmp, "runner-deps"), { recursive: true })
+    const dir = await repo("deps")
+    await fs.writeFile(path.join(dir, "packages.yml"), "packages: []\n")
+    git(dir, "add", "packages.yml")
+    git(dir, "commit", "-qm", "packages")
+    const log = path.join(tmp, "deps.log")
+    const r = prepare(dir, { DEPS_FAIL: "1", DBT_LOG: log, IN_BASE: "main" })
+    expect(r.exitCode).toBe(0)
+    const out = r.stdout.toString()
+    expect(out).toContain("::warning::The head build failed at `dbt deps`")
+    expect(out).not.toContain("failed at `dbt compile`")
+    // The compile never ran on stale or missing packages.
+    expect((await fs.readFile(log, "utf8")).trim().split("\n")).toEqual(["deps"])
+    expect((await resolve(dir, "target/manifest.json")).head).toBeUndefined()
+    // A failed compile is named as such.
+    const r2 = prepare(dir, { DBT_FAIL: "1", IN_BASE: "main" })
+    expect(r2.stdout.toString()).toContain("::warning::The head build failed at `dbt compile`")
+  })
+})
+
+/** The review step's script with a stub `altimate` that records what it can see. */
+describe("action: the review step keeps the model credentials to itself", () => {
+  let tmp: string
+  let script: string
+  beforeAll(async () => {
+    tmp = await fs.mkdtemp(path.join(os.tmpdir(), "review-step-"))
+    const action = YAML.parse(await fs.readFile(actionPath, "utf8"))
+    script = (action.runs.steps as Array<{ name: string; run?: string }>).find((s) => s.name === "Run dbt PR review")!.run!
+    await fs.mkdir(path.join(tmp, "bin"))
+    await fs.writeFile(
+      path.join(tmp, "bin", "altimate"),
+      [
+        "#!/usr/bin/env bash",
+        'echo "config-content=${OPENCODE_CONFIG_CONTENT:+set}" > "$SEEN"',
+        'echo "model-key-env=${IN_MODEL_API_KEY:+set}${IN_ALT_KEY:+set}" >> "$SEEN"',
+        'echo "conf-file=$([[ -s $HOME/.altimate/altimate.json ]] && jq -r .altimateApiKey $HOME/.altimate/altimate.json)" >> "$SEEN"',
+        "exit ${ALT_EXIT:-0}",
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    )
+  })
+  afterAll(async () => {
+    await fs.rm(tmp, { recursive: true, force: true })
+  })
+
+  const key = () => ["k", "e", "y"].join("") + "-" + Math.random().toString(36).slice(2)
+  function step(home: string, env: Record<string, string>) {
+    const seen = path.join(home, "seen")
+    const ghEnv = path.join(home, "github_env")
+    const r = Bun.spawnSync(["bash", "-eo", "pipefail", "-c", script], {
+      env: {
+        PATH: `${path.join(tmp, "bin")}:${process.env.PATH}`,
+        HOME: home,
+        SEEN: seen,
+        GITHUB_ENV: ghEnv,
+        IN_MODE: "comment",
+        IN_PROJECT_DIR: ".",
+        IN_MANIFEST: "target/manifest.json",
+        IN_SEVERITY: "suggestion",
+        IN_BASE: "",
+        IN_HEAD: "",
+        IN_POST: "false",
+        IN_ALT_KEY: "",
+        IN_ALT_INSTANCE: "",
+        IN_ALT_URL: "",
+        IN_MODEL: "",
+        IN_MODEL_API_KEY: "",
+        ...env,
+      },
+    })
+    return { r, seen: () => fs.readFile(seen, "utf8"), ghEnv }
+  }
+
+  test("bring-your-own model: the config reaches the review command, not $GITHUB_ENV or its environment variables", async () => {
+    const home = await fs.mkdtemp(path.join(tmp, "home-"))
+    const k = key()
+    const { r, seen, ghEnv } = step(home, { IN_MODEL: "anthropic/m", IN_MODEL_API_KEY: k })
+    expect(r.exitCode).toBe(0)
+    expect(await seen()).toBe("config-content=set\nmodel-key-env=\nconf-file=\n")
+    expect(await fs.access(ghEnv).then(() => true, () => false)).toBe(false)
+  })
+
+  test("hosted model: the config file exists only while the review runs; an earlier file is put back; the exit code is kept", async () => {
+    const home = await fs.mkdtemp(path.join(tmp, "home-"))
+    const k = key()
+    const conf = path.join(home, ".altimate", "altimate.json")
+    const { r, seen } = step(home, { IN_ALT_KEY: k, IN_ALT_INSTANCE: "t", ALT_EXIT: "2" })
+    expect(r.exitCode).toBe(2)
+    expect(await seen()).toBe(`config-content=\nmodel-key-env=\nconf-file=${k}\n`)
+    expect(await fs.access(conf).then(() => true, () => false)).toBe(false)
+    await fs.writeFile(conf, '{"mine":true}')
+    expect(step(home, { IN_ALT_KEY: key(), IN_ALT_INSTANCE: "t" }).r.exitCode).toBe(0)
+    expect(await fs.readFile(conf, "utf8")).toBe('{"mine":true}')
   })
 })
