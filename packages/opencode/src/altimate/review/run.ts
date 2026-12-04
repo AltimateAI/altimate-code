@@ -2,7 +2,7 @@ import path from "node:path"
 import { readFile, realpath, stat, access, readdir } from "node:fs/promises"
 import YAML from "yaml"
 import { Installation } from "../../installation"
-import { aiLaneEnabled, headPolicyChanges, loadReviewPolicy, policyHash, resolveRubric } from "./config"
+import { aiLaneEnabled, CANDIDATE_FILES, headPolicyChanges, loadReviewPolicy, policyHash, resolveRubric } from "./config"
 import { SEVERITY_ORDER, type Severity } from "./finding"
 import {
   collectChangedFiles,
@@ -375,9 +375,25 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
     policy.changedInPr = [...new Set([...policy.changedInPr, ...addedHere])]
   }
   const config = policy.config
+  const cwdRel = await repoRelative(gitRoot, opts.cwd, true)
+  if (resolved && cwdRel !== undefined && policy.source === "default" && !policy.changedInPr.length) {
+    // A PR branched before the target branch gained its policy is reviewed under the defaults.
+    for (const rel of CANDIDATE_FILES) {
+      const atTip = await showAtRef(opts.cwd, resolved.ref, path.posix.join(cwdRel, rel)).catch(() => undefined)
+      if (atTip === undefined) continue
+      process.stderr.write(
+        `ℹ️  ${resolved.ref} has a ${rel} that the merge-base (${resolved.sha.slice(0, 10)}) lacks, ` +
+          `so the default policy was applied. Rebase onto ${resolved.ref} to be reviewed under its policy.\n`,
+      )
+      break
+    }
+  }
   if (policy.changedInPr.length) {
     process.stderr.write(
-      `ℹ️  this PR changes .altimate/review (${policy.changedInPr.join(", ")}); the base branch's policy was applied.\n`,
+      `ℹ️  this PR changes .altimate/review (${policy.changedInPr.join(", ")}); ` +
+        (policy.source === "default"
+          ? `the merge-base has no policy, so the default policy was applied.\n`
+          : `the base branch's policy was applied.\n`),
     )
   }
   if (opts.forceTier && config.allowForceTier === false) {

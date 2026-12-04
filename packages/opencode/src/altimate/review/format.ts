@@ -218,7 +218,8 @@ function renderSummaryWith(env: VerdictEnvelope, opts: RenderOptions): string {
 
   if (!env.findings.length) {
     // With a broken run, no findings means not checked, not clean; with files
-    // left unverified it is clean only as far as the checks reached.
+    // left unverified it is clean only as far as the checks reached; a
+    // lint-only run checked less, so its empty result is not an all-clear.
     const unverified = unverifiedFiles(env)
     const hiddenBehind = (env.withheld ?? []).some((w) => w.verdict > 0 || (w.reason !== undefined && w.reason !== "rule_off"))
     lines.push(
@@ -230,7 +231,9 @@ function renderSummaryWith(env: VerdictEnvelope, opts: RenderOptions): string {
           ? "No findings are listed: the findings behind this verdict are hidden (see above)."
           : unverified
           ? `No issues found; ${unverified} file(s) not fully verified (see above).`
-          : "No issues found in the changed dbt models. 🎉",
+          : env.summary.degraded
+            ? "No lint findings in the changed dbt models."
+            : "No issues found in the changed dbt models. 🎉",
       "",
     )
     lines.push(...ledgerBlock(env, Math.max(120, maxChars - [...lines, ...tail].join("\n").length)))

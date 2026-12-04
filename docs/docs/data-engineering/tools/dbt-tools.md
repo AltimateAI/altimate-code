@@ -296,6 +296,8 @@ altimate-dbt deps                  # Manage dependencies
 
 All commands provide friendly error diagnostics with actionable fix suggestions when something goes wrong.
 
+**dbt Fusion.** With `dbtIntegration` set to `fusion` in the altimate-dbt config, no Python and no dbt-core are needed. altimate-dbt looks for a `dbt` whose `dbt --version` reports 2.x: next to the configured Python when that is a path, in `~/.local/bin`, or on `PATH`. Launcher scripts such as asdf or nix shims count. In this mode `altimate-dbt doctor` checks that binary and the project instead of Python and dbt-core.
+
 > **Tip:** In builder mode, the agent prefers `altimate-dbt` over the raw `dbt_run` tool for better error handling and auto-detection.
 
 ---
