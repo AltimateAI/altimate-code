@@ -58,6 +58,9 @@ import { ToolCommand } from "./cli/cmd/tool"
 // altimate_change start — integrations: one-click local integrations command
 import { IntegrationsCommand } from "./cli/cmd/integrations"
 // altimate_change end
+// altimate_change start — apps: connect apps through Dippr
+import { AppsCommand } from "./cli/cmd/apps"
+// altimate_change end
 // altimate_change start — learn: playbook learning loop command
 import { LearnCommand } from "./cli/cmd/learn"
 // altimate_change end
@@ -109,6 +112,7 @@ const CLI_COMMAND_NAMES = new Set([
   "learn",
   "integrations",
   // altimate_change end
+  "apps",
   // registered conditionally below (workspace / local-install builds)
   "link", "workspace", "workspace-serve", "workspace-client",
 ])
@@ -273,6 +277,9 @@ let cli = yargs(args)
   // altimate_change end
   // altimate_change start — integrations: one-click local integrations
   .command(IntegrationsCommand)
+  // altimate_change end
+  // altimate_change start — apps: connect apps through Dippr
+  .command(AppsCommand)
   // altimate_change end
   // altimate_change start — learn: register playbook learning command
   .command(LearnCommand)

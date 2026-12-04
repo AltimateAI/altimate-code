@@ -91,9 +91,10 @@ export namespace AltimateApi {
   }
 
   /** A `${env:NAME}` in the credentials file names a variable that isn't set. */
-  class MissingEnvVar extends Error {}
+  export class MissingEnvVar extends Error {}
 
-  function resolveEnvVars(obj: unknown): unknown {
+  /** Replaces each `${env:NAME}` in the strings of a parsed JSON value; throws MissingEnvVar for an unset one. */
+  export function resolveEnvVars(obj: unknown): unknown {
     if (typeof obj === "string") {
       return obj.replace(/\$\{env:([^}]+)\}/g, (_, envVar) => {
         const value = process.env[envVar]
