@@ -39,6 +39,7 @@ import { isAbsolute, join, relative, resolve } from "path"
 import { parse as parseYaml } from "yaml"
 import { bufferLog } from "./log-buffer"
 import { buildDbtEnv, resolveDbt } from "./dbt-resolve"
+import { fusionDbt } from "./dbt-cli"
 
 const STATE_DIR = join("target", ".altimate-dbt")
 const DECLARATION_FILES = ["packages.yml", "dependencies.yml", "package-lock.yml"] as const
@@ -663,10 +664,17 @@ function runInstallProcess(options: InstallProcess, track: TrackInstaller, forma
   })
 }
 
-/** An installer that shells out to `dbt deps` with the project's resolved dbt binary. */
-export function dbtDepsInstaller(cfg: { pythonPath?: string; projectRoot: string }): (trackInstaller: TrackInstaller) => Promise<void> {
+/**
+ * An installer that shells out to `dbt deps` with the project's dbt: in Fusion mode the dbt Fusion
+ * binary the adapter runs, since resolveDbt takes the first `dbt`, which can be dbt Core or the dbt Cloud CLI.
+ */
+export function dbtDepsInstaller(cfg: {
+  pythonPath?: string
+  projectRoot: string
+  dbtIntegration?: string
+}): (trackInstaller: TrackInstaller) => Promise<void> {
   return async (trackInstaller) => {
-    const dbt = resolveDbt(cfg.pythonPath, cfg.projectRoot)
+    const dbt = cfg.dbtIntegration === "fusion" ? await fusionDbt(cfg) : resolveDbt(cfg.pythonPath, cfg.projectRoot)
     const result = await runInstallProcess({
       command: dbt.path,
       args: ["deps"],

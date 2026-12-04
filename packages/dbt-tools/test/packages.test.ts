@@ -3,7 +3,9 @@ import { spawn, spawnSync } from "child_process"
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "fs"
 import { tmpdir } from "os"
 import { join } from "path"
+import { fusionBinary } from "../src/check"
 import {
+  dbtDepsInstaller,
   ensurePackages,
   PackageLockTimeoutError,
   installPackagesLocked,
@@ -674,5 +676,53 @@ describe("adapter wiring", () => {
     // every process. The behavioural check is test/packages-real-dbt.test.ts.
     const src = readFileSync(join(import.meta.dir, "..", "src", "adapter.ts"), "utf-8")
     expect(src).toMatch(/getInstallDepsOnProjectInitialization:\s*\(\)\s*=>\s*false/)
+  })
+})
+
+describe("the automatic install's dbt", () => {
+  const realFind = fusionBinary.find
+  const override = process.env.ALTIMATE_DBT_PATH
+
+  /** A stand-in `dbt` that records its name and arguments in `<root>/ran`. */
+  function fakeDbt(name: string) {
+    const path = join(root, `${name}-dbt`)
+    writeFileSync(path, `#!/bin/sh\necho "${name} $*" >> "${join(root, "ran")}"\n`, { mode: 0o755 })
+    return path
+  }
+  const ran = () => (existsSync(join(root, "ran")) ? readFileSync(join(root, "ran"), "utf8").trim().split("\n") : [])
+
+  beforeEach(() => {
+    // The first dbt resolveDbt takes: in Fusion mode, a dbt Core or a dbt Cloud CLI.
+    process.env.ALTIMATE_DBT_PATH = fakeDbt("core")
+  })
+  afterEach(() => {
+    fusionBinary.find = realFind
+    if (override === undefined) delete process.env.ALTIMATE_DBT_PATH
+    else process.env.ALTIMATE_DBT_PATH = override
+  })
+
+  test("in Fusion mode, is the dbt Fusion binary the adapter runs", async () => {
+    const fusion = fakeDbt("fusion")
+    fusionBinary.find = async () => ({ path: fusion, version: [2, 0, 12], location: "installer" as const })
+    await dbtDepsInstaller({ projectRoot: root, dbtIntegration: "fusion" })(() => {})
+    expect(ran()).toEqual(["fusion deps"])
+  })
+
+  test("in Fusion mode with no Fusion binary, fails rather than run another dbt", async () => {
+    fusionBinary.find = async () => undefined
+    await expect(dbtDepsInstaller({ projectRoot: root, dbtIntegration: "fusion" })(() => {})).rejects.toThrow(
+      "dbt Fusion was not found",
+    )
+    expect(ran()).toEqual([])
+  })
+
+  test("in other modes, is resolved as before, with no Fusion lookup", async () => {
+    fusionBinary.find = async () => {
+      throw new Error("the Fusion lookup must not run outside Fusion mode")
+    }
+    for (const dbtIntegration of ["core", "corecommand", "cloud", undefined]) {
+      await dbtDepsInstaller({ projectRoot: root, dbtIntegration })(() => {})
+    }
+    expect(ran()).toEqual(["core deps", "core deps", "core deps", "core deps"])
   })
 })
