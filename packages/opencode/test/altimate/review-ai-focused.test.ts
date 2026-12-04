@@ -495,6 +495,7 @@ function gateInput(files: ChangedFile[], aiReview: Parameters<typeof runReview>[
     forceTier: "full" as const,
     getContent,
     generatedAt: "2026-12-04T00:00:00Z",
+    isSymlink: async () => false,
     aiReview,
   }
 }

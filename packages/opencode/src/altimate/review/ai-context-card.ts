@@ -5,7 +5,7 @@
 // sent to the AI reviewer carries a short block of manifest facts the diff does
 // not show — materialization and keys, parents and children, declared columns
 // and their tests, sibling models; for a macro, its callers and adapter variants.
-import { type AiReviewFile, holdsCredentials } from "./ai-review"
+import { type AiReviewFile, screenedText } from "./ai-review"
 import { reportFailure } from "./failure"
 
 /** Manifest facts about one model, snapshot or seed. */
@@ -39,8 +39,9 @@ export interface MacroCard {
   name: string
   /** Models whose `depends_on.macros` include it (at most 10, models changed in the PR first). */
   callers: string[]
-  /** The dispatcher `<base>` and other `<adapter>__<base>` macros, as `name (path)`. */
-  variants: string[]
+  /** The dispatcher `<base>` and other `<adapter>__<base>` macros, each with the project-relative
+   *  file that defines it (screened before the variant is listed; one without a path is not). */
+  variants: Array<{ name: string; path?: string }>
 }
 
 export type ContextCard = { name: string; model: ModelCard } | { name: string; macro: MacroCard }
@@ -66,7 +67,7 @@ function renderOne(card: ContextCard, cap: number): string[] {
     const m = card.macro
     const lines = [`macro \`${m.name}\``]
     if (m.callers.length) lines.push(`callers: ${list(m.callers, cap)}`)
-    if (m.variants.length) lines.push(`variants: ${list(m.variants, cap)}`)
+    if (m.variants.length) lines.push(`variants: ${list(m.variants.map((v) => (v.path ? `${v.name} (${v.path})` : v.name)), cap)}`)
     return lines
   }
   const m = card.model
@@ -113,8 +114,9 @@ interface CardSource {
   modelFiles?(name: string): Promise<string[] | undefined>
 }
 
-/** The screen a model card passes before it is sent: the project root (repo-relative) and the
- *  check on the repo-relative file the card describes (the orchestrator's `AiScreen.pathOk`). */
+/** The screen a card passes before it is sent: the project root (repo-relative) and the check on
+ *  the repo-relative file the card describes (the orchestrator's `AiScreen.pathOk`). Required:
+ *  there is no unscreened card. */
 export interface CardScreen {
   root?: string
   ok(path: string): Promise<boolean>
@@ -124,32 +126,37 @@ export interface CardScreen {
  * Attach a rendered card to each file the manifest knows: models, snapshots and
  * seeds get their own card, macros theirs, a yml or singular test the cards of the
  * models it declares (`patch_path`) or tests (at most 3). Files without facts get none.
- * Pass only the files the lane sends. With `screen`, a model card is sent only when the
- * file it describes passes it (a model whose file is withheld, excluded, credential-named,
- * a symlink or holds key material gets no card), and no card text holding key material is
- * sent. Never throws: a card that cannot be built is left out and its error goes to the job
+ * Pass only the files the lane sends. A model card is sent only when the file it describes
+ * passes `screen` (a model whose file is withheld, excluded, credential-named, a symlink, holds
+ * key material or could not be read gets no card); a name or variant is listed only when every
+ * file it resolves to passes, and one that resolves to no file is left out; no card text holding
+ * key material is sent. Never throws: a card that cannot be built is left out and its error goes to the job
  * log only. Returns how many files' cards could not be built.
  */
-export async function attachContextCards(files: AiReviewFile[], runner: CardSource, screen?: CardScreen): Promise<number> {
-  const prefix = screen?.root ? screen.root.replace(/^\.?\/+/, "").replace(/\/+$/, "") + "/" : ""
+export async function attachContextCards(files: AiReviewFile[], runner: CardSource, screen: CardScreen): Promise<number> {
+  if (typeof screen?.ok !== "function") throw new Error("attachContextCards needs a screen")
+  const prefix = screen.root ? screen.root.replace(/^\.?\/+/, "").replace(/\/+$/, "") + "/" : ""
+  /** The screen's answer, `false` for anything but `true` or a check that throws. */
+  const passes = (p: string) => Promise.resolve().then(() => screen.ok(p)).then((v) => v === true, () => false)
   /** The model card's own file passes the screen (the lane file itself when the node names none). */
   const cardOk = async (model: ModelCard, own?: string) => {
-    if (!screen) return true
-    const p = model.path ? prefix + model.path.replace(/\\/g, "/").replace(/^\.?\/+/, "") : own
-    return !!p && (await screen.ok(p))
+    const p = typeof model.path === "string" && model.path ? repoPath(model.path) : own
+    return !!p && (await passes(p))
   }
   /** A repo-relative path for a manifest (project-relative) one. */
   const repoPath = (p: string) => prefix + p.replace(/\\/g, "/").replace(/^\.?\/+/, "")
-  // Names a card lists (parents, children, siblings, callers) only when none of their files is
-  // withheld: a model the screen refuses is not named either. A name without a manifest file
-  // (a source) stays.
+  // Names a card lists (parents, children, siblings, callers) only when every file the manifest
+  // gives for them passes the screen (a source's is its yml). A name the lookup cannot resolve
+  // (no lookup, a failed one, or no file) is left out.
   const nameOkCache = new Map<string, Promise<boolean>>()
   const nameOk = (name: string) => {
-    if (!screen || !runner.modelFiles) return Promise.resolve(true)
     let hit = nameOkCache.get(name)
     if (!hit) {
       hit = (async () => {
-        for (const p of (await runner.modelFiles!(name)) ?? []) if (!(await screen.ok(repoPath(p)))) return false
+        if (typeof runner.modelFiles !== "function") return false
+        const found: unknown = await runner.modelFiles(name).catch(() => undefined)
+        if (!Array.isArray(found) || !found.length) return false
+        for (const p of found) if (typeof p !== "string" || !p || !(await passes(repoPath(p)))) return false
         return true
       })()
       nameOkCache.set(name, hit)
@@ -166,11 +173,9 @@ export async function attachContextCards(files: AiReviewFile[], runner: CardSour
     children: await shown(m.children),
     siblings: await shown(m.siblings),
   })
-  // A variant is listed as `name (path)`: its file passes the screen.
-  const variantOk = async (v: string) => {
-    const path = /\(([^()]+)\)$/.exec(v)?.[1]
-    return !screen || !path || (await screen.ok(repoPath(path)))
-  }
+  // A variant is listed only when the file the runner gives for it passes the screen.
+  const variantOk = async (v: { name: string; path?: string }) =>
+    typeof v?.path === "string" && !!v.path && (await passes(repoPath(v.path)))
   const screenMacro = async (m: MacroCard): Promise<MacroCard> => {
     const variants = await Promise.all(m.variants.map(variantOk))
     return { ...m, callers: await shown(m.callers), variants: m.variants.filter((_, i) => variants[i]) }
@@ -210,7 +215,7 @@ export async function attachContextCards(files: AiReviewFile[], runner: CardSour
         return []
       })
       const text = renderContextCard(cards)
-      if (text && !holdsCredentials(text)) f.card = text
+      if (text && screenedText(text)) f.card = text
     }),
   )
   return failed

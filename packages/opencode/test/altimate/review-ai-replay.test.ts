@@ -45,6 +45,7 @@ function evidence(): AiVerifyEvidence {
   const head = "select order_id,\n  coalesce(amount_cents, 0) / 100 as amount,\nfrom {{ ref('stg_orders') }}"
   return {
     files: [FILE],
+    isSymlink: async () => false,
     addedLines: new Map([["models/fct.sql", new Set([11])]]),
     prTitle: "Fix revenue rounding",
     runner: { graphParents: async () => [], downstreamModels: async () => [] } as any,

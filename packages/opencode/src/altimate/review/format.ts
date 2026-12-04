@@ -886,6 +886,7 @@ const NOT_SENT_REASON = {
   symlink: "a symlink",
   credential_name: "a credential file name",
   key_material: "key material in the file",
+  not_screened: "could not be screened (read or link check failed)",
 } as const
 const ledgerPath = (p: string) =>
   p.length > LEDGER_PATH_MAX ? `${clipUnits(p, 40)}…${tailUnits(p, LEDGER_PATH_MAX - 41)}` : p

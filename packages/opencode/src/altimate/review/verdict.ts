@@ -420,11 +420,12 @@ export const VerdictEnvelope = z.object({
       /** Sendable files the coverage quotas kept from the model (the deterministic lanes are unaffected). */
       unsent: z.array(z.string()).optional(),
       /** Changed files never sent to the AI provider: a symlink (working tree), a file renamed from a
-       *  credential name, or content holding key material. The deterministic lanes are unaffected. */
+       *  credential name, content holding key material, or a file whose read or link check failed
+       *  (`not_screened`). The deterministic lanes are unaffected. */
       notSent: z.array(z.string()).optional(),
       /** The same files, each with the fixed reason it was withheld. */
       notSentReasons: z
-        .array(z.object({ path: z.string(), reason: z.enum(["symlink", "credential_name", "key_material"]) }))
+        .array(z.object({ path: z.string(), reason: z.enum(["symlink", "credential_name", "key_material", "not_screened"]) }))
         .optional(),
       /** Reviewed files the model saw cut to fit: the not-posted list does not apply to them. */
       truncated: z.array(z.string()).optional(),

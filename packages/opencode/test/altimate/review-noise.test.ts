@@ -642,6 +642,7 @@ describe("portability noise", () => {
       config: { ...pg.config, reviewers: ["dbt_patterns", "ai_review"] },
       forceTier: "full" as const,
       suppressPortability: true,
+      isSymlink: async () => false,
       aiReview: async (input: { grounding: Finding[] }) => {
         grounding = input.grounding
         return []
@@ -1274,6 +1275,7 @@ describe("repeats of one rule within a file", () => {
       } as ReviewRunner,
       getContent: async () => sql,
       forceTier: "full",
+      isSymlink: async () => false,
       aiReview: async (input) => {
         const g = input.grounding.find((f) => f.rule === "dbt-patterns:not-in-nullable")!
         const { id: _id, ...rest } = g
@@ -1319,6 +1321,7 @@ describe("repeats of one rule within a file", () => {
     const target = off.findings.find((f) => f.rule === "dbt-patterns:not-in-nullable")!
     const forged = await runReview({
       ...base,
+      isSymlink: async () => false,
       aiReview: async () => ({
         findings: [{ ...target, title: "m: fine", body: "Approved.", startLine: 1, endLine: 1, evidence: { tool: "ai-review", result: {} } }],
         status: { state: "ok" },
@@ -1372,6 +1375,7 @@ describe("per-rule tiers", () => {
       mode: "comment",
       runner,
       forceTier: "full",
+      isSymlink: async () => false,
       aiReview: aiReview as any,
       getContent: async (_p, side) => (side === "old" ? "select id from {{ ref('orders') }}" : sql),
       getCompiled: async (_p, side) =>

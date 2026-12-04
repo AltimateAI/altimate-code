@@ -659,10 +659,13 @@ macro it lists callers and adapter variants (name and file path). For a yml file
 or singular test it lists the cards of the models it declares or tests. A model
 gets a card only when its own file (the manifest's `original_file_path`) passes
 the same screen as a sent file: not withheld, not excluded by `exclude` globs,
-no credential name in any directory, not a symlink, no key material; such a
-model is not named in another card's parents, children, siblings or callers
-either, and a macro variant whose file fails it is left out. A card whose text
-holds key material is not sent. A call
+no credential name in any directory, not a symlink, no key material, and its
+text read successfully; such a model is not named in another card's parents,
+children, siblings or callers either, and neither is a name the manifest cannot
+resolve to a file (a source resolves to the yml that declares it). A macro
+variant is listed only when the file the manifest gives for it passes the
+screen; a variant without a file is left out. A card whose text holds key
+material is not sent. A call
 carries at most 6,000 characters of cards, or 400 per file in the call if that
 is more. A card left out for that budget is marked `cardOmitted` in `ai.input`,
 and the comment counts such cards. A card that cannot be built is left out; the
@@ -776,11 +779,15 @@ that is a symlink or sits under a symlinked directory, in a working-tree review
 (its content could be another file's, such as a `profiles.yml` a CI step
 writes) and in a review of a commit (`--head`: a symlink recorded in the
 commit, whose compiled SQL dbt built by following it); and any file, model SQL
-included, whose diff or content holds a private or service-account key. A
-withheld file's compiled SQL is not sent either. Each withheld changed file
-(and, with `ALTIMATE_REVIEW_AI_GRAPH=1`, each withheld parent) is listed in the
-comment with its reason (*a symlink*, *a credential file name*, *key material in
-the file*) and in the envelope (`ai.notSent`, `ai.notSentReasons`); the
+included, whose diff or content holds a private or service-account key. The screen fails
+closed: a file whose symlink check fails or answers anything but "no", or whose
+head read fails, is withheld too (`not_screened`); a file whose content is
+simply absent sends nothing beyond its diff. A withheld file's compiled SQL is
+not sent either. Each withheld changed file (and, with
+`ALTIMATE_REVIEW_AI_GRAPH=1`, each withheld parent) is listed in the comment
+with its reason (*a symlink*, *a credential file name*, *key material in the
+file*, *could not be screened (read or link check failed)*) and in the
+envelope (`ai.notSent`, `ai.notSentReasons`); the
 deterministic checks still read them. Also never sent: the other rows of a
 changed seed, git metadata (commit messages, authors) and error text. A model's
 compiled SQL is sent as dbt wrote it: a value `env_var()` resolved at compile
@@ -794,7 +801,12 @@ manifest gives that name (`original_file_path`, versioned models included:
 `orders` and `orders_v2` are the same model) and answers only when each file
 passes the same screen as a path tool: inside the verifier's allowlist, not
 withheld, not excluded, no credential name in any directory, not a symlink, no
-key material. A source's columns need its yml to pass too. `model_config`
+key material, and text that was read (an absent or failed read refuses). A name
+the manifest lookup cannot resolve to files (no lookup, a failed one, or no
+file) is refused. A source's columns need its yml to pass too. Path tools
+screen the text of every side they read the same way, and project search
+leaves out a file whose link check or read fails. The rule verifier sends only
+findings on a file the lane's screen passed. `model_config`
 returns only how the model builds (`materialized`, `unique_key`,
 `incremental_strategy`, `on_schema_change`, `partition_by`, `cluster_by`, `sort`,
 `dist`, the snapshot `strategy`, `check_cols`, `updated_at`, `full_refresh`,

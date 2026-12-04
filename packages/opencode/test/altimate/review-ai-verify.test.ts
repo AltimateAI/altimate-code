@@ -164,6 +164,7 @@ describe("wiring", () => {
       )
       const evidence = {
         files: [],
+        isSymlink: async () => false,
         runner: {} as any,
         addedLines: new Map(),
         readFile: async () => undefined,
@@ -585,10 +586,12 @@ function evidence(over: Partial<AiVerifyEvidence> = {}): AiVerifyEvidence {
   const heads: Record<string, string> = {
     "models/fct.sql": "select order_id,\n  coalesce(amount_cents, 0) / 100 as amount,\nfrom {{ ref('stg_orders') }}",
     "models/stg_orders.sql": "select id as order_id, amount_cents from raw.orders",
+    "models/rpt_revenue.sql": "select\n  order_id,\n  sum(amount)\nfrom {{ ref('fct') }}",
   }
   return {
     dialect: "snowflake",
     files: [FILE],
+    isSymlink: async () => false,
     addedLines: new Map([["models/fct.sql", ADDED]]),
     prTitle: "Fix revenue rounding",
     prBody: "Divide cents by 100.",
@@ -598,6 +601,9 @@ function evidence(over: Partial<AiVerifyEvidence> = {}): AiVerifyEvidence {
       },
       async downstreamModels() {
         return [{ name: "rpt_revenue", path: "models/rpt_revenue.sql" }]
+      },
+      async modelFiles(name: string) {
+        return { fct: ["models/fct.sql"], stg_orders: ["models/stg_orders.sql"], rpt_revenue: ["models/rpt_revenue.sql"] }[name]
       },
       async columnLineage(sql: string) {
         return sql.includes("amount_cents from raw")
@@ -1084,7 +1090,7 @@ describe("runAiVerify: the bounded tool loop", () => {
     const defs = verifierTools(evidence())
     expect(await defs.grep_project.run({ pattern: "a" })).toBe("not available: pattern needs at least 2 characters")
     expect(await defs.equivalence.run({ path: "models/fct.sql" })).toBe(
-      "not available: models/fct.sql has no compiled base SQL",
+      "not available: models/fct.sql does not exist on that side",
     )
     expect(await defs.grain.run({ path: "models/fct.sql" })).toBe("not available: grain analysis unavailable")
   })
@@ -1336,6 +1342,7 @@ describe("decisions[]: offline re-triage from one run's envelope", () => {
       forceTier: "full",
       getContent: async () => "select 1",
       generatedAt: "2026-11-17T00:00:00Z",
+      isSymlink: async () => false,
       aiReview: async () => ({ findings: [], status: { state: "ok", verifier: status } }),
     })
     const decisions = env.ai!.verifier!.decisions!

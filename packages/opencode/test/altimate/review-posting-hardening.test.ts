@@ -672,6 +672,7 @@ describe("AI lane coverage", () => {
       runner: runner(),
       getContent: async () => "code\nNL\n",
       forceTier: "full",
+      isSymlink: async () => false,
       aiReview,
     })
   const notReviewed = (env: VerdictEnvelope) => (env.scope?.notReviewed ?? []).some((e) => e.path === seed.path && /^no checks run/.test(e.reason))

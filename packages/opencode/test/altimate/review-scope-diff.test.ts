@@ -413,6 +413,7 @@ describe("layout dirs outside the project root (shared macros in a monorepo)", (
       } as unknown as ReviewRunner,
       getContent: async (f, side) => (side === "old" ? undefined : f.endsWith("x.sql") ? "{% macro x() %}1{% endmacro %}\n" : "select 1 as id\n"),
       getCompiled: async () => undefined,
+      isSymlink: async () => false,
       aiReview: async (input) => {
         aiPaths = input.files.map((f) => ({ path: f.path, kind: f.kind }))
         return { findings: [], status: { state: "ok" } }

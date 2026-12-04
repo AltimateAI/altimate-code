@@ -11,7 +11,7 @@
 import { Provider } from "@/provider/provider"
 import { Log } from "@/altimate/util/log"
 import type { Finding } from "./finding"
-import { maskForAi } from "./ai-review"
+import { maskForAi, mayHoldCredentials } from "./ai-review"
 import { inertEvidence, runAiVerify, type AiVerifyEvidence, type RuleBatchRecord, type RuleVerdict, type VerifierLlm, type VerifyDeps } from "./ai-verify"
 import { reportFailure } from "./failure"
 
@@ -90,7 +90,18 @@ export async function runRuleVerify(input: RuleVerifyInput, deps: RuleVerifyDeps
   const cap = Number.isInteger(max) && max > 0 ? max : RULE_VERIFY_MAX_FINDINGS
   // Warnings first: they are the ones that can reach the warning-pattern threshold.
   const rank = (f: Finding) => (f.severity === "warning" ? 1 : 0)
-  const sent = [...input.findings].sort((a, b) => rank(b) - rank(a)).slice(0, cap)
+  // Only findings on a file the lane's screen passed (one of the evidence's files, not withheld or
+  // excluded, no credential name) are sent; the rest are posted unverified.
+  const screened = new Set(input.evidence.files.map((f) => f.path))
+  const eligible = input.findings.filter(
+    (f) =>
+      screened.has(f.file) &&
+      !mayHoldCredentials(f.file) &&
+      !input.evidence.withheld?.has(f.file) &&
+      !input.evidence.excluded?.(f.file),
+  )
+  if (!eligible.length) return skippedRuleVerifier("no rule finding is on a file the AI screen passed", n)
+  const sent = [...eligible].sort((a, b) => rank(b) - rank(a)).slice(0, cap)
   log.info("verifying rule findings", { findings: sent.length, total: n })
   const v = await runAiVerify(
     { findings: sent.map(masked), grounding: input.grounding, evidence: input.evidence, model, rulesOnly: true },

@@ -341,6 +341,7 @@ function laneRun(over: Partial<Orch.OrchestrateInput> = {}, extraModels = 0) {
     generatedAt: "2026-12-04T00:00:00Z",
     aiSwitches: { coverage: true, focused: true, contextCard: true, verify: true, otherFiles: true, pythonFiles: true },
     aiVerify: true,
+    isSymlink: async () => false,
     aiReview: runAiReview,
     ...over,
   })
@@ -522,6 +523,7 @@ describe("inline budget: deterministic findings keep their slots", () => {
       forceTier: "full",
       getContent: async () => "a\nb\nc\n",
       generatedAt: "2026-12-04T00:00:00Z",
+      isSymlink: async () => false,
       aiReview: async () => ({
         findings: [99999, 3].map((line) =>
           makeFinding({
@@ -605,7 +607,7 @@ describe("planted marker: this lane's failure text reaches only the job log", ()
     }
   })
 
-  test("an opt-in file cannot be read: it is still sent by its diff; the error is logged only", async () => {
+  test("an opt-in file cannot be read: it is not sent (not screened), listed with the fixed reason; the error is logged only", async () => {
     const cap = stubModel()
     const env = await check(() =>
       laneRun({
@@ -617,7 +619,8 @@ describe("planted marker: this lane's failure text reaches only the job log", ()
         },
       }),
     )
-    expect(cap.finder.join("\n")).toContain("airflow/dags/load.py")
+    expect(cap.finder.join("\n")).not.toContain("airflow/dags/load.py")
+    expect(env.ai?.notSentReasons).toContainEqual({ path: "airflow/dags/load.py", reason: "not_screened" })
     expect(env.ai?.state).toBe("ok")
   })
 
@@ -742,6 +745,7 @@ describe("the same commit gives the same review (P12)", () => {
           const i = Number(/m(\d+)\.sql$/.exec(p)?.[1] ?? 0)
           return side === "old" ? `select ${i} as id` : `select ${i + 1} as id, now() as t`
         },
+        isSymlink: async () => false,
         aiReview: runAiReview,
       })
     }

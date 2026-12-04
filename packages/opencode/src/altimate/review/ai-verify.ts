@@ -30,6 +30,7 @@ import {
   mayHoldCredentials,
   oneLinePath,
   promptPathList,
+  screenedText,
   seedDiffExcerpt,
   streamUsage,
   untilAborted,
@@ -70,8 +71,9 @@ export interface AiVerifyEvidence {
    *  undefined when the search failed (git error, timeout). */
   grepFiles?(pattern: string, files: string[]): Promise<Array<{ path: string; line: number; text: string }> | undefined>
   /** Whether a repo-relative path is a symlink or sits under one (working tree, or tree mode
-   *  120000 at the head commit): a symlink is never read. */
-  isSymlink?(path: string): Promise<boolean>
+   *  120000 at the head commit): a symlink is never read. A check that throws or answers
+   *  anything but `false`, or no checker at all, refuses the path. */
+  isSymlink(path: string): Promise<boolean>
   /** Paths whose content may never reach the provider (the orchestrator's `aiScreen`: withheld
    *  files and the old path of a withheld rename). No tool reads, searches or describes them. */
   withheld?: ReadonlySet<string>
@@ -911,6 +913,26 @@ const json = (v: unknown) => JSON.stringify(v)
 /** A read that threw (told apart from a file absent on that side). */
 const FAILED_READ = Symbol("failed read")
 
+/** Whether `path` must be refused as a link: a link, a check that throws or answers anything but
+ *  `false`, or no checker. */
+async function linkRefused(ev: Pick<AiVerifyEvidence, "isSymlink">, path: string): Promise<boolean> {
+  if (typeof ev.isSymlink !== "function") return true
+  try {
+    return (await ev.isSymlink(path)) !== false
+  } catch {
+    return true
+  }
+}
+
+/** A file's text on one side, `FAILED_READ` for a read that throws. Never throws. */
+async function readText(ev: Pick<AiVerifyEvidence, "readFile">, path: string, side: "old" | "new"): Promise<unknown> {
+  try {
+    return await ev.readFile(path, side)
+  } catch {
+    return FAILED_READ
+  }
+}
+
 /** Model config keys a tool may return: how the model builds, never hooks, `meta`, `grants`,
  *  `vars` or any other free-form key. */
 const CONFIG_KEYS = [
@@ -1088,13 +1110,29 @@ export function verifierTools(
 ): Record<string, VerifyTool> {
   const paths = verifierPaths(ev, graph)
   const sideOf = (side: unknown) => (side === "old" ? "old" : "new") as "old" | "new"
-  /** A path the tools may read on `side`, or the refusal to return. */
-  const allowed = async (p: unknown, side: "old" | "new"): Promise<{ path: string } | { refusal: string }> => {
+  /** A path the tools may read on `side`, or the refusal to return: in scope, not a link (or a
+   *  link check that failed), and its text on each side the tool reads screened (`screenedText`):
+   *  a side that is absent, is not text or holds key material refuses the path; a read that
+   *  throws fails the call. */
+  const allowed = async (
+    p: unknown,
+    side: "old" | "new",
+    sides: Array<"old" | "new"> = [side],
+  ): Promise<{ path: string; text: Partial<Record<"old" | "new", string>> } | { refusal: string }> => {
     const path = paths.resolve(p)
     if (!path) return { refusal: scope }
     if (side === "old" && !paths.oldSideOk(path)) return { refusal: NA("the old side is readable for dbt models, macros, tests and yml only") }
-    if (ev.isSymlink && (await ev.isSymlink(path))) return { refusal: scope }
-    return { path }
+    if (await linkRefused(ev, path)) return { refusal: scope }
+    const read: Partial<Record<"old" | "new", string>> = {}
+    for (const s of sides) {
+      // A read that throws fails the tool call (`runToolCall`: fixed text, error to the job log).
+      const text: unknown = await ev.readFile(path, s)
+      if (text === undefined) return { refusal: NA(`${path} does not exist on that side`) }
+      if (typeof text !== "string") return { refusal: NA(`${path} could not be screened and is not readable`) }
+      if (holdsCredentials(text)) return { refusal: NA(`${path} holds a key and is not readable`) }
+      read[s] = text
+    }
+    return { path, text: read }
   }
   /** The one screen for a file a tool describes by name, the same as the path tools': in scope
    *  and not withheld or excluded (`resolve`, exact path), no credential name in any directory,
@@ -1102,20 +1140,23 @@ export function verifierTools(
   const fileOk = async (p: string): Promise<boolean> => {
     const want = cleanPath(p)
     if (!want || paths.resolve(want) !== want || mayHoldCredentials(want)) return false
-    if (ev.isSymlink && (await ev.isSymlink(want))) return false
-    const text: string | undefined | typeof FAILED_READ = await ev.readFile(want, "new").catch(() => FAILED_READ)
-    return typeof text !== "symbol" && !holdsCredentials(text)
+    if (await linkRefused(ev, want)) return false
+    // Only text that was read and screened passes: absent, failed or non-string content does not.
+    return screenedText(await readText(ev, want, "new"))
   }
   /** Every repo-relative file a model name can mean: the manifest's `original_file_path` of each
-   *  node with that name or versioned name, and the lane's or graph's file of that name. */
+   *  node with that name or versioned name, and the lane's or graph's file of that name. Empty
+   *  (so refused) when the manifest lookup is missing, fails or knows no file for the name. */
   const filesOf = async (name: string): Promise<string[]> => {
-    const fromManifest = (await ev.runner.modelFiles?.(name)) ?? []
+    if (typeof ev.runner.modelFiles !== "function") return []
+    const fromManifest: unknown = await ev.runner.modelFiles(name).catch(() => undefined)
+    if (!Array.isArray(fromManifest) || !fromManifest.length || fromManifest.some((p) => typeof p !== "string")) return []
     const known = [
       ...ev.files.filter((f) => f.model === name).map((f) => f.path),
       ...graph.parents.filter((x) => x.name === name).map((x) => x.path),
       ...graph.downstream.filter((d) => d.name === name).map((d) => d.path),
     ]
-    const all = [...fromManifest.map((p) => paths.root + p.replace(/^\.?\/+/, "")), ...known]
+    const all = [...(fromManifest as string[]).map((p) => paths.root + p.replace(/^\.?\/+/, "")), ...known]
     return [...new Set(all.map(cleanPath).filter((p): p is string => !!p))]
   }
   /** A refusal unless a model name resolves to files and every one passes `fileOk`. */
@@ -1145,7 +1186,7 @@ export function verifierTools(
   }
   const side = z.enum(["old", "new"]).optional().describe("old=base, new=head (default)")
   const scope = NA("outside review scope (the dbt files under review, their dbt parents and direct downstream models only)")
-  const noKey = (text: string | undefined) => (holdsCredentials(text) ? undefined : text)
+  const noKey = (text: unknown) => (screenedText(text) ? text : undefined)
 
   return {
     read_file: {
@@ -1165,8 +1206,8 @@ export function verifierTools(
         }
         const a = await allowed(path, s)
         if ("refusal" in a) return a.refusal
-        const raw = await ev.readFile(a.path, s)
-        if (holdsCredentials(raw)) return NA(`${a.path} holds a key and is not readable`)
+        // The text `allowed` read and screened: no second read.
+        const raw = a.text[s]
         // A PR test in Python is an opt-in file: masked as strictly as the lane masks one.
         const text = paths.headOnly.has(a.path) && /\.py$/i.test(a.path) ? maskOptInFile(raw) : raw
         return numberedSlice(text, start as number, end as number) ?? NA(`${a.path} does not exist on that side`)
@@ -1194,7 +1235,7 @@ export function verifierTools(
         const refused = await modelRefusal(name)
         if (refused) return refused
         const path = modelPath(name)
-        const sql = path && !(ev.isSymlink && (await ev.isSymlink(path))) ? noKey(await ev.compiledSql(path, "new")) : undefined
+        const sql = path && !(await linkRefused(ev, path)) ? noKey(await ev.compiledSql(path, "new")) : undefined
         const lineage = sql && ev.runner.columnLineage ? await ev.runner.columnLineage(sql, ev.dialect ?? "") : []
         const columns = [...new Set(lineage.map((e) => e.target).filter(Boolean))]
         const contract = (await ev.runner.modelConsumers?.(name))?.contractColumns ?? []
@@ -1265,7 +1306,7 @@ export function verifierTools(
       description: "Whether a changed model's SQL is equivalent before and after the PR.",
       input: z.object({ path: z.string() }),
       async run({ path }) {
-        const a = await allowed(path, "old")
+        const a = await allowed(path, "old", ["old", "new"])
         if ("refusal" in a) return a.refusal
         const [oldSql, newSql] = await Promise.all([ev.compiledSql(a.path, "old"), ev.compiledSql(a.path, "new")])
         if (!oldSql || !newSql) return NA(`${a.path} has no compiled ${oldSql ? "head" : "base"} SQL`)
@@ -1299,21 +1340,17 @@ export function verifierTools(
         let files = all.filter(
           (p) => paths.grepOk(p) && (!re || re.test(p) || (paths.root && p.startsWith(paths.root) && re.test(p.slice(paths.root.length)))),
         )
-        if (ev.isSymlink) {
-          const links = await Promise.all(files.map((p) => ev.isSymlink!(p)))
-          files = files.filter((_, i) => !links[i])
-        }
+        // A link, or a file whose link check fails (or has no checker), is not searched.
+        const links = await Promise.all(files.map((p) => linkRefused(ev, p)))
+        files = files.filter((_, i) => !links[i])
         if (!files.length) return "no matches (no dbt file matches the glob)"
         const hits = await ev.grepFiles(String(pattern), files)
         if (!hits) return NA("the search failed (git error or timeout); this is not evidence of absence")
         // A file whose text holds key material is left out whole, not line by line.
         const hitFiles = [...new Set(hits.map((h) => h.path))].filter((p) => files.includes(p))
         const keyed = new Set<string>()
-        // A file whose read fails cannot be screened: left out like a keyed one.
-        for (const p of hitFiles) {
-          const text: string | undefined | typeof FAILED_READ = await ev.readFile(p, "new").catch(() => FAILED_READ)
-          if (typeof text === "symbol" || holdsCredentials(text)) keyed.add(p)
-        }
+        // A file whose read fails, is absent or is not text cannot be screened: left out like a keyed one.
+        for (const p of hitFiles) if (!screenedText(await readText(ev, p, "new"))) keyed.add(p)
         const shown = hits.filter(
           (h) => files.includes(h.path) && !keyed.has(h.path) && !/PRIVATE KEY|^\s*[A-Za-z0-9+/=]{48,}\s*$/.test(h.text),
         )

@@ -74,6 +74,7 @@ async function aiInputFor(changed: ChangedFile[]): Promise<AiReviewInput | undef
     runner,
     getContent: async (f, side) => (side === "old" ? undefined : FILES[f]),
     generatedAt: "2026-11-14T00:00:00Z",
+    isSymlink: async () => false,
     aiReview: async (input) => {
       seen = input
       return { findings: [], status: { state: "ok" } }
@@ -131,6 +132,7 @@ describe("files sent to the advisory AI lane", () => {
       mode: "comment",
       runner,
       getContent: async (f, side) => (side === "old" ? undefined : files[f]),
+      isSymlink: async () => false,
       aiReview: async (input) => {
         seen = input
         return { findings: [], status: { state: "ok" } }
@@ -162,6 +164,7 @@ describe("files sent to the advisory AI lane", () => {
         getContent: async (f, side) => (side === "old" ? undefined : FILES[f]),
         generatedAt: "2026-11-14T00:00:00Z",
         forceTier: "full",
+        isSymlink: async () => false,
         aiReview: async () => ({
           findings: [
             makeFinding({
@@ -198,6 +201,7 @@ describe("files sent to the advisory AI lane", () => {
       getContent: async () => undefined,
       generatedAt: "2026-11-14T00:00:00Z",
       forceTier: "full",
+      isSymlink: async () => false,
       aiReview: async () => ({ findings: [], status: { state: "ok" } }),
     })
     expect(env.scope?.notReviewed?.map((e) => e.path)).toEqual(["seeds/s20.csv"])
@@ -218,6 +222,7 @@ describe("files sent to the advisory AI lane", () => {
         getContent: async () => undefined,
         generatedAt: "2026-11-14T00:00:00Z",
         forceTier: "full",
+        isSymlink: async () => false,
         aiReview: async () => ({ findings: [], status: { state: "ok" } }),
       })
       expect(env.scope?.notReviewed ?? []).toEqual([])
@@ -237,6 +242,7 @@ describe("files sent to the advisory AI lane", () => {
       getContent: async (f, side) => (side === "old" ? undefined : FILES[f]),
       generatedAt: "2026-11-14T00:00:00Z",
       forceTier: "full",
+      isSymlink: async () => false,
       aiReview: async () => ({ findings: [], status: { state: "ok", reason: "1 of 2 calls failed: timed out" } }),
     })
     const md = renderSummary(env)
@@ -260,6 +266,7 @@ describe("files sent to the advisory AI lane", () => {
       getContent: async (f, side) => (side === "old" ? undefined : FILES[f]),
       generatedAt: "2026-11-14T00:00:00Z",
       prFiles: ["models/marts/m.sql", "secrets/key.sql", "target/run/m.sql", "tests/unit/test_m.py"],
+      isSymlink: async () => false,
       aiReview: async (input) => {
         seen = input
         return { findings: [], status: { state: "ok" } }
@@ -405,6 +412,7 @@ describe("graph context: the changed files' unchanged dbt parents", () => {
         forceTier: "full",
         getContent: async (f, side) => (side === "old" ? undefined : f === "models/stg.sql" ? "select id from raw" : FILES[f]),
         generatedAt: "2026-11-14T00:00:00Z",
+        isSymlink: async () => false,
         aiReview: async (input) => {
           seen = input
           return { findings: [], status: { state: "ok" } }
@@ -437,6 +445,7 @@ describe("graph context and seeds", () => {
       getContent: async (f, side) =>
         side === "old" ? undefined : f === "seeds/people.csv" ? "id,email\n1,a@example.com\n2,b@example.com\n" : FILES[f],
       generatedAt: "2026-11-14T00:00:00Z",
+      isSymlink: async () => false,
       aiReview: async (input) => {
         seen = input
         return { findings: [], status: { state: "ok" } }
@@ -501,6 +510,7 @@ describe("token and cost accounting", () => {
       getContent: async (f, side) => (side === "old" ? undefined : FILES[f]),
       generatedAt: "2026-11-14T00:00:00Z",
       forceTier: "full",
+      isSymlink: async () => false,
       aiReview: async () => ({ findings: [], status }),
     })
     expect(env.ai).toMatchObject({ tokens: status.tokens, cost: 0.0123, calls: 2 })
@@ -547,6 +557,7 @@ describe("verifier evidence (opt-in)", () => {
       ...(aiVerify === undefined ? {} : { aiVerify }),
       getContent: async (f, side) => (side === "old" ? "select 1 as id" : FILES[f]),
       generatedAt: "2026-11-14T00:00:00Z",
+      isSymlink: async () => false,
       aiReview: async (input) => {
         seen.input = input
         return { findings: [aiFinding], status: { state: "ok" } }
@@ -764,6 +775,7 @@ describe("input coverage (opt-in ALTIMATE_REVIEW_AI_COVERAGE=1)", () => {
         // Both sides readable: an unreadable base would leave every file not fully verified.
         getContent: async (p, side) => (side === "old" ? "select 1" : FILES[p] ?? "select 1"),
         generatedAt: "2026-11-14T00:00:00Z",
+        isSymlink: async () => false,
         aiReview: runAiReview,
       })
       expect(env.ai?.state).toBe("skipped")
@@ -799,6 +811,7 @@ describe("input coverage (opt-in ALTIMATE_REVIEW_AI_COVERAGE=1)", () => {
         // Both sides readable: an unreadable base would leave every file not fully verified.
         getContent: async (p, side) => (side === "old" ? "select 1" : FILES[p] ?? "select 1"),
         generatedAt: "2026-11-14T00:00:00Z",
+        isSymlink: async () => false,
         aiReview: runAiReview,
       })
     try {
@@ -854,7 +867,7 @@ describe("dbt manifest context card (opt-in ALTIMATE_REVIEW_AI_CONTEXT_CARD=1)",
   test("a macro card lists callers and adapter variants; long lists shrink to +N more within 600 chars", () => {
     const text = renderContextCard({
       name: "hash",
-      macro: { name: "hash", callers: ["a", "b"], variants: ["snowflake__hash (macros/sf/hash.sql)", "default__hash (macros/hash.sql)"] },
+      macro: { name: "hash", callers: ["a", "b"], variants: [{ name: "snowflake__hash", path: "macros/sf/hash.sql" }, { name: "default__hash", path: "macros/hash.sql" }] },
     })
     expect(text).toBe("macro `hash`\ncallers: a, b\nvariants: snowflake__hash (macros/sf/hash.sql), default__hash (macros/hash.sql)")
     const big = renderContextCard({
@@ -891,6 +904,9 @@ describe("dbt manifest context card (opt-in ALTIMATE_REVIEW_AI_CONTEXT_CARD=1)",
     async macroCard(name: string) {
       return { name, callers: ["m"], variants: [] }
     },
+    async modelFiles(name: string) {
+      return name === "m" ? ["models/marts/m.sql"] : undefined
+    },
     async graphParents(paths: string[]) {
       return paths[0].endsWith(".yml") ? [{ path: "models/marts/m.sql", kind: "model", name: "m", forPaths: paths }] : []
     },
@@ -907,6 +923,7 @@ describe("dbt manifest context card (opt-in ALTIMATE_REVIEW_AI_CONTEXT_CARD=1)",
       aiContextCard,
       getContent: async (p, side) => (side === "old" ? undefined : FILES[p]),
       generatedAt: "2026-11-14T00:00:00Z",
+      isSymlink: async () => false,
       aiReview: async (input) => {
         seen = input
         return { findings: [], status: { state: "ok" } }
@@ -984,10 +1001,10 @@ describe("dbt manifest context card (opt-in ALTIMATE_REVIEW_AI_CONTEXT_CARD=1)",
     expect(await r.macroCard!("hash", { changedModels: ["fct_refunds"] })).toEqual({
       name: "hash",
       callers: ["fct_refunds", "fct"],
-      variants: ["snowflake__hash (macros/sf/hash.sql)", "default__hash (macros/hash.sql)"],
+      variants: [{ name: "snowflake__hash", path: "macros/sf/hash.sql" }, { name: "default__hash", path: "macros/hash.sql" }],
     })
     // A file whose base name is no macro resolves through its path.
-    expect((await r.macroCard!("sf_file", { path: "proj/macros/sf/hash.sql" }))?.variants).toEqual(["hash (macros/hash.sql)", "default__hash (macros/hash.sql)"])
+    expect((await r.macroCard!("sf_file", { path: "proj/macros/sf/hash.sql" }))?.variants).toEqual([{ name: "hash", path: "macros/hash.sql" }, { name: "default__hash", path: "macros/hash.sql" }])
     const broken = createDispatcherRunner({ manifestPath: path.join(tmp.path, "nope.json") })
     expect(await broken.modelCard!("fct")).toBeUndefined()
     expect(await broken.macroCard!("hash")).toBeUndefined()
@@ -1080,7 +1097,7 @@ describe("review feedback: input planning and card resolution", () => {
       { path: "seeds/countries.csv", status: "modified", kind: "seed", model: "countries", diff: "+x\n" },
     ]
     const { attachContextCards } = await import("../../src/altimate/review/ai-context-card")
-    await attachContextCards(files, { ...r, graphParents: async () => [] })
+    await attachContextCards(files, { ...r, graphParents: async () => [] }, { ok: async () => true })
     expect(files[0].card).toContain("model `orders`: materialized: table")
     expect(files[1].card).toContain("seed `countries`")
   })

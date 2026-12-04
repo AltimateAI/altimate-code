@@ -672,7 +672,9 @@ export async function reviewPullRequest(opts: ReviewPullRequestOptions): Promise
     grepFiles: (pattern, files) => grepFixedInFiles(gitRoot, head, pattern, files),
     // A symlink in the working tree (followed by a read, and by dbt when it compiled the model),
     // or one recorded in the head commit's tree (mode 120000): its content is never sent to the AI.
-    isSymlink: head ? (needGit ? symlinkAtRef(gitRoot, head) : undefined) : (p) => isSymlinkInside(gitRoot, p),
+    // Content from the caller's own resolver (no git) is checked against the checkout as well: the
+    // AI screen refuses every path when no checker is given.
+    isSymlink: head && needGit ? symlinkAtRef(gitRoot, head) : (p) => isSymlinkInside(gitRoot, p),
     // Every changed path (filtered by the orchestrator): the AI's test-gap list and the verifier's test files.
     prFiles: opts.prFiles ?? collected.map((f) => f.path),
     prTitle: opts.prTitle,

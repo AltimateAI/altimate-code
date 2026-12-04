@@ -69,6 +69,7 @@ async function lane(changed: ChangedFile[], opts: { flag?: boolean; layoutRoot?:
     ...(opts.layoutRoot !== undefined ? { layout: { root: opts.layoutRoot, dirs: DEFAULT_DBT_DIRS } } : {}),
     getContent: async (f, side) => (side === "old" ? undefined : `-- head of ${f}\nchanged_${f}\n`),
     generatedAt: "2026-11-24T00:00:00Z",
+    isSymlink: async () => false,
     aiReview: async (input) => {
       seen = input
       const target = opts.finding ? input.files.find((f) => f.path === opts.finding) : undefined
@@ -155,6 +156,7 @@ describe("ALTIMATE_REVIEW_AI_OTHER_FILES: orchestrator file list", () => {
         forceTier: "full",
         getContent: async (f, side) => (side === "old" ? undefined : `x`),
         generatedAt: "2026-11-24T00:00:00Z",
+        isSymlink: async () => false,
         aiReview: async () => ({ findings: [], status }),
       })
     }
@@ -182,6 +184,7 @@ describe("ALTIMATE_REVIEW_AI_OTHER_FILES: orchestrator file list", () => {
       aiSwitches: { otherFiles: false },
       getContent: async (f, side) => (side === "old" ? undefined : `x`),
       generatedAt: "2026-11-24T00:00:00Z",
+      isSymlink: async () => false,
       aiReview: async (input) => {
         seen = input
         return { findings: [], status: { state: "ok" } }
@@ -218,6 +221,7 @@ describe("other files over their quota are reported somewhere", () => {
         aiSwitches: { coverage: true, otherFiles: true },
         getContent: async (f, side) => (side === "old" ? "a: 1\n" : "a: 2\n"),
         generatedAt: "2026-11-27T00:00:00Z",
+        isSymlink: async () => false,
         aiReview: runAiReview,
       })
       const sent = new Set((env.ai?.input ?? []).map((r) => r.path))

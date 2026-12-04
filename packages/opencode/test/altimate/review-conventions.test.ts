@@ -505,6 +505,7 @@ describe("orchestrator passes the conventions to the lane and the envelope keeps
         getContent: async (_f, side) => (side === "old" ? "select 1" : "select 1\n, 2 as b"),
         generatedAt: "2026-11-24T00:00:00Z",
         ...extra,
+        isSymlink: async () => false,
         aiReview: async (input) => {
           seen = input
           return { findings: [], status: { state: "ok", ...(input.conventions ? { conventions: [{ path: "CLAUDE.md", source: "claude_md", scope: "", chars: 5 }] } : {}) } }

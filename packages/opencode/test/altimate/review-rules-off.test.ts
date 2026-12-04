@@ -200,7 +200,7 @@ async function review(
     getContent: async (p, side) => (side === "old" ? "select 1" : content.get(p)),
     getCompiled: async (p, side) => (side === "old" ? "select 1" : content.get(p)),
     generatedAt: "2026-12-04T00:00:00Z",
-    ...(opts.lane === null ? {} : { aiReview: opts.lane ?? laneOk() }),
+    ...(opts.lane === null ? {} : { aiReview: opts.lane ?? laneOk(), isSymlink: async () => false }),
     ...(opts.rulesOff === false ? {} : { rulesOff: resolveRulesOff(DEFAULT_REVIEW_CONFIG, { rulesOff: true }, {}) }),
   })
 }
@@ -309,6 +309,7 @@ describe("orchestrator: listed rules behave like `off` on AI-reviewed files", ()
       forceTier: "full",
       getContent: async (_p, side) => (side === "old" ? "select 1" : NOISY_SQL),
       getCompiled: async (_p, side) => (side === "old" ? "select 1" : NOISY_SQL),
+      isSymlink: async () => false,
       aiReview: laneOk(),
       rulesOff: resolveRulesOff(DEFAULT_REVIEW_CONFIG, { rulesOff: true }, { [RULES_OFF_FILE_ENV]: "/nonexistent-dir-x/off.json" }),
     })
@@ -361,6 +362,7 @@ describe("a context card that cannot be built", () => {
       forceTier: "full",
       getContent: async (_p: string, side: string) => (side === "old" ? "select 1" : "select 1 as id"),
       getCompiled: async (_p: string, side: string) => (side === "old" ? "select 1" : "select 1 as id"),
+      isSymlink: async () => false,
       aiReview: laneOk(),
       aiContextCard: true,
     } as any).finally(() => stderr.mockRestore())

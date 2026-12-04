@@ -916,10 +916,11 @@ export interface AiLaneStatus {
    *  Files only the AI lane reads (other/analysis, Python) are not listed, unless a deterministic
    *  lane checked them (`checkedPaths`): the coverage ledger has the rest. */
   unsent?: string[]
-  /** Files never sent to the provider (symlink, credential name on the new or old path, key material). */
+  /** Files never sent to the provider (symlink, credential name on the new or old path, key material,
+   *  or a read or link check that failed, so the file could not be screened). */
   notSent?: string[]
   /** The same files, each with the fixed reason. */
-  notSentReasons?: Array<{ path: string; reason: "symlink" | "credential_name" | "key_material" }>
+  notSentReasons?: Array<{ path: string; reason: "symlink" | "credential_name" | "key_material" | "not_screened" }>
   /** Reviewed files the model saw cut to fit (later hunks or file text left out). */
   truncated?: string[]
   /** Files whose dbt context card could not be built (sent without one). */
@@ -1069,14 +1070,19 @@ export function mayHoldCredentials(path: string): boolean {
 }
 
 /** Whether a file's content holds a private key (PEM, PGP block, PuTTY key file) or a
- *  service-account key (JSON, escaped JSON, single-quoted or YAML). */
-export function holdsCredentials(text: string | undefined): boolean {
-  if (!text) return false
+ *  service-account key (JSON, escaped JSON, single-quoted or YAML). Takes text only: a caller
+ *  holding a value that may be absent decides with `screenedText`. */
+export function holdsCredentials(text: string): boolean {
   return (
     /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/.test(text) ||
     /^PuTTY-User-Key-File-\d+:/m.test(text) ||
     (SA_TYPE.test(text) && SA_PRIVATE_KEY.test(text))
   )
+}
+/** Whether `text` may describe a file to the provider: a string with no key material. Anything
+ *  else (an absent or failed read, a non-string value) could not be screened and is refused. */
+export function screenedText(text: unknown): text is string {
+  return typeof text === "string" && !holdsCredentials(text)
 }
 /** `type: service_account` in JSON (plain, escaped or single-quoted) or YAML. */
 const SA_TYPE = /["'\\]*\btype["'\\]*\s*:\s*["'\\]*service_account\b/

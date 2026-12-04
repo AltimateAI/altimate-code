@@ -412,15 +412,19 @@ export async function loadConventions(input: LoadConventionsInput): Promise<Load
   const read = async (rel: string, source: ConventionSource, scope: string): Promise<string | undefined> => {
     const entry = entries.get(rel)
     if (!entry) return undefined
-    if (entry.symlink) return void skip(rel, source, scope, "symlink")
-    let text: string | undefined
+    // Only a probe that says `symlink: false` lets the file be read.
+    if (entry.symlink !== false) return void skip(rel, source, scope, "symlink")
+    let text: unknown
     try {
       text = await limited(() => input.readBase(rel))
     } catch (err) {
       input.onError?.(rel, err)
       return void skip(rel, source, scope, "unreadable")
     }
-    if (text !== undefined && holdsCredentials(text)) return void skip(rel, source, scope, "key_material")
+    if (text === undefined) return undefined
+    // Anything but text could not be screened.
+    if (typeof text !== "string") return void skip(rel, source, scope, "unreadable")
+    if (holdsCredentials(text)) return void skip(rel, source, scope, "key_material")
     return text
   }
   const scopes = scopesOf(input.changedPaths)

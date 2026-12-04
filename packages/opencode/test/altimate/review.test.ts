@@ -1796,6 +1796,7 @@ describe("orchestrate", () => {
       prTitle: "Add revenue mart",
       // Fake AI reviewer: returns a contextual comment + a (disallowed) critical
       // that must be downgraded — the AI must never block.
+      isSymlink: async () => false,
       aiReview: async (input) => {
         groundingSeen = input.grounding.length
         return [

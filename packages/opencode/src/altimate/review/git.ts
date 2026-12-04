@@ -415,9 +415,18 @@ export async function isSymlinkInside(root: string, rel: string): Promise<boolea
     const rootReal = await fs.realpath(root)
     const real = await fs.realpath(path.join(root, rel))
     return real.normalize("NFC") !== path.join(rootReal, rel).normalize("NFC")
-  } catch {
-    // A path that cannot be resolved is not read either way.
-    return false
+  } catch (err) {
+    // A path that does not exist (a deleted file) is not a link unless one of its existing
+    // parts is one (a dangling link); any other failure counts as a link, so nothing is sent.
+    const code = (err as NodeJS.ErrnoException | undefined)?.code
+    if (code !== "ENOENT" && code !== "ENOTDIR") return true
+    const parts = rel.split("/").filter(Boolean)
+    for (let i = 1; i <= parts.length; i++) {
+      const st = await fs.lstat(path.join(root, ...parts.slice(0, i))).catch((e: NodeJS.ErrnoException) => e)
+      if (st instanceof Error) return st.code !== "ENOENT" && st.code !== "ENOTDIR"
+      if (st.isSymbolicLink()) return true
+    }
+    return true
   }
 }
 

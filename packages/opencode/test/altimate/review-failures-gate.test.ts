@@ -229,6 +229,7 @@ describe("no error text reaches the comment, the envelope or telemetry; the job 
       }),
     "the AI lane": (m) =>
       review({}, {
+        isSymlink: async () => false,
         aiReview: async () => {
           throw new Error(`provider said ${m}`)
         },
@@ -363,7 +364,7 @@ describe("no error text reaches the comment, the envelope or telemetry; the job 
         spyOn(Dispatcher, "call").mockImplementation((async () => ({ success: true, data: { prompt: "p" } })) as any),
       ]
       try {
-        const { env, log, events } = await captured(() => review({}, { aiReview: runAiReview }))
+        const { env, log, events } = await captured(() => review({}, { aiReview: runAiReview, isSymlink: async () => false }))
         expect(env.ai).toMatchObject({ state: "error", reason: "no usable model. See the job log for details." })
         expect(JSON.stringify(env) + renderSummary(env) + events).not.toContain(m)
         expect(log).toContain("altimate review: ai_error check=model:")

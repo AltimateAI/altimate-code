@@ -19,6 +19,7 @@ const FILES: Record<string, string> = {
   "models/schema.yml": "version: 2\nmodels:\n  - name: billing\n  - name: vault\n  - name: m\n",
   "models/private/billing.sql": `select '${C("EXCLSQL")}' as id\n`,
   "models/private/src.yml": "version: 2\nsources: []\n",
+  "models/src_ok.yml": "version: 2\nsources: []\n",
   "models/credentials/src.yml": "version: 2\nsources: []\n",
   "models/credentials/vault.sql": "select 1 as id\n",
 }
@@ -67,7 +68,7 @@ const runner = {
   async modelCard(name: string) {
     if (name === "billing") return card("billing", "models/private/billing.sql", C("EXCLCARD"))
     if (name === "vault") return card("vault", "models/credentials/vault.sql", C("CREDCARD"))
-    if (name === "m") return { ...card("m", "models/m.sql", "id"), parents: ["billing", "vault", "raw.pay"], children: ["vault"], siblings: ["billing"] }
+    if (name === "m") return { ...card("m", "models/m.sql", "id"), parents: ["billing", "vault", "raw.pay", "raw.ok", "raw.nofile"], children: ["vault"], siblings: ["billing"] }
     return undefined
   },
   async modelFiles(name: string) {
@@ -76,6 +77,8 @@ const runner = {
       vault: ["models/credentials/vault.sql"],
       m: ["models/m.sql"],
       elsewhere: ["models/other/elsewhere.sql"],
+      "raw.pay": ["models/private/src.yml"],
+      "raw.ok": ["models/src_ok.yml"],
     }[name]
   },
   async modelConfig(name: string) {
@@ -103,6 +106,7 @@ async function lane(excludeGlobs: string[]) {
     grepFiles: async (pattern, files) =>
       files.flatMap((p) => (FILES[p]?.includes(pattern) ? [{ path: p, line: 1, text: FILES[p].split("\n")[0] }] : [])),
     generatedAt: "2026-12-04T00:00:00Z",
+    isSymlink: async () => false,
     aiReview: async (input) => {
       seen = input
       const ev = input.evidence as AiVerifyEvidence
@@ -138,8 +142,10 @@ describe("exclusions and the screen at every AI exit", () => {
     // A model the screen allows still gets its card and its (allow-listed) config.
     const mCard = seen.files.find((f) => f.path === "models/schema.yml")?.card ?? ""
     expect(mCard).toContain("model `m`")
-    // A withheld or excluded model is not named in another model's card either; a source stays.
-    expect(mCard).toContain("parents: raw.pay")
+    // A withheld or excluded model or source is not named in another model's card either; a
+    // source whose yml passes the screen stays; a name that resolves to no file is left out.
+    expect(mCard).toContain("parents: raw.ok")
+    expect(mCard).not.toMatch(/raw\.pay|raw\.nofile/)
     expect(mCard).not.toMatch(/billing|vault/)
     expect(JSON.parse(outputs[9].slice("model_config: ".length)).config).toEqual({ materialized: "table" })
     // A clean model outside the files under review and their graph, and a name the manifest does not have: refused.
@@ -161,6 +167,7 @@ describe("exclusions and the screen at every AI exit", () => {
 describe("verifier tool answers that cannot be evidence", () => {
   const ev = (over: Partial<AiVerifyEvidence>): AiVerifyEvidence => ({
     files: [{ path: "models/m.sql", status: "modified", model: "m" }],
+    isSymlink: async () => false,
     runner: { async equivalence() { return { decided: false } } } as any,
     addedLines: new Map(),
     readFile: async () => "select 1",
@@ -221,6 +228,7 @@ describe("context cards the runner could not build", () => {
       aiContextCard: true,
       getContent: async (p, side) => (side === "old" ? undefined : FILES[p]),
       generatedAt: "2026-12-04T00:00:00Z",
+      isSymlink: async () => false,
       aiReview: async () => ({ findings: [], status: { state: "ok", verifier: { state: "ok", durationMs: 0, turns: 0, toolCalls: 0, reviewed: 0, kept: 0, discarded: 0, summary: 0, unreviewed: 0 } } }),
     })
     expect(env.ai?.cardsFailed).toBe(1)

@@ -91,6 +91,7 @@ describe("advisory AI lane status", () => {
 
   test("a timeout is surfaced, signed, and never blocks", async () => {
     const env = await review({
+      isSymlink: async () => false,
       aiReview: async () => ({ findings: [], status: { state: "timeout", reason: "no answer within 75 s", durationMs: 75000 } }),
     })
     expect(env.ai?.state).toBe("timeout")
@@ -100,6 +101,7 @@ describe("advisory AI lane status", () => {
 
   test("a throwing lane becomes an error status instead of vanishing", async () => {
     const env = await review({
+      isSymlink: async () => false,
       aiReview: async () => {
         throw new Error("provider exploded")
       },
@@ -112,6 +114,7 @@ describe("advisory AI lane status", () => {
     let sawModel: string | undefined
     const env = await review({
       aiModel: "anthropic/claude-sonnet-5-5",
+      isSymlink: async () => false,
       aiReview: async (input) => {
         sawModel = input.model
         return {
@@ -141,7 +144,7 @@ describe("advisory AI lane status", () => {
   })
 
   test("legacy lanes returning a bare findings array still work", async () => {
-    const env = await review({ aiReview: async () => [] })
+    const env = await review({ aiReview: async () => [], isSymlink: async () => false })
     expect(env.ai?.state).toBe("ok")
   })
 
@@ -178,6 +181,7 @@ describe("PR title and description reach the intent check", () => {
     await review({
       prTitle: "Add fct_orders",
       prBody: "grain: order_id",
+      isSymlink: async () => false,
       aiReview: async (input) => {
         seen = { prTitle: input.prTitle, prBody: input.prBody }
         return []
@@ -202,6 +206,7 @@ describe("an AI-lane error reaches the comment as fixed text, its message only t
     let env
     try {
       env = await review({
+        isSymlink: async () => false,
         aiReview: async () => {
           throw err
         },

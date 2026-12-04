@@ -199,6 +199,7 @@ describe("ALTIMATE_REVIEW_AI_SYSTEM_PROMPT_FILE", () => {
       reviewDir: "/repo/root",
       getContent: async () => "select 2",
       generatedAt: "2026-11-27T00:00:00Z",
+      isSymlink: async () => false,
       aiReview: async (input: any) => {
         seen = input
         return { findings: [], status: { state: "ok" } }

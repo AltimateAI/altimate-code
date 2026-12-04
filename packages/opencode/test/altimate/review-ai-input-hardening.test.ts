@@ -137,6 +137,7 @@ async function captureSent(env: Record<string, string>, extraModels: number, man
       aiContextCard: env.ALTIMATE_REVIEW_AI_CONTEXT_CARD === "1",
       getContent: async (p, side) => (side === "old" ? "select 1" : (FILES[p] ?? "select 1")),
       generatedAt: "2026-12-04T00:00:00Z",
+      isSymlink: async () => false,
       aiReview: async (input) => {
         messages = planAiInput(input, process.env).messages
         return runAiReview(input)
@@ -272,6 +273,7 @@ describe("coverage selection, cards and notes", () => {
         aiContextCard: true,
         getContent: async () => "select 2",
         generatedAt: "2026-12-04T00:00:00Z",
+        isSymlink: async () => false,
         aiReview: async (input) => {
           const plan = planAiInput(input, process.env)
           expect(input.files.filter((f) => f.card).map((f) => f.path).sort()).toEqual(plan.files.map((f) => f.path).sort())
@@ -330,6 +332,7 @@ describe("AI coverage in the ledger follows the calls that answered", () => {
       forceTier: "full",
       getContent: async () => "select 2 as id",
       generatedAt: "2026-12-04T00:00:00Z",
+      isSymlink: async () => false,
       aiReview,
     })
   const seedListed = (env: VerdictEnvelope) => env.scope?.notReviewed?.some((e) => e.path === "seeds/codes.csv") ?? false
@@ -365,6 +368,7 @@ describe("planted marker: card and input failures reach only the job log", () =>
         aiContextCard: true,
         getContent: async (p) => FILES[p] ?? "select 2 as id",
         generatedAt: "2026-12-04T00:00:00Z",
+        isSymlink: async () => false,
         aiReview: (input) => runAiReview(wrap ? wrap(input) : input),
       }),
     )
@@ -440,7 +444,7 @@ describe("planted marker: card and input failures reach only the job log", () =>
   test("attachContextCards never throws and leaves the file without a card", async () => {
     spyOn(process.stderr, "write").mockImplementation(() => true)
     const f: AiReviewFile = { path: "models/m.sql", status: "modified", model: "m", kind: "model_sql", diff: "+x\n" }
-    await attachContextCards([f], { modelCard: throwing as never })
+    await attachContextCards([f], { modelCard: throwing as never }, { ok: async () => true })
     expect(f.card).toBeUndefined()
   })
 })
@@ -481,6 +485,7 @@ describe("gate invariance: the AI lane and its switches never change the gate", 
         aiContextCard,
         getContent: async (p, side) => (side === "old" ? "select 1" : (FILES[p] ?? "select 2 as id")),
         generatedAt: "2026-12-04T00:00:00Z",
+        isSymlink: async () => false,
         aiReview,
       })
     const gate = (env: VerdictEnvelope) => {

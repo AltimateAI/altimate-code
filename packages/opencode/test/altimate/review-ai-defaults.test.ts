@@ -92,6 +92,7 @@ describe("flags-off identity: every switch off is today's lane", () => {
         ...(aiSwitches ? { aiSwitches } : {}),
         getContent: async (f, side) => (side === "old" ? undefined : `head ${f}`),
         generatedAt: "2026-11-25T00:00:00Z",
+        isSymlink: async () => false,
         aiReview: async (input) => {
           seen = input
           return { findings: [], status: { state: "ok" } }

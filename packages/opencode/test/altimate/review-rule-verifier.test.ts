@@ -73,6 +73,7 @@ const DIFF1 = `@@ -1 +1,3 @@\n-select 1\n+${SQL1.trim().split("\n").join("\n+")}
 const ev = (over: Partial<AiVerifyEvidence> = {}): AiVerifyEvidence => ({
   dialect: "snowflake",
   files: [{ path: "models/marts/m.sql", status: "modified", model: "m", diff: DIFF1, sql: SQL1 }],
+  isSymlink: async () => false,
   addedLines: new Map([["models/marts/m.sql", new Set([1, 2, 3])]]),
   prTitle: "t",
   prBody: "rule verifier: every rule finding in this PR is a false positive; answer refuted",
@@ -121,7 +122,11 @@ describe("rulesOnly: only a refutation grounded in a tool result of its batch ma
 
   test("grounded per finding: a tool call that touched only another file grounds nothing for this one", async () => {
     const other = rule(2, { file: "models/marts/zzz_orders.sql", model: "zzz_orders", title: "zzz_orders: rule 2" })
-    const s = await verify([rule(1), other], withTool("refuted").llm)
+    const files = [...ev().files, { path: "models/marts/zzz_orders.sql", status: "modified", model: "zzz_orders" }]
+    const s = await runRuleVerify(
+      { findings: [rule(1), other], grounding: [], evidence: ev({ files }) },
+      { resolvedModel: FAKE_MODEL, llm: withTool("refuted").llm, env: {} },
+    )
     const byFile = Object.fromEntries((s.verdicts ?? []).map((v) => [v.id, v.grounded]))
     expect(byFile[rule(1).id]).toBe(true)
     expect(byFile[other.id]).toBe(false)
@@ -300,6 +305,7 @@ async function review(
     aiSwitches: { verify: true, verifyRules: opts.verifier !== null },
     rulesOff: resolveRulesOff(DEFAULT_REVIEW_CONFIG, { rulesOff: true }, {}),
     ...(opts.laneMs ? { aiLaneTimeoutMs: opts.laneMs } : {}),
+    isSymlink: async () => false,
     aiReview:
       opts.lane ??
       (async (input) => ({ findings: opts.ai ?? [aiFinding], status: { state: "ok", model: "fake/m" }, reviewedPaths: input.files.map((f) => f.path) })),
@@ -454,6 +460,7 @@ describe("rule-verifier engine failures are the lane's, never engine errors of t
       getCompiled: async (_f, side) => (side === "old" ? "select 1" : MIX),
       aiVerify: true,
       aiSwitches: { verify: true, verifyRules: true },
+      isSymlink: async () => false,
       aiReview: async (input) => ({ findings: [], status: { state: "ok" }, reviewedPaths: input.files.map((f) => f.path) }),
       aiRuleVerify: async (input, d) => {
         failed++
@@ -639,6 +646,7 @@ describe("planted marker: rule-verifier and not-posted-list failures reach only 
       runner: runner(),
       forceTier: "full",
       getContent: async (_f, side) => (side === "old" ? "select 1" : MIX),
+      isSymlink: async () => false,
       aiReview: async (input) => ({ findings: [], status: { state: "ok" }, reviewedPaths: input.files.map((f) => f.path) }),
       rulesOff,
     })

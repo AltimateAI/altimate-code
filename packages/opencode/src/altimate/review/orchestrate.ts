@@ -79,6 +79,7 @@ import {
   aiLaneTimeoutMs,
   AI_ONLY_KINDS,
   holdsCredentials,
+  screenedText,
   maskOptInFile,
   newSideDiff,
   LANE_DEADLINE_REASON,
@@ -293,8 +294,9 @@ export interface ReviewRunner {
   /** A model's or snapshot's merged dbt `config` from the manifest (project + yml + inline). */
   modelConfig?(name: string): Promise<Record<string, unknown> | undefined>
   /** Project-relative `original_file_path` of every model, snapshot or seed a name can mean
-   *  (`name`, or `name_v<version>` for a versioned model; every package). Never throws: an
-   *  unreadable manifest gives undefined. */
+   *  (`name`, or `name_v<version>` for a versioned model; every package), or of the yml that
+   *  declares a source (`source_name.table`). Never throws: an unreadable manifest gives
+   *  undefined. The AI lane names nothing this cannot resolve to files. */
   modelFiles?(name: string): Promise<string[] | undefined>
   /** Manifest facts about a model, snapshot or seed for the AI lane's context card: the
    *  node defined in `path` in this project, else by name (this project first). Never throws. */
@@ -386,8 +388,9 @@ export interface OrchestrateInput {
   projectFiles?: AiVerifyEvidence["projectFiles"]
   /** Fixed-string search of given files at head, for the verifier. */
   grepFiles?: AiVerifyEvidence["grepFiles"]
-  /** Working-tree reviews: whether a path is a symlink (the verifier never reads one). */
-  isSymlink?: AiVerifyEvidence["isSymlink"]
+  /** Whether a path is a symlink or sits under one (working tree, or the head commit's tree).
+   *  Without it the AI lane sends nothing about any file: every path is `not_screened`. */
+  isSymlink?: (path: string) => Promise<boolean>
   /** Upper bound for the AI lane; past it the review continues without it. Defaults to the lane deadline plus a minute. */
   aiLaneTimeoutMs?: number
   /** The review's resolved AI switches (ai-switches.ts); without them each switch reads its env variable. */
@@ -1922,22 +1925,27 @@ function seedSummary(content: string): string {
   return `${header}\n(${n} data row(s) not sent)`
 }
 
-/** Why a file's content never reaches the AI provider (`ai.notSentReasons`). */
-export type NotSentReason = "symlink" | "credential_name" | "key_material"
+/** Why a file's content never reaches the AI provider (`ai.notSentReasons`). `not_screened`: its
+ *  link check or a read of its text failed, or no link checker was given, so it could not be screened. */
+export type NotSentReason = "symlink" | "credential_name" | "key_material" | "not_screened"
 
 export interface AiScreen {
   /** Every path whose content may never be sent: each withheld file, and the old path of a withheld rename. */
   readonly blocked: ReadonlySet<string>
   /** Withheld files (changed files the lane would send, graph parents) by path, with the reason. */
   readonly reasons: ReadonlyMap<string, NotSentReason>
-  /** Whether a path is a symlink or under one (cached; a failed check counts as one). */
+  /** Whether a path is a symlink or under one, or could not be checked (cached; no checker, a
+   *  check that throws or answers anything but `false` counts as one). */
   symlink(path: string): Promise<boolean>
   /** Whether a file may be sent: decided from its name and link first, then from its text
-   *  (read only when the name and link allow it). A withheld file is recorded. */
-  allow(f: { path: string; oldPath?: string }, texts?: () => Promise<Array<string | undefined>>): Promise<boolean>
-  /** The same decision for a path the lane does not send (a context card's model, a graph
-   *  parent's columns), plus the review's exclusions; nothing is recorded. */
-  pathOk(path: string, text?: string): Promise<boolean>
+   *  (read only when the name and link allow it). Each text is what will be sent: an absent one
+   *  (`undefined`) sends nothing, any other non-string value or a read that throws refuses the
+   *  file. A withheld file is recorded. */
+  allow(f: { path: string; oldPath?: string }, texts?: () => Promise<unknown[]>): Promise<boolean>
+  /** The same decision for a path the lane does not send but describes (a context card's model,
+   *  a graph parent's columns), plus the review's exclusions; nothing is recorded. `text` is the
+   *  file's head text: anything but a string with no key material refuses the path. */
+  pathOk(path: string, text: unknown): Promise<boolean>
   /** The review's exclusion predicate (the diff filter's), shared with the verifier's tools. */
   excluded(path: string): boolean
 }
@@ -1947,24 +1955,45 @@ export interface AiScreen {
  * and focused batches, related files (graph context), compiled SQL, every verifier tool, the rule
  * verifier and replay (which read the same evidence). Never sent: a path that is a symlink or sits
  * under one (working tree: the read follows it, and dbt compiled through it; git ref: tree mode
- * 120000), a credential name on the new or the old path, or text holding key material.
+ * 120000), a credential name on the new or the old path, or text holding key material. Fail
+ * closed: without a link checker, or when a check or read fails, nothing about the path is sent.
  */
-export function aiScreen(isSymlink?: (path: string) => Promise<boolean>, excludeGlobs: string[] = []): AiScreen {
+export function aiScreen(isSymlink: ((path: string) => Promise<boolean>) | undefined, excludeGlobs: string[] = []): AiScreen {
   const excluded = (path: string) => isExcludedPath(path, excludeGlobs)
   const blocked = new Set<string>()
   const reasons = new Map<string, NotSentReason>()
-  const links = new Map<string, Promise<boolean>>()
-  const symlink = (path: string) => {
-    if (!isSymlink) return Promise.resolve(false)
+  const links = new Map<string, Promise<"file" | "link" | "unknown">>()
+  const linkState = (path: string) => {
     let hit = links.get(path)
     if (!hit) {
-      hit = isSymlink(path).catch(() => true)
+      hit =
+        typeof isSymlink !== "function"
+          ? Promise.resolve("unknown" as const)
+          : Promise.resolve()
+              .then(() => isSymlink(path))
+              .then(
+                (v) => (v === false ? ("file" as const) : v === true ? ("link" as const) : ("unknown" as const)),
+                () => "unknown" as const,
+              )
       links.set(path, hit)
     }
     return hit
   }
+  const symlink = async (path: string) => (await linkState(path)) !== "file"
   const named = (f: { path: string; oldPath?: string }) =>
     mayHoldCredentials(f.path) || (!!f.oldPath && mayHoldCredentials(f.oldPath))
+  /** The reason the texts refuse the file, if any: a value that is neither absent nor a string,
+   *  a read that throws, or key material. */
+  const textReason = async (texts: () => Promise<unknown[]>): Promise<NotSentReason | undefined> => {
+    let values: unknown[]
+    try {
+      values = await texts()
+    } catch {
+      return "not_screened"
+    }
+    if (!Array.isArray(values) || values.some((t) => t !== undefined && typeof t !== "string")) return "not_screened"
+    return values.some((t) => typeof t === "string" && holdsCredentials(t)) ? "key_material" : undefined
+  }
   return {
     blocked,
     reasons,
@@ -1972,8 +2001,12 @@ export function aiScreen(isSymlink?: (path: string) => Promise<boolean>, exclude
     async allow(f, texts) {
       let reason: NotSentReason | undefined = reasons.get(f.path)
       if (!reason && named(f)) reason = "credential_name"
-      if (!reason && (await symlink(f.path))) reason = "symlink"
-      if (!reason && texts && (await texts()).some((t) => holdsCredentials(t))) reason = "key_material"
+      if (!reason) {
+        const link = await linkState(f.path)
+        if (link === "link") reason = "symlink"
+        else if (link === "unknown") reason = "not_screened"
+      }
+      if (!reason && texts) reason = await textReason(texts)
       if (!reason) return !blocked.has(f.path)
       if (!reasons.has(f.path)) reasons.set(f.path, reason)
       blocked.add(f.path)
@@ -1981,7 +2014,7 @@ export function aiScreen(isSymlink?: (path: string) => Promise<boolean>, exclude
       return false
     },
     async pathOk(path, text) {
-      return !blocked.has(path) && !excluded(path) && !mayHoldCredentials(path) && !(await symlink(path)) && !holdsCredentials(text)
+      return !blocked.has(path) && !excluded(path) && !mayHoldCredentials(path) && !(await symlink(path)) && screenedText(text)
     },
     excluded,
   }
@@ -2002,18 +2035,21 @@ async function aiGraphContext(
       if (p.kind === "source") {
         if (!p.columns?.length) continue
         // A source's columns go only when its yml passes the same screen (name, link, key material).
-        const yml = await getContent(p.path, "new").catch(() => undefined)
+        const yml = await Promise.resolve()
+          .then(() => getContent(p.path, "new"))
+          .catch(() => undefined)
         if (!(await screen.pathOk(p.path, yml))) continue
         out.push({ path: p.path, kind: p.kind, name: p.name, forPaths: p.forPaths, content: `columns: ${p.columns.join(", ")}` })
         continue
       }
       // A parent goes through the same screen as a changed file (name, link, then key material).
+      // A read that throws refuses the parent (`not_screened`); an absent one sends nothing.
       let content: string | undefined
       const ok = await screen.allow({ path: p.path }, async () => {
-        content = await getContent(p.path, "new").catch(() => undefined)
+        content = await getContent(p.path, "new")
         return [content]
       })
-      if (!ok || !content) continue
+      if (!ok || typeof content !== "string" || !content) continue
       // A seed's rows can be personal data: its header and row count only, as for a changed seed.
       const seed = p.kind === "seed" || /\.csv$/i.test(p.path)
       out.push({ path: p.path, kind: p.kind, name: p.name, forPaths: p.forPaths, content: seed ? seedSummary(content) : content })
@@ -4234,7 +4270,7 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     // Never sent to the provider by any lane, whatever its kind (`aiScreen`): listed in
     // `ai.notSent` with the reason; the deterministic lanes read these files as before.
     const screen = aiScreen(input.isSymlink, input.rubric.exclusions.excludeGlobs)
-    const sendable = (f: { path: string; oldPath?: string }, texts: Array<string | undefined>) => screen.allow(f, async () => texts)
+    const sendable = (f: { path: string; oldPath?: string }, texts: unknown[]) => screen.allow(f, async () => texts)
     const aiFiles: AiReviewFile[] = []
     for (const ctx of ctxByPath.values()) {
       const sql = ctx.engineNewSql ?? ctx.newSql
@@ -4255,10 +4291,11 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     // A file whose name says it can hold credentials (connection profiles, env files, keys) is
     // withheld before its content is read, and listed.
     const supporting = reviewable.filter((f) => AI_SUPPORTING_KINDS.has(f.kind) && f.status !== "deleted").sort(byPath)
+    // A head read that throws refuses the file (`not_screened`): its diff is not sent either.
     for (const f of supporting) {
       let content: string | undefined
       const ok = await screen.allow(f, async () => {
-        content = f.kind === "seed" ? undefined : await getContent?.(f.path, "new")?.catch(() => undefined)
+        content = f.kind === "seed" ? undefined : await getContent?.(f.path, "new")
         return [f.diff, content]
       })
       if (ok) aiFiles.push({ path: f.path, status: f.status, model: modelNameFromPath(f.path), kind: f.kind, diff: maskForAi(f.diff), sql: maskForAi(content) })
@@ -4300,11 +4337,13 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     for (const { f, kind } of optIn) {
       let sql: string | undefined
       const ok = await screen.allow(f, async () => {
-        sql = await getContent?.(f.path, "new")?.catch((err) => {
-          // The file is still sent with its diff; the error goes to the job log only.
+        try {
+          sql = await getContent?.(f.path, "new")
+        } catch (err) {
+          // Not screened, so not sent (`not_screened`); the error goes to the job log.
           reportFailure("ai_error", { check: "input", path: f.path, side: "head" }, err)
-          return undefined
-        })
+          throw err
+        }
         return [f.diff, sql]
       })
       if (!ok) continue
@@ -4328,7 +4367,14 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
     const laneFiles = aiLaneFiles(aiFiles, input.aiSwitches)
     // A card describes a model only when that model's file passes the screen: not withheld, not
     // excluded, no credential name, not a symlink, no key material.
-    const cardOk = async (path: string) => screen.pathOk(path, await getContent?.(path, "new")?.catch(() => undefined))
+    // A read that is absent, fails or is not text refuses the card (`pathOk` takes the text as is).
+    const cardOk = async (path: string) =>
+      screen.pathOk(
+        path,
+        await Promise.resolve()
+          .then(() => getContent?.(path, "new"))
+          .catch(() => undefined),
+      )
     // A card whose manifest lookup failed inside the runner (it records the failure and returns
     // nothing) is a card that could not be built too, not a verifier tool error.
     const cardsUnbuilt =
@@ -4502,8 +4548,12 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
   // sent (an AI finding never merges into a rule finding's comment, see
   // `mergeRepeats`), nor a file whose name or text can hold credentials (the
   // AI lane's screen).
+  // A file the lane's screen never passed (not among the lane's files) is screened out too.
   const screenedOut = (p: string) =>
-    mayHoldCredentials(p) || aiBlocked.has(p) || (laneText.get(p) ?? []).some((t) => holdsCredentials(t))
+    mayHoldCredentials(p) ||
+    aiBlocked.has(p) ||
+    !laneText.has(p) ||
+    laneText.get(p)!.some((t) => typeof t === "string" && holdsCredentials(t))
   const ruleCandidates = findings.filter(
     (f) => findingOrigin(f) === "catalog" && f.severity !== "critical" && !screenedOut(f.file),
   )

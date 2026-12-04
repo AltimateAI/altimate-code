@@ -841,6 +841,10 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
           const versioned = n.version != null && `${n.name}_v${n.version}` === name
           if (n.name === name || versioned) out.add(n.original_file_path.replace(/\\/g, "/"))
         }
+        // A source, by `source_name.table`: the yml that declares it.
+        for (const src of Object.values<any>(raw.sources ?? {}))
+          if (`${src?.source_name}.${src?.name}` === name && typeof src?.original_file_path === "string")
+            out.add(src.original_file_path.replace(/\\/g, "/"))
         return [...out]
       } catch (err) {
         fail("modelFiles", err)
@@ -941,7 +945,10 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
         const macroName = String(macro.name)
         const variants = (idx.macrosByBase.get(`${macro.package_name}\0${macroBase(macroName)}`) ?? [])
           .filter(([id]) => id !== uid)
-          .map(([, m]) => `${m.name}${m.original_file_path ? ` (${m.original_file_path})` : ""}`)
+          .map(([, m]) => ({
+            name: String(m.name),
+            ...(typeof m.original_file_path === "string" && m.original_file_path ? { path: m.original_file_path.replace(/\\/g, "/") } : {}),
+          }))
         return { name: macroName, callers, variants }
       } catch (err) {
         fail("macroCard", err)

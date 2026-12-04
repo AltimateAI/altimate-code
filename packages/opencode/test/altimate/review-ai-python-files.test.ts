@@ -87,6 +87,7 @@ async function lane(changed: ChangedFile[], opts: { flags?: Record<string, strin
     ...(opts.outside ? { aiOutsideFiles: opts.outside } : {}),
     getContent: async (f, side) => (side === "old" ? undefined : `# head of ${f}\n`),
     generatedAt: "2026-11-24T00:00:00Z",
+    isSymlink: async () => false,
     aiReview: async (input) => {
       seen = input
       return { findings: [], status: { state: "ok" } }
@@ -168,6 +169,7 @@ describe("ALTIMATE_REVIEW_AI_PYTHON_FILES: orchestrator file list", () => {
       aiVerify: true,
       getContent: async (f, side) => (side === "old" ? undefined : `x`),
       generatedAt: "2026-11-25T00:00:00Z",
+      isSymlink: async () => false,
       aiReview: async (input) => {
         seen = input
         return { findings: [], status: { state: "ok" } }
@@ -448,6 +450,7 @@ describe("outside-project Python files the AI lane reviewed are not listed as no
       scope: outsideScope(listed),
       getContent: async () => `x`, // both sides readable: an unreadable base would list the model
       generatedAt: "2026-11-25T00:00:00Z",
+      isSymlink: async () => false,
       aiReview: async () => ({
         findings: [],
         status:
@@ -662,6 +665,7 @@ describe("outside-project Python findings are classified like in-project ones", 
       aiOutsideFiles: [outside],
       getContent: async () => "a = 1\nb = 2\nc = 3\n",
       generatedAt: "2026-11-27T00:00:00Z",
+      isSymlink: async () => false,
       aiReview: async () => ({ findings: [finding("airflow/load.py"), finding("dbt/models/m.sql")], status: { state: "ok" } }),
     })
     const out = env.findings.find((x) => x.file === "airflow/load.py")

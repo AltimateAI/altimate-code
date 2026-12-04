@@ -2,7 +2,7 @@
 // may carry into the PR comment, and how a failing, hanging or garbage answer
 // is reported. No network: every model call is a stub.
 import { describe, test, expect, spyOn, afterEach, mock, beforeEach } from "bun:test"
-import { mkdirSync, symlinkSync, writeFileSync } from "fs"
+import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "fs"
 import { execFileSync } from "child_process"
 import path from "path"
 import { tmpdir } from "../fixture/fixture"
@@ -158,6 +158,7 @@ describe("verifier file tools: one allowlist for read_file and grep_project", ()
       aiVerify: true,
       getContent: async (p: string) => content[p],
       generatedAt: "2026-12-04T00:00:00Z",
+      isSymlink: async () => false,
       aiReview: async (input) => {
         laneFiles = input.files.map((f) => f.path)
         const s = scripted([
@@ -221,6 +222,7 @@ describe("verifier file tools: one allowlist for read_file and grep_project", ()
       aiVerify: true,
       getContent: makeContentResolver({ base: "HEAD~1", head: "HEAD", cwd: root, renames: new Map(), gitRoot: root }),
       generatedAt: "2026-12-04T00:00:00Z",
+      isSymlink: async () => false,
       aiReview: async (input) => ((ev = input.evidence), { findings: [], status: { state: "ok" } }),
     })
     const tools = verifierTools(ev!)
@@ -243,6 +245,7 @@ describe("verifier file tools: one allowlist for read_file and grep_project", ()
     ]
     const tools = verifierTools({
       files,
+      isSymlink: async () => false,
       runner: {} as any,
       addedLines: new Map(),
       readFile: async (p) => `old ${p}`,
@@ -345,9 +348,11 @@ describe("verifier file tools: one allowlist for read_file and grep_project", ()
     git(repo, "commit", "-qm", "x")
     const tools = verifierTools({
       files: [{ path: "models/fct.sql", status: "modified", model: "fct" }],
+      isSymlink: async () => false,
       runner: {} as any,
       addedLines: new Map(),
-      readFile: async () => undefined,
+      // Search hits are shown only from files whose text was read and screened.
+      readFile: async (p) => readFileSync(path.join(repo, p), "utf8"),
       compiledSql: async () => undefined,
       projectFiles: () => listFilesAt(repo, "HEAD"),
       grepFiles: (pattern, files) => grepFixedInFiles(repo, "HEAD", pattern, files),
@@ -519,6 +524,7 @@ describe("what the verifier prompt sends", () => {
         grounding: [],
         evidence: {
           files: [{ path: "models/fct.sql", status: "modified", model: "fct" }],
+          isSymlink: async () => false,
           runner: {} as any,
           addedLines: new Map(),
           prTitle: `t password: ${PW}`,
@@ -596,6 +602,7 @@ describe("duplicate_of_engine: only against what the reader sees", () => {
           grounding: [g],
           evidence: {
             files: [FILE],
+            isSymlink: async () => false,
             runner: {} as any,
             addedLines: new Map([["models/fct.sql", new Set([11])]]),
             readFile: async () => undefined,
@@ -626,6 +633,7 @@ describe("duplicate_of_engine: only against what the reader sees", () => {
         grounding: [g],
         evidence: {
           files: [FILE],
+          isSymlink: async () => false,
           runner: {} as any,
           addedLines: new Map([["models/fct.sql", new Set([11])]]),
           readFile: async () => undefined,
@@ -656,6 +664,7 @@ describe("duplicate_of_engine: only against what the reader sees", () => {
       getContent: async () => "select order_id,\n  coalesce(amount_cents, 0) / 100 as amount\nfrom x",
       generatedAt: "2026-12-04T00:00:00Z",
       aiVerify: true,
+      isSymlink: async () => false,
       aiReview: async (input) => {
         const g = input.grounding[0]
         const f = ai(
@@ -746,6 +755,7 @@ describe("a provider that ignores the abort signal cannot hang the lane", () => 
         grounding: [],
         evidence: {
           files: [],
+          isSymlink: async () => false,
           runner: {} as any,
           addedLines: new Map(),
           readFile: async () => undefined,
@@ -812,6 +822,7 @@ describe("a provider that ignores the abort signal cannot hang the lane", () => 
       getContent: async (_p, side) => (side === "old" ? "select 1 as id" : "select 2 as id"),
       generatedAt: "2026-12-04T00:00:00Z",
       aiLaneTimeoutMs: 50,
+      isSymlink: async () => false,
       aiReview: () => never(),
     })
     expect(Date.now() - started).toBeLessThan(5_000)
@@ -857,6 +868,7 @@ describe("a malformed answer is an error, never a clean result", () => {
           grounding: [],
           evidence: {
             files: [],
+            isSymlink: async () => false,
             runner: {} as any,
             addedLines: new Map(),
             readFile: async () => undefined,
@@ -881,6 +893,9 @@ describe("verifier engine-call failures are advisory", () => {
         failures.set("columnReach", (failures.get("columnReach") ?? 0) + 1)
         return undefined
       },
+      async modelFiles(name: string) {
+        return name === "a" ? ["models/a.sql"] : undefined
+      },
     } as Partial<ReviewRunner>)
     const common = {
       changedFiles: [
@@ -897,6 +912,7 @@ describe("verifier engine-call failures are advisory", () => {
     const env = await runReview({
       ...common,
       runner: base,
+      isSymlink: async () => false,
       aiReview: async (input) => {
         const s = scripted([["column_reach", { model: "a", column: "id" }]])
         const v = await runAiVerify(
@@ -916,6 +932,7 @@ describe("verifier engine-call failures are advisory", () => {
     const off = await runReview({
       ...common,
       runner: base,
+      isSymlink: async () => false,
       aiReview: async () => ({ findings: [aiFinding({ file: "models/a.sql" })], status: { state: "ok" } }),
     })
     expect(env.engineErrors).toBeUndefined()
@@ -944,6 +961,7 @@ describe("planted marker: a failure's text reaches only the job log", () => {
       getContent: async () => "select order_id,\n  amount_cents / 100 as amount\n",
       generatedAt: "2026-12-04T00:00:00Z",
       aiVerify: true,
+      isSymlink: async () => false,
       aiReview,
     })
     return env
