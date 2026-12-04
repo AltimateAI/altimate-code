@@ -590,7 +590,8 @@ describe("engine check results in a dbt model", () => {
       // Without an internal failure the error goes through as it is (the top level exits 1), also over a gate block.
       expect(publicationError(failed, { mode: "gate", verdict: "REQUEST_CHANGES" })).toBe(failed)
     } finally {
-      process.exitCode = saved
+      // `undefined` does not reset an exit code that was set: 0 does.
+      process.exitCode = saved ?? 0
     }
   })
   test("SQL that does not parse is a warning with a fixed text, so the verdict is COMMENT; an unresolved column stays a warning", async () => {
