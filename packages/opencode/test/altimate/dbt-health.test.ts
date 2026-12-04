@@ -907,6 +907,70 @@ describe("dbt_health", () => {
   })
 })
 
+/** dbt-integration's message for every dbt command of a Fusion adapter that found no dbt 2.x binary. */
+const FUSION_NOT_FOUND =
+  "dbt Fusion was not found. None of these report a dbt 2.x version: /venv/bin/dbt, /home/u/.local/bin/dbt, dbt. Install dbt Fusion (https://docs.getdbt.com/docs/fusion/install-fusion), or put its dbt on PATH, then reload the window."
+
+const FUSION_ADVICE =
+  "dbt_health can't run: dbt Fusion was not found. dbt runs as dbt Fusion, which needs no Python but a dbt whose `--version` reports 2.x next to /venv/bin/python, in ~/.local/bin or on PATH. Run `altimate-dbt doctor` to check for one, install dbt Fusion, or set dbtIntegration to core in ~/.altimate-code/dbt.json, then start a new session, or run `altimate-code tool daemon stop` for the `tool run` daemon"
+
+describe("dbt_health without dbt Fusion", () => {
+  /**
+   * An adapter in `dbtIntegration` mode whose Fusion integration found (`missing: false`) or didn't find a
+   * binary, and whose rebuild leaves `error` among the integration's diagnostics, as dbt-integration does, or
+   * throws it (`throws`).
+   */
+  function useFailingAdapter(dbtIntegration: string, missing: boolean, error: string, throws = false) {
+    dbtAdapterInternals.readConfig = async () => ({ projectRoot: project, pythonPath: "/venv/bin/python", dbtIntegration, queryLimit: 500 })
+    dbtAdapterInternals.create = async () => ({
+      isInitialized: () => true,
+      getProjectRoot: () => project,
+      rebuildManifest: async () => {
+        if (throws) throw new Error(error)
+      },
+      currentIntegration: {
+        fusionBinaryMissing: () => missing,
+        getDiagnostics: () => ({ rebuildManifestDiagnostics: throws ? [] : [{ message: error, severity: "error" }] }),
+      },
+      parseManifest: async () => parsed,
+      dispose: async () => {},
+    })
+  }
+
+  test("in Fusion mode, a rebuild that fails for want of dbt Fusion says what Fusion needs and to run altimate-dbt doctor", async () => {
+    for (const throws of [false, true]) {
+      resetDbtAdapter()
+      useFailingAdapter("fusion", true, FUSION_NOT_FOUND, throws)
+      const result = await run()
+      expect(result).toMatchObject({ title: "dbt_health: parse failed", output: FUSION_ADVICE })
+      expect(result.metadata).toEqual({ success: false, insights: [], error: FUSION_ADVICE, truncated: false })
+      expect(result.output).not.toContain("reload the window")
+      expect(python.calls).toHaveLength(0)
+    }
+  })
+
+  test("outside Fusion mode, a failed rebuild keeps dbt's own errors", async () => {
+    for (const dbtIntegration of ["core", "corecommand", "cloud"])
+      for (const throws of [false, true]) {
+        resetDbtAdapter()
+        // Even an integration that says a Fusion binary is missing: only Fusion mode's fix is the one given.
+        useFailingAdapter(dbtIntegration, true, "Compilation Error: no node 'y'", throws)
+        const result = await run()
+        expect(result.title).toBe("dbt_health: parse failed")
+        expect(result.output).toBe("dbt_health can't run: dbt couldn't parse the project: Compilation Error: no node 'y'")
+      }
+  })
+
+  test("in Fusion mode with dbt Fusion found, a parse error keeps dbt's own errors", async () => {
+    for (const throws of [false, true]) {
+      resetDbtAdapter()
+      useFailingAdapter("fusion", false, "dbt1501: Failed to resolve ref('y')", throws)
+      const result = await run()
+      expect(result.output).toBe("dbt_health can't run: dbt couldn't parse the project: dbt1501: Failed to resolve ref('y')")
+    }
+  })
+})
+
 describe("flattenInsights", () => {
   test("ignores a malformed answer", () => {
     expect(flattenInsights(null)).toEqual([])

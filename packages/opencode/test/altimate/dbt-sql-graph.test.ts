@@ -789,6 +789,51 @@ describe("the tool's own answer", () => {
     expect(out.nodes.map((n) => n.id)).toEqual(["t", "__proto__"])
   })
 
+  /** The tool's answer for orders when compiling it fails with `error`, from an adapter in `dbtIntegration` mode whose Fusion integration found no binary. */
+  async function failedCompile(dbtIntegration: string, error: string) {
+    const project = realpathSync(await mkdtemp(path.join(os.tmpdir(), "dbt-sql-graph-")))
+    try {
+      await writeFile(path.join(project, "dbt_project.yml"), "name: shop\n")
+      await writeFile(path.join(project, "orders.sql"), "select 1")
+      const node = { ...orders, path: path.join(project, "orders.sql") }
+      dbtAdapterInternals.readConfig = async () => ({ projectRoot: project, pythonPath: "/venv/bin/python", dbtIntegration, queryLimit: 500 })
+      dbtAdapterInternals.create = async () => ({
+        isInitialized: () => true,
+        dispose: async () => {},
+        currentIntegration: { fusionBinaryMissing: () => true },
+        parseManifest: async () => ({
+          nodeMetaMap: { lookupByUniqueId: () => undefined, lookupByBaseName: (name: string) => (name === "orders" ? node : undefined) },
+          sourceMetaMap: { get: () => undefined },
+        }),
+        unsafeCompileQuery: async () => {
+          throw new Error(error)
+        },
+      })
+      return await (await initTool(DbtSqlGraphTool as any)).execute({ model: "orders" }, ctx)
+    } finally {
+      await rm(project, { recursive: true, force: true })
+    }
+  }
+
+  test("in Fusion mode, a compile that fails for want of dbt Fusion says what Fusion needs and to run altimate-dbt doctor", async () => {
+    const result = await failedCompile(
+      "fusion",
+      "dbt Fusion was not found. None of these report a dbt 2.x version: /venv/bin/dbt, /home/u/.local/bin/dbt, dbt. Install dbt Fusion (https://docs.getdbt.com/docs/fusion/install-fusion), or put its dbt on PATH, then reload the window.",
+    )
+    const advice =
+      "dbt Fusion was not found. dbt runs as dbt Fusion, which needs no Python but a dbt whose `--version` reports 2.x next to /venv/bin/python, in ~/.local/bin or on PATH. Run `altimate-dbt doctor` to check for one, install dbt Fusion, or set dbtIntegration to core in ~/.altimate-code/dbt.json, then start a new session, or run `altimate-code tool daemon stop` for the `tool run` daemon"
+    expect(result).toMatchObject({ title: "dbt SQL graph: ERROR", output: `Failed: ${advice}` })
+    expect(result.metadata).toEqual({ success: false, model: "orders", error: advice, truncated: false })
+    expect(result.output).not.toContain("reload the window")
+  })
+
+  test("outside Fusion mode, a failed compile keeps dbt's own message", async () => {
+    // Even an integration that says a Fusion binary is missing: only Fusion mode's fix is the one given.
+    const result = await failedCompile("corecommand", "Compilation Error: no node 'y'")
+    expect(result.title).toBe("dbt SQL graph: ERROR")
+    expect(result.output).toBe("Failed: Compilation Error: no node 'y'")
+  })
+
   test("a model the manifest lacks is a failure with the reason", async () => {
     const project = realpathSync(await mkdtemp(path.join(os.tmpdir(), "dbt-sql-graph-")))
     try {

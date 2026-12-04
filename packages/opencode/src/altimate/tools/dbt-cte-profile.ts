@@ -7,7 +7,7 @@ import { loadRawManifest, findModel } from "../native/dbt/helpers"
 import { projectRoot } from "../native/connections/registry"
 import { isQueryTimeoutError } from "@altimateai/drivers/types"
 import { executeQuery } from "../native/query-execution"
-import { dbtAdapterFor } from "./dbt-adapter-access"
+import { dbtAdapterFor, fusionMissingReason } from "./dbt-adapter-access"
 import { untilAbort } from "./dbt-cost-estimate"
 import { buildCountQuery, cteReads, detectCtes, extractRowCount, stripColumnList, unclosedJinjaBlock, unreadCteAfter, type CteInfo } from "./cte-detect"
 
@@ -388,9 +388,9 @@ export const DbtCteProfileTool = Tool.define("dbt_cte_profile", {
       }
     } catch (e) {
       if (ctx.abort.aborted) throw e
-      const message = e instanceof Error ? e.message : String(e)
       // A timeout gives up the wait, not the query: it may still be running on the warehouse.
       const timedOut = isQueryTimeoutError(e)
+      const message = (!timedOut && (await fusionMissingReason(adapter))) || (e instanceof Error ? e.message : String(e))
       return failure(timedOut ? "timed out" : "query failed", `The count query for ${name} ${timedOut ? "timed out and may still be running on the warehouse" : "failed"}: ${message}`, { model: args.model, cte: name, ...(timedOut && { timedOut }) })
     }
   },

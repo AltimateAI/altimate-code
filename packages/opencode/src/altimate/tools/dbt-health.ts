@@ -4,7 +4,7 @@ import path from "node:path"
 import z from "zod"
 import { Tool } from "../../tool/tool"
 import { dbtAdapterInternals } from "../native/connections/register"
-import { dbtAdapterFor } from "./dbt-adapter-access"
+import { dbtAdapterFor, fusionMissingReason } from "./dbt-adapter-access"
 import { dbtProjectName } from "../review/compiled"
 
 /** One DataPilot finding for a model. */
@@ -299,11 +299,15 @@ export const DbtHealthTool = Tool.define("dbt_health", {
         const errors = Array.isArray(diagnostics)
           ? diagnostics.filter((d: { severity?: unknown }) => !(typeof d?.severity === "string" && /^(warn|info|hint)/i.test(d.severity)))
           : []
-        if (errors.length > 0)
+        if (errors.length > 0) {
+          const missing = await fusionMissingReason(adapter)
           return failure(
             "parse failed",
-            `dbt_health can't run: dbt couldn't parse the project: ${clip(errors.map((d: { message?: string }) => d?.message && clip(d.message, ERROR_CHARS)).filter(Boolean).join("; ") || "the manifest rebuild failed", FAILURE_CHARS)}`,
+            missing
+              ? `dbt_health can't run: ${missing}`
+              : `dbt_health can't run: dbt couldn't parse the project: ${clip(errors.map((d: { message?: string }) => d?.message && clip(d.message, ERROR_CHARS)).filter(Boolean).join("; ") || "the manifest rebuild failed", FAILURE_CHARS)}`,
           )
+        }
         const parsed = await adapter.parseManifest()
         if (parsed?.stale) {
           // The same shape the other dbt tools give a stale manifest.
@@ -319,9 +323,10 @@ export const DbtHealthTool = Tool.define("dbt_health", {
         if (ctx.abort.aborted) throw e
         const reason = e instanceof Error ? e.message : String(e)
         // The wait's own failures are not parse errors.
-        return e instanceof Error && e.name === "RebuildWaitError"
-          ? failure("rebuild unavailable", `dbt_health can't run: ${clip(reason, FAILURE_CHARS)}`)
-          : failure("parse failed", `dbt_health can't run: dbt couldn't parse the project: ${clip(reason, FAILURE_CHARS)}`)
+        if (e instanceof Error && e.name === "RebuildWaitError")
+          return failure("rebuild unavailable", `dbt_health can't run: ${clip(reason, FAILURE_CHARS)}`)
+        const missing = await fusionMissingReason(adapter)
+        return failure("parse failed", `dbt_health can't run: ${missing ?? `dbt couldn't parse the project: ${clip(reason, FAILURE_CHARS)}`}`)
       }
     }
     let manifest: string =
