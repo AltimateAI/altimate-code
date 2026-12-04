@@ -365,7 +365,7 @@ export async function postGitHubReview(
   if (own.blockStands) result.ownBlockStands = true
   if (reviewsUnread) result.reviewsUnread = true
 
-  const { comments, posted: postedNow } = inlineComments(env, own.posted, commentable, own.outdated)
+  const { comments, posted: postedNow, folded: foldedNow } = inlineComments(env, own.posted, commentable, own.outdated)
   const posting = postingPolicy(env)
   result.inlineSkippedAsPosted = env.findings.filter(
     (f) => inlineEligible(f, posting, commentable) && own.posted.has(f.id),
@@ -446,7 +446,12 @@ export async function postGitHubReview(
         // Only the comments that landed (and earlier ones) are pointers; every
         // dropped finding renders in full in the summary.
         const onPr = new Set(own.posted)
-        comments.forEach((c, i) => commentable!.get(c.path) && onPr.add(postedNow[i].id))
+        // A landed lead carries the findings folded into it: they are on the PR too.
+        comments.forEach((c, i) => {
+          if (!commentable!.get(c.path)) return
+          onPr.add(postedNow[i].id)
+          for (const f of foldedNow) if (f.groupedInto === postedNow[i].id) onPr.add(f.id)
+        })
         await rewriteSummary({ onPr })
         return result
       } catch (e3: any) {

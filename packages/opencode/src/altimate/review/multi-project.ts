@@ -18,10 +18,13 @@ import {
   reviewIncomplete,
   signEnvelope,
   VerdictEnvelope,
+  DEFAULT_POSTING_POLICY,
+  type PostingPolicy,
   type ReviewMode,
   type RiskTier,
   type Verdict,
 } from "./verdict"
+import { SEVERITY_ORDER } from "./finding"
 import { reportFailure } from "./failure"
 import { projectLabel } from "./format"
 import { parseDbtProjectLayout } from "./compiled"
@@ -651,7 +654,7 @@ export function mergeProjectEnvelopes(runs: ProjectRun[]): VerdictEnvelope {
 const POLICY_SOURCE_RANK = { base: 0, default: 1, working_tree: 2 } as const
 
 /** One project's policy when all agree; otherwise the least-trusted source, a hash of every
- *  project's hash, every setting the PR changes, and the posting policy only if shared.
+ *  project's hash, every setting the PR changes, and the strictest of the posting policies.
  *  A project that was not reviewed has no policy and is left out. */
 function mergePolicy(envs: VerdictEnvelope[]): VerdictEnvelope["policy"] {
   const all = envs.map((e) => e.policy).filter((p): p is NonNullable<VerdictEnvelope["policy"]> => !!p)
@@ -663,7 +666,18 @@ function mergePolicy(envs: VerdictEnvelope[]): VerdictEnvelope["policy"] {
     source: all.map((p) => p.source).reduce((a, b) => (POLICY_SOURCE_RANK[b] > POLICY_SOURCE_RANK[a] ? b : a)),
     hash: createHash("sha256").update(all.map((p) => p.hash).join("\n")).digest("hex").slice(0, 16),
     changedInPr: changed.length ? changed : undefined,
-    posting: postings.every((x) => x === postings[0]) ? all[0].posting : undefined,
+    posting: postings.every((x) => x === postings[0]) ? all[0].posting : strictestPosting(all.map((p) => p.posting)),
+  }
+}
+
+/** The posting policies of several projects as one, the strictest of each: the smallest inline
+ *  budget, the highest severity floor, and silence on a clean run only when every project wants it. */
+function strictestPosting(postings: Array<PostingPolicy | undefined>): PostingPolicy {
+  const all = postings.map((p) => p ?? DEFAULT_POSTING_POLICY)
+  return {
+    inlineBudget: Math.min(...all.map((p) => p.inlineBudget)),
+    inlineSeverityFloor: all.map((p) => p.inlineSeverityFloor).reduce((a, b) => (SEVERITY_ORDER[b] > SEVERITY_ORDER[a] ? b : a)),
+    silentWhenClean: all.every((p) => p.silentWhenClean),
   }
 }
 

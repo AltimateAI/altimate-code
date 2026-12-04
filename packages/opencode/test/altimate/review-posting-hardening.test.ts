@@ -1022,3 +1022,26 @@ describe("posting when the account or GitHub is unsure", () => {
     expect(c.reviews()[0].comments).toHaveLength(1)
   })
 })
+
+describe("partial post after a positioning 422: folded findings", () => {
+  test("a finding folded into a lead that landed is a pointer in the summary, not repeated in full", async () => {
+    const a = warn("m: a", { body: "BODY_A detail" })
+    const folded = { ...warn("m: a", { body: "BODY_A detail", startLine: 1, endLine: 1, ruleKey: "x:m: a:1" } as Partial<Finding>), groupedInto: a.id }
+    const b = warn("big: c", { file: "models/big.sql", startLine: 900, endLine: 900, body: "BODY_B detail" })
+    const env = buildEnvelope({ findings: [a, folded, b], tier: "lite", mode: "comment" })
+    expect(folded.id).not.toBe(a.id)
+    const err = Object.assign(new Error("Unprocessable Entity"), { status: 422, response: { data: { errors: ["line must be part of the diff"] } } })
+    const c = fakeClient({
+      files: [{ filename: "models/m.sql", patch: DIFF }, { filename: "models/big.sql" }],
+      createReview: (n) => (n === 1 ? err : undefined),
+    })
+    const r = await postGitHubReview(env, target, c.octo)
+    expect(r.inlineDropped).toBe(1)
+    const landed = c.reviews().at(-1)!.comments
+    expect(landed).toHaveLength(1)
+    expect(landed[0].body).toContain("The same applies to: `models/m.sql:1`.")
+    const summary = c.calls.filter((x) => x[0] === "updateComment").at(-1)![1].body
+    expect(summary).toContain("BODY_B detail")
+    expect(summary).not.toContain("BODY_A detail")
+  })
+})

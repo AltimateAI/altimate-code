@@ -257,7 +257,7 @@ function renderSummaryWith(env: VerdictEnvelope, opts: RenderOptions): string {
     lines.push(
       `### Inline (${inline.length})`,
       "",
-      ...inline.map((f) => `- ${codeSpan(`${ledgerPath(f.file)}:${f.startLine}`)} — ${clipTitle(findingText(f, f.title, true), BULLET_TITLE_MAX)}`),
+      ...inline.map((f) => `- ${codeSpan(`${ledgerPath(f.file)}:${f.startLine}`)} — ${titleLine(f, f.title, BULLET_TITLE_MAX)}`),
       "",
     )
   }
@@ -321,7 +321,9 @@ function renderSummaryWith(env: VerdictEnvelope, opts: RenderOptions): string {
     )
   }
   lines.push(...ledgerBlock(env, Math.max(ledgerReserve, maxChars - used + ledgerReserve)))
-  return hardCap([...lines, ...tail].join("\n"))
+  // Uncapped (terminal, agent) output is not a GitHub comment: GitHub's limit does not apply.
+  const body = [...lines, ...tail].join("\n")
+  return maxChars === Infinity ? body : hardCap(body)
 }
 
 /** Largest summary posted, below GitHub's 65,536-character comment limit. */
@@ -359,7 +361,7 @@ const PROJECT_LABEL_MAX = 100
 /** A dbt project root for the comment: one code span (newline-safe), "." for the repository root. */
 export function projectLabel(root: string): string {
   const name = root || "."
-  return codeSpan(name.length > PROJECT_LABEL_MAX ? `${name.slice(0, PROJECT_LABEL_MAX - 1)}…` : name)
+  return codeSpan(name.length > PROJECT_LABEL_MAX ? `${clipUnits(name, PROJECT_LABEL_MAX - 1)}…` : name)
 }
 
 /** Project roots as code spans, the rest counted. */
@@ -423,10 +425,27 @@ function takeWhole(units: string[], max: number, sep: string): string[] {
   return out
 }
 
+/** The first `n` UTF-16 units of `text`, never ending inside a surrogate pair (a lone half
+ *  renders as U+FFFD) or inside an HTML entity (`&#8203` without its `;` shows as text). Every
+ *  clip of posted text goes through here. */
+export function clipUnits(text: string, n: number): string {
+  if (text.length <= n) return text
+  let cut = text.slice(0, Math.max(0, n))
+  if (/[\uD800-\uDBFF]$/.test(cut)) cut = cut.slice(0, -1)
+  return cut.replace(/&#?[A-Za-z0-9]{0,8}$/, "")
+}
+
+/** The last `n` UTF-16 units of `text`, never starting inside a surrogate pair. */
+function tailUnits(text: string, n: number): string {
+  if (text.length <= n) return text
+  const tail = text.slice(-n)
+  return /^[\uDC00-\uDFFF]/.test(tail) ? tail.slice(1) : tail
+}
+
 /** Free text cut at a word boundary to fit `max` (with `…`). */
 function clip(text: string, max: number): string {
   if (text.length <= max) return text
-  const cut = text.slice(0, Math.max(0, max - 1))
+  const cut = clipUnits(text, Math.max(0, max - 1))
   return `${cut.replace(/\s+\S*$/, "") || cut}…`
 }
 
@@ -536,6 +555,12 @@ function withoutOpenSpan(cut: string, full: string): string {
   return open ? body.slice(0, lineStart + open.at) : body
 }
 
+/** A finding title as one line within `max`: model text is clipped before it is escaped, so a cut
+ *  never splits an escape; other text is escaped, then clipped outside code spans and entities. */
+function titleLine(f: Finding, text: string, max: number): string {
+  return findingOrigin(f) === "ai" ? findingText(f, clip(oneLine(text), max), true) : clipTitle(findingText(f, text, true), max)
+}
+
 /** Render findings of one severity as bullets. With `group`, findings that say
  *  the same thing (same category, title and body once names are blanked) on
  *  GROUP_MIN_MODELS or more distinct models collapse into one bullet. */
@@ -549,12 +574,7 @@ function bulletsFor(items: Finding[], group: boolean): Array<{ text: string; cou
       : group
         ? clampBody(findingText(f, text), BULLET_BODY_MAX)
         : findingText(f, text)
-  const titleOf = (f: Finding, text: string) =>
-    findingOrigin(f) === "ai"
-      ? findingText(f, group ? clip(oneLine(text), BULLET_TITLE_MAX) : text, true)
-      : group
-        ? clipTitle(findingText(f, text, true), BULLET_TITLE_MAX)
-        : findingText(f, text, true)
+  const titleOf = (f: Finding, text: string) => (group ? titleLine(f, text, BULLET_TITLE_MAX) : findingText(f, text, true))
   const groups = new Map<string, Finding[]>()
   for (const f of items) {
     // The body is part of the key: one rule with different messages (e.g. a
@@ -642,8 +662,10 @@ export function coverageNotes(env: VerdictEnvelope, maxChars = Infinity): string
   const notes: string[] = []
   // Diagnostic reasons are clipped only in a budgeted comment; local output is whole.
   const clipReason = (text: string) => (maxChars === Infinity ? text : clipTitle(text, 200))
-  // Engine and unverified reasons quote engine error text: shown as code spans.
-  const reasonOf = (text: string) => codeSpan(clipReason(text))
+  // Engine and unverified reasons quote engine error text: shown as code spans. A reason that
+  // already holds code spans (fixed text naming a flag or a setting) is made inert as it is,
+  // so its spans are not shown with literal backticks inside another span.
+  const reasonOf = (text: string) => (text.includes("`") ? inert(oneLine(clipReason(text))) : codeSpan(clipReason(text)))
   const undecided = env.findings.filter((f) => f.degraded).length
   if (undecided) notes.push(`${undecided} finding(s) could not be decided by the engine and are marked _unverified_.`)
   // The banner is outside the budget: a failed check must always be visible.
@@ -865,7 +887,8 @@ const NOT_SENT_REASON = {
   credential_name: "a credential file name",
   key_material: "key material in the file",
 } as const
-const ledgerPath = (p: string) => (p.length > LEDGER_PATH_MAX ? `${p.slice(0, 40)}…${p.slice(-(LEDGER_PATH_MAX - 41))}` : p)
+const ledgerPath = (p: string) =>
+  p.length > LEDGER_PATH_MAX ? `${clipUnits(p, 40)}…${tailUnits(p, LEDGER_PATH_MAX - 41)}` : p
 
 /** Collapsed "Not reviewed: n file(s)" block, grouped by reason, within `maxChars`: the
  *  heading and the count always, then whole reason lines and paths while they fit (at most
@@ -889,8 +912,9 @@ export function ledgerBlock(env: VerdictEnvelope, maxChars = Infinity): string[]
   }
   for (const [reason, paths] of byReason) {
     if (shown >= LEDGER_MAX_PATHS) break
-    // Escape Markdown emphasis so a glob like `**/*.md` in a reason renders literally.
-    const head = [`${inert(oneLine(reason)).replace(/([*_])/g, "\\$1")} (${paths.length}):`]
+    // Escape Markdown emphasis so a glob like `**/*.md` in a reason renders literally: in a
+    // GitHub comment only, and never inside a code span (shown literally there already).
+    const head = [`${terminal ? postable(oneLine(reason)) : escapeEmphasis(inert(oneLine(reason)))} (${paths.length}):`]
     const hint = /^moved without edits/.test(reason) ? ["", MOVED_HINT] : []
     if (!fits([...head, ...hint, ""])) break
     const take: string[] = []
@@ -1057,7 +1081,7 @@ export const BODY_MAX_CHARS = 600
  *  left open by the cut is closed. */
 export function clampBody(body: string, max = BODY_MAX_CHARS): string {
   if (body.length <= max) return body
-  const head = body.slice(0, max - 1)
+  const head = clipUnits(body, max - 1)
   const sentence = Math.max(...[". ", "! ", "? ", ".\n", "\n\n"].map((t) => head.lastIndexOf(t)))
   const word = head.search(/\s\S*$/)
   const cut = sentence >= max / 2 ? sentence + 1 : word > 0 ? word : head.length
@@ -1172,6 +1196,17 @@ const CONTAINER_PREFIX = /^[ \t]*(?:(?:[-+*]|\d{1,9}[.)])[ \t]+|>[ \t]*)*$/
 const OWN_ENTITY = /^&(?:lt|amp|#8203|#91|#96|#46|#47);/
 /** Characters escaped whatever precedes them. */
 const ALWAYS_ESCAPED = new Set(["`", "<", "[", "&"])
+
+/** `*` and `_` backslash-escaped outside the code spans of `text` (inside one a backslash shows). */
+function escapeEmphasis(text: string): string {
+  let out = ""
+  let at = 0
+  for (const [start, end] of codeSpanRanges(text)) {
+    out += text.slice(at, start).replace(/([*_])/g, "\\$1") + text.slice(start, end)
+    at = end
+  }
+  return out + text.slice(at).replace(/([*_])/g, "\\$1")
+}
 
 /** `safeText` for text outside fenced blocks: code spans kept, the rest escaped. */
 function safeInline(text: string): string {
@@ -1401,9 +1436,18 @@ function foldedWithOwnText(f: Finding, findings: Finding[]): boolean {
   return !!lead && lead.body !== f.body
 }
 
+/** Most findings folded into one lead comment; the rest are deferred to the summary. */
+export const FOLD_MAX = 50
+/** Longest inline comment title; the summary and the envelope keep it whole. */
+const INLINE_TITLE_MAX = 300
+/** GitHub's inline comment body limit, less a margin. Every part of a body is capped (title,
+ *  clamped body, at most FOLD_MAX locations, a suggestion of at most 2,000 characters by the
+ *  finding schema, the markers), so a body stays far below it. */
+export const INLINE_BODY_MAX = 60_000
+
 /** The line a lead comment gains for the findings folded into it: each one's `file:line`. */
 function sameAppliesLine(folded: Finding[]): string {
-  const locs = folded.map((f) => codeSpan(f.file + (typeof f.startLine === "number" ? `:${f.startLine}` : "")))
+  const locs = folded.map((f) => codeSpan(ledgerPath(f.file) + (typeof f.startLine === "number" ? `:${f.startLine}` : "")))
   return `The same applies to: ${locs.join(", ")}.`
 }
 
@@ -1412,7 +1456,8 @@ function sameAppliesLine(folded: Finding[]): string {
  *  marker appended last. The flagged source line is never quoted: the comment sits on it. */
 function inlineBody(f: Finding, folded: Finding[] = []): string {
   const ai = findingOrigin(f) === "ai"
-  const parts = [`${SEVERITY_EMOJI[f.severity]} **${ai ? plainText(oneLine(f.title), true) : safeText(oneLine(f.title))}**`]
+  const title = ai ? plainText(clip(oneLine(f.title), INLINE_TITLE_MAX), true) : clipTitle(safeText(oneLine(f.title)), INLINE_TITLE_MAX)
+  const parts = [`${SEVERITY_EMOJI[f.severity]} **${title}**`]
   parts.push(ai ? plainText(clampBody(f.body)) : safeText(clampBody(f.body)))
   // The folded findings' locations are their own part, after the clamp, so a long body cannot cut them.
   if (folded.length) parts.push(sameAppliesLine(folded))
@@ -1467,8 +1512,11 @@ export function inlineComments(
   }
   const chosen = new Set(posted)
   const foldedInto = new Map<string, Finding[]>()
-  for (const f of foldable)
-    if (chosen.has(byId.get(f.groupedInto!)!)) foldedInto.set(f.groupedInto!, [...(foldedInto.get(f.groupedInto!) ?? []), f])
+  for (const f of foldable) {
+    const into = foldedInto.get(f.groupedInto!) ?? []
+    // At most FOLD_MAX per lead, so one comment stays within GitHub's size limit.
+    if (chosen.has(byId.get(f.groupedInto!)!) && into.length < FOLD_MAX) foldedInto.set(f.groupedInto!, [...into, f])
+  }
   const folded = [...foldedInto.values()].flat()
   // A foldable finding whose lead is not posted this run stands on its own: the budget is spent, so it is deferred.
   const released = eligibleInOrder(env, commentable).filter((f) => foldable.has(f) && !folded.includes(f))

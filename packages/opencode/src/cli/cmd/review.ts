@@ -200,6 +200,8 @@ export const ReviewCommand = cmd({
             UI.println(postOutcomeLine(r, where))
           }
         }
+      } catch (err) {
+        throw publicationError(err, env)
       } finally {
         // Anything that threw between the completed review and the post attempt — a bad
         // `--output` path, a stdout write error. Latched, so a real outcome always wins.
@@ -212,6 +214,16 @@ export const ReviewCommand = cmd({
     })
   },
 })
+
+/**
+ * The error to throw when writing `--output`, printing or posting fails after the review
+ * completed. Exit code precedence: 3 (the review hit an internal failure) wins over 1 (the
+ * write or post failed), which wins over 2 (gate mode blocks). The error itself is printed.
+ */
+export function publicationError(err: unknown, env: Pick<VerdictEnvelope, "mode" | "verdict" | "internalFailure">): unknown {
+  if (reviewExitCode(env) !== EXIT_INTERNAL_FAILURE) return err
+  return { _tag: "CliError", message: err instanceof Error ? err.message : String(err), exitCode: EXIT_INTERNAL_FAILURE }
+}
 
 /** Exit code when the review hit an internal exception (see `internalFailure`). */
 export const EXIT_INTERNAL_FAILURE = 3

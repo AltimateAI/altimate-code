@@ -1140,3 +1140,53 @@ describe("--head is another commit than the checkout: the head tree decides", ()
     expect(all.policy?.changedInPr?.length).toBeGreaterThan(0)
   }, 60_000)
 })
+
+describe("differing per-project posting policies", () => {
+  const withPosting = (root: string, posting: VerdictEnvelope["policy"] extends infer P ? (P extends { posting?: infer Q } ? Q : never) : never) => {
+    const f = makeFinding({
+      severity: "warning",
+      category: "sql_quality",
+      title: `${root}: w`,
+      body: "b",
+      file: `${root}/models/m.sql`,
+      model: "m",
+      confidence: "high",
+      tier: "inline",
+      startLine: 1,
+      endLine: 1,
+      evidence: { tool: "rule-catalog", result: { rule: "x" } },
+    })
+    return signEnvelope(
+      buildEnvelope({ findings: [f], tier: "lite", mode: "comment", policy: { source: "base", hash: `h_${root}`, posting } }),
+    )
+  }
+  const merge = (pa: any, pb: any) =>
+    mergeProjectEnvelopes([
+      { root: "a", paths: ["a/models/m.sql"], env: withPosting("a", pa) },
+      { root: "b", paths: ["b/models/m.sql"], env: withPosting("b", pb) },
+    ])
+
+  test("budgets 0 and 2: the stricter applies, so nothing is posted inline", async () => {
+    const { inlineComments } = await import("../../src/altimate/review/format")
+    const m = merge(
+      { inlineBudget: 0, inlineSeverityFloor: "warning", silentWhenClean: true },
+      { inlineBudget: 2, inlineSeverityFloor: "warning", silentWhenClean: true },
+    )
+    expect(m.policy?.posting).toEqual({ inlineBudget: 0, inlineSeverityFloor: "warning", silentWhenClean: true })
+    expect(inlineComments(m).comments).toEqual([])
+    expect(verifyEnvelope(m)).toBe(true)
+  })
+
+  test("the highest floor, and silence only when every project wants it; a project without one counts as the defaults", () => {
+    const m = merge(
+      { inlineBudget: 2, inlineSeverityFloor: "critical", silentWhenClean: true },
+      { inlineBudget: 5, inlineSeverityFloor: "suggestion", silentWhenClean: false },
+    )
+    expect(m.policy?.posting).toEqual({ inlineBudget: 2, inlineSeverityFloor: "critical", silentWhenClean: false })
+    expect(merge(undefined, { inlineBudget: 20, inlineSeverityFloor: "suggestion", silentWhenClean: true }).policy?.posting).toEqual({
+      inlineBudget: 10,
+      inlineSeverityFloor: "warning",
+      silentWhenClean: true,
+    })
+  })
+})

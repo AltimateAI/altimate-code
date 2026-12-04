@@ -6,7 +6,8 @@ import { incrementalFilter } from "../../src/altimate/review/incremental-semanti
 import { DEFAULT_RUBRIC } from "../../src/altimate/review/rubric"
 import { DEFAULT_REVIEW_CONFIG } from "../../src/altimate/review/config"
 import { verdictEligible } from "../../src/altimate/review/verdict"
-import { reviewExitCode } from "../../src/cli/cmd/review"
+import { publicationError, reviewExitCode } from "../../src/cli/cmd/review"
+import { FormatError } from "../../src/cli/error"
 
 /**
  * False positives found by replaying real PRs from public dbt repos (generic shapes,
@@ -556,6 +557,19 @@ describe("engine check results in a dbt model", () => {
     })
     expect(thrown.internalFailure).toBe(true)
     expect(reviewExitCode(thrown)).toBe(3)
+  })
+  test("a failed --output write or post after an internal failure still exits 3; otherwise it exits 1", () => {
+    const saved = process.exitCode
+    try {
+      const failed = new Error("EACCES: permission denied, open '/out.json'")
+      process.exitCode = 1
+      expect(FormatError(publicationError(failed, { mode: "comment", verdict: "COMMENT", internalFailure: true }))).toBe(failed.message)
+      expect(process.exitCode).toBe(3)
+      // Without an internal failure the error goes through as it is (the top level exits 1), also over a gate block.
+      expect(publicationError(failed, { mode: "gate", verdict: "REQUEST_CHANGES" })).toBe(failed)
+    } finally {
+      process.exitCode = saved
+    }
   })
   test("SQL that does not parse is a warning with a fixed text, so the verdict is COMMENT; an unresolved column stays a warning", async () => {
     for (const compiled of ["select 1 as compiled", undefined]) {

@@ -127,7 +127,7 @@ Options:
 | `0` | The review completed without an internal exception, and in `gate` mode the verdict is not `REQUEST_CHANGES`. An engine fault, a model without compiled SQL, or a side of a changed file that could not be read makes the verdict COMMENT and still exits `0`, in both modes. |
 | `2` | `gate` mode, the verdict is `REQUEST_CHANGES`, and there was no internal exception. |
 | `3` | The review hit an internal exception (a check or a file's review threw), in any mode. It takes precedence over `2`. The verdict and comment are still produced and name the failure; the envelope carries `internalFailure: true`, and the verdict is never APPROVE. |
-| `1` | The review could not run at all: bad arguments, no git repository, an unreadable base, or a base `.altimate/review.yml` that fails validation (a value of the wrong type, an unknown key under `ai:` or `posting:`, a `rules:` key that is not a rule id, a `tool:*` glob or `*`). Also when posting the summary to GitHub fails after a completed review; this exit `1` replaces the `2` a `gate` block would have given. |
+| `1` | The review could not run at all: bad arguments, no git repository, an unreadable base, or a base `.altimate/review.yml` that fails validation (a value of the wrong type, an unknown key under `ai:` or `posting:`, a `rules:` key that is not a rule id, a `tool:*` glob or `*`). Also when writing `--output` or posting the summary to GitHub fails after a completed review; this exit `1` replaces the `2` a `gate` block would have given, but not a `3`: precedence is `3`, then `1`, then `2`. |
 
 > **Full vs lint-only.** With a compiled `manifest.json` present, the reviewer
 > proves lineage and equivalence exactly. Without it (or without a warehouse) it
@@ -288,6 +288,11 @@ default: without the flag the review covers the one project at `--cwd`
   `--manifest` goes only to the project that contains it, or, when it lies
   outside every project, to the project the command runs in (`--cwd`); every
   other project discovers its own.
+- **One comment, the strictest posting.** When the projects' `posting:`
+  settings differ, the merged comment uses the strictest of each: the smallest
+  `inlineBudget`, the highest `inlineSeverityFloor`, and `silentWhenClean` only
+  when every project sets it (a project without `posting:` counts as the
+  defaults).
 - **Verdicts combine worst-first.** The most severe project verdict wins, and
   each project's warning threshold and mode apply to that project alone (three
   warnings spread over three projects do not block). A project whose review did

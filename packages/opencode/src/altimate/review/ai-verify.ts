@@ -38,6 +38,7 @@ import { readStreamStep, type StepToolCall } from "../llm/stream-text"
 import { logDetail, reportFailure } from "./failure"
 import { DEFAULT_DBT_DIRS, type DbtProjectLayout } from "./diff-filter"
 import { envFlag } from "./ai-switches"
+import { clipUnits } from "./format"
 
 const log = Log.create({ service: "ai-verify" })
 
@@ -399,7 +400,7 @@ export function inertEvidence(text: string): string {
     .replace(/altimate-(finding|code-review)/gi, "altimate $1")
     .replace(/\s+/g, " ")
     .trim()
-  return masked.length > EVIDENCE_MAX ? masked.slice(0, EVIDENCE_MAX - 1) + "…" : masked
+  return masked.length > EVIDENCE_MAX ? clipUnits(masked, EVIDENCE_MAX - 1) + "…" : masked
 }
 
 function oneOf<T extends string>(v: unknown, allowed: T[], fallback: T): T {
@@ -747,7 +748,7 @@ export function applyTriage(
           ...(f.startLine ? { startLine: f.startLine } : {}),
           // Model-written text: masked like any text that came back from the provider.
           title: maskForAi(f.title)!,
-          body: maskForAi(f.body.slice(0, DROPPED_BODY_MAX))!,
+          body: maskForAi(clipUnits(f.body, DROPPED_BODY_MAX))!,
           category: f.category,
           severity: f.severity,
           decision,
