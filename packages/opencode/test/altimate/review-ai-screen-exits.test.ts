@@ -71,7 +71,12 @@ const runner = {
     return undefined
   },
   async modelFiles(name: string) {
-    return { billing: ["models/private/billing.sql"], vault: ["models/credentials/vault.sql"], m: ["models/m.sql"] }[name]
+    return {
+      billing: ["models/private/billing.sql"],
+      vault: ["models/credentials/vault.sql"],
+      m: ["models/m.sql"],
+      elsewhere: ["models/other/elsewhere.sql"],
+    }[name]
   },
   async modelConfig(name: string) {
     return { materialized: "table", meta: { note: C("EXCLCARD") + name } }
@@ -114,6 +119,8 @@ async function lane(excludeGlobs: string[]) {
         ["model_columns", { model: "raw.vault" }],
         ["model_config", { model: "vault" }],
         ["model_config", { model: "m" }],
+        ["model_config", { model: "elsewhere" }],
+        ["model_config", { model: "unknown_model" }],
       ] as const)
         outputs.push(`${name}: ${await (tools as any)[name].run(args)}`)
       return { findings: [], status: { state: "ok" } }
@@ -131,6 +138,9 @@ describe("exclusions and the screen at every AI exit", () => {
     // A model the screen allows still gets its card and its (allow-listed) config.
     expect(seen.files.find((f) => f.path === "models/schema.yml")?.card).toContain("model `m`")
     expect(JSON.parse(outputs[9].slice("model_config: ".length)).config).toEqual({ materialized: "table" })
+    // A clean model outside the files under review and their graph, and a name the manifest does not have: refused.
+    expect(outputs[10]).toContain("outside review scope")
+    expect(outputs[11]).toContain("outside review scope")
     // Every other tool call above names the excluded or credential-named file or model: refused.
     for (const o of outputs.slice(2, 9)) expect(o).toContain("not available")
   })
