@@ -114,10 +114,57 @@ describe("clientMessage", () => {
     // A secret past the cut is masked, not split: nothing of it reaches the client.
     const tail = clientMessage(new Error("x".repeat(990) + " password=fake-secret-value"))
     expect(tail).not.toContain("fake-s")
-    // A message too long to scan is cut at white space before masking; one with none is not shown.
+    // A message too long to scan is cut at a line break before masking; a first line that long is not shown.
     const huge = clientMessage(new Error(("word ".repeat(200) + "\n").repeat(2000) + "password=fake-secret-value"))
     expect(huge.length).toBeLessThanOrEqual(1_001)
     expect(clientMessage(new Error("e".repeat(1_000_000)))).toBe(UNEXPECTED)
+  })
+
+  // Built at run time so secret scanners don't read a synthetic value as a real one.
+  const demo = (...parts: string[]) => parts.join("")
+
+  test("masks credentials before paths, so a one-letter URL scheme is not read as a drive", () => {
+    const pw = demo("demo-", "pass", "word")
+    const msg = clientMessage(new Error(`connect a://demo:;${pw}@db.invalid failed`))
+    expect(msg).toBe("connect a://[REDACTED]@db.invalid failed")
+    expect(msg).not.toContain(pw)
+  })
+
+  test("reads a run of spaces or tabs as one space, so a wide gap does not hide a credential", () => {
+    const value = demo("demo-", "value")
+    expect(clientMessage(new Error(`Authorization:${" ".repeat(17)}Token ${value}`))).toBe("Authorization: [REDACTED]")
+    expect(clientMessage(new Error(`Basic${" ".repeat(17)}${demo("dT", "pw")}`))).toBe("Basic [REDACTED]")
+    expect(clientMessage(new Error(`failed\t\t\twith  two\u00a0 gaps`))).toBe("failed with two gaps")
+  })
+
+  test("cuts a message too long to scan at a line break, never inside a quoted value", () => {
+    const pw = demo("demo", "\\ ")
+    // One line longer than the scan: nothing of it is shown.
+    expect(clientMessage(new Error(`password=" ${pw}${"x".repeat(16_000)}"`))).toBe(UNEXPECTED)
+    // A short first line is kept, and the cut falls at a line break.
+    const msg = clientMessage(new Error(`load failed\npassword=" ${pw}${"x".repeat(16_000)}"`))
+    expect(msg).toBe("load failed…")
+  })
+
+  test("masks paths in any script, quoted ones to their matching quote, and FILE: URLs in any case", () => {
+    expect(clientMessage(new Error("open /配置.yml failed"))).toBe("open [path] failed")
+    expect(clientMessage(new Error(`open "/配置's dir/p.yml" failed`))).toBe(`open "[path]" failed`)
+    expect(clientMessage(new Error("File FILE:///etc/dbt/profiles.yml missing"))).toBe("File [path] missing")
+    // A word in another script before a slash is not a path.
+    expect(clientMessage(new Error("配置/x failed"))).toBe("配置/x failed")
+  })
+
+  test("ends lines at CR, LF or CR LF for the line cap", () => {
+    for (const eol of ["\r", "\n", "\r\n"]) {
+      const msg = clientMessage(new Error(Array(11).fill("line").join(eol)))
+      expect(msg).toBe(Array(10).fill("line").join("\n") + "…")
+    }
+  })
+
+  test("keeps blank lines inside the message and trims them at its ends", () => {
+    expect(clientMessage(new Error("\n\nfailed to load\n\nat least one model is required\n\n"))).toBe(
+      "failed to load\n\nat least one model is required",
+    )
   })
 })
 

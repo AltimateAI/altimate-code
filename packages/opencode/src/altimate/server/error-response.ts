@@ -37,18 +37,25 @@ function namedErrorMessage(err: unknown): string | undefined {
 // credential or a path is likely to be.
 const CLIENT_MAX_LINES = 10
 const CLIENT_MAX_CHARS = 1_000
-// The text masked before the cut: masking stays cheap on a huge message, and the cut falls at white space, never inside
-// a value a pattern has to see whole. Far more than the output can hold, even after masking shortens it.
+// The text masked before the cut: masking stays cheap on a huge message. The cut falls at a line break, since a quoted
+// value can hold white space and must be seen whole; a first line longer than this is not shown at all. Far more than
+// the output can hold, even after masking shortens it.
 const CLIENT_SCAN_CHARS = 16_000
 const CUT = "…"
 
-// An absolute file path: POSIX (`/srv/x`, `~/x`), Windows (`C:\x`, `C:/x`), UNC (`\\host\share`) or a `file:` URL.
-// A quoted one is masked to its closing quote, so a path with spaces leaves no tail. A bare one starts after
-// white space or punctuation, never after a word, `:` or `/`: `and/or`, `anthropic/claude-x` and a URL's own
-// path stay.
-const QUOTED_PATH = /(["'`])(?:file:\/\/|~?\/|[A-Za-z]:[\\/]|\\\\)[^"'`\r\n]*\1/g
-const BARE_PATH =
-  /(?<![\w.~:/\\-])(?:file:\/\/[^\s"'`]*|~?\/(?=[\w.~-])[^\s"'`,;)\]]*|[A-Za-z]:[\\/][^\s"'`,;)\]]*|\\\\[^\s"'`,;)\]]+)/g
+// An absolute file path: POSIX (`/srv/x`, `~/x`), Windows (`C:\x`, `C:/x`, never a one-letter URL scheme's `a://`),
+// UNC (`\\host\share`) or a `file:` URL, in any script. A quoted one is masked to its matching quote, so a path with
+// spaces or another quote in it leaves no tail. A bare one starts after white space or punctuation, never after a
+// letter, digit, `:` or `/`: `and/or`, `anthropic/claude-x` and a URL's own path stay. A credential already masked
+// inside a path is part of it.
+const PATH_START = String.raw`(?:file:\/\/|~?\/|[a-z]:(?:\\|\/(?!\/))|\\\\)`
+const QUOTED_PATH = new RegExp(String.raw`(["'\x60])${PATH_START}(?:(?!\1)[^\n])*\1`, "giu")
+const BARE_PATH = new RegExp(
+  String.raw`(?<![\p{L}\p{N}_.~:\/\\\-])` +
+    String.raw`(?:file:\/\/|~?\/(?=[\p{L}\p{N}_.~\-]|\[REDACTED\])|[a-z]:(?:\\|\/(?!\/))|\\\\(?=[^\s"'\x60]))` +
+    String.raw`(?:\[REDACTED\]|[^\s"'\x60,;)\]])*`,
+  "giu",
+)
 const PATH = "[path]"
 
 function maskPaths(text: string): string {
@@ -58,28 +65,30 @@ function maskPaths(text: string): string {
 /**
  * An error's message for a client that has to tell a user why their own request failed (a session's error event):
  * without stack-frame lines, with credentials (`errorReason`'s masking: URL userinfo, `password=`/`PWD=` values, DSN
- * fields, bearer and provider tokens, keys) and absolute paths masked on every line, and cut to
- * CLIENT_MAX_LINES lines and CLIENT_MAX_CHARS characters after masking. The full error goes to the server log only.
+ * fields, bearer and provider tokens, keys) and then absolute paths masked on every line, and cut to
+ * CLIENT_MAX_LINES lines and CLIENT_MAX_CHARS characters after masking. Lines end at CR LF, CR or LF, and runs of
+ * other white space count as one space, as the credential masker expects. The full error goes to the server log only.
  */
 export function clientMessage(err: unknown): string {
   const raw = namedErrorMessage(err) ?? (err instanceof Error ? err.message : String(err))
   let text = raw
-    .split("\n")
+    .split(/\r\n|\r|\n/)
     .filter((line) => !FRAME.test(line))
     .join("\n")
+    .replace(/[^\S\n]+/g, " ")
     .trim()
   let cut = false
   if (text.length > CLIENT_SCAN_CHARS) {
-    const end = text.slice(0, CLIENT_SCAN_CHARS + 1).search(/\s\S*$/)
-    text = end > 0 ? text.slice(0, end) : ""
+    const end = text.lastIndexOf("\n", CLIENT_SCAN_CHARS)
+    if (end <= 0) return UNEXPECTED
+    text = text.slice(0, end).trimEnd()
     cut = true
   }
-  const lines = maskErrorText(maskPaths(text))
-    .split(/\r?\n/)
+  const lines = maskPaths(maskErrorText(text))
+    .split("\n")
     .map((line) => line.trimEnd())
-    .filter((line) => line.trim())
   if (lines.length > CLIENT_MAX_LINES) cut = true
-  let message = lines.slice(0, CLIENT_MAX_LINES).join("\n")
+  let message = lines.slice(0, CLIENT_MAX_LINES).join("\n").trim()
   if (message.length > CLIENT_MAX_CHARS) {
     message = message.slice(0, CLIENT_MAX_CHARS).replace(/[\uD800-\uDBFF]$/, "").trimEnd()
     cut = true
