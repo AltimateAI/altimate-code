@@ -10,7 +10,7 @@ import {
   type SqlLineageRequest,
   type SqlLineageResponse,
 } from "../api/sql-lineage"
-import { dbtAdapterFor } from "./dbt-adapter-access"
+import { dbtAdapterFor, fusionMissingReason } from "./dbt-adapter-access"
 
 const FINAL_SELECT = "__final_select__"
 
@@ -440,7 +440,8 @@ export const DbtSqlGraphTool = Tool.define("dbt_sql_graph", {
       }
     } catch (e) {
       if (ctx.abort.aborted) throw e
-      const msg = e instanceof Error ? e.message : String(e)
+      const msg = (await fusionMissingReason(access.adapter)) ?? (e instanceof Error ? e.message : String(e))
+      if (ctx.abort.aborted) throw e
       return {
         title: "dbt SQL graph: ERROR",
         metadata: { success: false, model: args.model, error: msg },
