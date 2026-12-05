@@ -441,6 +441,7 @@ export const DbtSqlGraphTool = Tool.define("dbt_sql_graph", {
     } catch (e) {
       if (ctx.abort.aborted) throw e
       const msg = (await fusionMissingReason(access.adapter)) ?? (e instanceof Error ? e.message : String(e))
+      if (ctx.abort.aborted) throw e
       return {
         title: "dbt SQL graph: ERROR",
         metadata: { success: false, model: args.model, error: msg },

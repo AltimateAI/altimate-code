@@ -789,8 +789,8 @@ describe("the tool's own answer", () => {
     expect(out.nodes.map((n) => n.id)).toEqual(["t", "__proto__"])
   })
 
-  /** The tool's answer for orders when compiling it fails with `error`, from an adapter in `dbtIntegration` mode whose Fusion integration found no binary. */
-  async function failedCompile(dbtIntegration: string, error: string) {
+  /** The tool's answer for orders under `call` when compiling it fails with `error`, from an adapter in `dbtIntegration` mode whose Fusion integration answers `fusionBinaryMissing`. */
+  async function failedCompile(dbtIntegration: string, error: string, call: Tool.Context = ctx, fusionBinaryMissing = () => true) {
     const project = realpathSync(await mkdtemp(path.join(os.tmpdir(), "dbt-sql-graph-")))
     try {
       await writeFile(path.join(project, "dbt_project.yml"), "name: shop\n")
@@ -800,7 +800,7 @@ describe("the tool's own answer", () => {
       dbtAdapterInternals.create = async () => ({
         isInitialized: () => true,
         dispose: async () => {},
-        currentIntegration: { fusionBinaryMissing: () => true },
+        currentIntegration: { fusionBinaryMissing },
         parseManifest: async () => ({
           nodeMetaMap: { lookupByUniqueId: () => undefined, lookupByBaseName: (name: string) => (name === "orders" ? node : undefined) },
           sourceMetaMap: { get: () => undefined },
@@ -809,7 +809,7 @@ describe("the tool's own answer", () => {
           throw new Error(error)
         },
       })
-      return await (await initTool(DbtSqlGraphTool as any)).execute({ model: "orders" }, ctx)
+      return await (await initTool(DbtSqlGraphTool as any)).execute({ model: "orders" }, call)
     } finally {
       await rm(project, { recursive: true, force: true })
     }
@@ -825,6 +825,17 @@ describe("the tool's own answer", () => {
     expect(result).toMatchObject({ title: "dbt SQL graph: ERROR", output: `Failed: ${advice}` })
     expect(result.metadata).toEqual({ success: false, model: "orders", error: advice, truncated: false })
     expect(result.output).not.toContain("reload the window")
+  })
+
+  test("a cancel while the failure is checked for a missing dbt Fusion ends the call, as one before it does", async () => {
+    const controller = new AbortController()
+    const answer = failedCompile("fusion", "the compile failed", { ...ctx, abort: controller.signal }, () => {
+      controller.abort(new Error("stopped"))
+      return true
+    })
+    // The failure is thrown, not answered.
+    await expect(answer).rejects.toThrow("the compile failed")
+    expect(controller.signal.aborted).toBe(true)
   })
 
   test("outside Fusion mode, a failed compile keeps dbt's own message", async () => {

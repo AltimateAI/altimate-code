@@ -391,6 +391,7 @@ export const DbtCteProfileTool = Tool.define("dbt_cte_profile", {
       // A timeout gives up the wait, not the query: it may still be running on the warehouse.
       const timedOut = isQueryTimeoutError(e)
       const message = (!timedOut && (await fusionMissingReason(adapter))) || (e instanceof Error ? e.message : String(e))
+      if (ctx.abort.aborted) throw e
       return failure(timedOut ? "timed out" : "query failed", `The count query for ${name} ${timedOut ? "timed out and may still be running on the warehouse" : "failed"}: ${message}`, { model: args.model, cte: name, ...(timedOut && { timedOut }) })
     }
   },
