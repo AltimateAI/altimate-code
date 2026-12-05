@@ -130,11 +130,32 @@ describe("clientMessage", () => {
     expect(msg).not.toContain(pw)
   })
 
-  test("reads a run of spaces or tabs as one space, so a wide gap does not hide a credential", () => {
+  test("reads a run of more than 16 spaces or tabs as one space, so a wide gap does not hide a credential", () => {
     const value = demo("demo-", "value")
     expect(clientMessage(new Error(`Authorization:${" ".repeat(17)}Token ${value}`))).toBe("Authorization: [REDACTED]")
     expect(clientMessage(new Error(`Basic${" ".repeat(17)}${demo("dT", "pw")}`))).toBe("Basic [REDACTED]")
-    expect(clientMessage(new Error(`failed\t\t\twith  two\u00a0 gaps`))).toBe("failed with two gaps")
+    // Shorter gaps are the message's own spacing and stay.
+    expect(clientMessage(new Error("failed  to load"))).toBe("failed  to load")
+    expect(clientMessage(new Error("failed\t\t\twith  two\u00a0 gaps"))).toBe("failed\t\t\twith  two\u00a0 gaps")
+  })
+
+  test("masks a path glued to a colon, and one whose segment starts with `@`", () => {
+    expect(clientMessage(new Error("ENOENT:/etc/dbt/profiles.yml"))).toBe("ENOENT:[path]")
+    expect(clientMessage(new Error("open /@ops/config.yml failed"))).toBe("open [path] failed")
+    // A URL's `://` and the path after its host or port are not file paths.
+    const urls = "GET https://api.example.com/v1/x and db.internal:5432/app failed"
+    expect(clientMessage(new Error(urls))).toBe(urls)
+  })
+
+  test("reads a message that is not a string as text, and never throws", () => {
+    expect(clientMessage(Object.assign(new Error(), { message: 23 }))).toBe("23")
+    expect(clientMessage(Object.create(null))).toBe(UNEXPECTED)
+    const getterThrows = Object.defineProperty(new Error(), "message", {
+      get() {
+        throw new Error("no message")
+      },
+    })
+    expect(clientMessage(getterThrows)).toBe(UNEXPECTED)
   })
 
   test("cuts a message too long to scan at a line break, never inside a quoted value", () => {

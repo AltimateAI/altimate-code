@@ -750,7 +750,16 @@ const AUTH_SCHEME_WORDS = new Set([
  *  punctuation and quotes are ignored for the lookup (`Bearer token.`), and so
  *  is an auth-param's `=` (`realm=`). */
 function authSchemeWord(value: string): boolean {
-  return AUTH_SCHEME_WORDS.has(value.replace(/[.,;:!?)\]}"'=]+$/, "").toLowerCase())
+  return AUTH_SCHEME_WORDS.has(trimEndChars(value, `.,;:!?)]}"'=`).toLowerCase())
+}
+
+/** `text` without its trailing run of `chars`. A walk back from the end: an end-anchored
+ *  `[…]+$` regex retries from every character of a long run that is not at the end, which is
+ *  quadratic on the unbounded values these helpers get. */
+function trimEndChars(text: string, chars: string): string {
+  let end = text.length
+  while (end > 0 && chars.includes(text[end - 1])) end--
+  return text.slice(0, end)
 }
 
 /** `Bearer`/`Basic` and the up to four words after it. */
@@ -782,8 +791,8 @@ function maskShapedAfterWords(phrase: string): string {
     }
     done = true
     // Sentence punctuation after the value is not part of it (`… is <value>.`).
-    const tail = /[.,;:!?)\]}]*$/.exec(word)![0]
-    const value = tail ? word.slice(0, -tail.length) : word
+    const value = trimEndChars(word, ".,;:!?)]}")
+    const tail = word.slice(value.length)
     return listed && credentialShaped(value) ? `${sep}${q1}[REDACTED]${tail}${q2}` : whole
   })
   return head + rest
@@ -800,7 +809,7 @@ function maskSecretValues(text: string): string {
   return text.replace(SECRET_VALUE_RE, (whole, q: string, key: string, sep: string, value: string, offset: number) => {
     const before = text.slice(Math.max(0, offset - 32), offset)
     const bare = !/^["'{]/.test(value)
-    const core = bare ? value.replace(/[.,;:!?)\]}"']+$/, "") : value
+    const core = bare ? trimEndChars(value, `.,;:!?)]}"'`) : value
     if (!(bare && /[\s;&,"'{}=:>]/.test(core)) && notASecret(key, core, before)) return whole
     return `${q}${key}${q}${sep}[REDACTED]`
   })

@@ -46,13 +46,16 @@ const CUT = "…"
 // An absolute file path: POSIX (`/srv/x`, `~/x`), Windows (`C:\x`, `C:/x`, never a one-letter URL scheme's `a://`),
 // UNC (`\\host\share`) or a `file:` URL, in any script. A quoted one is masked to its matching quote, so a path with
 // spaces or another quote in it leaves no tail. A bare one starts after white space or punctuation, never after a
-// letter, digit, `:` or `/`: `and/or`, `anthropic/claude-x` and a URL's own path stay. A credential already masked
-// inside a path is part of it.
+// letter, digit or `/`, and after `:` only as one `/` (`ENOENT:/etc/x`; a URL's `://` is not one): `and/or`,
+// `anthropic/claude-x` and a URL's own path stay. A segment may start with `@` (`/@scope/x`). A credential already
+// masked inside a path is part of it.
 const PATH_START = String.raw`(?:file:\/\/|~?\/|[a-z]:(?:\\|\/(?!\/))|\\\\)`
 const QUOTED_PATH = new RegExp(String.raw`(["'\x60])${PATH_START}(?:(?!\1)[^\n])*\1`, "giu")
+const SEGMENT_START = String.raw`(?=[\p{L}\p{N}_.~@\-]|\[REDACTED\])`
 const BARE_PATH = new RegExp(
-  String.raw`(?<![\p{L}\p{N}_.~:\/\\\-])` +
-    String.raw`(?:file:\/\/|~?\/(?=[\p{L}\p{N}_.~\-]|\[REDACTED\])|[a-z]:(?:\\|\/(?!\/))|\\\\(?=[^\s"'\x60]))` +
+  String.raw`(?:(?<![\p{L}\p{N}_.~:\/\\\-])` +
+    String.raw`(?:file:\/\/|~?\/${SEGMENT_START}|[a-z]:(?:\\|\/(?!\/))|\\\\(?=[^\s"'\x60]))` +
+    String.raw`|(?<=:)\/${SEGMENT_START})` +
     String.raw`(?:\[REDACTED\]|[^\s"'\x60,;)\]])*`,
   "giu",
 )
@@ -62,20 +65,29 @@ function maskPaths(text: string): string {
   return text.replace(QUOTED_PATH, (_, q: string) => `${q}${PATH}${q}`).replace(BARE_PATH, PATH)
 }
 
+/** The error's own text as a string, whatever was thrown: a non-string `message`, or a value without `toString`. */
+function rawMessage(err: unknown): string {
+  try {
+    return namedErrorMessage(err) ?? String(err instanceof Error ? err.message : err)
+  } catch {
+    return ""
+  }
+}
+
 /**
  * An error's message for a client that has to tell a user why their own request failed (a session's error event):
  * without stack-frame lines, with credentials (`errorReason`'s masking: URL userinfo, `password=`/`PWD=` values, DSN
  * fields, bearer and provider tokens, keys) and then absolute paths masked on every line, and cut to
- * CLIENT_MAX_LINES lines and CLIENT_MAX_CHARS characters after masking. Lines end at CR LF, CR or LF, and runs of
- * other white space count as one space, as the credential masker expects. The full error goes to the server log only.
+ * CLIENT_MAX_LINES lines and CLIENT_MAX_CHARS characters after masking. Lines end at CR LF, CR or LF, and a run of
+ * more than 16 spaces or tabs (more than the credential masker reads between a key and its value) counts as one
+ * space. The full error goes to the server log only.
  */
 export function clientMessage(err: unknown): string {
-  const raw = namedErrorMessage(err) ?? (err instanceof Error ? err.message : String(err))
-  let text = raw
+  let text = rawMessage(err)
     .split(/\r\n|\r|\n/)
     .filter((line) => !FRAME.test(line))
     .join("\n")
-    .replace(/[^\S\n]+/g, " ")
+    .replace(/[^\S\n]{17,}/g, " ")
     .trim()
   let cut = false
   if (text.length > CLIENT_SCAN_CHARS) {
