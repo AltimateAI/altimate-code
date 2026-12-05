@@ -29,7 +29,7 @@ const MISMATCH = {
 const CURRENT_REASON =
   "1 of 1 models you edited contradict the YAML that declares their columns: orders."
 const CURRENT_FIX_HINT =
-  "Model `orders`:\n  • An enforced contract in models/schema.yml excludes note.\n\nThese are facts about the built table and the YAML, not a verdict on which side is wrong: change the model if the YAML is right, or the YAML if its entry is stale. A column the model produces that the YAML does not list is not an error unless a contract is enforced."
+  "Model `orders`:\n  • «An enforced contract in models/schema.yml excludes note.»\n\nThese are facts about the built table and the YAML, not a verdict on which side is wrong: change the model if the YAML is right, or the YAML if its entry is stale. A column the model produces that the YAML does not list is not an error unless a contract is enforced."
 const NOTE_START = "The dbt project check failed, so schema-verify read the manifest of the last successful parse"
 
 let root: string
