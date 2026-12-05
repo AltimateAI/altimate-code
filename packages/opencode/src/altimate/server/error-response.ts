@@ -2,6 +2,7 @@ import { NodeFileSystem } from "@effect/platform-node"
 import { fileLogger } from "@opencode-ai/core/observability/logging"
 import { NamedError } from "@opencode-ai/core/util/error"
 import { Cause, Effect, Layer, Logger } from "effect"
+import { maskErrorText } from "@/altimate/review/verdict"
 
 // What the server's error handlers send back. For an error they don't recognise, a fixed message and a ref: never
 // the error's own text, stack or file paths. The full error is recorded under the same ref (recordUnknownError).
@@ -31,18 +32,81 @@ function namedErrorMessage(err: unknown): string | undefined {
   return typeof message === "string" ? message : undefined
 }
 
+// What `clientMessage` returns at most: room for a provider's or a config loader's own explanation, which is a sentence
+// or a short list of issues. Longer text is a response body or a log dumped into the message, which is where a
+// credential or a path is likely to be.
+const CLIENT_MAX_LINES = 10
+const CLIENT_MAX_CHARS = 1_000
+// The text masked before the cut: masking stays cheap on a huge message. The cut falls at a line break, since a quoted
+// value can hold white space and must be seen whole; a first line longer than this is not shown at all. Far more than
+// the output can hold, even after masking shortens it.
+const CLIENT_SCAN_CHARS = 16_000
+const CUT = "…"
+
+// An absolute file path: POSIX (`/srv/x`, `~/x`), Windows (`C:\x`, `C:/x`, never a one-letter URL scheme's `a://`),
+// UNC (`\\host\share`) or a `file:` URL, in any script. A quoted one is masked to its matching quote, so a path with
+// spaces or another quote in it leaves no tail. A bare one starts after white space or punctuation, never after a
+// letter, digit or `/`, and after `:` only as one `/` (`ENOENT:/etc/x`; a URL's `://` is not one): `and/or`,
+// `anthropic/claude-x` and a URL's own path stay. A segment may start with `@` (`/@scope/x`). A credential already
+// masked inside a path is part of it.
+const PATH_START = String.raw`(?:file:\/\/|~?\/|[a-z]:(?:\\|\/(?!\/))|\\\\)`
+const QUOTED_PATH = new RegExp(String.raw`(["'\x60])${PATH_START}(?:(?!\1)[^\n])*\1`, "giu")
+const SEGMENT_START = String.raw`(?=[\p{L}\p{N}_.~@\-]|\[REDACTED\])`
+const BARE_PATH = new RegExp(
+  String.raw`(?:(?<![\p{L}\p{N}_.~:\/\\\-])` +
+    String.raw`(?:file:\/\/|~?\/${SEGMENT_START}|[a-z]:(?:\\|\/(?!\/))|\\\\(?=[^\s"'\x60]))` +
+    String.raw`|(?<=:)\/${SEGMENT_START})` +
+    String.raw`(?:\[REDACTED\]|[^\s"'\x60,;)\]])*`,
+  "giu",
+)
+const PATH = "[path]"
+
+function maskPaths(text: string): string {
+  return text.replace(QUOTED_PATH, (_, q: string) => `${q}${PATH}${q}`).replace(BARE_PATH, PATH)
+}
+
+/** The error's own text as a string, whatever was thrown: a non-string `message`, or a value without `toString`. */
+function rawMessage(err: unknown): string {
+  try {
+    return namedErrorMessage(err) ?? String(err instanceof Error ? err.message : err)
+  } catch {
+    return ""
+  }
+}
+
 /**
- * An error's message without stack-frame lines (some errors carry frames in the message itself), for a client
- * that has to tell a user why their own request failed, such as a session's error event.
+ * An error's message for a client that has to tell a user why their own request failed (a session's error event):
+ * without stack-frame lines, with credentials (`errorReason`'s masking: URL userinfo, `password=`/`PWD=` values, DSN
+ * fields, bearer and provider tokens, keys) and then absolute paths masked on every line, and cut to
+ * CLIENT_MAX_LINES lines and CLIENT_MAX_CHARS characters after masking. Lines end at CR LF, CR or LF, and a run of
+ * more than 16 spaces or tabs (more than the credential masker reads between a key and its value) counts as one
+ * space. The full error goes to the server log only.
  */
 export function clientMessage(err: unknown): string {
-  const raw = namedErrorMessage(err) ?? (err instanceof Error ? err.message : String(err))
-  const message = raw
-    .split("\n")
+  let text = rawMessage(err)
+    .split(/\r\n|\r|\n/)
     .filter((line) => !FRAME.test(line))
     .join("\n")
+    .replace(/[^\S\n]{17,}/g, " ")
     .trim()
-  return message || UNEXPECTED
+  let cut = false
+  if (text.length > CLIENT_SCAN_CHARS) {
+    const end = text.lastIndexOf("\n", CLIENT_SCAN_CHARS)
+    if (end <= 0) return UNEXPECTED
+    text = text.slice(0, end).trimEnd()
+    cut = true
+  }
+  const lines = maskPaths(maskErrorText(text))
+    .split("\n")
+    .map((line) => line.trimEnd())
+  if (lines.length > CLIENT_MAX_LINES) cut = true
+  let message = lines.slice(0, CLIENT_MAX_LINES).join("\n").trim()
+  if (message.length > CLIENT_MAX_CHARS) {
+    message = message.slice(0, CLIENT_MAX_CHARS).replace(/[\uD800-\uDBFF]$/, "").trimEnd()
+    cut = true
+  }
+  if (!message) return UNEXPECTED
+  return cut ? `${message}${CUT}` : message
 }
 
 /** The response body for an error no handler recognises: the fixed message and the ref it was logged under. */

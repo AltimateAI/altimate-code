@@ -66,6 +66,127 @@ describe("clientMessage", () => {
     expect(clientMessage(new Error(""))).toBe(UNEXPECTED)
     expect(clientMessage("    at fn (/a.js:1:2)")).toBe(UNEXPECTED)
   })
+
+  test("masks a connection string and a URL's userinfo on a later line", () => {
+    const err = new Error(
+      "connection failed\nDSN: Driver={ODBC};Server=db.internal;UID=svc;PWD=fake-pw-123;Database=x\n" +
+        "retry with postgres://fake-user:fake-pass@db.internal:5432/app failed",
+    )
+    const msg = clientMessage(err)
+    expect(msg).toBe(
+      "connection failed\nDSN: Driver={ODBC};Server=db.internal;UID=svc;PWD=[REDACTED]\n" +
+        "retry with postgres://[REDACTED]@db.internal:5432/app failed",
+    )
+    expect(msg).not.toContain("fake-pw-123")
+    expect(msg).not.toContain("fake-pass")
+  })
+
+  test("masks absolute paths on any line, quoted ones whole", () => {
+    const err = new Error(
+      "failed to read config\nENOENT: no such file or directory, open '/home/alice/My Project/profiles.yml'\n" +
+        "also tried C:\\Users\\alice\\p.yml, ~/secrets/p.yml and file:///etc/p.yml",
+    )
+    expect(clientMessage(err)).toBe(
+      "failed to read config\nENOENT: no such file or directory, open '[path]'\n" +
+        "also tried [path], [path] and [path]",
+    )
+    // A model id, `and/or` and a URL's own path are not file paths.
+    const plain = "anthropic/claude-x refused: and/or HTTP/1.1 https://api.example.com/v1/messages 401"
+    expect(clientMessage(new Error(plain))).toBe(plain)
+  })
+
+  test("masks a bearer token and an API key", () => {
+    // Built at run time so secret scanners don't read a synthetic token as a real one.
+    const token = ["abcDEF123", "ghiJKL456", "mnoPQR789"].join("")
+    const err = new NamedError.Unknown({
+      message: `request failed: Authorization: Bearer ${token}\napi_key=fake-key-0123456789 rejected\nkey sk-fakefakefake1234 is invalid`,
+    })
+    const msg = clientMessage(err)
+    expect(msg).toBe("request failed: Authorization: [REDACTED]\napi_key=[REDACTED] rejected\nkey sk-[REDACTED] is invalid")
+  })
+
+  test("caps the lines and characters, after masking", () => {
+    const many = Array.from({ length: 30 }, (_, i) => `line ${i}`).join("\n")
+    expect(clientMessage(new Error(many))).toBe(Array.from({ length: 10 }, (_, i) => `line ${i}`).join("\n") + "…")
+    const long = clientMessage(new Error("word ".repeat(400)))
+    expect(long.length).toBeLessThanOrEqual(1_001)
+    expect(long.endsWith("word…")).toBe(true)
+    // A secret past the cut is masked, not split: nothing of it reaches the client.
+    const tail = clientMessage(new Error("x".repeat(990) + " password=fake-secret-value"))
+    expect(tail).not.toContain("fake-s")
+    // A message too long to scan is cut at a line break before masking; a first line that long is not shown.
+    const huge = clientMessage(new Error(("word ".repeat(200) + "\n").repeat(2000) + "password=fake-secret-value"))
+    expect(huge.length).toBeLessThanOrEqual(1_001)
+    expect(clientMessage(new Error("e".repeat(1_000_000)))).toBe(UNEXPECTED)
+  })
+
+  // Built at run time so secret scanners don't read a synthetic value as a real one.
+  const demo = (...parts: string[]) => parts.join("")
+
+  test("masks credentials before paths, so a one-letter URL scheme is not read as a drive", () => {
+    const pw = demo("demo-", "pass", "word")
+    const msg = clientMessage(new Error(`connect a://demo:;${pw}@db.invalid failed`))
+    expect(msg).toBe("connect a://[REDACTED]@db.invalid failed")
+    expect(msg).not.toContain(pw)
+  })
+
+  test("reads a run of more than 16 spaces or tabs as one space, so a wide gap does not hide a credential", () => {
+    const value = demo("demo-", "value")
+    expect(clientMessage(new Error(`Authorization:${" ".repeat(17)}Token ${value}`))).toBe("Authorization: [REDACTED]")
+    expect(clientMessage(new Error(`Basic${" ".repeat(17)}${demo("dT", "pw")}`))).toBe("Basic [REDACTED]")
+    // Shorter gaps are the message's own spacing and stay.
+    expect(clientMessage(new Error("failed  to load"))).toBe("failed  to load")
+    expect(clientMessage(new Error("failed\t\t\twith  two\u00a0 gaps"))).toBe("failed\t\t\twith  two\u00a0 gaps")
+  })
+
+  test("masks a path glued to a colon, and one whose segment starts with `@`", () => {
+    expect(clientMessage(new Error("ENOENT:/etc/dbt/profiles.yml"))).toBe("ENOENT:[path]")
+    expect(clientMessage(new Error("open /@ops/config.yml failed"))).toBe("open [path] failed")
+    // A URL's `://` and the path after its host or port are not file paths.
+    const urls = "GET https://api.example.com/v1/x and db.internal:5432/app failed"
+    expect(clientMessage(new Error(urls))).toBe(urls)
+  })
+
+  test("reads a message that is not a string as text, and never throws", () => {
+    expect(clientMessage(Object.assign(new Error(), { message: 23 }))).toBe("23")
+    expect(clientMessage(Object.create(null))).toBe(UNEXPECTED)
+    const getterThrows = Object.defineProperty(new Error(), "message", {
+      get() {
+        throw new Error("no message")
+      },
+    })
+    expect(clientMessage(getterThrows)).toBe(UNEXPECTED)
+  })
+
+  test("cuts a message too long to scan at a line break, never inside a quoted value", () => {
+    const pw = demo("demo", "\\ ")
+    // One line longer than the scan: nothing of it is shown.
+    expect(clientMessage(new Error(`password=" ${pw}${"x".repeat(16_000)}"`))).toBe(UNEXPECTED)
+    // A short first line is kept, and the cut falls at a line break.
+    const msg = clientMessage(new Error(`load failed\npassword=" ${pw}${"x".repeat(16_000)}"`))
+    expect(msg).toBe("load failed…")
+  })
+
+  test("masks paths in any script, quoted ones to their matching quote, and FILE: URLs in any case", () => {
+    expect(clientMessage(new Error("open /配置.yml failed"))).toBe("open [path] failed")
+    expect(clientMessage(new Error(`open "/配置's dir/p.yml" failed`))).toBe(`open "[path]" failed`)
+    expect(clientMessage(new Error("File FILE:///etc/dbt/profiles.yml missing"))).toBe("File [path] missing")
+    // A word in another script before a slash is not a path.
+    expect(clientMessage(new Error("配置/x failed"))).toBe("配置/x failed")
+  })
+
+  test("ends lines at CR, LF or CR LF for the line cap", () => {
+    for (const eol of ["\r", "\n", "\r\n"]) {
+      const msg = clientMessage(new Error(Array(11).fill("line").join(eol)))
+      expect(msg).toBe(Array(10).fill("line").join("\n") + "…")
+    }
+  })
+
+  test("keeps blank lines inside the message and trims them at its ends", () => {
+    expect(clientMessage(new Error("\n\nfailed to load\n\nat least one model is required\n\n"))).toBe(
+      "failed to load\n\nat least one model is required",
+    )
+  })
 })
 
 test("upstreamStatus is 502 only for an unavailable remote config", () => {
