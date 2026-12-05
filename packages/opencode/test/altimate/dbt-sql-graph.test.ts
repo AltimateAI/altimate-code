@@ -789,8 +789,15 @@ describe("the tool's own answer", () => {
     expect(out.nodes.map((n) => n.id)).toEqual(["t", "__proto__"])
   })
 
-  /** The tool's answer for orders under `call` when compiling it fails with `error`, from an adapter in `dbtIntegration` mode whose Fusion integration answers `fusionBinaryMissing`. */
-  async function failedCompile(dbtIntegration: string, error: string, call: Tool.Context = ctx, fusionBinaryMissing = () => true) {
+  /**
+   * The tool's answer for `model` (default orders, the manifest's one model) under `call` when compiling it fails
+   * with `error`, from an adapter in `dbtIntegration` mode whose Fusion integration answers `fusionBinaryMissing`.
+   */
+  async function failedCompile(
+    dbtIntegration: string,
+    error: string,
+    { call = ctx, fusionBinaryMissing = () => true, model = "orders" }: { call?: Tool.Context; fusionBinaryMissing?: () => boolean; model?: string } = {},
+  ) {
     const project = realpathSync(await mkdtemp(path.join(os.tmpdir(), "dbt-sql-graph-")))
     try {
       await writeFile(path.join(project, "dbt_project.yml"), "name: shop\n")
@@ -809,7 +816,7 @@ describe("the tool's own answer", () => {
           throw new Error(error)
         },
       })
-      return await (await initTool(DbtSqlGraphTool as any)).execute({ model: "orders" }, call)
+      return await (await initTool(DbtSqlGraphTool as any)).execute({ model }, call)
     } finally {
       await rm(project, { recursive: true, force: true })
     }
@@ -829,13 +836,22 @@ describe("the tool's own answer", () => {
 
   test("a cancel while the failure is checked for a missing dbt Fusion ends the call, as one before it does", async () => {
     const controller = new AbortController()
-    const answer = failedCompile("fusion", "the compile failed", { ...ctx, abort: controller.signal }, () => {
-      controller.abort(new Error("stopped"))
-      return true
+    const answer = failedCompile("fusion", "the compile failed", {
+      call: { ...ctx, abort: controller.signal },
+      fusionBinaryMissing: () => {
+        controller.abort(new Error("stopped"))
+        return true
+      },
     })
     // The failure is thrown, not answered.
     await expect(answer).rejects.toThrow("the compile failed")
     expect(controller.signal.aborted).toBe(true)
+  })
+
+  test("in Fusion mode without dbt Fusion, a failure that isn't a dbt step's keeps its own text", async () => {
+    const result = await failedCompile("fusion", "dbt Fusion was not found.", { model: "nope" })
+    expect(result.output).toBe("Failed: no model named nope in the manifest")
+    expect(result.metadata.error).toBe("no model named nope in the manifest")
   })
 
   test("outside Fusion mode, a failed compile keeps dbt's own message", async () => {

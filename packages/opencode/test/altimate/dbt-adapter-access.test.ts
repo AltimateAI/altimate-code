@@ -322,6 +322,8 @@ describe("dbtAdapterFor", () => {
       expect(
         await missingReason({ dbtIntegration, pythonPath: "/venv/bin/python" }, { currentIntegration: { fusionBinaryMissing: () => true } }),
       ).toBeUndefined()
+    // No adapter at all, in Fusion mode.
+    expect(await missingReason(fusion, {})).toBeUndefined()
     expect(await fusionMissingReason(undefined)).toBeUndefined()
   })
 
