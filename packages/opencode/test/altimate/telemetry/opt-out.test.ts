@@ -145,6 +145,16 @@ describe("telemetry opt-out marker", () => {
     expect(optOuts()).toHaveLength(1)
   })
 
+  test("the opt-out event names no session, even after a session set the context in this process", async () => {
+    writeMachineId()
+    await Telemetry.shutdown()
+    Telemetry.setContext({ sessionId: "ses_earlier", projectId: "proj_earlier" })
+    process.env.ALTIMATE_TELEMETRY_DISABLED = "1"
+    await Telemetry.init()
+    expect(await waitFor(() => optOuts().length > 0)).toBe(true)
+    expect(optOuts()[0].tags["ai.session.id"]).toBe("startup")
+  })
+
   test("a short opted-out run that shuts down at once still writes the marker, so the next launch sends nothing", async () => {
     writeMachineId()
     holdTrack = new Promise<void>((r) => setTimeout(r, 100)) // the ingest endpoint answers after 100ms
