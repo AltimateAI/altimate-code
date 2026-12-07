@@ -106,11 +106,12 @@ describe("the finder is told about a verifier only when one runs", () => {
     expect(system).toContain(VERIFIER_PREMISE)
   })
 
-  test("the bundled core prompt either asks for nothing a verifier would filter, or carries the exact sentence this lane replaces", () => {
-    // A core release that rewords the sentence fails here instead of silently skipping the swap:
-    // any prompt that names a verifier, or asks for every or small defects, must carry it verbatim.
+  test("the bundled core prompt carries the exact sentence this lane replaces, once", () => {
+    // A core release that rewords the sentence in any way fails here instead of silently
+    // skipping the swap, so every core bump re-checks VERIFIER_PREMISE.
     const prompt = core.reviewAiSystemPrompt()
-    if (/verifier|checked by|small ones|every such defect|report every/i.test(prompt)) expect(prompt).toContain(VERIFIER_PREMISE)
+    expect(prompt.split(VERIFIER_PREMISE).length - 1).toBe(1)
+    expect(withoutVerifierPremise(prompt)).not.toMatch(/checked by a separate verifier/)
   })
 })
 
