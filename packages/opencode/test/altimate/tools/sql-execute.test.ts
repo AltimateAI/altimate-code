@@ -9,7 +9,7 @@ import { TRUNCATION_DIR } from "@/tool/truncation-dir"
 import { SessionID, MessageID } from "@/session/schema"
 import * as Dispatcher from "@/altimate/native/dispatcher"
 import * as Registry from "@/altimate/native/connections/registry"
-import { registerAll } from "@/altimate/native/connections/register"
+import { dbtAdapterInternals, registerAll, resetDbtAdapter } from "@/altimate/native/connections/register"
 import type { Connector, ExecuteOptions } from "@altimateai/drivers/types"
 import { SqlExecuteTool } from "@/altimate/tools/sql-execute"
 import * as SqlResultLint from "@/altimate/tools/sql-result-lint"
@@ -82,6 +82,29 @@ describe("sql_execute result guidance", () => {
     } finally {
       get.mockRestore()
       getConfig.mockRestore()
+    }
+  })
+
+  test.each([
+    [{}, true],
+    [{ read_only: true }, false],
+    [{ forceReadOnly: true }, false],
+  ] as const)("no warehouse and no dbt adapter: dbt guidance only where dbt may run (%o)", async (mode, hinted) => {
+    dispatch.mockRestore()
+    registerAll()
+    resetDbtAdapter()
+    dbtAdapterInternals.readConfig = async () => null
+    const list = spyOn(Registry, "list").mockReturnValue({ warehouses: [] } as never)
+    try {
+      const { forceReadOnly, ...params } = { forceReadOnly: false, ...mode }
+      const result = (await Dispatcher.call("sql.execute", { sql: "SELECT 1", ...params } as never, { forceReadOnly } as never)) as { error?: string }
+      expect(result.error).toContain("No warehouse configured")
+      if (hinted) expect(result.error).toContain("altimate-dbt execute --query")
+      else expect(result.error).not.toContain("altimate-dbt execute")
+    } finally {
+      list.mockRestore()
+      dbtAdapterInternals.readConfig = undefined
+      resetDbtAdapter()
     }
   })
 
