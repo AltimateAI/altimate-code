@@ -124,6 +124,55 @@ describe("TelemetryConfig.disabledState (no Instance)", () => {
     expect(await TelemetryConfig.disabledState(dir)).toBe("disabled")
   })
 
+  describe("the project search stops where Config's does", () => {
+    const git = (cwd: string, ...args: string[]) => {
+      const run = Bun.spawnSync(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-c", "protocol.file.allow=always", ...args],
+        { cwd, stdout: "pipe", stderr: "pipe" },
+      )
+      if (run.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${run.stderr.toString()}`)
+      return run.stdout.toString().trim()
+    }
+    const repo = (at: string) => {
+      mkdirSync(at, { recursive: true })
+      git(at, "init", "-q")
+      git(at, "commit", "-q", "--allow-empty", "-m", "init")
+      return at
+    }
+    const optOut = (at: string) => writeFileSync(path.join(at, "opencode.json"), '{ "telemetry": { "disabled": true } }')
+    /** Config's stop for `directory`: Instance's worktree, the parent of git's common dir. */
+    const configStop = (directory: string) => path.dirname(path.resolve(directory, git(directory, "rev-parse", "--git-common-dir")))
+
+    test("a linked worktree outside its main repository reads the configs above it, as Config does", async () => {
+      const main = repo(path.join(dir, "main"))
+      git(main, "worktree", "add", "-q", path.join(dir, "linked"))
+      optOut(dir)
+      // The stop is not above the linked worktree, so Config's search runs to the root and finds the opt-out.
+      expect(configStop(path.join(dir, "linked"))).toBe(main)
+      expect(await TelemetryConfig.disabledState(path.join(dir, "linked"))).toBe("disabled")
+    })
+
+    test("a linked worktree inside its main repository reads up to the main root and no further", async () => {
+      const main = repo(path.join(dir, "main"))
+      const linked = path.join(main, "wt", "linked")
+      git(main, "worktree", "add", "-q", linked)
+      optOut(dir)
+      expect(await TelemetryConfig.disabledState(linked)).toBe("enabled")
+      optOut(main)
+      expect(await TelemetryConfig.disabledState(linked)).toBe("disabled")
+    })
+
+    test("a submodule reads the configs above it, as Config does", async () => {
+      const source = repo(path.join(dir, "source"))
+      const parent = repo(path.join(dir, "parent"))
+      git(parent, "submodule", "add", "-q", source, "sub")
+      const sub = path.join(parent, "sub")
+      optOut(dir)
+      expect(configStop(sub)).toBe(path.join(parent, ".git", "modules"))
+      expect(await TelemetryConfig.disabledState(sub)).toBe("disabled")
+    })
+  })
+
   test("a later source overrides an earlier one, as in Config", async () => {
     writeFileSync(globalFile(), JSON.stringify({ telemetry: { disabled: true } }))
     process.env.OPENCODE_CONFIG_CONTENT = JSON.stringify({ telemetry: { disabled: false } })
