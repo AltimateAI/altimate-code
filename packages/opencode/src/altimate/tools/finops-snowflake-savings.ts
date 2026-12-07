@@ -50,12 +50,20 @@ export function evidenceLines(finding: SnowflakeSavingsFinding): string[] {
         `The saving is a share of $${Number(e.cost_basis).toFixed(2)} over the window`,
       ]
     }
-    case "underutilized_cluster":
-      // Core checks only the top cluster, whose number is the warehouse's maximum cluster count.
+    case "underutilized_cluster": {
+      // Core checks only the top cluster, whose number is the warehouse's maximum cluster count. Each
+      // figure is null when no day qualified on its branch; the runtime share is floored, as it is under 10%.
+      const why = [
+        e.highest_idle_percent == null ? null : `up to ${Number(e.highest_idle_percent).toFixed(0)}% idle`,
+        e.dwarfed_runtime_percent == null
+          ? null
+          : `on one day it ran ${(Math.floor(Number(e.dwarfed_runtime_percent) * 10) / 10).toFixed(1)}% as long as cluster ${e.max_cluster_count - 1}, which sat ${Number(e.below_idle_percent).toFixed(0)}% idle`,
+      ].filter((part): part is string => part !== null)
       return [
-        `Its top cluster (${e.max_cluster_count} of ${e.max_cluster_count}) was barely needed on ${days(e.flagged_days)} (up to ${Number(e.highest_idle_percent).toFixed(0)}% idle)`,
+        `Its top cluster (${e.max_cluster_count} of ${e.max_cluster_count}) was barely needed on ${days(e.flagged_days)}${why.length > 0 ? ` (${why.join("; ")})` : ""}`,
         `Lowering the maximum from ${e.max_cluster_count} to ${e.recommended_max_cluster_count} cluster${e.recommended_max_cluster_count === 1 ? "" : "s"} may add some queueing; no dollar estimate`,
       ]
+    }
     case "frequent_restart":
       return [
         `${count(e.bounces)} suspend-and-resume bounces inside a billed minute on ${days(e.flagged_days)}`,

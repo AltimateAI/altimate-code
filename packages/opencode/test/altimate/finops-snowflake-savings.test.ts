@@ -99,6 +99,18 @@ describe("finops_snowflake_savings tool", () => {
     expect(result.output).toContain("Lowering the maximum from 2 to 1 cluster may add some queueing")
   })
 
+  test("a cluster finding from the runtime branch says how briefly the top cluster ran, and no idle figure", async () => {
+    const report = structuredClone(REPORT)
+    const cluster = report.report!.findings.find((one) => one.check_id === "underutilized_cluster")!
+    Object.assign(cluster.evidence, { highest_idle_percent: null, dwarfed_runtime_percent: 9.996, below_idle_percent: 41 })
+    Dispatcher.register("finops.snowflake_savings" as any, async () => report)
+    const tool = await initTool(FinopsSnowflakeSavingsTool)
+    const result = await tool.execute({ warehouse: "sf" }, stubCtx())
+    expect(result.output).toContain(
+      "Its top cluster (2 of 2) was barely needed on 1 day (on one day it ran 9.9% as long as cluster 1, which sat 41% idle)",
+    )
+  })
+
   describe("asks permission before any query", () => {
     // The real check behind the tool, so a refusal is shown to reach no connection, not only to skip a stub.
     let dispatched: number
