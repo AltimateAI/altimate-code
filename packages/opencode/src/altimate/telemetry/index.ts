@@ -287,6 +287,7 @@ export namespace Telemetry {
         model_id: string
         provider_id: string
         agent: string
+        workspace_id?: number
         finish_reason: string
         cost: number
         duration_ms: number
