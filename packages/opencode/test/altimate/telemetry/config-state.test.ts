@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "fs"
 import os from "os"
 import path from "path"
 import { Global } from "../../../src/global"
@@ -192,6 +192,21 @@ describe("TelemetryConfig.disabledState (no Instance)", () => {
       const real = await agrees(linked)
       expect(real.worktree).toBe(realpathSync(linked))
       expect(real.disabled).toBe(false)
+    })
+
+    test("a project reached through a symlink is searched from its real path, as the loader searches", async () => {
+      const repoDir = repo(path.join(dir, "repo"))
+      mkdirSync(path.join(repoDir, "sub"))
+      const outside = path.join(dir, "outside")
+      mkdirSync(outside)
+      const link = path.join(outside, "link")
+      symlinkSync(path.join(repoDir, "sub"), link)
+      optOut(outside) // above the symlink, but not above the real directory: never read
+      const real = await agrees(link)
+      expect(real.worktree).toBe(realpathSync(repoDir))
+      expect(real.disabled).toBe(false)
+      optOut(repoDir) // the repository root above the real directory: read
+      expect((await agrees(link)).disabled).toBe(true)
     })
 
     test("a submodule: the loader stops at the submodule", async () => {

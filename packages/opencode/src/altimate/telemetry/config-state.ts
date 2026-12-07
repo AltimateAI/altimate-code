@@ -49,6 +49,9 @@ function worktreeOf(directory: string): string | undefined {
 
 export async function disabledState(directory: string = process.cwd()): Promise<State> {
   try {
+    // The instance resolves its directory through symlinks before it loads config, so the search runs
+    // from the real path, not the symlink's parents.
+    const start = FSUtil.resolve(directory)
     let value: boolean | undefined
     // Any source that fails to read, parse or validate fails Config's whole load, so the answer
     // is unknown however the other sources set it.
@@ -93,13 +96,13 @@ export async function disabledState(directory: string = process.cwd()): Promise<
     if (legacyData) take(legacyData)
     if (Flag.OPENCODE_CONFIG) await readFile(Flag.OPENCODE_CONFIG)
 
-    const worktree = worktreeOf(directory)
+    const worktree = worktreeOf(start)
     const located = await Effect.runPromise(
       Effect.all([
         Flag.OPENCODE_DISABLE_PROJECT_CONFIG
           ? Effect.succeed([] as string[])
-          : ConfigPaths.files("opencode", directory, worktree),
-        ConfigPaths.directories(directory, worktree),
+          : ConfigPaths.files("opencode", start, worktree),
+        ConfigPaths.directories(start, worktree),
       ]).pipe(Effect.provide(FSUtil.defaultLayer)),
     )
     const [projectFiles, directories] = located
@@ -111,7 +114,7 @@ export async function disabledState(directory: string = process.cwd()): Promise<
     }
 
     const inline = flagEnv("OPENCODE_CONFIG_CONTENT")
-    if (inline) await readText(inline, "OPENCODE_CONFIG_CONTENT", directory)
+    if (inline) await readText(inline, "OPENCODE_CONFIG_CONTENT", start)
 
     const managedDir = ConfigManaged.managedConfigDir()
     if (existsSync(managedDir)) for (const file of DIR_FILES) await readFile(path.join(managedDir, file))
