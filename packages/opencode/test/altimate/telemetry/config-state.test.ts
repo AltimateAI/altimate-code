@@ -1,10 +1,13 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "fs"
 import os from "os"
 import path from "path"
 import { Global } from "../../../src/global"
 import { TelemetryConfig } from "../../../src/altimate/telemetry/config-state"
 import { Telemetry } from "../../../src/altimate/telemetry"
+import { bootstrap } from "../../../src/cli/bootstrap"
+import { Config } from "../../../src/config/config"
+import { Instance } from "../../../src/project/instance"
 
 describe("TelemetryConfig.disabledState (no Instance)", () => {
   let dir: string
@@ -124,7 +127,7 @@ describe("TelemetryConfig.disabledState (no Instance)", () => {
     expect(await TelemetryConfig.disabledState(dir)).toBe("disabled")
   })
 
-  describe("the project search stops where Config's does", () => {
+  describe("the project search stops where the real loader's does", () => {
     const git = (cwd: string, ...args: string[]) => {
       const run = Bun.spawnSync(
         ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-c", "protocol.file.allow=always", ...args],
@@ -140,36 +143,50 @@ describe("TelemetryConfig.disabledState (no Instance)", () => {
       return at
     }
     const optOut = (at: string) => writeFileSync(path.join(at, "opencode.json"), '{ "telemetry": { "disabled": true } }')
-    /** Config's stop for `directory`: Instance's worktree, the parent of git's common dir. */
-    const configStop = (directory: string) => path.dirname(path.resolve(directory, git(directory, "rev-parse", "--git-common-dir")))
+    /** The CLI's own bootstrap and `Config.get()`: the instance's worktree (the loader's stop) and its answer. */
+    const loader = (directory: string) =>
+      bootstrap(directory, async () => ({
+        worktree: Instance.worktree,
+        disabled: (await Config.get()).telemetry?.disabled === true,
+      }))
+    /** The probe gives the loader's answer for `directory`; returns the loader's view. */
+    const agrees = async (directory: string) => {
+      const real = await loader(directory)
+      expect(await TelemetryConfig.disabledState(directory)).toBe(real.disabled ? "disabled" : "enabled")
+      return real
+    }
 
-    test("a linked worktree outside its main repository reads the configs above it, as Config does", async () => {
-      const main = repo(path.join(dir, "main"))
-      git(main, "worktree", "add", "-q", path.join(dir, "linked"))
-      optOut(dir)
-      // The stop is not above the linked worktree, so Config's search runs to the root and finds the opt-out.
-      expect(configStop(path.join(dir, "linked"))).toBe(main)
-      expect(await TelemetryConfig.disabledState(path.join(dir, "linked"))).toBe("disabled")
+    test("a linked worktree outside its main repository: the loader stops at the linked worktree", async () => {
+      repo(path.join(dir, "main"))
+      const linked = path.join(dir, "linked")
+      git(path.join(dir, "main"), "worktree", "add", "-q", linked)
+      optOut(dir) // above the linked worktree: never read
+      const real = await agrees(linked)
+      expect(real.worktree).toBe(realpathSync(linked))
+      expect(real.disabled).toBe(false)
+      optOut(linked)
+      expect((await agrees(linked)).disabled).toBe(true)
     })
 
-    test("a linked worktree inside its main repository reads up to the main root and no further", async () => {
+    test("a linked worktree inside its main repository: the loader stops at the linked worktree, not the main root", async () => {
       const main = repo(path.join(dir, "main"))
       const linked = path.join(main, "wt", "linked")
       git(main, "worktree", "add", "-q", linked)
-      optOut(dir)
-      expect(await TelemetryConfig.disabledState(linked)).toBe("enabled")
       optOut(main)
-      expect(await TelemetryConfig.disabledState(linked)).toBe("disabled")
+      const real = await agrees(linked)
+      expect(real.worktree).toBe(realpathSync(linked))
+      expect(real.disabled).toBe(false)
     })
 
-    test("a submodule reads the configs above it, as Config does", async () => {
+    test("a submodule: the loader stops at the submodule", async () => {
       const source = repo(path.join(dir, "source"))
       const parent = repo(path.join(dir, "parent"))
       git(parent, "submodule", "add", "-q", source, "sub")
       const sub = path.join(parent, "sub")
-      optOut(dir)
-      expect(configStop(sub)).toBe(path.join(parent, ".git", "modules"))
-      expect(await TelemetryConfig.disabledState(sub)).toBe("disabled")
+      optOut(parent)
+      const real = await agrees(sub)
+      expect(real.worktree).toBe(realpathSync(sub))
+      expect(real.disabled).toBe(false)
     })
   })
 

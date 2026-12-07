@@ -1,6 +1,6 @@
 import path from "path"
 import fs from "fs/promises"
-import { existsSync, readFileSync, statSync } from "fs"
+import { existsSync } from "fs"
 import * as Effect from "effect/Effect"
 import { Flag, env as flagEnv } from "@opencode-ai/core/flag/flag"
 import { FSUtil } from "@opencode-ai/core/fs-util"
@@ -34,35 +34,16 @@ export type State = "disabled" | "enabled" | "unreadable"
 const DIR_FILES = ["altimate-code.json", "altimate-code.jsonc", "opencode.json", "opencode.jsonc"]
 const GLOBAL_FILES = ["config.json", "opencode.json", "opencode.jsonc", "altimate-code.json", "altimate-code.jsonc"]
 
-/** The stop `Config` uses for its upward search: Instance's worktree, the parent of the git common
- * dir. For a linked worktree or a submodule (a `.git` file) that lies in the main repository, which
- * need not be above `directory`; then the search runs to `/`. */
+/** The git root above `directory`, which `Config` uses as the stop for its upward search. The
+ * instance's worktree is git's top level (`sandbox` in project.ts), so for a linked worktree or a
+ * submodule it is that checkout's own root, the first ancestor with a `.git` entry. */
 function worktreeOf(directory: string): string | undefined {
   let dir = path.resolve(directory)
   while (true) {
-    const dotgit = path.join(dir, ".git")
-    if (existsSync(dotgit)) return commonRoot(dir, dotgit)
+    if (existsSync(path.join(dir, ".git"))) return dir
     const parent = path.dirname(dir)
     if (parent === dir) return undefined
     dir = parent
-  }
-}
-
-/** What `git rev-parse --git-common-dir` gives Instance, read from disk without spawning git. Instance
- * falls back to the `.git` entry's directory when git cannot answer; so does this. */
-function commonRoot(sandbox: string, dotgit: string): string {
-  try {
-    if (statSync(dotgit).isDirectory()) return sandbox
-    const pointer = /^gitdir:\s*(.+?)\s*$/m.exec(readFileSync(dotgit, "utf-8"))?.[1]
-    if (!pointer) return sandbox
-    const gitdir = path.resolve(sandbox, pointer)
-    if (!existsSync(gitdir)) return sandbox
-    // A linked worktree's git dir names the shared one in `commondir`; a submodule's is its own.
-    const commondir = path.join(gitdir, "commondir")
-    const common = existsSync(commondir) ? path.resolve(gitdir, readFileSync(commondir, "utf-8").trim()) : gitdir
-    return path.dirname(common)
-  } catch {
-    return sandbox
   }
 }
 
