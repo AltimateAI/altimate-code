@@ -1,6 +1,6 @@
 {
   "generated_by": "generate.ts",
-  "core_commit": "afc688e7",
+  "core_commit": "b49fb2ee",
   "input": {
     "lookback_days": 7,
     "warehouses": [
