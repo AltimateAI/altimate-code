@@ -2618,7 +2618,12 @@ export namespace Telemetry {
       // altimate_change — accept "true"/"TRUE"/"1" (case-insensitive) via truthyEnv,
       // and honor the OPENCODE_DISABLE_TELEMETRY fallback promised by v0.9.4's CHANGELOG
       // (previously only wired in test fixtures, silent no-op in product).
-      if (Flag.truthyEnv("ALTIMATE_TELEMETRY_DISABLED") || Flag.truthyEnv("OPENCODE_DISABLE_TELEMETRY")) {
+      // altimate_change — and the cross-tool DO_NOT_TRACK convention, the same way.
+      if (
+        Flag.truthyEnv("ALTIMATE_TELEMETRY_DISABLED") ||
+        Flag.truthyEnv("OPENCODE_DISABLE_TELEMETRY") ||
+        Flag.truthyEnv("DO_NOT_TRACK")
+      ) {
         buffer = []
         optOutSend = recordOptOut("env")
         return
