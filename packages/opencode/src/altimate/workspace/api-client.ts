@@ -624,6 +624,12 @@ async function readBounded(res: Response, target: string): Promise<string> {
 
 export { req as altimateRequest }
 
+/** The `workspace_api_error` row a caller held back with `expectedStatuses`, for an answer it then
+ * could not recover from after all. */
+export function reportUnrecoveredStatus(method: string, basePath: string, subpath: string, status: number) {
+  reportApiErrorRow({ endpoint: endpointOf(method, basePath, subpath), status, kind: status >= 500 ? "5xx" : "4xx" })
+}
+
 export namespace WorkspaceApi {
   /** Server-authoritative pre-check by git remote. Returns null on 404. */
   export async function getBindingForRemote(remote: string, actAs?: ActAs): Promise<GetBindingResponse | null> {

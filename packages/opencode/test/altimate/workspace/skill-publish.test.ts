@@ -1494,12 +1494,12 @@ describe("workspace_api_error on the publish flow", () => {
   })
   afterEach(() => trackSpy.mockRestore())
 
-  const withOwnSkill = () => {
+  const withOwnSkill = (items = [{ name: "deploy", public_id: "pub-mine", created_by: 7 }]) => {
     const base = globalThis.fetch
     globalThis.fetch = (async (input: any, init?: any) => {
       const url = typeof input === "string" ? input : input.url
       if ((init?.method ?? "GET").toUpperCase() === "GET" && /\/skills\?/.test(url))
-        return new Response(JSON.stringify({ items: [{ name: "deploy", public_id: "pub-mine", created_by: 7 }], pages: 1 }), {
+        return new Response(JSON.stringify({ items, pages: 1 }), {
           status: 200,
           headers: { "content-type": "application/json" },
         })
@@ -1522,6 +1522,14 @@ describe("workspace_api_error on the publish flow", () => {
 
     expect((await publish({ replace: true })).action).toBe("updated")
     expect(rows).toEqual([])
+  })
+
+  test("a 409 under replace that finds no skill of this user's to adopt still reports", async () => {
+    statuses.POST = 409
+    withOwnSkill([])
+
+    await expect(publish({ replace: true })).rejects.toBeInstanceOf(SkillNameConflictError)
+    expect(rows).toEqual([{ status: 409, endpoint: "POST /skills" }])
   })
 
   test("a 409 without replace, and an adopted update's 404, still report", async () => {

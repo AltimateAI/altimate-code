@@ -38,7 +38,15 @@ import { Log } from "@/altimate/util/log"
 import { Global } from "@/global"
 import { Filesystem } from "@/util/filesystem"
 import { isInWorkspaceSnapshot } from "./snapshot-path"
-import { ConflictError, ForbiddenError, NotConfiguredError, NotFoundError, WorkspaceApi, altimateRequest } from "./api-client"
+import {
+  ConflictError,
+  ForbiddenError,
+  NotConfiguredError,
+  NotFoundError,
+  WorkspaceApi,
+  altimateRequest,
+  reportUnrecoveredStatus,
+} from "./api-client"
 import type { ActAs, ConflictDetail } from "./api-client"
 import { accountDigest, credentialDigest, resolveBinding } from "./state"
 import { printable } from "../rules/printable"
@@ -926,7 +934,8 @@ async function publishSkillUnlocked(input: PublishInput): Promise<PublishReport>
       actAs,
       body: { name: input.name, description: input.description, files },
       timeoutMs: UPLOAD_TIMEOUT_MS,
-      // With `--replace` a 409 is an answer: the catch below adopts the user's own same-name skill.
+      // With `--replace` a 409 is an answer: the catch below adopts the user's own same-name skill, and
+      // reports the 409 itself when there is none to adopt.
       ...(input.replace ? { expectedStatuses: [409] } : {}),
     })
   } catch (err) {
@@ -934,7 +943,13 @@ async function publishSkillUnlocked(input: PublishInput): Promise<PublishReport>
     // published from another machine, so this one holds no id for it.
     // altimate_change start — learn: `--replace` adopts this user's own same-name skill
     if (err instanceof ConflictError && input.replace) {
-      const own = await findOwnSkillByName(input.name, scope.userId, binding.datamateId, actAs)
+      let own: string | null = null
+      try {
+        own = await findOwnSkillByName(input.name, scope.userId, binding.datamateId, actAs)
+      } finally {
+        // Recovered only with a skill to adopt; otherwise the 409 is the failure it looked like.
+        if (!own) reportUnrecoveredStatus("POST", SKILLS_BASE, "", 409)
+      }
       if (!own) throw new SkillNameConflictError(input.name, "create", err.detail)
       const updated = await update(own, true)
       if (updated) return updated
