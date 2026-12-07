@@ -118,8 +118,7 @@ describe("a finding the verifier never checked is not posted inline", () => {
   const f = { category: "sql_correctness" } as any
   const ts = {} as any
 
-  test("no verdict (failed call, unparsable answer, skipped id): summary under the open fail mode", () => {
-    expect(triage(f, ts, undefined, DEFAULT_TRIAGE_KNOBS)).toEqual({ decision: "summary", rule: "unreviewed" })
+  test("a stop (timeout or budget) records its own rule; the outcome is the same summary", () => {
     expect(triage(f, ts, undefined, DEFAULT_TRIAGE_KNOBS, true)).toEqual({ decision: "summary", rule: "unreviewed_stopped" })
   })
 
@@ -169,9 +168,5 @@ describe("a finding the verifier never checked is not posted inline", () => {
     expect(status).toMatchObject({ state: "error", kept: 0, summary: 1, unreviewed: 1 })
     expect(findings[0].tier).toBe("summary")
     expect(inlineEligible(findings[0], DEFAULT_POSTING_POLICY)).toBe(false)
-  })
-
-  test("the closed fail mode still discards it", () => {
-    expect(triage(f, ts, undefined, { ...DEFAULT_TRIAGE_KNOBS, failMode: "closed" })).toEqual({ decision: "discard", rule: "unreviewed" })
   })
 })

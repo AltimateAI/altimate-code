@@ -513,9 +513,10 @@ the verdict**. It is on by default; `ai: { verify: false }` or
 `ALTIMATE_REVIEW_AI_VERIFY=0` turns it off.
 
 From the core release after 0.9.0, the finder's prompt asks for every defect,
-small ones included, because the verifier filters them. When the verifier is off,
-that request would post unfiltered comments, so the finder is instead asked for
-the defects it is confident about. A prompt you supply with
+small ones included, because the verifier filters them. When no verifier runs
+(it is off, or has nothing to read for this run), that request would post
+unfiltered comments, so the finder is instead asked for the defects it is
+confident about. A prompt you supply with
 `ALTIMATE_REVIEW_AI_SYSTEM_PROMPT_FILE` is sent as written.
 
 What its tools can read:

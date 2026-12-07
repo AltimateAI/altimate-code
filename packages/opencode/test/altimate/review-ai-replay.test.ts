@@ -236,6 +236,22 @@ describe("runAiReview with ALTIMATE_REVIEW_AI_REPLAY", () => {
     expect(res.status.verifier?.reason).toContain("no usable model")
   })
 
+  test("verifier on but no usable model, closed fail mode: the replayed findings are discarded", async () => {
+    const { envelope } = await storedEnvelope()
+    process.env.ALTIMATE_REVIEW_AI_REPLAY = write(JSON.stringify(envelope))
+    process.env.ALTIMATE_REVIEW_AI_VERIFY = "1"
+    process.env.ALTIMATE_REVIEW_AI_VERIFY_FAIL = "closed"
+    try {
+      spyOn(Provider, "defaultModel").mockResolvedValue({ providerID: "fake", modelID: "missing" } as any)
+      spyOn(Provider, "getModel").mockRejectedValue(new Error("model not found"))
+      const res = await runAiReview({ files: [FILE], grounding: [], evidence: evidence() })
+      expect(res.findings).toEqual([])
+      expect(res.status.verifier).toMatchObject({ state: "skipped", kept: 0, summary: 0, discarded: GENERATED.length })
+    } finally {
+      delete process.env.ALTIMATE_REVIEW_AI_VERIFY_FAIL
+    }
+  })
+
   test("a replayed envelope is operator input: refused inside the checkout, foreign files left out", async () => {
     const stderr = spyOn(process.stderr, "write").mockImplementation(() => true)
     const { envelope } = await storedEnvelope()

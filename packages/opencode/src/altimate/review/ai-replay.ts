@@ -17,7 +17,7 @@ import { Provider } from "@/provider/provider"
 import { Log } from "@/altimate/util/log"
 import { Finding, ReviewCategory, makeFinding, ruleId } from "./finding"
 import { type AiLaneStatus, type AiReviewInput, type AiReviewResult, maskForAi } from "./ai-review"
-import { runAiVerify, toSummary, type VerifierStatus, type VerifyDeps } from "./ai-verify"
+import { runAiVerify, toSummary, triageKnobs, type VerifierStatus, type VerifyDeps } from "./ai-verify"
 import { switchOn } from "./ai-switches"
 import { modelNameFromPath } from "./orchestrate"
 import { reportFailure } from "./failure"
@@ -223,10 +223,12 @@ export async function runAiReplay(input: AiReviewInput, path: string, verifyDeps
       const chosen = input.model ? Provider.parseModel(input.model) : await Provider.defaultModel()
       model = await Provider.getModel(chosen.providerID, chosen.modelID)
     } catch (err) {
-      // Fail open: the replayed generator findings stand, unverified, so they go to the summary,
-      // never inline. Fixed text; the error goes to the job log.
+      // Unverified, so the fail mode decides as for any unchecked finding: open keeps the replayed
+      // findings in the summary (never inline), closed discards them. Fixed text; the error goes
+      // to the job log.
       const reason = reportFailure("ai_error", { check: "model" }, err).message
       const n = findings.length
+      const closed = triageKnobs(verifyDeps.env ?? process.env).failMode === "closed"
       const skipped: VerifierStatus = {
         state: "skipped",
         reason,
@@ -235,14 +237,11 @@ export async function runAiReplay(input: AiReviewInput, path: string, verifyDeps
         toolCalls: 0,
         reviewed: 0,
         kept: 0,
-        discarded: 0,
-        summary: n,
+        discarded: closed ? n : 0,
+        summary: closed ? 0 : n,
         unreviewed: n,
       }
-      return done(
-        findings.map((f) => toSummary(f, "unreviewed")),
-        { ...lane.status, verifier: skipped },
-      )
+      return done(closed ? [] : findings.map((f) => toSummary(f, "unreviewed")), { ...lane.status, verifier: skipped })
     }
     const v = await runAiVerify(
       { findings, grounding: input.shownGrounding ?? input.grounding, evidence: input.evidence, model },

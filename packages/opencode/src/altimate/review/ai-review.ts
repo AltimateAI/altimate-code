@@ -1163,6 +1163,9 @@ export interface AiReviewDeps {
  * compiled core (`altimate_core.review_ai_*`), not in this public file. This
  * module only does TRANSPORT — assemble the user message, run the LLM through
  * the harness, and hand the raw response back to core to parse and clamp.
+ * One exception: `VERIFIER_PREMISE` holds the clause of the core prompt that
+ * claims a verifier checks every comment, so the lane can drop it when no
+ * verifier runs. Only that clause is copied here.
  */
 
 function truncate(s: string | undefined, n: number): string {
@@ -1274,7 +1277,7 @@ export async function finderSystemPrompt(
   env: Record<string, string | undefined> = process.env,
   reviewDir?: string,
 ): Promise<string | undefined> {
-  const file = env.ALTIMATE_REVIEW_AI_SYSTEM_PROMPT_FILE
+  const file = operatorPromptFile(env)
   if (file) {
     const real = trustedFilePath("ALTIMATE_REVIEW_AI_SYSTEM_PROMPT_FILE", file, [reviewDir])
     const text = await readFile(real, "utf8")
@@ -1286,14 +1289,19 @@ export async function finderSystemPrompt(
 }
 
 /**
- * The sentence of the compiled core's finder prompt that asks for every defect and says a
- * verifier checks each comment before it is posted. True only when this lane's verifier runs.
+ * The clause of the compiled core's finder prompt that says a verifier checks each comment
+ * before it is posted (the prompt asks for every defect because of it). True only when this
+ * lane's verifier runs.
  */
-export const VERIFIER_PREMISE =
-  "Report every such defect you find, including small ones. Use `severity` and `confidence` to say how much each one matters and how sure you are, instead of leaving it out: each comment is checked by a separate verifier before it is posted."
+export const VERIFIER_PREMISE = ", instead of leaving it out: each comment is checked by a separate verifier before it is posted."
 /** What replaces it when no verifier will check the comments. */
 export const NO_VERIFIER_PREMISE =
-  "Report only the defects you are confident about, and use `severity` and `confidence` to say how much each one matters and how sure you are: no verifier checks your comments before they are posted."
+  ": no verifier checks your comments before they are posted, so leave out any you are not confident about."
+
+/** The operator's prompt file, when one replaces the core prompt. */
+export function operatorPromptFile(env: Record<string, string | undefined>): string | undefined {
+  return env.ALTIMATE_REVIEW_AI_SYSTEM_PROMPT_FILE || undefined
+}
 
 /**
  * The core prompt without its verifier claim, for a review whose verifier will not run.
@@ -1413,8 +1421,9 @@ async function runAiLane(input: AiReviewInput, deps: AiReviewDeps, laneSignal: A
     // The file named by ALTIMATE_REVIEW_AI_SYSTEM_PROMPT_FILE when set, else the compiled core's prompt.
     // A refused or unreadable file is reported by fixed text; its path and error go to the job log.
     let corePrompt: string | undefined
+    const promptEnv = process.env
     try {
-      corePrompt = await finderSystemPrompt(process.env, input.reviewDir)
+      corePrompt = await finderSystemPrompt(promptEnv, input.reviewDir)
     } catch (err) {
       const check = process.env.ALTIMATE_REVIEW_AI_SYSTEM_PROMPT_FILE ? "system_prompt" : "request"
       return done([], { state: "error", reason: reportFailure("ai_error", { check }, err).message })
@@ -1424,7 +1433,7 @@ async function runAiLane(input: AiReviewInput, deps: AiReviewDeps, laneSignal: A
     // verifier will not run, that is false: the model is asked for confident defects instead.
     // A prompt from ALTIMATE_REVIEW_AI_SYSTEM_PROMPT_FILE is the operator's and is sent as written.
     const verifierRuns = !!input.evidence && switchOn("verify", input.switches)
-    if (!verifierRuns && !process.env.ALTIMATE_REVIEW_AI_SYSTEM_PROMPT_FILE) corePrompt = withoutVerifierPremise(corePrompt)
+    if (!verifierRuns && !operatorPromptFile(promptEnv)) corePrompt = withoutVerifierPremise(corePrompt)
     const system = aiTestGapEnabled() ? corePrompt + TEST_GAP_INSTRUCTION : corePrompt
 
     let model: Awaited<ReturnType<typeof Provider.getModel>>
