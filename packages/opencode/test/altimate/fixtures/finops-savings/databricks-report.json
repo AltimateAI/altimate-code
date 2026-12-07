@@ -1,6 +1,6 @@
 {
   "generated_by": "generate.ts",
-  "core_commit": "e983c4af",
+  "core_commit": "afc688e7",
   "input": {
     "lookback_days": 7,
     "warehouses": [
@@ -157,6 +157,7 @@
           "price_per_dbu": 2.2,
           "projected_serverless_dbu_cost": 63.00000000000001,
           "serverless_price_per_dbu": 0.7,
+          "total_dbu_consumed": 600,
           "total_query_count": 4000,
           "wall_clock_uptime_hours": 28,
           "warehouse_size": "SMALL",
@@ -183,6 +184,7 @@
           "price_per_dbu": 2.2,
           "projected_serverless_dbu_cost": 126.00000000000001,
           "serverless_price_per_dbu": 0.7,
+          "total_dbu_consumed": 600,
           "total_query_count": 4000,
           "wall_clock_uptime_hours": 28,
           "warehouse_size": null,

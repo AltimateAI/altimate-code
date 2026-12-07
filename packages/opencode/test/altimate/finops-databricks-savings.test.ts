@@ -64,6 +64,7 @@ const REPORT: DatabricksSavingsResult = {
           idle_ratio: 0.8926,
           wall_clock_uptime_hours: 10.897,
           total_query_count: 3580,
+          total_dbu_consumed: 107.17,
           price_per_dbu: 0.22,
           serverless_price_per_dbu: 0.7,
           current_dbu_cost: 23.58,

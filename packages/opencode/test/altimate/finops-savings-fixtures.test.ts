@@ -27,7 +27,7 @@ type Fields<E extends { kind: string }> = { [K in E["kind"]]: (keyof Extract<E, 
 // Every field of each evidence kind, as core's `Evidence` enum declares it. Checked against the generated
 // reports below, so regenerating them from a core that changed a kind fails here.
 const DATABRICKS_FIELDS: Fields<DatabricksSavingsEvidence> = {
-  serverless: ["kind", "warehouse_type", "warehouse_size", "idle_ratio", "wall_clock_uptime_hours", "total_query_count", "price_per_dbu", "serverless_price_per_dbu", "current_dbu_cost", "projected_serverless_dbu_cost", "wasted_cost"],
+  serverless: ["kind", "warehouse_type", "warehouse_size", "idle_ratio", "wall_clock_uptime_hours", "total_query_count", "total_dbu_consumed", "price_per_dbu", "serverless_price_per_dbu", "current_dbu_cost", "projected_serverless_dbu_cost", "wasted_cost"],
   over_sized: ["kind", "current_size", "recommended_size", "available_cores", "p99_utilization", "parallelism_query_count", "no_spill_query_pct", "no_queue_query_pct", "current_dbu_per_hour", "recommended_dbu_per_hour", "total_cost", "wasted_cost"],
   idle_cluster: ["kind", "idle_pattern", "idle_ratio", "auto_termination_minutes", "active_days", "avg_cpu_active_pct", "peak_cpu_active_pct", "total_cost", "wasted_cost"],
   job_on_all_purpose: ["kind", "host_cluster_id", "host_cluster_name", "trigger_type", "task_runs", "task_hours", "estimated_dbus", "all_purpose_rate_per_dbu", "jobs_rate_per_dbu", "jobs_rate_estimated", "wasted_cost"],

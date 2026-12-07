@@ -676,6 +676,7 @@ export type DatabricksSavingsEvidence =
       idle_ratio: number
       wall_clock_uptime_hours: number
       total_query_count: number
+      total_dbu_consumed: number
       price_per_dbu: number
       serverless_price_per_dbu: number
       current_dbu_cost: number
