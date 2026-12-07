@@ -512,7 +512,7 @@ severity and never sees or changes the engine's findings, so **it never changes
 the verdict**. It is on by default; `ai: { verify: false }` or
 `ALTIMATE_REVIEW_AI_VERIFY=0` turns it off.
 
-From the core release after 0.9.0, the finder's prompt asks for every defect,
+From altimate-code 0.12.14 (altimate-core 0.10.0), the finder's prompt asks for every defect,
 small ones included, because the verifier filters them. When no verifier runs
 (it is off, or has nothing to read for this run), that request would post
 unfiltered comments, so the finder is instead asked for the defects it is
