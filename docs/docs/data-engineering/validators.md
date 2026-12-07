@@ -75,14 +75,15 @@ counts.
 A run error can be retried once in isolation to recover from warehouse contention,
 including contention with another invocation. Each schema or test validator run retries
 up to four models (`retried_serially` in telemetry). Compilation and parsing errors,
-missing profiles, timeouts, and spawn failures keep their original diagnostics.
+missing profiles, timeouts, and spawn failures are not retried.
 
 ### `dbt-schema-verify`
 
 After the agent declares done, runs `altimate-dbt schema-verify --model
 <name>` on every modified model and compares the built table with the
-columns its YAML declares. It reports only what dbt's own semantics
-establish as a problem, and says which file declares what:
+columns its YAML declares. It reports what dbt's own semantics establish
+as a problem, plus a missing declared column whose test attachment a
+legacy manifest cannot establish, and says which file declares what:
 
 - **Enforced contract.** The model has `contract: {enforced: true}` and
   the built table has columns the contract does not list, or lacks columns
@@ -338,8 +339,9 @@ default-on. Track progress in
   deeper (workspace layouts) are not detected.
 - Multiple `dbt_project.yml` candidates pick the alphabetically-first
   match deterministically.
-- A model that was never materialized is reported as a tool error
-  ("has no warehouse table. Build it first"), not as a column finding.
+- A model with declared columns that was never materialized is reported
+  as a tool error ("has no warehouse table. Build it first"), not as a
+  column finding. One with no declared columns can read as `no-spec`.
 - Retries consume the shared validator budget (three by default) whether
   or not the failure text changed. A failure that is re-sent verbatim on
   every retry spends the budget without giving the agent new information.
