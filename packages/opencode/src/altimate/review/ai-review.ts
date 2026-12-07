@@ -1435,7 +1435,16 @@ async function runAiLane(input: AiReviewInput, deps: AiReviewDeps, laneSignal: A
     // verifier will not run, that is false: the model is asked for confident defects instead.
     // A prompt from ALTIMATE_REVIEW_AI_SYSTEM_PROMPT_FILE is the operator's and is sent as written.
     const verifierRuns = !!input.evidence && switchOn("verify", input.switches)
-    if (!verifierRuns && !operatorPromptFile(promptEnv)) corePrompt = withoutVerifierPremise(corePrompt)
+    if (!verifierRuns && !operatorPromptFile(promptEnv)) {
+      const swapped = withoutVerifierPremise(corePrompt)
+      // A core whose prompt no longer carries the exact sentence would otherwise tell the
+      // finder a verifier runs when none does, with nothing in the job log to say so.
+      if (swapped === corePrompt)
+        process.stderr.write(
+          "⚠️  altimate review: the core AI prompt's verifier sentence was not found, so the finder's prompt is sent unchanged with the verifier off\n",
+        )
+      corePrompt = swapped
+    }
     const system = aiTestGapEnabled() ? corePrompt + TEST_GAP_INSTRUCTION : corePrompt
 
     let model: Awaited<ReturnType<typeof Provider.getModel>>

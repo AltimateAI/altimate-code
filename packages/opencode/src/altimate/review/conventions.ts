@@ -744,8 +744,8 @@ function issueKey(f: Pick<Finding, "title" | "file" | "model">): string {
  * same convention for the same issue (same category, title without the file's own names, and
  * the same body once names are blanked) on two or more files are covered by one lead: one that
  * may go inline before one the verifier moved to the summary, then the most severe, then the
- * first by path and line, so a summary-only lead never takes an inline finding with it. A finding with a suggestion is never folded (its
- * suggestion needs its own comment). Folded findings are kept in place, unchanged but for
+ * first by path and line, so a summary-only lead never takes an inline finding with it.
+ * A finding with a suggestion is never folded (its suggestion needs its own comment). Folded findings are kept in place, unchanged but for
  * `groupedInto` (the lead's id), so the envelope keeps them and the verdict's counts are
  * unchanged; the lead's text is never changed. The renderer lists each folded finding's
  * location in the lead's comment and shows one whose text differs in the summary in full.

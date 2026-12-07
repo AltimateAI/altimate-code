@@ -22,7 +22,7 @@ import {
 export type { How, HowFrom, ShapeFlag } from "./project-lineage"
 
 /** Must match the pinned `@altimateai/altimate-core` version (a test checks it). */
-export const ENGINE = "altimate-core 0.9.0"
+export const ENGINE = "altimate-core 0.10.0"
 export const MAX_ANSWER_COLUMNS = 2000
 
 export const WORKAROUNDS = [

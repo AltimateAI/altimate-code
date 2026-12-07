@@ -716,8 +716,8 @@ export function toSummary(f: Finding, rule: string): Finding {
  * Apply triage to every finding. Kept and summary findings that the model
  * reviewed carry `evidence.result.verification` (the evidence tool stays
  * `ai-review`); verified ones get the evidence appended to the body. Severity
- * is never raised. Unreviewed findings kept by the open fail mode are
- * returned unchanged, or demoted to the summary when the verifier stopped.
+ * is never raised. Unreviewed findings are demoted to the summary by the open
+ * fail mode and discarded by the closed one.
  */
 export function applyTriage(
   findings: Finding[],

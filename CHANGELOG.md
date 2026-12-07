@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.14] - 2026-12-07
+
+**`altimate review`'s AI reviewer now looks for concrete defects in the changed dbt files, and an AI finding a running verifier did not check is never posted inline.** The advisory AI lane runs the defect-focused finder prompt from altimate-core 0.10.0. It still never changes the verdict.
+
+**Heads-up for support:**
+- **Expect more AI findings, mostly in the summary.** The finder now asks for every concrete defect in the files it is sent, small ones included: models, macros, tests, YAML, seeds and project config such as `dbt_project.yml` and `packages.yml`. Python and other files are sent only with their opt-in switch; CI, compose and env files never are. The verifier, on by default, filters them. It no longer comments on a mismatch with the PR description, or on a missing test, unless it can name the defect. To see fewer AI comments, keep the verifier on, raise `inlineSeverityFloor`, or turn the lane off with `ai: { enabled: false }` or `--no-ai`. (#1918)
+- **An AI finding the verifier did not check, while the verifier is on, now goes to the summary instead of inline.** This covers a verifier that fails, times out, stops at its budget or skips a finding, and a replay whose verifier has no model. Before, the default fail-open mode left such findings inline. With `ALTIMATE_REVIEW_AI_VERIFY_FAIL=closed` they are discarded, as before. (#1918)
+- **A prompt file set with `ALTIMATE_REVIEW_AI_SYSTEM_PROMPT_FILE` is not changed when the verifier is off.** If it says a verifier checks each comment, remove that sentence before turning the verifier off. (#1918)
+
+### Changed
+
+- **`@altimateai/altimate-core` 0.10.0** — The defect-focused AI finder prompt. Output contract and the 8-findings-per-call cap are unchanged.
+
+### Fixed
+
+- **The AI finder is told about a verifier only when one runs** — With the verifier off (`ai: { verify: false }` or `ALTIMATE_REVIEW_AI_VERIFY=0`), the finder is asked for the defects it is confident about instead of every defect, so unfiltered comments are not posted. (#1918)
+
 ## [0.12.13] - 2026-12-04
 
 **`/logout` signs you out of the provider behind your current model, Amazon Bedrock works in the compiled binary, `altimate review` checks much more of a dbt PR, and a pull request can no longer relax the policy it is judged by.** `altimate review` comments now sit on the changed lines, are not reposted on every run and fit GitHub's size limit. dbt Fusion projects no longer need Python, and `debug bundle` now covers config, credentials, sessions and runtime health. Three changes can break existing setups, all first under the heads-up below: in `gate` mode `altimate review` blocks only on engine findings and the rules you name, its new checks block on removed columns still read downstream and on undocumented PII, and `dbt_cost_estimate` now estimates BigQuery only.
