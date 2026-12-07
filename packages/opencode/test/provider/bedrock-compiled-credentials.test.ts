@@ -27,6 +27,8 @@ const MODEL_ID = "anthropic.claude-haiku-4-5-20251001-v1:0"
 const REGION = "eu-west-1"
 /** Where the provider sends a turn: the model id with the region's cross-region inference prefix. */
 const turnPath = (prefix: string) => `/model/${encodeURIComponent(`${prefix}.${MODEL_ID}`)}/converse-stream`
+/** The model id a Bedrock call addressed. */
+const calledModel = (call: FakeCall) => decodeURIComponent(call.path.split("/")[2] ?? "")
 const RUN_TIMEOUT_MS = 45_000
 
 const STATIC = fakeCredentials("static")
@@ -105,6 +107,10 @@ function baseEnv(home: Home, fakeUrl: string): Record<string, string> {
     OPENCODE_DISABLE_EMBEDDED_WEB_UI: "1",
     OPENCODE_DISABLE_FFF: "1",
     ALTIMATE_TELEMETRY_DISABLED: "1",
+    // No startup call leaves the machine: Altimate Base registration and sharing off (models, update and
+    // telemetry are off above).
+    ALTIMATE_BASE_AUTO_REGISTER: "0",
+    OPENCODE_DISABLE_SHARE: "1",
     // The SDK's files and endpoints: scratch files, and the fakes. IMDS points at the fake in every run, so a
     // source that silently fails falls through to the instance role and its key fails the assertion.
     AWS_CONFIG_FILE: path.join(home.aws, "config"),
@@ -258,10 +264,21 @@ function describeCalls(calls: FakeCall[]) {
   return calls.map((c) => `${c.kind} ${c.method} ${c.path}${c.viaProxy ? " (via proxy)" : ""}`).join("\n")
 }
 
-/** Asserts every Bedrock request was signed with exactly `expected`, and only the source's endpoints were used. */
-function expectSignedWith(calls: FakeCall[], expected: FakeCredentials, region: string, endpoints: FakeCall["kind"][]) {
+/**
+ * Asserts every Bedrock request was signed with exactly `expected` for `region` and addressed a model with the
+ * region's inference `prefix`, the user's turn went to the turn path, and only the source's endpoints were used.
+ */
+function expectSignedWith(
+  calls: FakeCall[],
+  expected: FakeCredentials,
+  region: string,
+  prefix: string,
+  endpoints: FakeCall["kind"][],
+) {
   const bedrock = calls.filter((c) => c.kind === "bedrock")
   expect(bedrock.length).toBeGreaterThan(0)
+  expect(bedrock.filter((c) => !calledModel(c).startsWith(`${prefix}.`)).map((c) => c.path)).toEqual([])
+  expect(bedrock.some((c) => c.path === turnPath(prefix))).toBe(true)
   for (const call of bedrock) {
     expect(call.sigv4).toEqual({
       accessKeyId: expected.accessKeyId,
@@ -296,8 +313,7 @@ describe.skipIf(!cli)("the compiled binary signs Bedrock requests with each AWS 
           const run = await runTurn(home, env)
           timings.push(`${source.name}: ${run.ms} ms, exit ${run.exitCode}${run.timedOut ? " (timed out)" : ""}`)
           expectCleanTurn(run, fake.calls)
-          expectSignedWith(fake.calls, source.expected, REGION, source.endpoints)
-          expect(fake.calls.some((c) => c.kind === "bedrock" && c.path === turnPath("eu"))).toBe(true)
+          expectSignedWith(fake.calls, source.expected, REGION, "eu", source.endpoints)
         } finally {
           fake.stop()
         }
@@ -316,8 +332,7 @@ describe.skipIf(!cli)("the compiled binary signs Bedrock requests with each AWS 
         const run = await runTurn(home, env)
         timings.push(`no region: ${run.ms} ms, exit ${run.exitCode}${run.timedOut ? " (timed out)" : ""}`)
         expectCleanTurn(run, fake.calls)
-        expectSignedWith(fake.calls, STATIC, "us-east-1", [])
-        expect(fake.calls.some((c) => c.kind === "bedrock" && c.path === turnPath("us"))).toBe(true)
+        expectSignedWith(fake.calls, STATIC, "us-east-1", "us", [])
       } finally {
         fake.stop()
       }
@@ -349,9 +364,11 @@ describe.skipIf(!cli)("the compiled binary behind an HTTP proxy", () => {
           const run = await runTurn(home, env)
           timings.push(`proxy, ${source.name}: ${run.ms} ms, exit ${run.exitCode}${run.timedOut ? " (timed out)" : ""}`)
           expectCleanTurn(run, fake.calls)
-          expectSignedWith(fake.calls, source.expected, REGION, source.endpoints)
+          expectSignedWith(fake.calls, source.expected, REGION, "eu", source.endpoints)
           const direct = fake.calls.filter((c) => !c.viaProxy).map((c) => `${c.kind} ${c.method} ${c.path}`)
           expect(direct).toEqual([])
+          // The mark alone could be spoofed: the proxy must have forwarded every request the fakes saw.
+          expect(proxy.forwarded()).toBe(fake.calls.length)
         } finally {
           proxy.stop()
           fake.stop()

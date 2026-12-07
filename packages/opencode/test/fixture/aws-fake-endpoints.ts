@@ -123,6 +123,10 @@ function sigv4SignatureValid(req: Request, url: URL, body: Uint8Array, secret: s
   if (!match) return false
   const [, , date, region, service, signedHeaders, signature] = match
   const amzDate = req.headers.get("x-amz-date") ?? ""
+  // SigV4 requires host and x-amz-date to be signed; the SDK's signer also signs the session token header.
+  const signed = signedHeaders.split(";")
+  const required = ["host", "x-amz-date", ...(req.headers.has("x-amz-security-token") ? ["x-amz-security-token"] : [])]
+  if (!required.every((h) => signed.includes(h)) || !amzDate.startsWith(date)) return false
   const canonicalHeaders = signedHeaders
     .split(";")
     .map((name) => `${name}:${(name === "host" ? url.host : (req.headers.get(name) ?? "")).trim().replace(/\s+/g, " ")}\n`)
@@ -283,10 +287,14 @@ export function startFakeAws(issuance: FakeAwsIssuance) {
 
 /**
  * A plain HTTP forward proxy: absolute-form requests are forwarded to their target with a mark header, and every
- * request it sees is logged. CONNECT (tunnelled HTTPS) is refused and logged; the fakes are plain HTTP.
+ * request it sees is logged and every forward counted. CONNECT (tunnelled HTTPS) is refused and logged; the fakes
+ * are plain HTTP.
  */
 export function startFakeProxy() {
+  // The forwarding fetch below must reach the loopback fakes directly, not through a proxy the runner sets.
+  for (const k of ["NO_PROXY", "no_proxy"]) process.env[k] = [process.env[k], "127.0.0.1"].filter(Boolean).join(",")
   const seen: { method: string; url: string }[] = []
+  let forwarded = 0
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
@@ -297,9 +305,16 @@ export function startFakeProxy() {
       const headers = new Headers(req.headers)
       headers.set(PROXY_MARK, "1")
       const body = req.method === "GET" || req.method === "HEAD" ? undefined : await req.arrayBuffer()
+      forwarded++
       const res = await fetch(target, { method: req.method, headers, body, redirect: "manual" })
       return new Response(res.body, { status: res.status, headers: res.headers })
     },
   })
-  return { url: `http://127.0.0.1:${server.port}`, seen, stop: () => server.stop(true) }
+  return {
+    url: `http://127.0.0.1:${server.port}`,
+    seen,
+    /** How many requests the proxy forwarded to a fake. */
+    forwarded: () => forwarded,
+    stop: () => server.stop(true),
+  }
 }
