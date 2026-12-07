@@ -52,6 +52,22 @@ describe("TelemetryConfig.disabledState (no Instance)", () => {
     rmSync(dir, { recursive: true, force: true })
   })
 
+  /** The CLI's own bootstrap and `Config.get()`: the instance's worktree (the loader's stop) and its answer.
+   * The loader caches the global config for the process, so the cache is dropped first. */
+  const loader = async (directory: string) => {
+    await Config.invalidate()
+    return bootstrap(directory, async () => ({
+      worktree: Instance.worktree,
+      disabled: (await Config.get()).telemetry?.disabled === true,
+    }))
+  }
+  /** The probe gives the loader's answer for `directory`; returns the loader's view. */
+  const agrees = async (directory: string) => {
+    const real = await loader(directory)
+    expect(await TelemetryConfig.disabledState(directory)).toBe(real.disabled ? "disabled" : "enabled")
+    return real
+  }
+
   test("reading a config that uses env interpolation emits no telemetry", async () => {
     const track = spyOn(Telemetry, "track")
     const savedFlag = process.env.CONFIG_STATE_PROBE_FLAG
@@ -111,9 +127,21 @@ describe("TelemetryConfig.disabledState (no Instance)", () => {
     expect(await TelemetryConfig.disabledState(dir)).toBe("disabled")
     writeFileSync(legacyFile(), "[telemetry\ndisabled = \n")
     expect(await TelemetryConfig.disabledState(dir)).toBe("enabled")
+    expect((await agrees(dir)).disabled).toBe(false)
     // Skipped, not read as "enabled": an opt-out in another source still holds.
     writeFileSync(globalFile(), JSON.stringify({ telemetry: { disabled: true } }))
     expect(await TelemetryConfig.disabledState(dir)).toBe("disabled")
+  })
+
+  test("a legacy config path that cannot be read is skipped, as the real loader skips it", async () => {
+    mkdirSync(legacyFile()) // EISDIR on read
+    try {
+      expect((await agrees(dir)).disabled).toBe(false)
+      writeFileSync(globalFile(), JSON.stringify({ telemetry: { disabled: true } }))
+      expect((await agrees(dir)).disabled).toBe(true)
+    } finally {
+      rmSync(legacyFile(), { recursive: true, force: true })
+    }
   })
 
   test("a value Config's schema would reject is unreadable, not enabled", async () => {
@@ -143,18 +171,6 @@ describe("TelemetryConfig.disabledState (no Instance)", () => {
       return at
     }
     const optOut = (at: string) => writeFileSync(path.join(at, "opencode.json"), '{ "telemetry": { "disabled": true } }')
-    /** The CLI's own bootstrap and `Config.get()`: the instance's worktree (the loader's stop) and its answer. */
-    const loader = (directory: string) =>
-      bootstrap(directory, async () => ({
-        worktree: Instance.worktree,
-        disabled: (await Config.get()).telemetry?.disabled === true,
-      }))
-    /** The probe gives the loader's answer for `directory`; returns the loader's view. */
-    const agrees = async (directory: string) => {
-      const real = await loader(directory)
-      expect(await TelemetryConfig.disabledState(directory)).toBe(real.disabled ? "disabled" : "enabled")
-      return real
-    }
 
     test("a linked worktree outside its main repository: the loader stops at the linked worktree", async () => {
       repo(path.join(dir, "main"))
