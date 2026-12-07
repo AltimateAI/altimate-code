@@ -57,6 +57,8 @@ interface TestRunOutput {
   unmatchedSelector?: boolean
   /** dbt reported a failing test but printed no summary: a result, not a run error to retry. */
   testsFailed?: boolean
+  /** Names of the failing tests dbt reported, when `testsFailed`. */
+  failingTests?: string[]
 }
 
 /**
@@ -107,23 +109,29 @@ export function parseDbtTestOutput(stdout: string): TestSummary | null {
   const pass = safeParse(lastMatch.groups?.pass ?? "0")
   const error = safeParse(lastMatch.groups?.err ?? "0")
   const total = safeParse(lastMatch.groups?.total ?? "0")
+  return { total, pass, error, failingTests: failingTestNames(cleaned) }
+}
+
+/** Names of failing or erroring tests in an ANSI-stripped dbt log. */
+function failingTestNames(cleaned: string): string[] {
   // Pull individual FAIL/ERROR test names. Uses a character class for the
   // captured name so the match terminates at the first non-identifier
   // character (`[`, `(`, etc.) — avoids over-capturing trailing log noise.
   const failingTests: string[] = []
-  // Pattern: `\b<count> of <total> (FAIL|ERROR) [count?] <name>`. The leading
-  // `\b` blocks mid-word matches. The character class bounds the test name.
-  const lineRe = /\b\d+\s+of\s+\d+\s+(?:FAIL|ERROR)\b(?:\s+\d+)?[ \t]+([A-Za-z0-9_./:-]+)/g
+  // Pattern: `\b<count> of <total> (FAIL|ERROR) [count?] <name>`, or dbt's
+  // `Failure in test <name>`. The leading `\b` blocks mid-word matches. The
+  // character class bounds the test name.
+  const lineRe = /\b\d+\s+of\s+\d+\s+(?:FAIL|ERROR)\b(?:\s+\d+)?[ \t]+([A-Za-z0-9_./:-]+)|\bFailure in (?:unit_)?test[ \t]+([A-Za-z0-9_./:-]+)/g
   let lm: RegExpExecArray | null
   while ((lm = lineRe.exec(cleaned)) !== null) {
-    const name = lm[1]
+    const name = lm[1] ?? lm[2]
     if (!name) continue
     // Reject names that look like URLs (e.g. error URLs in failure messages).
     if (name.includes("://")) continue
     if (!VALID_TEST_NAME_RE.test(name)) continue
     if (!failingTests.includes(name)) failingTests.push(name)
   }
-  return { total, pass, error, failingTests }
+  return failingTests
 }
 
 // dbt prints these instead of a `Done. PASS=...` summary when the selection has
@@ -200,14 +208,15 @@ async function runDbtTest(model: string, cwd: string): Promise<TestRunOutput | n
       }
       const dbtLog = typeof envelope.stdout === "string" ? envelope.stdout : ""
       const summary = parseDbtTestOutput(dbtLog)
-      const testsFailed =
-        !summary && TEST_FAILURE_RE.test(stripAnsi(`${dbtLog}\n${typeof envelope.error === "string" ? envelope.error : ""}`))
+      const fullLog = stripAnsi(`${dbtLog}\n${typeof envelope.error === "string" ? envelope.error : ""}`)
+      const testsFailed = !summary && TEST_FAILURE_RE.test(fullLog)
+      const failed = testsFailed ? { testsFailed, failingTests: failingTestNames(fullLog) } : {}
       // The producer's dbt exit status is authoritative even if its log contains
       // empty-selection or success text. Keep individual failing tests when available.
       const dbtExitCode = envelope.dbt_exit_code
       if (typeof dbtExitCode === "number" && dbtExitCode !== 0 && (!summary || summary.error === 0)) {
         const error = typeof envelope.error === "string" ? envelope.error : `dbt exited with code ${dbtExitCode}`
-        resolve({ model, error: error.slice(0, 500), testsFailed })
+        resolve({ model, error: error.slice(0, 500), ...failed })
         return
       }
       // Older producers reported stderr as an error even on success. Their
@@ -221,10 +230,10 @@ async function runDbtTest(model: string, cwd: string): Promise<TestRunOutput | n
           return
         }
         if (typeof envelope.error === "string") {
-          resolve({ model, error: envelope.error.slice(0, 500), testsFailed })
+          resolve({ model, error: envelope.error.slice(0, 500), ...failed })
           return
         }
-        resolve({ model, error: `no PASS/ERROR summary in dbt output: ${dbtLog.slice(-300)}`, testsFailed })
+        resolve({ model, error: `no PASS/ERROR summary in dbt output: ${dbtLog.slice(-300)}`, ...failed })
         return
       }
       // A passing summary next to dbt's own abort text is not a pass.
@@ -253,6 +262,12 @@ function formatFixHint(failures: TestRunOutput[]): string {
           lines.push(`  • …and ${f.summary.failingTests.length - 10} more`)
         }
       }
+    } else if (f.testsFailed) {
+      const names = f.failingTests ?? []
+      lines.push(`Model \`${f.model}\` — dbt reported failing tests (no run summary):`)
+      for (const name of names.slice(0, 10)) lines.push(`  • ${name}`)
+      if (names.length > 10) lines.push(`  • …and ${names.length - 10} more`)
+      if (names.length === 0 && f.error) lines.push(`  ${f.error.slice(0, 200)}`)
     } else if (f.error) {
       lines.push(`Model \`${f.model}\` — could not run tests: ${f.error.slice(0, 200)}`)
     }
@@ -318,8 +333,9 @@ export const DbtTestsPassValidator: Validator = {
       else spawnFailures++
     }
 
-    const failures = results.filter((r) => r.summary && r.summary.error > 0)
-    const errored = results.filter((r) => r.error && !r.summary)
+    // A failing test reported without dbt's summary is a test result too.
+    const failures = results.filter((r) => (r.summary && r.summary.error > 0) || r.testsFailed)
+    const errored = results.filter((r) => r.error && !r.summary && !r.testsFailed)
     const passed = results.filter((r) => r.summary && r.summary.error === 0 && r.summary.total > 0)
     // A model with no tests at all isn't a failure — it's just nothing to verify. dbt
     // reports it as "Nothing to do" with no summary (`noTests`); a zero-total summary is

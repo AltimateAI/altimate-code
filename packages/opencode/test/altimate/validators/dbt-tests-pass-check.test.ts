@@ -182,6 +182,11 @@ describe("dbt-tests-pass: errors from a parallel run are retried one at a time",
     expect(r.ok).toBe(false)
     expect(r.fixHint).toContain("not_null_orders_id")
     expect((await fake.calls()).filter((c) => c === "test orders").length).toBe(1)
+    // A test result, not a failed run: the model-SQL advice and the `failed` count.
+    expect(r.reason).toContain("failing dbt tests: orders")
+    expect(r.fixHint).toMatch(FIX_THE_SQL)
+    expect(r.fixHint).not.toContain("could not run tests")
+    expect(r.details).toMatchObject({ failed: 1, errored: 0 })
   })
 })
 
