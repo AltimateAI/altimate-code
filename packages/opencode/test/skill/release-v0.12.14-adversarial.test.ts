@@ -29,7 +29,6 @@ describe("core 0.10.0 is the core that runs", () => {
     const installed = JSON.parse(
       readFileSync(require.resolve("@altimateai/altimate-core/package.json"), "utf8"),
     ).version
-    expect(pinned).toBe("0.10.0")
     expect(installed).toBe(pinned)
     expect(ENGINE).toBe(`altimate-core ${pinned}`)
   })

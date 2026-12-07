@@ -1438,9 +1438,11 @@ async function runAiLane(input: AiReviewInput, deps: AiReviewDeps, laneSignal: A
     if (!verifierRuns && !operatorPromptFile(promptEnv)) {
       const swapped = withoutVerifierPremise(corePrompt)
       // A core whose prompt no longer carries the exact sentence would otherwise tell the
-      // finder a verifier runs when none does, with nothing in the log to say so.
-      if (swapped === corePrompt && /verifier/i.test(corePrompt))
-        log.warn("core finder prompt names a verifier but its verifier sentence was not found; sent unchanged")
+      // finder a verifier runs when none does, with nothing in the job log to say so.
+      if (swapped === corePrompt)
+        process.stderr.write(
+          "⚠️  altimate review: the core AI prompt's verifier sentence was not found, so the finder's prompt is sent unchanged with the verifier off\n",
+        )
       corePrompt = swapped
     }
     const system = aiTestGapEnabled() ? corePrompt + TEST_GAP_INSTRUCTION : corePrompt

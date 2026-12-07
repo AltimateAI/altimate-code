@@ -111,7 +111,7 @@ describe("the finder is told about a verifier only when one runs", () => {
     // skipping the swap, so every core bump re-checks VERIFIER_PREMISE.
     const prompt = core.reviewAiSystemPrompt()
     expect(prompt.split(VERIFIER_PREMISE).length - 1).toBe(1)
-    expect(withoutVerifierPremise(prompt)).not.toMatch(/checked by a separate verifier/)
+    expect(withoutVerifierPremise(prompt)).not.toMatch(/checked by a separate verifier/i)
   })
 })
 

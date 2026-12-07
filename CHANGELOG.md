@@ -7,12 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.12.14] - 2026-12-07
 
-**`altimate review`'s AI reviewer now looks for concrete defects across the whole change, and an AI finding the verifier did not check is never posted inline.** The advisory AI lane runs the defect-focused finder prompt from altimate-core 0.10.0. It still never changes the verdict.
+**`altimate review`'s AI reviewer now looks for concrete defects in the changed dbt files, and an AI finding a running verifier did not check is never posted inline.** The advisory AI lane runs the defect-focused finder prompt from altimate-core 0.10.0. It still never changes the verdict.
 
 **Heads-up for support:**
-- **Expect more AI findings, mostly in the summary.** The finder now asks for every concrete defect in the changed files, small ones included: models, macros, tests, YAML, seeds, project and CI config, and Python. The verifier, on by default, filters them. It no longer comments on a mismatch with the PR description, or on a missing test, unless it can name the defect. To see fewer AI comments, keep the verifier on, raise `inlineSeverityFloor`, or turn the lane off with `ai: { enabled: false }` or `--no-ai`. (#1918)
-- **An AI finding the verifier did not check now goes to the summary instead of inline.** This covers a verifier that fails, times out, stops at its budget or skips a finding, and a replay whose verifier has no model. Before, the default fail-open mode left such findings inline. With `ALTIMATE_REVIEW_AI_VERIFY_FAIL=closed` they are discarded, as before. (#1918)
-- **A prompt file set with `ALTIMATE_REVIEW_AI_SYSTEM_PROMPT_FILE` is sent as written.** If it says a verifier checks each comment and the verifier is off, remove that sentence. (#1918)
+- **Expect more AI findings, mostly in the summary.** The finder now asks for every concrete defect in the files it is sent, small ones included: models, macros, tests, YAML, seeds and project config such as `dbt_project.yml` and `packages.yml`. Python and other files are sent only with their opt-in switch; CI, compose and env files never are. The verifier, on by default, filters them. It no longer comments on a mismatch with the PR description, or on a missing test, unless it can name the defect. To see fewer AI comments, keep the verifier on, raise `inlineSeverityFloor`, or turn the lane off with `ai: { enabled: false }` or `--no-ai`. (#1918)
+- **An AI finding the verifier did not check, while the verifier is on, now goes to the summary instead of inline.** This covers a verifier that fails, times out, stops at its budget or skips a finding, and a replay whose verifier has no model. Before, the default fail-open mode left such findings inline. With `ALTIMATE_REVIEW_AI_VERIFY_FAIL=closed` they are discarded, as before. (#1918)
+- **A prompt file set with `ALTIMATE_REVIEW_AI_SYSTEM_PROMPT_FILE` is not changed when the verifier is off.** If it says a verifier checks each comment, remove that sentence before turning the verifier off. (#1918)
 
 ### Changed
 

@@ -54,8 +54,8 @@ below it fill gaps and add context without ever overriding a proof.
 ┌──────────────────────────────────────────────────────────────────────┐
 │ 3. LLM reviewer (advisory)                                             │
 │    Reasons over the diff + compiled SQL + the PR description, GROUNDED  │
-│    in layers 1–2. Finds concrete defects in every changed file: SQL     │
-│    logic, dbt config and YAML, tests, macros, Python. Clamped to        │
+│    in layers 1–2. Finds concrete defects in the changed dbt files it    │
+│    is sent: SQL logic, dbt config and YAML, tests, macros. Clamped to   │
 │    ≤ warning — enriches the review, never blocks.                       │
 ├──────────────────────────────────────────────────────────────────────┤
 │ 2. Deterministic catalog (fallback)                                    │
@@ -519,13 +519,16 @@ small ones included, because the verifier filters them. When the verifier is off
 (`ai: { verify: false }` or `ALTIMATE_REVIEW_AI_VERIFY=0`), that request would post
 unfiltered comments, so the finder is instead asked for the defects it is
 confident about. A prompt you supply with
-`ALTIMATE_REVIEW_AI_SYSTEM_PROMPT_FILE` is sent as written: if it says a verifier
-checks each comment and you turn the verifier off, remove that sentence yourself.
+`ALTIMATE_REVIEW_AI_SYSTEM_PROMPT_FILE` is not changed by this swap: if it says a
+verifier checks each comment and you turn the verifier off, remove that sentence
+yourself.
 
 If the AI comments are more than your team wants, keep the verifier on, raise
 `inlineSeverityFloor` (see [Posting policy](#posting-policy-rules-and-posting))
 so lower severities stay in the summary, or turn the lane off with
-`ai: { enabled: false }` or `--no-ai`. None of these changes the verdict.
+`ai: { enabled: false }` or `--no-ai`. None of these lets an AI finding block a
+PR, but with the lane off a run whose only findings were AI ones can approve
+instead of commenting.
 
 What its tools can read:
 
