@@ -26,7 +26,8 @@ import { validateLoaded } from "@/config/config"
  * - `enabled`: no source turns it off.
  * - `unreadable`: some source could not be read, parsed or validated as `Config` does (a missing
  *   `{file:}` reference, a value its schema rejects). `Config` would fail to load at all, so the
- *   answer is unknown. Callers fail closed for anything an opt-out forbids.
+ *   answer is unknown. Callers fail closed for anything an opt-out forbids. The legacy TOML file is
+ *   the exception: `Config` skips it when broken, and so does this read.
  */
 export type State = "disabled" | "enabled" | "unreadable"
 
@@ -81,12 +82,13 @@ export async function disabledState(directory: string = process.cwd()): Promise<
 
     for (const file of GLOBAL_FILES) await readFile(path.join(Global.Path.config, file))
     // The legacy TOML global config, which Config merges after the JSON files (and migrates).
+    // Config skips one it cannot read or parse, so a broken one leaves the answer as it was.
     const legacy = path.join(Global.Path.config, "config")
-    try {
-      take(Bun.TOML.parse(await fs.readFile(legacy, "utf-8")))
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") unknown = true
-    }
+    const legacyData = await fs
+      .readFile(legacy, "utf-8")
+      .then((text) => Bun.TOML.parse(text))
+      .catch(() => undefined)
+    if (legacyData) take(legacyData)
     if (Flag.OPENCODE_CONFIG) await readFile(Flag.OPENCODE_CONFIG)
 
     const worktree = worktreeOf(directory)

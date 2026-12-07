@@ -103,11 +103,14 @@ describe("TelemetryConfig.disabledState (no Instance)", () => {
     expect(await TelemetryConfig.disabledState(dir)).toBe("disabled")
   })
 
-  test("the legacy TOML global config turns it off, and a broken one is unreadable", async () => {
+  test("the legacy TOML global config turns it off, and a broken one is skipped, as in the loader", async () => {
     writeFileSync(legacyFile(), "[telemetry]\ndisabled = true\n")
     expect(await TelemetryConfig.disabledState(dir)).toBe("disabled")
     writeFileSync(legacyFile(), "[telemetry\ndisabled = \n")
-    expect(await TelemetryConfig.disabledState(dir)).toBe("unreadable")
+    expect(await TelemetryConfig.disabledState(dir)).toBe("enabled")
+    // Skipped, not read as "enabled": an opt-out in another source still holds.
+    writeFileSync(globalFile(), JSON.stringify({ telemetry: { disabled: true } }))
+    expect(await TelemetryConfig.disabledState(dir)).toBe("disabled")
   })
 
   test("a value Config's schema would reject is unreadable, not enabled", async () => {
