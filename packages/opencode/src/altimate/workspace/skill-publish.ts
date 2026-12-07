@@ -851,6 +851,9 @@ async function publishSkillUnlocked(input: PublishInput): Promise<PublishReport>
         body: { name: input.name, description: input.description, files, replace_bundle: true },
         allowEmptyBody: true,
         timeoutMs: UPLOAD_TIMEOUT_MS,
+        // 403 (someone else's id) and 404 (deleted) are answers: the catch below creates our own. An adopted id has
+        // no such fallback, so there they are failures.
+        ...(adopted ? {} : { expectedStatuses: [403, 404] }),
       })
       // Adoption is committed only once PATCH succeeds. A failed replacement
       // must still require --replace on the next publish.
@@ -923,6 +926,8 @@ async function publishSkillUnlocked(input: PublishInput): Promise<PublishReport>
       actAs,
       body: { name: input.name, description: input.description, files },
       timeoutMs: UPLOAD_TIMEOUT_MS,
+      // With `--replace` a 409 is an answer: the catch below adopts the user's own same-name skill.
+      ...(input.replace ? { expectedStatuses: [409] } : {}),
     })
   } catch (err) {
     // Names are unique per creator server-side. Reached when the same skill was
