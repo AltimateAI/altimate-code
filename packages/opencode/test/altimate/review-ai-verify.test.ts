@@ -483,11 +483,11 @@ describe("triage (first match wins)", () => {
     expect(triage(f, TS, { ...M, verdict: "unverifiable" }, { ...K, keepUnverifiedLocal: false }).rule).toBe(
       "unverifiable",
     )
-    expect(triage(f, TS, undefined, K)).toEqual({ decision: "keep", rule: "unreviewed" })
+    expect(triage(f, TS, undefined, K)).toEqual({ decision: "summary", rule: "unreviewed" })
     expect(triage(f, TS, undefined, { ...K, failMode: "closed" })).toEqual({ decision: "discard", rule: "unreviewed" })
     expect(triage(f, TS, undefined, { ...K, failMode: "closed" }, true)).toEqual({ decision: "discard", rule: "unreviewed_stopped" })
-    // Without a verdict even a grounding duplicate is left alone: fail-open means unchanged.
-    expect(triage(f, { ...TS, restatesGrounding: true }, undefined, K).decision).toBe("keep")
+    // Without a verdict even a grounding duplicate is not judged: fail-open moves it to the summary.
+    expect(triage(f, { ...TS, restatesGrounding: true }, undefined, K).decision).toBe("summary")
   })
 
   test("knobs from the environment", () => {
@@ -528,7 +528,9 @@ describe("triage (first match wins)", () => {
     })
     expect(vb.tier).toBe("summary")
     expect(vb.body).toBe(b.body)
-    expect(vd).toBe(d)
+    // Not answered: never checked, so it moves to the summary unchanged otherwise.
+    expect(vd.tier).toBe("summary")
+    expect(vd.body).toBe(d.body)
     expect(res.dropped).toEqual([
       {
         id: c.id,
@@ -545,7 +547,7 @@ describe("triage (first match wins)", () => {
         evidence: "line 11 casts first",
       },
     ])
-    expect(res.counts).toEqual({ reviewed: 3, kept: 2, discarded: 1, summary: 1, unreviewed: 1 })
+    expect(res.counts).toEqual({ reviewed: 3, kept: 1, discarded: 1, summary: 2, unreviewed: 1 })
   })
 
   test("a finding the verifier moved to the summary is never inline, even from the AI lane", () => {
@@ -966,32 +968,35 @@ describe("runAiVerify: the bounded tool loop", () => {
     expect(ids).toHaveLength(2)
   })
 
-  test("ids the model omits stay unchanged (fail-open); a refuted one is dropped and listed", async () => {
+  test("ids the model omits move to the summary (fail-open); a refuted one is dropped and listed", async () => {
     const a = aiFinding()
     const b = aiFinding({ title: "fct: Second claim", ruleKey: "b" })
     const { llm } = scripted(() => ({
       text: JSON.stringify([verdict("c2", { verdict: "refuted", evidence: "line 11 casts first" })]),
     }))
     const { findings, status } = await verify([a, b], llm)
-    expect(findings).toEqual([a])
-    expect(status).toMatchObject({ state: "ok", reviewed: 1, unreviewed: 1, kept: 1, discarded: 1 })
+    expect(findings.map((x) => x.id)).toEqual([a.id])
+    expect(findings[0].tier).toBe("summary")
+    expect(status).toMatchObject({ state: "ok", reviewed: 1, unreviewed: 1, kept: 0, summary: 1, discarded: 1 })
     expect(status.dropped).toEqual([expect.objectContaining({ id: b.id, rule: "refuted", verdict: "refuted" })])
   })
 
-  test("malformed JSON leaves every finding unchanged and reports an error", async () => {
+  test("malformed JSON moves every finding to the summary and reports an error", async () => {
     const f = aiFinding()
     const { llm } = scripted(() => ({ text: '[{"id": "c1", "verdict": "refu' }))
     const { findings, status } = await verify([f], llm)
-    expect(findings).toEqual([f])
+    expect(findings.map((x) => x.id)).toEqual([f.id])
+    expect(findings[0].tier).toBe("summary")
     expect(status).toMatchObject({
       state: "error",
       reason: "the AI verifier's answer could not be parsed. See the job log for details.",
       unreviewed: 1,
-      kept: 1,
+      kept: 0,
+      summary: 1,
     })
   })
 
-  test("a model call that throws leaves the findings unchanged", async () => {
+  test("a model call that throws moves the findings to the summary", async () => {
     const f = aiFinding()
     // A secret-shaped value built at run time.
     const key = ["sk", "placeholder", "value", "0000"].join("-")
@@ -1000,7 +1005,8 @@ describe("runAiVerify: the bounded tool loop", () => {
     }
     const stderr = spyOn(process.stderr, "write").mockImplementation(() => true)
     const { findings, status } = await verify([f], llm)
-    expect(findings).toEqual([f])
+    expect(findings.map((x) => x.id)).toEqual([f.id])
+    expect(findings[0].tier).toBe("summary")
     expect(status.state).toBe("error")
     // Fixed text; the error is in the job log only.
     expect(status.reason).toBe("the AI verifier's model call failed. See the job log for details.")
@@ -1272,7 +1278,7 @@ describe("decisions[]: offline re-triage from one run's envelope", () => {
       ["keep", "plausible_local"],
       ["keep", "verified"],
       ["keep", "verified"],
-      ["keep", "unreviewed"],
+      ["summary", "unreviewed"],
     ])
     expect(d[2].ts.claimsOtherFile).toBe(true)
     expect(d[1].model).toEqual({
@@ -1348,9 +1354,9 @@ describe("decisions[]: offline re-triage from one run's envelope", () => {
     const decisions = env.ai!.verifier!.decisions!
     expect(decisions).toEqual(status.decisions!)
     expect(retriage(decisions, DEFAULT_TRIAGE_KNOBS).counts).toEqual({
-      kept: 4,
+      kept: 3,
       discarded: 1,
-      summary: 0,
+      summary: 1,
       unreviewed: 1,
     })
   })
@@ -1375,14 +1381,15 @@ describe("runAiVerify: findings left unreviewed when a batch stops", () => {
     expect(status.decisions?.find((d) => d.id === second.id)?.rule).toBe("unreviewed_stopped")
   })
 
-  test("a batch that finished normally keeps an omitted finding as before (open fail mode)", async () => {
+  test("a batch that finished normally moves an omitted finding to the summary too (open fail mode)", async () => {
     const { llm } = scripted(() => ({ text: JSON.stringify([verdict("c1")]) }))
     const { findings, status } = await verify(two(), llm)
     expect(status.state).toBe("ok")
     expect(status.unreviewed).toBe(1)
-    expect(status.summary).toBe(0)
+    expect(status.summary).toBe(1)
     const second = findings.find((f) => f.title === "fct: second claim")!
-    expect(inlineEligible({ ...second, tier: "inline" }, DEFAULT_POSTING_POLICY)).toBe(true)
+    expect(second.tier).toBe("summary")
+    expect(inlineEligible(second, DEFAULT_POSTING_POLICY)).toBe(false)
   })
 
   test("the closed fail mode still discards it", async () => {

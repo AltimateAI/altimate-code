@@ -551,8 +551,8 @@ const LOCAL_CLAIMS = new Set<ModelFeatures["claimType"]>(["code_fact", "conventi
 /**
  * Decide one finding (pure; first matching row wins). Without a model verdict
  * (id omitted, unparsable answer, timeout, budget, error) the fail mode alone
- * decides: open keeps the finding unchanged, or moves it to the summary when
- * the verifier stopped (timeout or budget); closed discards it.
+ * decides: open moves the finding to the summary, since it was never checked and
+ * the finder was told every comment would be; closed discards it.
  */
 export function triage(
   f: Pick<Finding, "category">,
@@ -574,13 +574,13 @@ function triageRow(
   knobs: TriageKnobs,
   stopped: boolean,
 ): { decision: Decision; rule: string } {
-  // A finding left without a verdict because the verifier stopped (timeout, or the token or
-  // tool-output budget) was never checked: under the open fail mode it goes to the summary.
-  // The rule records the stop under either fail mode, so `retriage` can switch modes.
+  // A finding left without a verdict (the verifier stopped on a timeout or budget, failed, or
+  // skipped it) was never checked: under the open fail mode it goes to the summary, never
+  // inline. The rule records why under either fail mode, so `retriage` can switch modes.
   if (!m) {
     const rule = stopped ? "unreviewed_stopped" : "unreviewed"
     if (knobs.failMode === "closed") return { decision: "discard", rule }
-    return stopped ? { decision: "summary", rule } : { decision: "keep", rule }
+    return { decision: "summary", rule }
   }
   if (ts.restatesGrounding) return { decision: "discard", rule: "duplicate_of_engine" }
   if (m.verdict === "refuted") {

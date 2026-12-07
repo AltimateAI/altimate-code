@@ -1285,6 +1285,24 @@ export async function finderSystemPrompt(
   return ((promptRes.data ?? {}) as Record<string, unknown>).prompt as string | undefined
 }
 
+/**
+ * The sentence of the compiled core's finder prompt that asks for every defect and says a
+ * verifier checks each comment before it is posted. True only when this lane's verifier runs.
+ */
+export const VERIFIER_PREMISE =
+  "Report every such defect you find, including small ones. Use `severity` and `confidence` to say how much each one matters and how sure you are, instead of leaving it out: each comment is checked by a separate verifier before it is posted."
+/** What replaces it when no verifier will check the comments. */
+export const NO_VERIFIER_PREMISE =
+  "Report only the defects you are confident about, and use `severity` and `confidence` to say how much each one matters and how sure you are: no verifier checks your comments before they are posted."
+
+/**
+ * The core prompt without its verifier claim, for a review whose verifier will not run.
+ * A prompt that does not carry the claim (an older core) is returned unchanged.
+ */
+export function withoutVerifierPremise(prompt: string): string {
+  return prompt.replace(VERIFIER_PREMISE, NO_VERIFIER_PREMISE)
+}
+
 /** What the lane would send: files, the unsent rest, one message per call, and a record per file. */
 export interface AiInputPlan {
   budget: AiInputBudget
@@ -1402,6 +1420,11 @@ async function runAiLane(input: AiReviewInput, deps: AiReviewDeps, laneSignal: A
       return done([], { state: "error", reason: reportFailure("ai_error", { check }, err).message })
     }
     if (!corePrompt) return done([], { state: "error", reason: "the core reviewer prompt is unavailable" })
+    // The core prompt tells the model a verifier checks every comment. When this review's
+    // verifier will not run, that is false: the model is asked for confident defects instead.
+    // A prompt from ALTIMATE_REVIEW_AI_SYSTEM_PROMPT_FILE is the operator's and is sent as written.
+    const verifierRuns = !!input.evidence && switchOn("verify", input.switches)
+    if (!verifierRuns && !process.env.ALTIMATE_REVIEW_AI_SYSTEM_PROMPT_FILE) corePrompt = withoutVerifierPremise(corePrompt)
     const system = aiTestGapEnabled() ? corePrompt + TEST_GAP_INSTRUCTION : corePrompt
 
     let model: Awaited<ReturnType<typeof Provider.getModel>>

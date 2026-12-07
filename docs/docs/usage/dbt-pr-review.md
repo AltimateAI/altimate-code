@@ -512,6 +512,12 @@ severity and never sees or changes the engine's findings, so **it never changes
 the verdict**. It is on by default; `ai: { verify: false }` or
 `ALTIMATE_REVIEW_AI_VERIFY=0` turns it off.
 
+The finder's prompt asks for every defect, small ones included, because the
+verifier filters them. When the verifier is off, that request would post
+unfiltered comments, so the finder is instead asked for the defects it is
+confident about. A prompt you supply with `ALTIMATE_REVIEW_AI_SYSTEM_PROMPT_FILE`
+is sent as written.
+
 What its tools can read:
 
 - the dbt files the AI lane was given, plus their manifest parents and direct
@@ -549,9 +555,9 @@ masked and cut to one line of at most 240 characters; it is kept in the envelope
 (`evidence.result.verification`) and never added to a posted finding: the comment
 carries only the verifier's fixed note with its counts.
 
-If the verifier fails, the findings it did not review stay as they were
-(fail-open); if it times out or runs out of budget, they move to the summary. With `ALTIMATE_REVIEW_AI_VERIFY_FAIL=closed`
-they are discarded instead. An answer with no parseable verdicts is an error,
+A finding the verifier did not review, because it failed, skipped the finding, timed
+out or ran out of budget, moves to the summary and is never posted inline
+(fail-open). With `ALTIMATE_REVIEW_AI_VERIFY_FAIL=closed` it is discarded instead. An answer with no parseable verdicts is an error,
 never a clean result. The whole AI lane (finder and verifier) has one deadline,
 `ALTIMATE_REVIEW_AI_LANE_TIMEOUT_MS` (default 15 minutes). Past it the files the
 AI did not review are named in the comment's AI line and the review continues. The PR comment carries

@@ -114,7 +114,8 @@ describe("replayFindings (envelope → the generator's findings)", () => {
     expect(dropped).toHaveLength(2)
     // The fixture exercises every reversal: a Verified suffix, a summary tier, a verification record.
     expect(envelope.findings.some((f: any) => f.body.includes("\n\nVerified: "))).toBe(true)
-    expect(status.verifier!.summary).toBe(1)
+    // One summary by triage, one never checked (an omitted id: open fail mode moves it there).
+    expect(status.verifier!.summary).toBe(2)
 
     const lane = replayFindings(envelope)
     expect(new Set(lane.findings.map((f) => f.id))).toEqual(new Set([...kept, ...dropped]))
@@ -214,7 +215,7 @@ describe("runAiReview with ALTIMATE_REVIEW_AI_REPLAY", () => {
     expect(agents).toEqual(["dbt-ai-verifier"])
     expect(core).not.toHaveBeenCalledWith("altimate_core.review_ai_prompt", expect.anything())
     expect(res.status).toMatchObject({ state: "ok", replayed: true, tokens: TOKENS, calls: 1 })
-    expect(res.status.verifier).toMatchObject({ reviewed: 4, kept: 2, summary: 1, discarded: 2, unreviewed: 1 })
+    expect(res.status.verifier).toMatchObject({ reviewed: 4, kept: 1, summary: 2, discarded: 2, unreviewed: 1 })
     expect(res.status.verifier?.tokens?.inputTotal).toBe(1_000)
   })
 
