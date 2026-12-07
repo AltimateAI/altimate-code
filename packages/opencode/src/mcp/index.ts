@@ -1512,6 +1512,14 @@ export const layer = Layer.effect(
       yield* Effect.tryPromise(() => open(result.authorizationUrl)).pipe(
         Effect.flatMap((subprocess) =>
           Effect.callback<void, Error>((resume) => {
+            // altimate_change start — on Windows `open` resolves only after the PowerShell launcher has
+            // closed, so its exit code is already set and the "exit" listener below never fires
+            const exited = subprocess.exitCode ?? 0
+            if (exited !== 0) {
+              resume(Effect.fail(new Error(`Browser open failed with exit code ${exited}`)))
+              return
+            }
+            // altimate_change end
             const timer = setTimeout(() => resume(Effect.void), 500)
             subprocess.on("error", (err) => {
               clearTimeout(timer)
