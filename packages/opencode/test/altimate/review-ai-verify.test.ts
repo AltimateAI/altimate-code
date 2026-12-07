@@ -9,7 +9,6 @@ import {
   applyTriage,
   batchFindings,
   retriage,
-  toSummary,
   runAiVerify,
   toolsChars,
   verifierTools,
@@ -59,6 +58,19 @@ beforeEach(async () => {
  * each AI finding with dbt evidence. Every model here is scripted; no test
  * reaches a provider.
  */
+
+
+/** What an unchecked finding must look like after triage: same finding, moved to the summary,
+ *  with the verifier's record saying why. Spelled out here, not built with the production helper. */
+const expectUnchecked = (out: Finding[], src: Finding[], rule = "unreviewed") => {
+  expect(out.map((x) => x.id)).toEqual(src.map((x) => x.id))
+  for (const [i, x] of out.entries()) {
+    expect(x.tier).toBe("summary")
+    expect(x.body).toBe(src[i].body)
+    expect(x.severity).toBe(src[i].severity)
+    expect((x.evidence?.result as any)?.verification).toEqual({ decision: "summary", rule })
+  }
+}
 
 describe("wiring", () => {
   afterEach(() => mock.restore())
@@ -976,7 +988,7 @@ describe("runAiVerify: the bounded tool loop", () => {
       text: JSON.stringify([verdict("c2", { verdict: "refuted", evidence: "line 11 casts first" })]),
     }))
     const { findings, status } = await verify([a, b], llm)
-    expect(findings).toEqual([toSummary(a, "unreviewed")])
+    expectUnchecked(findings, [a])
     expect(status).toMatchObject({ state: "ok", reviewed: 1, unreviewed: 1, kept: 0, summary: 1, discarded: 1 })
     expect(status.dropped).toEqual([expect.objectContaining({ id: b.id, rule: "refuted", verdict: "refuted" })])
   })
@@ -985,7 +997,7 @@ describe("runAiVerify: the bounded tool loop", () => {
     const f = aiFinding()
     const { llm } = scripted(() => ({ text: '[{"id": "c1", "verdict": "refu' }))
     const { findings, status } = await verify([f], llm)
-    expect(findings).toEqual([toSummary(f, "unreviewed")])
+    expectUnchecked(findings, [f])
     expect(status).toMatchObject({
       state: "error",
       reason: "the AI verifier's answer could not be parsed. See the job log for details.",
@@ -1004,7 +1016,7 @@ describe("runAiVerify: the bounded tool loop", () => {
     }
     const stderr = spyOn(process.stderr, "write").mockImplementation(() => true)
     const { findings, status } = await verify([f], llm)
-    expect(findings).toEqual([toSummary(f, "unreviewed")])
+    expectUnchecked(findings, [f])
     expect(status.state).toBe("error")
     // Fixed text; the error is in the job log only.
     expect(status.reason).toBe("the AI verifier's model call failed. See the job log for details.")
@@ -1037,7 +1049,7 @@ describe("runAiVerify: the bounded tool loop", () => {
     const broken = { addedLines: undefined as any }
     const open = await verify([f], llm, broken)
     // Never checked: the open fail mode keeps it, in the summary.
-    expect(open.findings).toEqual([toSummary(f, "unreviewed")])
+    expectUnchecked(open.findings, [f])
     expect(open.status).toMatchObject({ state: "error", kept: 0, summary: 1 })
     const closed = await verify([f], llm, broken, { env: { ALTIMATE_REVIEW_AI_VERIFY_FAIL: "closed" } })
     expect(closed.findings).toEqual([])
@@ -1048,7 +1060,7 @@ describe("runAiVerify: the bounded tool loop", () => {
     const f = aiFinding()
     const { llm } = scripted(() => ({ text: "[]" }))
     const { findings, status } = await verify([f], llm, { addedLines: undefined as any })
-    expect(findings).toEqual([toSummary(f, "unreviewed")])
+    expectUnchecked(findings, [f])
     expect(status.state).toBe("error")
   })
 

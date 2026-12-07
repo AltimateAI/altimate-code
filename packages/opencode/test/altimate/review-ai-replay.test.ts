@@ -160,7 +160,7 @@ describe("runAiReview with ALTIMATE_REVIEW_AI_REPLAY", () => {
   const dirs: string[] = []
   afterEach(() => {
     mock.restore()
-    for (const k of ["ALTIMATE_REVIEW_AI_REPLAY", "ALTIMATE_REVIEW_AI_VERIFY"]) {
+    for (const k of ["ALTIMATE_REVIEW_AI_REPLAY", "ALTIMATE_REVIEW_AI_VERIFY", "ALTIMATE_REVIEW_AI_VERIFY_FAIL"]) {
       if (saved[k] === undefined) delete process.env[k]
       else process.env[k] = saved[k]
     }
@@ -241,15 +241,11 @@ describe("runAiReview with ALTIMATE_REVIEW_AI_REPLAY", () => {
     process.env.ALTIMATE_REVIEW_AI_REPLAY = write(JSON.stringify(envelope))
     process.env.ALTIMATE_REVIEW_AI_VERIFY = "1"
     process.env.ALTIMATE_REVIEW_AI_VERIFY_FAIL = "closed"
-    try {
-      spyOn(Provider, "defaultModel").mockResolvedValue({ providerID: "fake", modelID: "missing" } as any)
-      spyOn(Provider, "getModel").mockRejectedValue(new Error("model not found"))
-      const res = await runAiReview({ files: [FILE], grounding: [], evidence: evidence() })
-      expect(res.findings).toEqual([])
-      expect(res.status.verifier).toMatchObject({ state: "skipped", kept: 0, summary: 0, discarded: GENERATED.length })
-    } finally {
-      delete process.env.ALTIMATE_REVIEW_AI_VERIFY_FAIL
-    }
+    spyOn(Provider, "defaultModel").mockResolvedValue({ providerID: "fake", modelID: "missing" } as any)
+    spyOn(Provider, "getModel").mockRejectedValue(new Error("model not found"))
+    const res = await runAiReview({ files: [FILE], grounding: [], evidence: evidence() })
+    expect(res.findings).toEqual([])
+    expect(res.status.verifier).toMatchObject({ state: "skipped", kept: 0, summary: 0, discarded: GENERATED.length })
   })
 
   test("a replayed envelope is operator input: refused inside the checkout, foreign files left out", async () => {
