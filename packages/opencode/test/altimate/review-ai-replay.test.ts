@@ -114,7 +114,8 @@ describe("replayFindings (envelope → the generator's findings)", () => {
     expect(dropped).toHaveLength(2)
     // The fixture exercises every reversal: a Verified suffix, a summary tier, a verification record.
     expect(envelope.findings.some((f: any) => f.body.includes("\n\nVerified: "))).toBe(true)
-    expect(status.verifier!.summary).toBe(1)
+    // One summary by triage, one never checked (an omitted id: open fail mode moves it there).
+    expect(status.verifier!.summary).toBe(2)
 
     const lane = replayFindings(envelope)
     expect(new Set(lane.findings.map((f) => f.id))).toEqual(new Set([...kept, ...dropped]))
@@ -159,7 +160,7 @@ describe("runAiReview with ALTIMATE_REVIEW_AI_REPLAY", () => {
   const dirs: string[] = []
   afterEach(() => {
     mock.restore()
-    for (const k of ["ALTIMATE_REVIEW_AI_REPLAY", "ALTIMATE_REVIEW_AI_VERIFY"]) {
+    for (const k of ["ALTIMATE_REVIEW_AI_REPLAY", "ALTIMATE_REVIEW_AI_VERIFY", "ALTIMATE_REVIEW_AI_VERIFY_FAIL"]) {
       if (saved[k] === undefined) delete process.env[k]
       else process.env[k] = saved[k]
     }
@@ -214,11 +215,11 @@ describe("runAiReview with ALTIMATE_REVIEW_AI_REPLAY", () => {
     expect(agents).toEqual(["dbt-ai-verifier"])
     expect(core).not.toHaveBeenCalledWith("altimate_core.review_ai_prompt", expect.anything())
     expect(res.status).toMatchObject({ state: "ok", replayed: true, tokens: TOKENS, calls: 1 })
-    expect(res.status.verifier).toMatchObject({ reviewed: 4, kept: 2, summary: 1, discarded: 2, unreviewed: 1 })
+    expect(res.status.verifier).toMatchObject({ reviewed: 4, kept: 1, summary: 2, discarded: 2, unreviewed: 1 })
     expect(res.status.verifier?.tokens?.inputTotal).toBe(1_000)
   })
 
-  test("verifier on but no usable model: the replayed findings stand, verifier skipped", async () => {
+  test("verifier on but no usable model: the replayed findings stand in the summary, verifier skipped", async () => {
     const { envelope } = await storedEnvelope()
     process.env.ALTIMATE_REVIEW_AI_REPLAY = write(JSON.stringify(envelope))
     process.env.ALTIMATE_REVIEW_AI_VERIFY = "1"
@@ -228,9 +229,23 @@ describe("runAiReview with ALTIMATE_REVIEW_AI_REPLAY", () => {
     const res = await runAiReview({ files: [FILE], grounding: [], evidence: evidence() })
     expect(stream).not.toHaveBeenCalled()
     expect(res.findings.map((f) => f.id)).toEqual(GENERATED.map((f) => f.id))
+    // Never checked, so never inline.
+    expect(res.findings.every((f) => f.tier === "summary")).toBe(true)
     expect(res.status).toMatchObject({ state: "ok", replayed: true })
-    expect(res.status.verifier).toMatchObject({ state: "skipped", reviewed: 0, kept: GENERATED.length })
+    expect(res.status.verifier).toMatchObject({ state: "skipped", reviewed: 0, kept: 0, summary: GENERATED.length })
     expect(res.status.verifier?.reason).toContain("no usable model")
+  })
+
+  test("verifier on but no usable model, closed fail mode: the replayed findings are discarded", async () => {
+    const { envelope } = await storedEnvelope()
+    process.env.ALTIMATE_REVIEW_AI_REPLAY = write(JSON.stringify(envelope))
+    process.env.ALTIMATE_REVIEW_AI_VERIFY = "1"
+    process.env.ALTIMATE_REVIEW_AI_VERIFY_FAIL = "closed"
+    spyOn(Provider, "defaultModel").mockResolvedValue({ providerID: "fake", modelID: "missing" } as any)
+    spyOn(Provider, "getModel").mockRejectedValue(new Error("model not found"))
+    const res = await runAiReview({ files: [FILE], grounding: [], evidence: evidence() })
+    expect(res.findings).toEqual([])
+    expect(res.status.verifier).toMatchObject({ state: "skipped", kept: 0, summary: 0, discarded: GENERATED.length })
   })
 
   test("a replayed envelope is operator input: refused inside the checkout, foreign files left out", async () => {
