@@ -53,6 +53,7 @@ export type FakeAwsIssuance = {
 
 const enc = new TextEncoder()
 const PROXY_MARK = "x-fake-proxy"
+const PROXY_BYPASS_VARS = ["NO_PROXY", "no_proxy"]
 const FAR_FUTURE = "2099-01-01T00:00:00Z"
 
 function eventHeader(name: string, value: string): Uint8Array {
@@ -92,7 +93,9 @@ export function eventStreamFrame(eventType: string, payload: unknown): Uint8Arra
   return out
 }
 
-const REPLY = "ok"
+/** The text every fake Bedrock reply carries, distinct enough to find in the binary's output. */
+export const FAKE_BEDROCK_REPLY = ["fake", "bedrock", "reply"].join("-")
+const REPLY = FAKE_BEDROCK_REPLY
 
 function converseStreamReply() {
   const frames = [
@@ -291,8 +294,10 @@ export function startFakeAws(issuance: FakeAwsIssuance) {
  * are plain HTTP.
  */
 export function startFakeProxy() {
-  // The forwarding fetch below must reach the loopback fakes directly, not through a proxy the runner sets.
-  for (const k of ["NO_PROXY", "no_proxy"]) process.env[k] = [process.env[k], "127.0.0.1"].filter(Boolean).join(",")
+  // The forwarding fetch below must reach the loopback fakes directly, not through a proxy the runner sets. The
+  // test process's own values come back on stop().
+  const saved = PROXY_BYPASS_VARS.map((k) => [k, process.env[k]] as const)
+  for (const k of PROXY_BYPASS_VARS) process.env[k] = [process.env[k], "127.0.0.1"].filter(Boolean).join(",")
   const seen: { method: string; url: string }[] = []
   let forwarded = 0
   const server = Bun.serve({
@@ -315,6 +320,12 @@ export function startFakeProxy() {
     seen,
     /** How many requests the proxy forwarded to a fake. */
     forwarded: () => forwarded,
-    stop: () => server.stop(true),
+    stop: () => {
+      server.stop(true)
+      for (const [k, v] of saved) {
+        if (v === undefined) delete process.env[k]
+        else process.env[k] = v
+      }
+    },
   }
 }

@@ -8,11 +8,12 @@
 // resolves the AWS SDK's Node entries anyway, and what this guards is the bundled binary.
 import { afterAll, describe, expect, test } from "bun:test"
 import { createHash } from "crypto"
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs"
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs"
 import os from "os"
 import path from "path"
 import {
   ECS_CREDENTIALS_PATH,
+  FAKE_BEDROCK_REPLY,
   fakeCredentials,
   startFakeAws,
   startFakeProxy,
@@ -22,6 +23,8 @@ import {
 } from "../fixture/aws-fake-endpoints"
 
 const cli = process.env.OPENCODE_TEST_CLI ? path.resolve(process.env.OPENCODE_TEST_CLI) : undefined
+// Unset means skip; set to a path that isn't there (a renamed build output) must fail, not skip.
+if (cli && !existsSync(cli)) throw new Error(`OPENCODE_TEST_CLI is set but ${cli} does not exist`)
 
 const MODEL_ID = "anthropic.claude-haiku-4-5-20251001-v1:0"
 const REGION = "eu-west-1"
@@ -97,6 +100,10 @@ function baseEnv(home: Home, fakeUrl: string): Record<string, string> {
     XDG_DATA_HOME: path.join(home.dir, ".local/share"),
     XDG_STATE_HOME: path.join(home.dir, ".local/state"),
     XDG_CACHE_HOME: path.join(home.dir, ".cache"),
+    // No host state: an empty managed config dir in place of /etc/opencode, no OS keychain, no workspace sync.
+    OPENCODE_TEST_MANAGED_CONFIG_DIR: path.join(home.dir, "managed"),
+    ALTIMATE_CODE_DISABLE_OS_CREDENTIAL_STORE: "1",
+    ALTIMATE_DISABLE_WORKSPACE: "1",
     OPENCODE_CONFIG_CONTENT: JSON.stringify(config),
     OPENCODE_DISABLE_PROJECT_CONFIG: "1",
     OPENCODE_PURE: "1",
@@ -153,9 +160,10 @@ type Source = {
   expected: FakeCredentials
   /** The credential endpoints the source must call; every other one must stay untouched. */
   endpoints: FakeCall["kind"][]
-  region?: string
   /** A gap on main: the case runs only under `bun test --todo`, where it fails until the gap is fixed. */
   knownGap?: string
+  /** Also run behind the fake HTTP proxy. */
+  proxied?: boolean
 }
 
 const CREDENTIAL_ENDPOINTS: FakeCall["kind"][] = ["sts", "sso", "imds", "ecs"]
@@ -213,6 +221,7 @@ const SOURCES: Source[] = [
     setup: () => ({ ...staticEnv(STATIC), AWS_REGION: REGION }),
     expected: STATIC,
     endpoints: [],
+    proxied: true,
   },
   {
     name: "AWS_PROFILE with ~/.aws/credentials and ~/.aws/config",
@@ -232,12 +241,14 @@ const SOURCES: Source[] = [
     setup: writeSsoProfile,
     expected: issuance.sso,
     endpoints: ["sso"],
+    proxied: true,
   },
   {
     name: "web identity (AWS_WEB_IDENTITY_TOKEN_FILE + AWS_ROLE_ARN, as on EKS IRSA)",
     setup: writeWebIdentityToken,
     expected: issuance.sts,
     endpoints: ["sts"],
+    proxied: true,
   },
   {
     name: "the ECS container credentials endpoint (AWS_CONTAINER_CREDENTIALS_FULL_URI)",
@@ -295,9 +306,16 @@ function expectSignedWith(
   expect(calls.filter((c) => c.kind === "unknown")).toEqual([])
 }
 
+/** The run exited 0 in time and printed the fake Bedrock's reply as its answer (stdout is not a TTY: plain text). */
 function expectCleanTurn(run: RunResult, calls: FakeCall[]) {
   const context = `stderr:\n${run.stderr.slice(-4000)}\nstdout:\n${run.stdout.slice(-2000)}\ncalls:\n${describeCalls(calls)}`
-  expect({ timedOut: run.timedOut, exitCode: run.exitCode, context }).toMatchObject({ timedOut: false, exitCode: 0 })
+  expect({
+    timedOut: run.timedOut,
+    exitCode: run.exitCode,
+    answered: run.stdout.includes(FAKE_BEDROCK_REPLY),
+    noAnswerLine: /No (final )?answer was produced/.test(run.stdout + run.stderr),
+    context,
+  }).toMatchObject({ timedOut: false, exitCode: 0, answered: true, noAnswerLine: false })
 }
 
 describe.skipIf(!cli)("the compiled binary signs Bedrock requests with each AWS credential source", () => {
@@ -344,8 +362,7 @@ describe.skipIf(!cli)("the compiled binary signs Bedrock requests with each AWS 
 describe.skipIf(!cli)("the compiled binary behind an HTTP proxy", () => {
   // Each run sets the standard proxy variables and nothing else differs from the direct runs above. The fakes see
   // a mark on every request the proxy forwarded, so a call that went direct shows up by kind.
-  const PROXIED: Source[] = [SOURCES[0], SOURCES[2], SOURCES[3]]
-  for (const source of PROXIED) {
+  for (const source of SOURCES.filter((s) => s.proxied)) {
     test(
       `${source.name}: Bedrock and credential calls go through HTTP_PROXY`,
       async () => {
