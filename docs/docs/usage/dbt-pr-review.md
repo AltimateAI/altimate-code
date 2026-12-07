@@ -512,11 +512,11 @@ severity and never sees or changes the engine's findings, so **it never changes
 the verdict**. It is on by default; `ai: { verify: false }` or
 `ALTIMATE_REVIEW_AI_VERIFY=0` turns it off.
 
-The finder's prompt asks for every defect, small ones included, because the
-verifier filters them. When the verifier is off, that request would post
-unfiltered comments, so the finder is instead asked for the defects it is
-confident about. A prompt you supply with `ALTIMATE_REVIEW_AI_SYSTEM_PROMPT_FILE`
-is sent as written.
+From the core release after 0.9.0, the finder's prompt asks for every defect,
+small ones included, because the verifier filters them. When the verifier is off,
+that request would post unfiltered comments, so the finder is instead asked for
+the defects it is confident about. A prompt you supply with
+`ALTIMATE_REVIEW_AI_SYSTEM_PROMPT_FILE` is sent as written.
 
 What its tools can read:
 

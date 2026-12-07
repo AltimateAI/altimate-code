@@ -17,7 +17,7 @@ import { Provider } from "@/provider/provider"
 import { Log } from "@/altimate/util/log"
 import { Finding, ReviewCategory, makeFinding, ruleId } from "./finding"
 import { type AiLaneStatus, type AiReviewInput, type AiReviewResult, maskForAi } from "./ai-review"
-import { runAiVerify, type VerifierStatus, type VerifyDeps } from "./ai-verify"
+import { runAiVerify, toSummary, type VerifierStatus, type VerifyDeps } from "./ai-verify"
 import { switchOn } from "./ai-switches"
 import { modelNameFromPath } from "./orchestrate"
 import { reportFailure } from "./failure"
@@ -223,7 +223,8 @@ export async function runAiReplay(input: AiReviewInput, path: string, verifyDeps
       const chosen = input.model ? Provider.parseModel(input.model) : await Provider.defaultModel()
       model = await Provider.getModel(chosen.providerID, chosen.modelID)
     } catch (err) {
-      // Fail open: the replayed generator findings stand, unverified. Fixed text; the error goes to the job log.
+      // Fail open: the replayed generator findings stand, unverified, so they go to the summary,
+      // never inline. Fixed text; the error goes to the job log.
       const reason = reportFailure("ai_error", { check: "model" }, err).message
       const n = findings.length
       const skipped: VerifierStatus = {
@@ -233,12 +234,15 @@ export async function runAiReplay(input: AiReviewInput, path: string, verifyDeps
         turns: 0,
         toolCalls: 0,
         reviewed: 0,
-        kept: n,
+        kept: 0,
         discarded: 0,
-        summary: 0,
+        summary: n,
         unreviewed: n,
       }
-      return done(findings, { ...lane.status, verifier: skipped })
+      return done(
+        findings.map((f) => toSummary(f, "unreviewed")),
+        { ...lane.status, verifier: skipped },
+      )
     }
     const v = await runAiVerify(
       { findings, grounding: input.shownGrounding ?? input.grounding, evidence: input.evidence, model },

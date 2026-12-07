@@ -219,7 +219,7 @@ describe("runAiReview with ALTIMATE_REVIEW_AI_REPLAY", () => {
     expect(res.status.verifier?.tokens?.inputTotal).toBe(1_000)
   })
 
-  test("verifier on but no usable model: the replayed findings stand, verifier skipped", async () => {
+  test("verifier on but no usable model: the replayed findings stand in the summary, verifier skipped", async () => {
     const { envelope } = await storedEnvelope()
     process.env.ALTIMATE_REVIEW_AI_REPLAY = write(JSON.stringify(envelope))
     process.env.ALTIMATE_REVIEW_AI_VERIFY = "1"
@@ -229,8 +229,10 @@ describe("runAiReview with ALTIMATE_REVIEW_AI_REPLAY", () => {
     const res = await runAiReview({ files: [FILE], grounding: [], evidence: evidence() })
     expect(stream).not.toHaveBeenCalled()
     expect(res.findings.map((f) => f.id)).toEqual(GENERATED.map((f) => f.id))
+    // Never checked, so never inline.
+    expect(res.findings.every((f) => f.tier === "summary")).toBe(true)
     expect(res.status).toMatchObject({ state: "ok", replayed: true })
-    expect(res.status.verifier).toMatchObject({ state: "skipped", reviewed: 0, kept: GENERATED.length })
+    expect(res.status.verifier).toMatchObject({ state: "skipped", reviewed: 0, kept: 0, summary: GENERATED.length })
     expect(res.status.verifier?.reason).toContain("no usable model")
   })
 

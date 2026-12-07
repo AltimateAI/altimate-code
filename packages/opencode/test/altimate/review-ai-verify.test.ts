@@ -9,6 +9,7 @@ import {
   applyTriage,
   batchFindings,
   retriage,
+  toSummary,
   runAiVerify,
   toolsChars,
   verifierTools,
@@ -975,8 +976,7 @@ describe("runAiVerify: the bounded tool loop", () => {
       text: JSON.stringify([verdict("c2", { verdict: "refuted", evidence: "line 11 casts first" })]),
     }))
     const { findings, status } = await verify([a, b], llm)
-    expect(findings.map((x) => x.id)).toEqual([a.id])
-    expect(findings[0].tier).toBe("summary")
+    expect(findings).toEqual([toSummary(a, "unreviewed")])
     expect(status).toMatchObject({ state: "ok", reviewed: 1, unreviewed: 1, kept: 0, summary: 1, discarded: 1 })
     expect(status.dropped).toEqual([expect.objectContaining({ id: b.id, rule: "refuted", verdict: "refuted" })])
   })
@@ -985,8 +985,7 @@ describe("runAiVerify: the bounded tool loop", () => {
     const f = aiFinding()
     const { llm } = scripted(() => ({ text: '[{"id": "c1", "verdict": "refu' }))
     const { findings, status } = await verify([f], llm)
-    expect(findings.map((x) => x.id)).toEqual([f.id])
-    expect(findings[0].tier).toBe("summary")
+    expect(findings).toEqual([toSummary(f, "unreviewed")])
     expect(status).toMatchObject({
       state: "error",
       reason: "the AI verifier's answer could not be parsed. See the job log for details.",
@@ -1005,8 +1004,7 @@ describe("runAiVerify: the bounded tool loop", () => {
     }
     const stderr = spyOn(process.stderr, "write").mockImplementation(() => true)
     const { findings, status } = await verify([f], llm)
-    expect(findings.map((x) => x.id)).toEqual([f.id])
-    expect(findings[0].tier).toBe("summary")
+    expect(findings).toEqual([toSummary(f, "unreviewed")])
     expect(status.state).toBe("error")
     // Fixed text; the error is in the job log only.
     expect(status.reason).toBe("the AI verifier's model call failed. See the job log for details.")
@@ -1038,7 +1036,9 @@ describe("runAiVerify: the bounded tool loop", () => {
     const { llm } = scripted(() => ({ text: "[]" }))
     const broken = { addedLines: undefined as any }
     const open = await verify([f], llm, broken)
-    expect(open.findings).toEqual([f])
+    // Never checked: the open fail mode keeps it, in the summary.
+    expect(open.findings).toEqual([toSummary(f, "unreviewed")])
+    expect(open.status).toMatchObject({ state: "error", kept: 0, summary: 1 })
     const closed = await verify([f], llm, broken, { env: { ALTIMATE_REVIEW_AI_VERIFY_FAIL: "closed" } })
     expect(closed.findings).toEqual([])
     expect(closed.status).toMatchObject({ state: "error", kept: 0, discarded: 1 })
@@ -1048,7 +1048,7 @@ describe("runAiVerify: the bounded tool loop", () => {
     const f = aiFinding()
     const { llm } = scripted(() => ({ text: "[]" }))
     const { findings, status } = await verify([f], llm, { addedLines: undefined as any })
-    expect(findings).toEqual([f])
+    expect(findings).toEqual([toSummary(f, "unreviewed")])
     expect(status.state).toBe("error")
   })
 
