@@ -168,6 +168,21 @@ describe("dbt-tests-pass: errors from a parallel run are retried one at a time",
     await run({ failing: { stdout: FAILING } })
     expect((await fake.calls()).filter((c) => c === "test failing").length).toBe(1)
   })
+
+  test("a failing test without the Done. summary is not retried away", async () => {
+    // dbt 1.11.15 with DBT_LOG_LEVEL=error: exit 1, the failure lines, no summary.
+    const log =
+      "\u001b[0m04:33:19  1 of 1 FAIL 1 not_null_orders_id ............................................... [\u001b[31mFAIL 1\u001b[0m in 0.05s]\n\u001b[0m04:33:19  \u001b[31mFailure in test not_null_orders_id (models/schema.yml)\u001b[0m\n\u001b[0m04:33:19    Got 1 result, configured to fail if != 0\n"
+    await fake.touchModel("orders")
+    await fake.respondInSequence("test", "orders", [
+      { stdout: JSON.stringify({ error: log, stdout: log, dbt_exit_code: 1 }), exitCode: 1 },
+      { stdout: envelope(PASSING) },
+    ])
+    const r = await DbtTestsPassValidator.check(ctxFor(fake.project))
+    expect(r.ok).toBe(false)
+    expect(r.fixHint).toContain("not_null_orders_id")
+    expect((await fake.calls()).filter((c) => c === "test orders").length).toBe(1)
+  })
 })
 
 describe("isNothingToTest", () => {

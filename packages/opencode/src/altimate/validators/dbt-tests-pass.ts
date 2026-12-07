@@ -55,6 +55,8 @@ interface TestRunOutput {
   noTests?: boolean
   /** Subset of `noTests`: dbt said the selector matched no enabled node at all. */
   unmatchedSelector?: boolean
+  /** dbt reported a failing test but printed no summary: a result, not a run error to retry. */
+  testsFailed?: boolean
 }
 
 /**
@@ -132,6 +134,9 @@ const UNMATCHED_SELECTOR_RE = /does not match any (?:enabled )?nodes?/i
 // Markers of a run that failed before or while selecting. If any is present
 // "Nothing to do" is not trustworthy, so the run stays an error.
 const DBT_ABORT_RE = /Encountered an error|Compilation Error|Parsing Error|Runtime Error|Database Error|Could not set lock/i
+// dbt's report that a test ran and failed. A log level above info drops the `Done.`
+// summary but keeps these lines; warehouse contention produces an error, not these.
+const TEST_FAILURE_RE = /\bFailure in (?:unit_)?test\b|\b\d+\s+of\s+\d+\s+FAIL\b/i
 
 /**
  * Did dbt run and find no tests for the selection? Only true when dbt printed
@@ -195,12 +200,14 @@ async function runDbtTest(model: string, cwd: string): Promise<TestRunOutput | n
       }
       const dbtLog = typeof envelope.stdout === "string" ? envelope.stdout : ""
       const summary = parseDbtTestOutput(dbtLog)
+      const testsFailed =
+        !summary && TEST_FAILURE_RE.test(stripAnsi(`${dbtLog}\n${typeof envelope.error === "string" ? envelope.error : ""}`))
       // The producer's dbt exit status is authoritative even if its log contains
       // empty-selection or success text. Keep individual failing tests when available.
       const dbtExitCode = envelope.dbt_exit_code
       if (typeof dbtExitCode === "number" && dbtExitCode !== 0 && (!summary || summary.error === 0)) {
         const error = typeof envelope.error === "string" ? envelope.error : `dbt exited with code ${dbtExitCode}`
-        resolve({ model, error: error.slice(0, 500) })
+        resolve({ model, error: error.slice(0, 500), testsFailed })
         return
       }
       // Older producers reported stderr as an error even on success. Their
@@ -214,10 +221,10 @@ async function runDbtTest(model: string, cwd: string): Promise<TestRunOutput | n
           return
         }
         if (typeof envelope.error === "string") {
-          resolve({ model, error: envelope.error.slice(0, 500) })
+          resolve({ model, error: envelope.error.slice(0, 500), testsFailed })
           return
         }
-        resolve({ model, error: `no PASS/ERROR summary in dbt output: ${dbtLog.slice(-300)}` })
+        resolve({ model, error: `no PASS/ERROR summary in dbt output: ${dbtLog.slice(-300)}`, testsFailed })
         return
       }
       // A passing summary next to dbt's own abort text is not a pass.
@@ -303,7 +310,7 @@ export const DbtTestsPassValidator: Validator = {
       touched,
       parallel,
       (path) => runDbtTest(modelNameFromPath(path), dbtRoot),
-      (o) => (o.summary || o.noTests ? undefined : o.error),
+      (o) => (o.summary || o.noTests || o.testsFailed ? undefined : o.error),
     )
     const results: TestRunOutput[] = []
     for (const out of outputs) {
