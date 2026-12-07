@@ -1532,6 +1532,20 @@ describe("workspace_api_error on the publish flow", () => {
     expect(rows).toEqual([{ status: 409, endpoint: "POST /skills" }])
   })
 
+  test("a 409 under replace whose lookup fails reports both the 409 and the lookup", async () => {
+    statuses.POST = 409
+    const base = globalThis.fetch
+    globalThis.fetch = (async (input: any, init?: any) => {
+      const url = typeof input === "string" ? input : input.url
+      if ((init?.method ?? "GET").toUpperCase() === "GET" && /\/skills\?/.test(url))
+        return new Response("{}", { status: 500, headers: { "content-type": "application/json" } })
+      return base(input, init)
+    }) as typeof fetch
+
+    await expect(publish({ replace: true })).rejects.toBeDefined()
+    expect(rows.map((r) => r.status).sort()).toEqual([409, 500])
+  })
+
   test("a 409 without replace, and an adopted update's 404, still report", async () => {
     statuses.POST = 409
     await publish().catch(() => {})
