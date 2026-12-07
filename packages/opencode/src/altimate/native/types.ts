@@ -832,6 +832,10 @@ export type SnowflakeSavingsEvidence =
       max_cluster_count: number
       recommended_max_cluster_count: number
       highest_idle_percent: number
+      /** On days the top cluster qualified by barely running: its runtime as a % of the cluster below's (highest). */
+      dwarfed_runtime_percent: number | null
+      /** On those days, the idle % of the cluster below (lowest); null when no day qualified that way. */
+      below_idle_percent: number | null
       flagged_days: string[]
     }
   | {

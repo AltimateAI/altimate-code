@@ -36,7 +36,7 @@ const DATABRICKS_FIELDS: Fields<DatabricksSavingsEvidence> = {
 const SNOWFLAKE_FIELDS: Fields<SnowflakeSavingsEvidence> = {
   high_idle_time: ["kind", "idle_ratio", "idle_seconds", "active_seconds", "flagged_days", "credits_used", "price_per_credit", "wasted_cost"],
   downsize_warehouse: ["kind", "current_size", "recommended_size", "short_period_percent", "sub_five_second_percent", "query_count", "cost_basis", "price_per_credit"],
-  underutilized_cluster: ["kind", "max_cluster_count", "recommended_max_cluster_count", "highest_idle_percent", "flagged_days"],
+  underutilized_cluster: ["kind", "max_cluster_count", "recommended_max_cluster_count", "highest_idle_percent", "dwarfed_runtime_percent", "below_idle_percent", "flagged_days"],
   frequent_restart: ["kind", "bounces", "double_billed_seconds", "credits_per_hour", "flagged_days", "price_per_credit"],
 }
 

@@ -1,6 +1,6 @@
 {
   "generated_by": "generate.ts",
-  "core_commit": "c9309b86",
+  "core_commit": "7e78abea",
   "input": {
     "lookback_days": 7,
     "price_per_credit": 3,
@@ -476,6 +476,8 @@
         "daily_max": 0,
         "daily_min": 0,
         "evidence": {
+          "below_idle_percent": null,
+          "dwarfed_runtime_percent": null,
           "flagged_days": [
             "2026-01-05",
             "2026-01-06",
