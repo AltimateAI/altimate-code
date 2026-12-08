@@ -63,6 +63,30 @@ function unverifiedFiles(env: VerdictEnvelope): number {
   return new Set(counted.map((u) => u.path)).size
 }
 
+type AiTokens = NonNullable<NonNullable<VerdictEnvelope["ai"]>["tokens"]>
+const tokenCount = (t: AiTokens | undefined) => (t ? t.inputTotal + t.output : 0)
+const fmtTokens = (n: number) => n.toLocaleString("en-US")
+
+/** The footer's token count: finder, verifier and rule verifier together, broken down when more
+ *  than the finder spent tokens. A replayed run's finder tokens were spent by the earlier run:
+ *  they are named, not counted. */
+function tokenFooter(env: VerdictEnvelope): string {
+  const ai = env.ai
+  if (!ai) return ""
+  const finder = ai.replayed ? 0 : tokenCount(ai.tokens)
+  const verifier = tokenCount(ai.verifier?.tokens)
+  const ruleVerifier = tokenCount(ai.ruleVerifier?.tokens)
+  const total = finder + verifier + ruleVerifier
+  if (!total) return ""
+  const parts = [
+    ...(ai.replayed && ai.tokens ? ["finder replayed"] : finder ? [`finder ${fmtTokens(finder)}`] : []),
+    ...(verifier ? [`verifier ${fmtTokens(verifier)}`] : []),
+    ...(ruleVerifier ? [`rule verifier ${fmtTokens(ruleVerifier)}`] : []),
+  ]
+  const breakdown = total === finder ? "" : ` (${parts.join(" · ")})`
+  return ` · tokens ${fmtTokens(total)}${breakdown}`
+}
+
 const isBaseCompileGap = (u: { kind?: string; side?: string }) => u.kind === "not_compiled" && u.side === "base"
 
 /** Default size budget for the posted PR comment (characters). */
@@ -212,7 +236,7 @@ function renderSummaryWith(env: VerdictEnvelope, opts: RenderOptions): string {
       (env.manifestHash ? ` · manifest \`${env.manifestHash.slice(0, 10)}\`` : "") +
       (env.scope?.baseRef ? ` · base ${codeSpan(env.scope.baseRef)}` : "") +
       (env.ai?.state === "ok" && env.ai.model ? ` · AI ${codeSpan(env.ai.model)}` : "") +
-      (env.ai?.tokens ? ` · tokens ${(env.ai.tokens.inputTotal + env.ai.tokens.output).toLocaleString("en-US")}` : "") +
+      tokenFooter(env) +
       "</sub>",
   )
 
