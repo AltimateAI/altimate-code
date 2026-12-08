@@ -528,6 +528,18 @@ describe("deadline: the rule verifier is a second provider call under the lane's
   })
 })
 
+describe("the rule verifier's early-answer reason reaches the envelope", () => {
+  test("every finding answered: ok, with the answered-early reason", async () => {
+    const env = await review(MIX, { verifier: realVerifier(forced((ids) => ids)) })
+    expect(env.ai?.ruleVerifier).toMatchObject({ state: "ok", reason: ANSWERED_EARLY, toolCalls: 1 })
+  })
+
+  test("a finding left without a verdict after a tool round: budget, with the partial-answer reason", async () => {
+    const env = await review(MIX, { verifier: realVerifier(forced((ids) => ids.slice(0, 1))) })
+    expect(env.ai?.ruleVerifier).toMatchObject({ state: "budget", reason: ANSWERED_EARLY_PARTIAL, toolCalls: 1 })
+  })
+})
+
 describe("the comment says what the rule verifier did", () => {
   test("ran: given, sent, not posted, posted, without a verdict", async () => {
     const env = await review(MIX, { verifier: VERIFIERS[1][1]() })
