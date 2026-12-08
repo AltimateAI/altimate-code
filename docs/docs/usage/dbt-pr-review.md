@@ -410,11 +410,12 @@ Upgrading from a version that wrote the bare marker for every project:
 - A repository-root or `--all-projects` run takes over the existing bare-marker
   summary from its own account and replaces its content, even if an earlier release
   wrote it for a subproject.
-- A subproject run never edits or deletes a bare-marker summary. Its first run posts
-  the project's own summary instead. If that run is clean and a bare-marker summary
-  from this tool's account is on the PR, it still posts its own summary once, with a
-  note that the older summary may be outdated and can be deleted. Clean runs after
-  that update the project's own summary and post nothing new.
+- A subproject run never edits or deletes a bare-marker summary. Until the project has
+  a summary of its own, a run with something to post creates one. A clean run, which
+  posts nothing under `silentWhenClean`, still creates one if a bare-marker summary
+  from this tool's account is on the PR, with a note that the older summary may be
+  outdated and can be deleted. Once the project has its own summary, every run updates
+  it in place, and a clean run posts nothing else.
 - Delete an older bare-marker summary by hand once each project has posted its own.
 
 `--post` targets **GitHub** PRs (it reads `GITHUB_TOKEN` /

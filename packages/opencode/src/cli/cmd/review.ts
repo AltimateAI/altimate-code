@@ -247,11 +247,13 @@ export function postOutcomeLine(r: PostResult, where: string): string {
       ? `⚠️  Posted the review to ${where}, but part of the post failed (inline comments or the summary update): ${r.postError}`
       : r.silent || r.reviewSkipped
         ? // No review event was attempted: the failure is a later summary update.
-          `⚠️  Updated the summary comment on ${where}, but a later summary update failed: ${r.postError}`
+          `⚠️  ${r.summaryCreated ? "Posted the summary comment to" : "Updated the summary comment on"} ${where}, but a later summary update failed: ${r.postError}`
         : `⚠️  Posted the summary comment to ${where}, but the review event failed: ${r.postError}`
   if (r.silent && !r.summaryWritten) return `Nothing posted to ${where} (clean run)`
   return (
-    (r.silent ? `Updated the summary on ${where} (clean run; no review posted)` : `Posted review to ${where}`) +
+    (r.silent
+      ? `${r.summaryCreated ? "Posted the summary to" : "Updated the summary on"} ${where} (clean run; no review posted)`
+      : `Posted review to ${where}`) +
     (r.inlineFellBack ? " (inline comments could not be posted; the summary lists every finding in full)" : "") +
     (r.inlineDropped ? ` (${r.inlineDropped} inline comment(s) on files without a known patch dropped; listed in full in the summary)` : "") +
     (r.inlineSkippedAsPosted ? ` (${r.inlineSkippedAsPosted} inline already on the PR)` : "") +

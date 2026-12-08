@@ -69,6 +69,13 @@ describe("the CLI line after posting", () => {
     expect(postOutcomeLine({ inlineFellBack: false, silent: true, reviewSkipped: true, summaryWritten: true }, "o/r#1")).toBe(
       "Updated the summary on o/r#1 (clean run; no review posted)",
     )
+    // A clean run that created its summary (no earlier one to update) says it posted it.
+    expect(
+      postOutcomeLine({ inlineFellBack: false, silent: true, reviewSkipped: true, summaryWritten: true, summaryCreated: true }, "o/r#1"),
+    ).toBe("Posted the summary to o/r#1 (clean run; no review posted)")
+    expect(postOutcomeLine({ inlineFellBack: false, silent: true, summaryCreated: true, postError: "fixed" }, "o/r#1")).toBe(
+      "⚠️  Posted the summary comment to o/r#1, but a later summary update failed: fixed",
+    )
     // No review event was attempted on a silent or skipped-review run: a failure is a later summary update.
     for (const r of [{ silent: true }, { reviewSkipped: true }])
       expect(postOutcomeLine({ inlineFellBack: false, ...r, postError: "fixed" }, "o/r#1")).toBe(

@@ -77,6 +77,8 @@ export interface PostResult {
   summaryCommentId?: number
   /** True when a summary comment was created or updated by this run. */
   summaryWritten?: boolean
+  /** True when this run created the summary comment rather than updating an existing one. */
+  summaryCreated?: boolean
   reviewId?: number
   /** The review event posted. */
   event?: "COMMENT" | "REQUEST_CHANGES"
@@ -344,7 +346,10 @@ export async function postGitHubReview(
             if (status !== 403 && status !== 404) throw e
           }
         }
-        upserted ??= await octo.rest.issues.createComment({ owner, repo, issue_number: prNumber, body })
+        if (!upserted) {
+          upserted = await octo.rest.issues.createComment({ owner, repo, issue_number: prNumber, body })
+          result.summaryCreated = true
+        }
       }
     } catch (e) {
       throw new Error(postFailure("issues.upsertComment", e))

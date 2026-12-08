@@ -181,6 +181,7 @@ describe("posting one summary per project", () => {
     const pr = fakePr([{ id: 5, body: LEGACY, user: { login: BOT } }])
     const first = await postGitHubReview(cleanFor("dbt/snowflake"), target, pr.octo)
     expect(first.silent).toBe(true)
+    expect(first.summaryCreated).toBe(true)
     expect(pr.calls).toEqual(["create 100"])
     expect(pr.reviews).toEqual([])
     expect(pr.comments[0].body).toBe(LEGACY)
@@ -190,10 +191,13 @@ describe("posting one summary per project", () => {
     pr.calls.length = 0
     const second = await postGitHubReview(cleanFor("dbt/snowflake"), target, pr.octo)
     expect(second.silent).toBe(true)
-    expect(pr.calls.filter((c) => c.startsWith("create"))).toEqual([])
+    expect(second.summaryCreated).toBeUndefined()
+    expect([...new Set(pr.calls)]).toEqual(["update 100"])
     expect(pr.reviews).toEqual([])
     expect(pr.comments).toHaveLength(2)
     expect(pr.comments[0].body).toBe(LEGACY)
+    // The note was for the first post only: the project's own summary now exists.
+    expect(pr.comments[1].body).not.toContain(OLDER_SUMMARY_NOTE)
   })
 
   test("a clean root run adopts the older bare summary without the note; with none, a clean subproject run stays silent", async () => {
