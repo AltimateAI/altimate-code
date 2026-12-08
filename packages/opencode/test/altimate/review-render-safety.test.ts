@@ -4,7 +4,19 @@ import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import * as Orch from "../../src/altimate/review/orchestrate"
 import { reviewPullRequest } from "../../src/altimate/review/run"
-import { clampBody, codeSpan, coverageNotes, EMPTY_SPAN, inlineComments, plainText, projectLabel, renderSummary, safeText } from "../../src/altimate/review/format"
+import {
+  clampBody,
+  codeSpan,
+  coverageNotes,
+  EMPTY_SPAN,
+  inlineComments,
+  markerProject,
+  plainText,
+  projectLabel,
+  renderSummary,
+  safeText,
+  summaryMarker,
+} from "../../src/altimate/review/format"
 import { tmpdir } from "../fixture/fixture"
 
 /**
@@ -23,7 +35,10 @@ function live(md: string, opts: { headings?: boolean } = {}): string[] {
   const html = render(md + "\n\nTAIL")
   const noCode = html.replace(/<pre>[\s\S]*?<\/pre>/g, "").replace(/<code>[\s\S]*?<\/code>/g, "")
   const out: string[] = []
-  if (/<!--(?! altimate-code-review -->)/.test(noCode)) out.push("html-comment")
+  // The one HTML comment allowed is the summary's own marker, first thing in the comment, in the
+  // exact shape `summaryMarker` writes (bare, or a percent-encoded project).
+  if (/<!--/.test(noCode.replace(/^<!-- altimate-code-review(?: project=[A-Za-z0-9%._/]+)? -->\n/, "")))
+    out.push("html-comment")
   for (const m of noCode.matchAll(/<(img|details|summary|a\s|table|script|iframe|h[1-6])/g))
     if (!(opts.headings && (m[1] === "h2" || m[1] === "h3"))) out.push("tag:" + m[1])
   const text = noCode.replace(/<[^>]+>/g, " ")
@@ -303,6 +318,40 @@ describe("end to end with the real engine", () => {
       while (spies.length) spies.pop()!.mockRestore()
     }
   }, 120_000)
+
+  test("a subproject directory with a hostile name keys the summary marker without ending it early", async () => {
+    await using tmp = await tmpdir()
+    const root = tmp.path
+    const dir = "dbt/a --> <!-- b `c` @octocat <img src=x onerror=alert(1)> --!>\td\re\nf"
+    const w = (p: string, b: string) => {
+      mkdirSync(path.dirname(path.join(root, p)), { recursive: true })
+      writeFileSync(path.join(root, p), b)
+    }
+    w(`${dir}/dbt_project.yml`, "name: x\nversion: '1'\nprofile: x\n")
+    w(`${dir}/models/base.sql`, "select 1 as id\n")
+    git(root, "init", "-q", "-b", "main")
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "base")
+    git(root, "checkout", "-q", "-b", "pr")
+    w(`${dir}/models/m.sql`, "select a.id from {{ ref('base') }} a cross join {{ ref('base') }} b\n")
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "pr")
+    ;(await import("../../src/altimate/native/altimate-core")).registerAll()
+    const realRun = Orch.runReview
+    spies.push(
+      spyOn(Orch, "runReview").mockImplementation((i: any) => realRun({ ...i, getCompiled: (p: string, s: any) => i.getContent(p, s) })),
+      spyOn(process.stderr, "write").mockImplementation((() => true) as any),
+    )
+    const env = await reviewPullRequest({ cwd: path.join(root, dir), base: "main", head: "HEAD", noAi: true })
+    expect(env.scope?.projectRoot).toBe(dir)
+    expect(env.findings.length).toBeGreaterThan(0)
+    const md = renderSummary(env)
+    const first = md.split("\n")[0]
+    expect(first).toBe(summaryMarker(dir))
+    expect(first).toMatch(/^<!-- altimate-code-review project=[A-Za-z0-9%._/]+ -->$/)
+    expect(markerProject(md)).toBe(dir)
+    expect(liveExceptOwnDetails(md)).toEqual([])
+  }, 60_000)
 
   test("added project roots named by a control character and a hostile name stay inert in the project list", async () => {
     await using tmp = await tmpdir()
