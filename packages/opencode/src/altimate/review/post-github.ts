@@ -5,7 +5,7 @@ import {
   commentableLines,
   inlineComments,
   inlineEligible,
-  markerProjects,
+  markerProject,
   postedFindingIds,
   postingPolicy,
   renderSummary,
@@ -248,8 +248,8 @@ export async function postGitHubReview(
   // run's project (a bare marker is the repository-root project's) is adopted and updated, so
   // each dbt project reviewed on its own keeps its own summary.
   const project = summaryProject(env)
-  const markers = existing.filter((c) => markerProjects(c.body).length > 0)
-  const sameProject = markers.filter((c) => markerProjects(c.body).includes(project))
+  const markers = existing.filter((c) => markerProject(c.body) !== undefined)
+  const sameProject = markers.filter((c) => markerProject(c.body) === project)
   let selfLogin = target.botLogin
   // The Actions fallback is a guess: an app token in Actions posts as the app, not as
   // `github-actions[bot]`.

@@ -17,9 +17,11 @@ import {
 /** Summary marker of the repository-root project, and of a multi-project run. */
 export const REVIEW_MARKER = "<!-- altimate-code-review -->"
 
-/** Any summary marker: the bare one, or one keyed on a project (`summaryMarker`). Group 1 is the
- *  encoded project. The value charset leaves no way to end the HTML comment early. */
-const SUMMARY_MARKER_RE = /<!-- altimate-code-review(?: project=([A-Za-z0-9%._/]+))? -->/g
+/** A summary marker at the very start of a comment, where `renderSummary` writes it: the bare one,
+ *  or one keyed on a project (`summaryMarker`). Group 1 is the encoded project. Anchored, so a
+ *  marker inside the body (a file path in a code span) never counts. The value charset leaves no
+ *  way to end the HTML comment early. */
+const SUMMARY_MARKER_RE = /^<!-- altimate-code-review(?: project=([A-Za-z0-9%._/]+))? -->/
 
 /** A project root relative to the repository root, with forward slashes and no leading `./`
  *  or trailing slash; `""` for the repository root. */
@@ -49,22 +51,17 @@ export function summaryMarker(projectRoot: string | undefined): string {
   return `<!-- altimate-code-review project=${root.split("/").map(encodeSegment).join("/")} -->`
 }
 
-/** The project each summary marker in a comment names (`""` for the bare marker); empty when the
- *  comment carries none. A value that does not decode is skipped. */
-export function markerProjects(body: string | null | undefined): string[] {
-  const out: string[] = []
-  for (const m of (body ?? "").matchAll(SUMMARY_MARKER_RE)) {
-    if (m[1] === undefined) {
-      out.push("")
-      continue
-    }
-    try {
-      out.push(normalizeProjectRoot(decodeURIComponent(m[1])))
-    } catch {
-      /* malformed encoding: not a marker of any project */
-    }
+/** The project a comment's leading summary marker names (`""` for the bare marker), or
+ *  `undefined` when the comment does not start with one or its value does not decode. */
+export function markerProject(body: string | null | undefined): string | undefined {
+  const m = SUMMARY_MARKER_RE.exec(body ?? "")
+  if (!m) return undefined
+  if (m[1] === undefined) return ""
+  try {
+    return normalizeProjectRoot(decodeURIComponent(m[1]))
+  } catch {
+    return undefined
   }
-  return out
 }
 
 /** The project a review's summary is keyed on: the reviewed project's root, or the repository

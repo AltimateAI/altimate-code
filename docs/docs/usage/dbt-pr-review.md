@@ -398,7 +398,10 @@ workflows on one PR each review a different project (`--cwd` pointing at each),
 none overwrites another's. A summary for a project below the repository root carries
 the marker `<!-- altimate-code-review project=<path> -->`. The repository-root project
 and an `--all-projects` run share the bare `<!-- altimate-code-review -->` marker,
-which earlier versions wrote for every project. `--post` targets **GitHub** PRs (it reads `GITHUB_TOKEN` /
+which earlier versions wrote for every project. A run that finds no `dbt_project.yml`
+uses the bare marker too. A subproject's summary written by an earlier release keeps
+the bare marker and is no longer updated; delete it by hand once each project has
+posted its own. `--post` targets **GitHub** PRs (it reads `GITHUB_TOKEN` /
 `GITHUB_REPOSITORY` and posts via the GitHub API). On other platforms (e.g. GitLab),
 run with `--json`/`--output` and post the verdict using that platform's own API —
 native GitLab posting is not yet built in.

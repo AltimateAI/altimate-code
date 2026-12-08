@@ -23,7 +23,7 @@ import {
 } from "../../src/altimate/review/multi-project"
 import { buildEnvelope, isOutsideProjectReason, reviewIncomplete, signEnvelope, verifyEnvelope, type VerdictEnvelope } from "../../src/altimate/review/verdict"
 import { makeFinding } from "../../src/altimate/review/finding"
-import { renderSummary, verdictHeadline } from "../../src/altimate/review/format"
+import { renderSummary, REVIEW_MARKER, verdictHeadline } from "../../src/altimate/review/format"
 import { postGitHubReview } from "../../src/altimate/review/post-github"
 import { verifierPaths } from "../../src/altimate/review/ai-verify"
 import { DEFAULT_REVIEW_CONFIG, resolveRubric } from "../../src/altimate/review/config"
@@ -758,6 +758,29 @@ describe("failures are listed with fixed text; the detail goes only to the job l
     expect(r!.log).toContain(marker)
     expect(r!.stdout).not.toContain(marker)
     expect(r!.telemetry).not.toContain(marker)
+  }, 60_000)
+
+  test("project discovery failing from a project's directory keeps the combined summary marker", async () => {
+    const { root, base } = await fixture()
+    await write(root, "proj_a/models/orders.sql", "select id, amount, 1 as x from {{ ref('stg') }}\n")
+    await commitAll(root, "head")
+    const real = Git.listFilesAt
+    const spy = spyOn(Git, "listFilesAt").mockImplementation(async (cwd, ref, onError) => {
+      if (ref === base) {
+        onError?.(new Error("fatal: listing failed"))
+        return undefined
+      }
+      return real(cwd, ref, onError)
+    })
+    let r: Awaited<ReturnType<typeof capture>>
+    try {
+      r = await capture(() => reviewAllProjects({ cwd: path.join(root, "proj_a"), base, head: "HEAD", noAi: true }))
+    } finally {
+      spy.mockRestore()
+    }
+    expect(r!.env.engineErrors?.map((e) => e.method)).toContain("project discovery")
+    expect(r!.env.scope?.projects).toEqual([])
+    expect(renderSummary(r!.env, { allowSilent: false }).startsWith(`${REVIEW_MARKER}\n`)).toBe(true)
   }, 60_000)
 
   test("a project's unreadable manifest: marker absent from the envelope, comment and telemetry", async () => {

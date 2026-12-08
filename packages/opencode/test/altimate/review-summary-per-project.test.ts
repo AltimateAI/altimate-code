@@ -1,6 +1,6 @@
 import { describe, test, expect } from "bun:test"
 import { buildEnvelope, type VerdictEnvelope } from "../../src/altimate/review/verdict"
-import { markerProjects, renderSummary, REVIEW_MARKER, summaryMarker } from "../../src/altimate/review/format"
+import { markerProject, renderSummary, REVIEW_MARKER, summaryMarker } from "../../src/altimate/review/format"
 import { postGitHubReview } from "../../src/altimate/review/post-github"
 import { makeFinding } from "../../src/altimate/review/finding"
 
@@ -51,13 +51,13 @@ function fakePr(initial: Array<{ id: number; body: string; user: { login: string
   return { octo: octo as any, comments, calls }
 }
 
-function envFor(projectRoot: string | undefined, title = "a finding"): VerdictEnvelope {
+function envFor(projectRoot: string | undefined, title = "a finding", file = "models/m.sql"): VerdictEnvelope {
   const f = makeFinding({
     severity: "warning",
     category: "test_coverage",
     title,
     body: "Add a unique test.",
-    file: `${projectRoot ? projectRoot + "/" : ""}models/m.sql`,
+    file: `${projectRoot ? projectRoot + "/" : ""}${file}`,
     model: "m",
     confidence: "high",
     evidence: { tool: "test-coverage", result: {} },
@@ -70,7 +70,12 @@ function envFor(projectRoot: string | undefined, title = "a finding"): VerdictEn
   })
 }
 
-const summaryOf = (c: { body: string }) => markerProjects(c.body)
+/** The project a posted comment's leading marker names; read here, not through the code under test. */
+const summaryOf = (c: { body: string }) => /^<!-- altimate-code-review(?: project=([^ ]+))? -->/.exec(c.body)?.[1] ?? (c.body.startsWith(REVIEW_MARKER) ? "" : undefined)
+
+/** File names that carry a summary marker: a PR controls its file paths, and the summary shows them. */
+const BARE_IN_PATH = "models/<!-- altimate-code-review -->.sql"
+const B_IN_PATH = "models/<!-- altimate-code-review project=b -->.sql"
 
 describe("summary marker per project", () => {
   test("the repository root writes the bare marker; a subproject writes its own", () => {
@@ -91,16 +96,24 @@ describe("summary marker per project", () => {
     expect(inner).not.toContain(">")
     expect(inner).not.toContain("<")
     expect(marker.match(/-->/g)).toHaveLength(1)
-    expect(markerProjects(`${marker}\nbody`)).toEqual([evil])
+    expect(markerProject(`${marker}\nbody`)).toBe(evil)
   })
 
   test("markers are parsed defensively", () => {
-    expect(markerProjects(undefined)).toEqual([])
-    expect(markerProjects("no marker here")).toEqual([])
-    expect(markerProjects(`${REVIEW_MARKER}\nold`)).toEqual([""])
-    expect(markerProjects("<!-- altimate-code-review project=%E0%A4 -->")).toEqual([])
-    expect(markerProjects("<!-- altimate-code-review project=a b -->")).toEqual([])
-    expect(markerProjects("<!-- altimate-code-review:verdict -->")).toEqual([])
+    expect(markerProject(undefined)).toBeUndefined()
+    expect(markerProject("no marker here")).toBeUndefined()
+    expect(markerProject(`${REVIEW_MARKER}\nold`)).toBe("")
+    expect(markerProject("<!-- altimate-code-review project=%E0%A4 -->")).toBeUndefined()
+    expect(markerProject("<!-- altimate-code-review project=a b -->")).toBeUndefined()
+    expect(markerProject("<!-- altimate-code-review:verdict -->")).toBeUndefined()
+    expect(markerProject(`quoted:\n${REVIEW_MARKER}`)).toBeUndefined()
+  })
+
+  test("only the leading marker counts, not one in a file path the summary shows", () => {
+    const body = renderSummary(envFor("a", "t", BARE_IN_PATH))
+    expect(body).toContain(`a/${BARE_IN_PATH}`)
+    expect(markerProject(body)).toBe("a")
+    expect(markerProject(renderSummary(envFor("a", "t", B_IN_PATH)))).toBe("a")
   })
 
   test("a multi-project run keeps one combined summary under the bare marker", () => {
@@ -115,7 +128,7 @@ describe("posting one summary per project", () => {
     const pr = fakePr()
     await postGitHubReview(envFor("dbt/snowflake"), target, pr.octo)
     await postGitHubReview(envFor("dbt/databricks"), target, pr.octo)
-    expect(pr.comments.map(summaryOf)).toEqual([["dbt/snowflake"], ["dbt/databricks"]])
+    expect(pr.comments.map(summaryOf)).toEqual(["dbt/snowflake", "dbt/databricks"])
   })
 
   test("a second run for the same project updates its own summary", async () => {
@@ -144,7 +157,7 @@ describe("posting one summary per project", () => {
     await postGitHubReview(envFor("dbt/snowflake"), target, pr.octo)
     expect(pr.comments).toHaveLength(2)
     expect(pr.comments[0].body).toBe(`${REVIEW_MARKER}\nold`)
-    expect(summaryOf(pr.comments[1])).toEqual(["dbt/snowflake"])
+    expect(summaryOf(pr.comments[1])).toBe("dbt/snowflake")
   })
 
   test("another account's summary for the same project is not adopted", async () => {
@@ -152,5 +165,18 @@ describe("posting one summary per project", () => {
     await postGitHubReview(envFor("dbt/snowflake"), target, pr.octo)
     expect(pr.comments).toHaveLength(2)
     expect(pr.comments[0].body).toContain("planted")
+  })
+
+  test("a marker in a file path does not let another project's run adopt the summary", async () => {
+    const root = fakePr()
+    await postGitHubReview(envFor("a", "t", BARE_IN_PATH), target, root.octo)
+    await postGitHubReview(envFor(""), target, root.octo)
+    expect(root.comments.map(summaryOf)).toEqual(["a", ""])
+    expect(root.comments[0].body).toContain(BARE_IN_PATH)
+    const b = fakePr()
+    await postGitHubReview(envFor("a", "t", B_IN_PATH), target, b.octo)
+    await postGitHubReview(envFor("b"), target, b.octo)
+    expect(b.comments.map(summaryOf)).toEqual(["a", "b"])
+    expect(b.comments[0].body).toContain(B_IN_PATH)
   })
 })
