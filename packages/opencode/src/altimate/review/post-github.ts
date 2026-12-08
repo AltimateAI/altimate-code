@@ -5,9 +5,11 @@ import {
   commentableLines,
   inlineComments,
   inlineEligible,
+  aiThreadTargets,
   postedFindingIds,
   postingPolicy,
   renderSummary,
+  replyBody,
   REVIEW_MARKER,
   verdictHeadline,
 } from "./format"
@@ -91,6 +93,8 @@ export interface PostResult {
   postError?: string
   /** Inline comments not re-posted because the same finding is already on the PR. */
   inlineSkippedAsPosted?: number
+  /** Inline findings posted as a reply in the thread of an earlier AI comment next to them. */
+  inlineReplied?: number
   /** True when no review was submitted: nothing new inline, the verdict is not
    *  blocking, and this bot's latest review already carries the same headline
    *  (the summary comment was updated). */
@@ -149,17 +153,35 @@ async function authenticatedLogin(octo: Octokit): Promise<string | undefined> {
 }
 
 type ListedReview = { id: number; body?: string | null; state?: string; user?: { login?: string } | null }
-type ListedComment = { body?: string | null; user?: { login?: string } | null; line?: number | null }
+type ListedComment = {
+  id?: number
+  body?: string | null
+  user?: { login?: string } | null
+  line?: number | null
+  path?: string
+  in_reply_to_id?: number
+}
 
-/** What this tool already has on the PR, read from content its own account posted. */
+/** What this tool already has on the PR, read from content its own account posted (its inline
+ *  comments and its replies in their threads; `shown`: those GitHub still shows on the diff). */
 function ownState(login: string | undefined, reviewComments: ListedComment[], reviews: ListedReview[]) {
-  if (!login) return { posted: new Set<string>(), outdated: new Set<string>(), lastHeadline: undefined, blockStands: false }
+  if (!login)
+    return {
+      posted: new Set<string>(),
+      outdated: new Set<string>(),
+      shown: [],
+      lines: new Map<string, number>(),
+      lastHeadline: undefined,
+      blockStands: false,
+    }
   // Only this bot's own comments count: a marker anyone else posts (or quotes)
   // must not suppress a finding. An outdated comment (GitHub reports no `line` once a later
   // commit moved or removed it) no longer shows on the diff: its finding is posted again.
-  const posted = postedFindingIds(
-    reviewComments.filter((c) => c.user?.login === login && c.line !== null).map((c) => c.body),
-  )
+  const shown = reviewComments.filter((c) => c.user?.login === login && c.line !== null)
+  const posted = postedFindingIds(shown.map((c) => c.body))
+  // The line each posted finding's comment shows on (a reply's is its thread's), for the summary pointers.
+  const lines = new Map<string, number>()
+  for (const c of shown) for (const id of postedFindingIds([c.body])) if (typeof c.line === "number") lines.set(id, c.line)
   // Still on the PR, so still counted toward the inline budget.
   const outdated = postedFindingIds(
     reviewComments.filter((c) => c.user?.login === login && c.line === null).map((c) => c.body),
@@ -172,6 +194,8 @@ function ownState(login: string | undefined, reviewComments: ListedComment[], re
   return {
     posted,
     outdated,
+    shown,
+    lines,
     lastHeadline: mine.at(-1)?.body?.trim(),
     blockStands: decisive.at(-1)?.state === "CHANGES_REQUESTED",
   }
@@ -277,6 +301,8 @@ export async function postGitHubReview(
         : blockMayStand && VCS_EVENT[env.verdict] !== "REQUEST_CHANGES"
           ? BLOCK_MAY_STAND
           : undefined
+  // Findings this run posted as a reply in an earlier comment's thread, mapped to that thread's line.
+  const threadLine = new Map<string, number>()
   const render = (
     allowSilent: boolean,
     extra: { commentable?: typeof commentable; inline?: boolean; onPr?: Set<string> } = {},
@@ -289,6 +315,7 @@ export async function postGitHubReview(
       onPr: extra.onPr,
       allowSilent,
       priorBlockNote: priorBlockNote(),
+      threadLine: new Map([...own.lines, ...threadLine]),
     })
   // Silent only when nothing of ours can be standing: with an unknown account
   // and a marked review on the PR, the run posts so the account becomes known.
@@ -365,11 +392,61 @@ export async function postGitHubReview(
   if (own.blockStands) result.ownBlockStands = true
   if (reviewsUnread) result.reviewsUnread = true
 
-  const { comments, posted: postedNow, folded: foldedNow } = inlineComments(env, own.posted, commentable, own.outdated)
+  const plan = inlineComments(env, own.posted, commentable, own.outdated)
+  const foldedNow = plan.folded
   const posting = postingPolicy(env)
   result.inlineSkippedAsPosted = env.findings.filter(
     (f) => inlineEligible(f, posting, commentable) && own.posted.has(f.id),
   ).length
+
+  // Rewrite the summary after inline comments landed or were dropped, so every finding
+  // that is not on the PR as a comment is listed there in full.
+  // A failed rewrite is reported (`postError`); the summary then still lists every finding of
+  // this run in full, so none loses its text.
+  const rewriteSummary = async (extra: Parameters<typeof render>[1]) => {
+    if (result.summaryCommentId === undefined) return
+    const body = render(false, extra)
+    if (body === summary) return
+    try {
+      await writeSummary(body)
+      summary = body
+    } catch (e) {
+      result.postError ??= e instanceof Error ? e.message : String(e)
+    }
+  }
+
+  // An AI finding next to an earlier AI comment of the same category (reworded, moved, or a
+  // related problem) is posted as a reply in that comment's thread, not as a new thread. A reply
+  // counts toward the inline budget like a comment. A reply that fails is posted as a normal
+  // inline comment instead.
+  const threads = aiThreadTargets(env, own.shown, own.posted, commentable)
+  const comments: typeof plan.comments = []
+  const postedNow: typeof plan.posted = []
+  for (const [i, f] of plan.posted.entries()) {
+    const thread = threads.get(f.id)
+    if (thread) {
+      const folded = foldedNow.filter((x) => x.groupedInto === f.id)
+      try {
+        await octo.rest.pulls.createReplyForReviewComment({
+          owner,
+          repo,
+          pull_number: prNumber,
+          comment_id: thread.commentId,
+          body: replyBody(f, folded),
+        })
+        for (const x of [f, ...folded]) {
+          own.posted.add(x.id)
+          threadLine.set(x.id, thread.line)
+        }
+        result.inlineReplied = (result.inlineReplied ?? 0) + 1
+        continue
+      } catch (e) {
+        postFailure("pulls.createReplyForReviewComment", e)
+      }
+    }
+    comments.push(plan.comments[i])
+    postedNow.push(f)
+  }
 
   // Nothing new inline, not blocking, and this bot's latest review already says
   // the same thing: the updated summary comment covers it; another identical
@@ -377,6 +454,8 @@ export async function postGitHubReview(
   // changed headline (e.g. after "Changes requested") posts a new review.
   if (!comments.length && event === "COMMENT" && own.lastHeadline === reviewBody) {
     result.reviewSkipped = true
+    // Replies landed: their findings become pointers in the summary.
+    if (threadLine.size) await rewriteSummary({})
     return result
   }
 
@@ -400,28 +479,12 @@ export async function postGitHubReview(
       body: reviewBody,
       comments: withComments?.length ? withComments : undefined,
     })
-  // Rewrite the summary after inline comments were dropped, so every finding
-  // that is not on the PR as a comment is listed there in full.
-  // A failed rewrite is reported (`postError`); the summary then still lists every finding of
-  // this run in full, so none loses its text.
-  const rewriteSummary = async (extra: Parameters<typeof render>[1]) => {
-    if (result.summaryCommentId === undefined) return
-    const body = render(false, extra)
-    if (body === summary) return
-    try {
-      await writeSummary(body)
-      summary = body
-    } catch (e) {
-      result.postError ??= e instanceof Error ? e.message : String(e)
-    }
-  }
-
   try {
     const r = await create(event, comments)
     result.reviewId = r.data.id
     result.event = event
     // The inline comments landed: their findings become pointers in the summary.
-    if (comments.length) await rewriteSummary({})
+    if (comments.length || threadLine.size) await rewriteSummary({})
     return result
   } catch (e: any) {
     const isPositioning = isPositioningError(e)

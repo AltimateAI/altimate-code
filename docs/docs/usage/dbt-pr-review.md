@@ -1075,7 +1075,9 @@ Both are read from the base branch, like the rest of the policy.
   the inline review has landed; until then, and if it fails, they are listed in
   full. A failed summary update is reported. An inline comment GitHub marks
   outdated (a later commit moved its line) is posted again on the current line
-  while the budget allows; the outdated comment still counts toward it.
+  while the budget allows; the outdated comment still counts toward it. An AI
+  finding posted as a reply in an earlier AI comment's thread counts toward the
+  budget like a new comment.
   The "Not reviewed" list comes after the findings and gets the room they leave
   in the comment; the most severe finding is always shown. The summary never
   passes 60,000 characters: past that it is cut at a line and says how much was
@@ -1562,7 +1564,9 @@ verified on every run until the entry is fixed or removed.
 - **No re-posting on reruns:** each inline comment carries the finding's
   fingerprint, so a push does not repeat findings already on the PR, and a
   non-blocking rerun with nothing new and the same headline as the bot's last
-  review only updates the summary.
+  review only updates the summary. An AI finding within 3 lines of an earlier AI
+  comment of the same category on the same file (reworded, moved, or a related
+  problem) is posted as a reply in that comment's thread, not as a new thread.
 - **PII:** flagged only for PII columns the change newly exposes, not for
   columns the base already surfaced. PII findings are always shown: no PII rule
   is on the not-posted list. A table read under another schema is the
