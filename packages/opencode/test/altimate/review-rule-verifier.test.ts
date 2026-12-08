@@ -8,6 +8,9 @@ import path from "path"
 import { tmpdir } from "../fixture/fixture"
 import {
   ANSWER_DIRECT,
+  ANSWERED_EARLY,
+  ANSWERED_EARLY_PARTIAL,
+  NO_TOOL_ROUND,
   runAiVerify,
   type AiVerifyEvidence,
   type VerifierLlm,
@@ -95,6 +98,17 @@ const rule = (i: number, over: Partial<Parameters<typeof makeFinding>[0]> = {}):
     evidence: { tool: "rule-catalog", result: { rule: `r${i}` } },
     ...over,
   })
+/** One tool round that reports a spent budget, so the next call is forced to answer; that answer
+ *  gives a verdict for the ids `answerFor` returns. */
+const forced =
+  (answerFor: (ids: string[]) => string[]): VerifierLlm =>
+  async (req) =>
+    req.toolChoice === "auto"
+      ? {
+          ...toolStep("read_file", { path: "models/marts/m.sql", side: "new" }),
+          usage: { tokens: { input: 30_000, inputTotal: 30_000, output: 10, reasoning: 0, cacheRead: 0 }, cost: 0 },
+        }
+      : answer(JSON.stringify(answerFor(idsOf(req)).map((id) => verdict(id, "confirmed"))))
 const verify = (findings: Finding[], llm: VerifierLlm, deps: Partial<RuleVerifyDeps> = {}) =>
   runRuleVerify({ findings, grounding: [], evidence: ev() }, { resolvedModel: FAKE_MODEL, llm, env: {}, ...deps })
 
@@ -164,6 +178,7 @@ describe("rulesOnly: only a refutation grounded in a tool result of its batch ma
       expect(r.seen.length).toBe(0)
       expect(s.sent).toBe(0)
       expect(s.state).toBe("budget")
+      expect(s.reason).toBe(NO_TOOL_ROUND)
       expect(s.verdicts?.every((v) => v.verdict === null && !v.grounded)).toBe(true)
     }
     // Up to 8 findings (one batch) the tools are offered.
@@ -177,12 +192,6 @@ describe("rulesOnly: only a refutation grounded in a tool result of its batch ma
   })
 
   test("an answer forced early by the budget is budget only when a finding got no verdict", async () => {
-    const big = { tokens: { input: 30_000, inputTotal: 30_000, output: 10, reasoning: 0, cacheRead: 0 }, cost: 0 }
-    // One tool round reports a spent budget, so the next call is forced to answer.
-    const forced = (answerFor: (ids: string[]) => string[]): VerifierLlm => async (req) =>
-      req.toolChoice === "auto"
-        ? { ...toolStep("read_file", { path: "models/marts/m.sql", side: "new" }), usage: big }
-        : answer(JSON.stringify(answerFor(idsOf(req)).map((id) => verdict(id, "confirmed"))))
     const all = await verify([rule(1), rule(2)], forced((ids) => ids))
     expect(all.batches?.map((b) => b.state)).toEqual(["budget"])
     expect(all.reviewed).toBe(2)
@@ -191,6 +200,9 @@ describe("rulesOnly: only a refutation grounded in a tool result of its batch ma
     const some = await verify([rule(1), rule(2)], forced((ids) => ids.slice(0, 1)))
     expect(some.reviewed).toBe(1)
     expect(some.state).toBe("budget")
+    // The batch made a tool call: the reason says an early answer left a verdict out, not "no tool round".
+    expect(some.toolCalls).toBe(1)
+    expect(some.reason).toBe(ANSWERED_EARLY_PARTIAL)
   })
 
   test("`sent` counts only batches that reached the model: one the deadline kept from starting is not sent", async () => {

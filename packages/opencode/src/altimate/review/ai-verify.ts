@@ -1420,6 +1420,11 @@ function requestChars(fixedChars: number, messages: ModelMessage[]): number {
 
 /** Reason for a run where a batch answered early to stay within its budget (fixed text). */
 export const ANSWERED_EARLY = "answered early to stay within the token or tool-output budget"
+/** Rule-verifier budget reason when a batch got no tool round, so no call was made for it (fixed text). */
+export const NO_TOOL_ROUND = "the budget left some batches no tool round; their findings are posted unverified"
+/** Rule-verifier budget reason when every batch was sent but an early answer left a finding
+ *  without a verdict (fixed text). */
+export const ANSWERED_EARLY_PARTIAL = "answered early without a verdict for every finding; findings without one are posted unverified"
 
 /** Which verifier a failure is reported for (failure.ts `AI_STAGE`). */
 type VerifierStage = "verifier" | "rule_verifier"
@@ -1893,8 +1898,8 @@ function ruleRun(
   // Budget only when a batch was not sent or answered early without a verdict for one of its
   // findings; an early answer that covered every finding is ok, with the reason saying so.
   const early = batches.filter((_, k) => outcomes[k].state === "budget")
-  const cutShort =
-    outcomes.some((o) => o.state === "not_sent") || early.some((b) => b.idx.some((i) => rules.verdicts[i].verdict === null))
+  const notSent = outcomes.some((o) => o.state === "not_sent")
+  const cutShort = notSent || early.some((b) => b.idx.some((i) => rules.verdicts[i].verdict === null))
   const state: VerifierStatus["state"] = timeout
     ? "timeout"
     : sent.length && errors.length === sent.length
@@ -1907,7 +1912,8 @@ function ruleRun(
     ok: early.length ? ANSWERED_EARLY : undefined,
     timeout: VERIFIER_TIMEOUT,
     error: "every rule-verifier call failed; see the job log",
-    budget: "the budget left some batches no tool round; their findings are posted unverified",
+    // "No tool round" only when a batch truly got none; otherwise an early answer left a verdict out.
+    budget: notSent ? NO_TOOL_ROUND : ANSWERED_EARLY_PARTIAL,
     skipped: undefined,
   }[state]
   const reviewed = rules.verdicts.filter((v) => v.verdict !== null).length
