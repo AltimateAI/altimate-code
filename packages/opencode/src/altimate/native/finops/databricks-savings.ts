@@ -351,15 +351,8 @@ export const RUN_NAME_TOKENS = [
   "[0-9]{10,}",
 ] as const
 /** Two or more separators left where a token was are folded into one `_`. */
-const RUN_NAME_SEPARATORS = "[-_. ]{2,}"
-const RUN_NAME_TRAILING = "[-_ .:]+$"
-
-/** The run name with its per-run tokens removed, in JavaScript; the query does the same in SQL. */
-export function normalizeRunName(name: string): string {
-  let out = name
-  for (const token of RUN_NAME_TOKENS) out = out.replace(new RegExp(token, "g"), "")
-  return out.replace(new RegExp(RUN_NAME_SEPARATORS, "g"), "_").replace(new RegExp(RUN_NAME_TRAILING), "").trim()
-}
+export const RUN_NAME_SEPARATORS = "[-_. ]{2,}"
+export const RUN_NAME_TRAILING = "[-_ .:]+$"
 
 function normalizedRunNameSql(column: string): string {
   let out = `COALESCE(${column}, '')`
@@ -571,6 +564,7 @@ export function alignBilling<T extends BilledRow>(jobs: BilledRow[], submitted: 
     const workspace = row.workspace_id ?? ""
     return {
       ...row,
+      host_cluster_id: row.host_cluster_id.trim(),
       ...(bill && {
         host_cluster_cost: bill.host_cluster_cost,
         host_cluster_dbus: bill.host_cluster_dbus,

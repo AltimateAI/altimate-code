@@ -111,6 +111,16 @@ describe("finops_snowflake_savings tool", () => {
     )
   })
 
+  test("a runtime share without the idle figure below it is stated alone", async () => {
+    const report = structuredClone(REPORT)
+    const cluster = report.report!.findings.find((one) => one.check_id === "underutilized_cluster")!
+    Object.assign(cluster.evidence, { highest_idle_percent: null, dwarfed_runtime_percent: 4, below_idle_percent: null })
+    Dispatcher.register("finops.snowflake_savings" as any, async () => report)
+    const tool = await initTool(FinopsSnowflakeSavingsTool)
+    const result = await tool.execute({ warehouse: "sf" }, stubCtx())
+    expect(result.output).toContain("Its top cluster (2 of 2) was barely needed on 1 day (on one day it ran 4.0% as long as cluster 1)\n")
+  })
+
   describe("asks permission before any query", () => {
     // The real check behind the tool, so a refusal is shown to reach no connection, not only to skip a stub.
     let dispatched: number
@@ -397,6 +407,12 @@ describe("the fact queries", () => {
     expect(SNOWFLAKE_RESTART_FACTS_SQL).toContain("TRUNC(DATEDIFF('millisecond', ts, t4) / 1000) AS gap_seconds")
     expect(SNOWFLAKE_RESTART_FACTS_SQL).toContain("DATEDIFF('millisecond', ts, t4) < 60000")
     expect(SNOWFLAKE_RESTART_FACTS_SQL).not.toContain("DATEDIFF('second'")
+  })
+
+  test("a bounce is followed across UTC midnight and counted on its first resume's day", () => {
+    // Each lookahead runs over the warehouse's whole window, so a resume at 23:59:40 still sees the one at 00:00:20.
+    expect(SNOWFLAKE_RESTART_FACTS_SQL.match(/OVER \(PARTITION BY warehouse_id ORDER BY ts, event_name\)/g)).toHaveLength(5)
+    expect(SNOWFLAKE_RESTART_FACTS_SQL).toContain("SELECT warehouse_id, warehouse_name, TO_VARCHAR(ts::DATE, 'YYYY-MM-DD') AS day,")
   })
 })
 
@@ -1570,10 +1586,28 @@ describe("snowflake savings handler over a stubbed connection", () => {
     expect(calls.at(-1)!.sql).toBe(SNOWFLAKE_RATE_SQL)
   })
 
-  test("a query that fills the row limit is named", async () => {
-    const spy = connect((sql) => (sql === SNOWFLAKE_PERIOD_FACTS_SQL ? table([], true) : answers(sql)))
+  test("a fact query cut at the row limit stops the checks that need it, and core gets none of its rows", async () => {
+    const PERIOD = { warehouse_id: 7, warehouse_name: "BI_WH", cluster_number: 1, usage_day: "2026-11-11", idle_day: "2026-11-11", periods: 1, short_periods: 1, active_seconds: 600, idle_seconds: 3000 }
+    const spy = connect((sql) => (sql === SNOWFLAKE_PERIOD_FACTS_SQL ? table([PERIOD], true) : answers(sql)))
     const result = await snowflakeSavings({ warehouse: "sf", now_ms: NOW }, rules)
-    expect(result.limited).toEqual(["active periods"])
+    expect(result.success).toBe(true)
+    expect(result.skipped).toEqual([
+      {
+        check: "High Idle Time, Underutilized Cluster and the short-period signal of Downsize Warehouse",
+        reason: "the active periods query returned more than 100,000 rows, which can cut a warehouse's history part-way, so none of it was used",
+      },
+    ])
+    expect(sent.warehouses[0]).toMatchObject({ cluster_days: [], usage_days: [{ day: "2026-11-11", credits_used: 14, active_periods: 0, short_periods: 0 }] })
+  })
+
+  test("a metering query cut at the row limit fails the run, since every check prices from it", async () => {
+    const spy = connect((sql) => (sql === SNOWFLAKE_METERING_FACTS_SQL ? table(METERING, true) : answers(sql)))
+    const result = await snowflakeSavings({ warehouse: "sf", now_ms: NOW }, rules)
+    expect(result).toMatchObject({
+      success: false,
+      error: "No check could run: the metering query returned more than 100,000 rows, which can cut a warehouse's history part-way, so none of it was used.",
+    })
+    expect(sent).toBeUndefined()
   })
 
   test("with no Snowflake connection it says how to add one", async () => {

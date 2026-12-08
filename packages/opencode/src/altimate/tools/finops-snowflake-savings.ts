@@ -57,7 +57,7 @@ export function evidenceLines(finding: SnowflakeSavingsFinding): string[] {
         e.highest_idle_percent == null ? null : `up to ${Number(e.highest_idle_percent).toFixed(0)}% idle`,
         e.dwarfed_runtime_percent == null
           ? null
-          : `on one day it ran ${(Math.floor(Number(e.dwarfed_runtime_percent) * 10) / 10).toFixed(1)}% as long as cluster ${e.max_cluster_count - 1}, which sat ${Number(e.below_idle_percent).toFixed(0)}% idle`,
+          : `on one day it ran ${(Math.floor(Number(e.dwarfed_runtime_percent) * 10) / 10).toFixed(1)}% as long as cluster ${e.max_cluster_count - 1}${e.below_idle_percent == null ? "" : `, which sat ${Number(e.below_idle_percent).toFixed(0)}% idle`}`,
       ].filter((part): part is string => part !== null)
       return [
         `Its top cluster (${e.max_cluster_count} of ${e.max_cluster_count}) was barely needed on ${days(e.flagged_days)}${why.length > 0 ? ` (${why.join("; ")})` : ""}`,

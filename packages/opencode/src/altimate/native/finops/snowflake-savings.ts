@@ -156,11 +156,11 @@ WITH e AS (
 ),
 s AS (
   SELECT warehouse_id, warehouse_name, ts, event_name,
-         LEAD(event_name, 1) OVER (PARTITION BY warehouse_id, ts::DATE ORDER BY ts, event_name) AS n1,
-         LEAD(event_name, 2) OVER (PARTITION BY warehouse_id, ts::DATE ORDER BY ts, event_name) AS n2,
-         LEAD(event_name, 3) OVER (PARTITION BY warehouse_id, ts::DATE ORDER BY ts, event_name) AS n3,
-         LEAD(event_name, 4) OVER (PARTITION BY warehouse_id, ts::DATE ORDER BY ts, event_name) AS n4,
-         LEAD(ts, 4) OVER (PARTITION BY warehouse_id, ts::DATE ORDER BY ts, event_name) AS t4
+         LEAD(event_name, 1) OVER (PARTITION BY warehouse_id ORDER BY ts, event_name) AS n1,
+         LEAD(event_name, 2) OVER (PARTITION BY warehouse_id ORDER BY ts, event_name) AS n2,
+         LEAD(event_name, 3) OVER (PARTITION BY warehouse_id ORDER BY ts, event_name) AS n3,
+         LEAD(event_name, 4) OVER (PARTITION BY warehouse_id ORDER BY ts, event_name) AS n4,
+         LEAD(ts, 4) OVER (PARTITION BY warehouse_id ORDER BY ts, event_name) AS t4
   FROM e
 )
 SELECT warehouse_id, warehouse_name, TO_VARCHAR(ts::DATE, 'YYYY-MM-DD') AS day,
@@ -613,6 +613,14 @@ export async function snowflakeSavings(
       if (result.truncated) limited.push(what)
       return records(result)
     }
+    // A fact query cut at the row limit can end part-way through a warehouse's history, and rules run on
+    // part of a warehouse's periods, restarts or queries can report savings its full history would not.
+    const readWhole = async (what: string, sql: string) => {
+      const result = await run.query(connector, what, sql, ROW_LIMIT, binds(sql))
+      return { rows: records(result), cut: result.truncated }
+    }
+    const cutReason = (what: string) =>
+      `the ${what} query returned more than ${ROW_LIMIT.toLocaleString("en-US")} rows, which can cut a warehouse's history part-way, so none of it was used`
     const warehouses = await read("warehouses", SNOWFLAKE_WAREHOUSES_SQL, SHOW_ROW_LIMIT)
     if (warehouses.length === 0) return failed("SHOW WAREHOUSES lists no warehouse this connection's role can see.")
 
@@ -621,7 +629,11 @@ export async function snowflakeSavings(
     let checksMissing = 0
     const optional = async (check: string, what: string, sql: string) => {
       try {
-        return await read(what, sql)
+        const { rows, cut } = await readWhole(what, sql)
+        if (!cut) return rows
+        checksMissing++
+        skipped.push({ check, reason: cutReason(what) })
+        return []
       } catch (e) {
         if (signal?.aborted) throw e
         checksMissing++
@@ -629,7 +641,12 @@ export async function snowflakeSavings(
         return []
       }
     }
-    const metering = await read("metering", SNOWFLAKE_METERING_FACTS_SQL)
+    // Every check prices from metering, so a cut metering read leaves nothing to check.
+    const metering = await readWhole("metering", SNOWFLAKE_METERING_FACTS_SQL)
+    if (metering.cut) {
+      const reason = cutReason("metering")
+      return failed(`No check could run: ${reason}.`)
+    }
     const periods = await optional(
       "High Idle Time, Underutilized Cluster and the short-period signal of Downsize Warehouse",
       "active periods",
@@ -682,7 +699,7 @@ export async function snowflakeSavings(
       if (signal?.aborted) throw e
       byNameAndTime(reasonOf(e))
     }
-    const { facts, unlisted, replaced } = buildFacts({ warehouses, metering, periods, restarts, queries, lifecycle })
+    const { facts, unlisted, replaced } = buildFacts({ warehouses, metering: metering.rows, periods, restarts, queries, lifecycle })
     if (unlisted.length > 0) {
       skipped.push({
         check: `${unlisted.length} warehouse${unlisted.length === 1 ? "" : "s"} that billed credits`,

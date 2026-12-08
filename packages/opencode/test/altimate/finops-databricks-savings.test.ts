@@ -9,9 +9,10 @@ import {
   DATABRICKS_JOB_FACTS_SQL,
   DATABRICKS_SUBMIT_RUN_FACTS_SQL,
   DATABRICKS_WAREHOUSE_FACTS_SQL,
+  RUN_NAME_SEPARATORS,
   RUN_NAME_TOKENS,
+  RUN_NAME_TRAILING,
   alignBilling,
-  normalizeRunName,
   SAVINGS_RUN_LIMIT_MS,
   databricksSavings,
   rulesEngine,
@@ -850,7 +851,15 @@ describe("every workspace", () => {
 })
 
 describe("submitted-run workloads", () => {
-  test("run names lose their per-run tokens as Altimate's pipeline removes them", () => {
+  // The query's token list and folding, applied with JavaScript's regex engine: it checks the patterns
+  // themselves. The query applies the same list in Spark SQL, whose regexes agree on these patterns.
+  const normalizeRunName = (name: string) => {
+    let out = name
+    for (const token of RUN_NAME_TOKENS) out = out.replace(new RegExp(token, "g"), "")
+    return out.replace(new RegExp(RUN_NAME_SEPARATORS, "g"), "_").replace(new RegExp(RUN_NAME_TRAILING), "").trim()
+  }
+
+  test("the token list removes per-run tokens as Altimate's pipeline does", () => {
     const cases: [string, string][] = [
       ["ADF_pl_load_orders_3f2b1c9e-0a1b-4c2d-8e9f-0123456789ab", "ADF_pl_load_orders"],
       ["ADF_pl_load_orders_3f2b1c9e_0a1b_4c2d_8e9f_0123456789ab", "ADF_pl_load_orders"],
@@ -912,7 +921,7 @@ describe("submitted-run workloads", () => {
     const later = toSubmitRunFacts({ workspace_id: "222", orchestrator: "ADF", run_name: "w", host_cluster_id: "c1 ", host_cluster_cost: 56, host_cluster_dbus: 101, host_cluster_billed_hours: 11, jobs_rate_per_dbu: 0.16 })
     const elsewhere = toSubmitRunFacts({ workspace_id: "333", orchestrator: "ADF", run_name: "w", host_cluster_id: "c1", host_cluster_cost: 9, host_cluster_dbus: 9, host_cluster_billed_hours: 9, jobs_rate_per_dbu: 0.2 })
     const [aligned, untouched] = alignBilling([job], [later, elsewhere])
-    expect(aligned).toMatchObject({ host_cluster_cost: 55, host_cluster_dbus: 100, host_cluster_billed_hours: 10, jobs_rate_per_dbu: 0.15, run_name: "w" })
+    expect(aligned).toMatchObject({ host_cluster_id: "c1", host_cluster_cost: 55, host_cluster_dbus: 100, host_cluster_billed_hours: 10, jobs_rate_per_dbu: 0.15, run_name: "w" })
     expect(untouched).toEqual(elsewhere)
   })
 
