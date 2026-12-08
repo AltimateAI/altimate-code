@@ -393,7 +393,12 @@ complete, copy-paste workflow lives at
 [`github/review/examples/dbt-pr-review.yml`](https://github.com/AltimateAI/altimate-code/blob/main/github/review/examples/dbt-pr-review.yml).
 
 Re-pushing commits updates the same summary comment in place; fixed findings are
-dropped on the next run. `--post` targets **GitHub** PRs (it reads `GITHUB_TOKEN` /
+dropped on the next run. Each dbt project keeps its own summary: when several
+workflows on one PR each review a different project (`--cwd` pointing at each),
+none overwrites another's. A summary for a project below the repository root carries
+the marker `<!-- altimate-code-review project=<path> -->`. The repository-root project
+and an `--all-projects` run share the bare `<!-- altimate-code-review -->` marker,
+which earlier versions wrote for every project. `--post` targets **GitHub** PRs (it reads `GITHUB_TOKEN` /
 `GITHUB_REPOSITORY` and posts via the GitHub API). On other platforms (e.g. GitLab),
 run with `--json`/`--output` and post the verdict using that platform's own API —
 native GitLab posting is not yet built in.
@@ -1517,7 +1522,7 @@ verified on every run until the entry is fixed or removed.
 
 ### What the PR comment shows
 
-- **One summary comment**, updated in place on every push, capped at about
+- **One summary comment** per dbt project, updated in place on every push, capped at about
   5,000 characters. Critical findings come first; anything that does not fit is
   counted, and the full list is always in the job log and the verdict envelope
   (`altimate review --json --output <file>`). Local CLI output is never truncated.

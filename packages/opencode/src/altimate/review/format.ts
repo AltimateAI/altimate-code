@@ -14,7 +14,64 @@ import {
  * (GitHub/GitLab/TUI) share one renderer.
  */
 
+/** Summary marker of the repository-root project, and of a multi-project run. */
 export const REVIEW_MARKER = "<!-- altimate-code-review -->"
+
+/** Any summary marker: the bare one, or one keyed on a project (`summaryMarker`). Group 1 is the
+ *  encoded project. The value charset leaves no way to end the HTML comment early. */
+const SUMMARY_MARKER_RE = /<!-- altimate-code-review(?: project=([A-Za-z0-9%._/]+))? -->/g
+
+/** A project root relative to the repository root, with forward slashes and no leading `./`
+ *  or trailing slash; `""` for the repository root. */
+export function normalizeProjectRoot(root: string | undefined): string {
+  return (root ?? "")
+    .replace(/\\/g, "/")
+    .split("/")
+    .filter((s) => s !== "" && s !== ".")
+    .join("/")
+}
+
+/** Percent-encode one path segment down to `[A-Za-z0-9._]`, so `-`, `>` and spaces cannot appear. */
+function encodeSegment(s: string): string {
+  let out = ""
+  for (const b of new TextEncoder().encode(s)) {
+    const c = String.fromCharCode(b)
+    out += /[A-Za-z0-9._]/.test(c) ? c : "%" + b.toString(16).toUpperCase().padStart(2, "0")
+  }
+  return out
+}
+
+/** The summary marker for a project: the bare marker for the repository root, so single-project
+ *  repositories keep the marker they always had; otherwise `<!-- altimate-code-review project=<root> -->`. */
+export function summaryMarker(projectRoot: string | undefined): string {
+  const root = normalizeProjectRoot(projectRoot)
+  if (!root) return REVIEW_MARKER
+  return `<!-- altimate-code-review project=${root.split("/").map(encodeSegment).join("/")} -->`
+}
+
+/** The project each summary marker in a comment names (`""` for the bare marker); empty when the
+ *  comment carries none. A value that does not decode is skipped. */
+export function markerProjects(body: string | null | undefined): string[] {
+  const out: string[] = []
+  for (const m of (body ?? "").matchAll(SUMMARY_MARKER_RE)) {
+    if (m[1] === undefined) {
+      out.push("")
+      continue
+    }
+    try {
+      out.push(normalizeProjectRoot(decodeURIComponent(m[1])))
+    } catch {
+      /* malformed encoding: not a marker of any project */
+    }
+  }
+  return out
+}
+
+/** The project a review's summary is keyed on: the reviewed project's root, or the repository
+ *  root for a multi-project run (`scope.projects` set), which keeps one combined summary. */
+export function summaryProject(env: Pick<VerdictEnvelope, "scope">): string {
+  return env.scope?.projects ? "" : normalizeProjectRoot(env.scope?.projectRoot)
+}
 
 const SEVERITY_EMOJI: Record<Severity, string> = {
   critical: "🛑",
@@ -158,7 +215,7 @@ function findingText(f: Pick<Finding, "evidence" | "origin">, text: string, line
 function renderSummaryWith(env: VerdictEnvelope, opts: RenderOptions): string {
   const maxChars = opts.maxChars ?? SUMMARY_BUDGET_CHARS
   if (opts.allowSilent !== false && isSilentClean(env)) return ""
-  const lines: string[] = [REVIEW_MARKER, "", `## ${verdictHeadline(env)}`, ""]
+  const lines: string[] = [summaryMarker(summaryProject(env)), "", `## ${verdictHeadline(env)}`, ""]
   if (opts.priorBlockNote) lines.push(`> ℹ️ ${opts.priorBlockNote}`, "")
   const projects = env.scope?.projects ?? []
   lines.push(...projectLines(projects))

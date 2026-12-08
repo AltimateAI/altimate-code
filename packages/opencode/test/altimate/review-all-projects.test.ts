@@ -850,14 +850,14 @@ describe("telemetry and posting", () => {
     expect(reviewExitCode(merged)).toBe(0)
   })
 
-  test("a merged run and a single-project run upsert the same summary comment (one per PR)", async () => {
+  test("a merged run shares its summary with the root project only; a subproject run keeps its own", async () => {
     const merged = mergedClean()
     const first = client([])
     await postGitHubReview(merged, target, first.octo)
     const body = first.calls.find((c) => c[0] === "createComment")![1].body as string
-    // The next run is a single-project one: it updates the merged run's comment, and vice versa.
+    // A run for the repository-root project updates the merged run's comment, and vice versa.
     const second = client([], [{ id: 101, body, user: { login: BOT } }])
-    await postGitHubReview(clean("a"), target, second.octo)
+    await postGitHubReview(clean(""), target, second.octo)
     expect(second.calls.filter((c) => c[0] === "createComment")).toEqual([])
     const update = second.calls.find((c) => c[0] === "updateComment")!
     expect(update[1].comment_id).toBe(101)
@@ -865,6 +865,11 @@ describe("telemetry and posting", () => {
     await postGitHubReview(merged, target, third.octo)
     expect(third.calls.filter((c) => c[0] === "createComment")).toEqual([])
     expect(third.calls.find((c) => c[0] === "updateComment")?.[1].comment_id).toBe(101)
+    // A run for project `a` alone writes its own summary and leaves the combined one alone.
+    const fourth = client([], [{ id: 77, body, user: { login: BOT } }])
+    await postGitHubReview(clean("a"), target, fourth.octo)
+    expect(fourth.calls.filter((c) => c[0] === "updateComment").map((c) => c[1].comment_id)).not.toContain(77)
+    expect(fourth.calls.filter((c) => c[0] === "createComment")).toHaveLength(1)
   })
 })
 

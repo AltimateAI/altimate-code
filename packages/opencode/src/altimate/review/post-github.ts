@@ -5,17 +5,18 @@ import {
   commentableLines,
   inlineComments,
   inlineEligible,
+  markerProjects,
   postedFindingIds,
   postingPolicy,
   renderSummary,
-  REVIEW_MARKER,
+  summaryProject,
   verdictHeadline,
 } from "./format"
 import { reportFailure } from "./failure"
 
 /**
  * Post a verdict envelope to a GitHub pull request: an upserted summary comment
- * (deduped by the review marker, so re-reviews update in place) plus a single
+ * (deduped by the review marker, one per dbt project, so re-reviews update in place) plus a single
  * batched review with inline comments. The review event is never a formal
  * GitHub APPROVE (a bot approval could satisfy branch protection): an APPROVE
  * verdict posts COMMENT. In `comment` mode REQUEST_CHANGES is softened to
@@ -243,7 +244,12 @@ export async function postGitHubReview(
   // then names the account. With no marker comment at all there is no summary
   // to adopt, so `/user` is not read and the account is learned from the
   // summary this run writes.
-  const markers = existing.filter((c) => c.body?.includes(REVIEW_MARKER))
+  // Every summary of this tool counts toward learning the account; only one keyed on this
+  // run's project (a bare marker is the repository-root project's) is adopted and updated, so
+  // each dbt project reviewed on its own keeps its own summary.
+  const project = summaryProject(env)
+  const markers = existing.filter((c) => markerProjects(c.body).length > 0)
+  const sameProject = markers.filter((c) => markerProjects(c.body).includes(project))
   let selfLogin = target.botLogin
   // The Actions fallback is a guess: an app token in Actions posts as the app, not as
   // `github-actions[bot]`.
@@ -295,10 +301,10 @@ export async function postGitHubReview(
   const ownUnknown = !selfLogin && reviews.some((r) => BOT_REVIEW_RE.test(r.body ?? ""))
   // 3. Upsert the summary comment. A silent clean run still overwrites an
   //    earlier summary so it does not keep showing findings that are gone.
-  const candidates = selfLogin ? markers.filter((c) => c.user?.login === selfLogin) : []
+  const candidates = selfLogin ? sameProject.filter((c) => c.user?.login === selfLogin) : []
   // A guessed account that owns none of the marked summaries: one of them may be this tool's
   // under its real account, so a clean run writes a new summary instead of leaving it standing.
-  const guessMissed = loginGuessed && markers.length > 0 && candidates.length === 0
+  const guessMissed = loginGuessed && sameProject.length > 0 && candidates.length === 0
   const silent =
     render(true) === "" && !own.blockStands && !ownUnknown && !reviewsUnread && !blockMayStand && !guessMissed
   // Until this run's inline comments have landed, the summary carries their findings in full:
