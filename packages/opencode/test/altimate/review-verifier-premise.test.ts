@@ -60,7 +60,7 @@ async function systemSent(input: Partial<Parameters<typeof runAiReview>[0]> = {}
   })
   await runAiReview({ files: [aiFile("models/marts/fct_orders.sql")], grounding: [], ...input })
   expect(seen.length).toBeGreaterThan(0)
-  return String(seen[0].system[0])
+  return String(seen[0].agent.prompt)
 }
 
 describe("the finder is told about a verifier only when one runs", () => {

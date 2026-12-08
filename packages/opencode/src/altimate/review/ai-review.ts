@@ -1677,7 +1677,8 @@ async function reviewBatch(
         LLM.stream({
           agent,
           user,
-          system: [system],
+          // The prompt travels once, as the agent's prompt; LLM.stream would append `system` to it.
+          system: [],
           small: false,
           tools: {},
           model,

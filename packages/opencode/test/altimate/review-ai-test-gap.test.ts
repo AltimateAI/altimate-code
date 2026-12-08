@@ -77,9 +77,9 @@ describe("test-gap instruction (ALTIMATE_REVIEW_AI_TEST_GAP=1)", () => {
       else process.env.ALTIMATE_REVIEW_AI_TEST_GAP = prev
     }
     const [off, on] = seen
-    expect(off.system[0]).not.toContain(TEST_GAP_INSTRUCTION)
-    expect(on.system[0].endsWith(TEST_GAP_INSTRUCTION)).toBe(true)
-    expect(on.system[0].slice(0, -TEST_GAP_INSTRUCTION.length)).toBe(off.system[0])
+    expect(off.agent.prompt).not.toContain(TEST_GAP_INSTRUCTION)
+    expect(on.agent.prompt.endsWith(TEST_GAP_INSTRUCTION)).toBe(true)
+    expect(on.agent.prompt.slice(0, -TEST_GAP_INSTRUCTION.length)).toBe(off.agent.prompt)
     expect(String(off.messages[0].content)).not.toContain("OTHER FILES THIS PR CHANGES")
     expect(String(on.messages[0].content)).toContain("- tests/unit/test_x.py")
   })
