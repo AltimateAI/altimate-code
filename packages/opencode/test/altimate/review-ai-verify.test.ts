@@ -29,6 +29,7 @@ import {
   VERIFY_SYSTEM_PROMPT,
   verifyBudget,
   verifySystemPrompt,
+  toSummary,
 } from "../../src/altimate/review/ai-verify"
 import { makeFinding, type Finding } from "../../src/altimate/review/finding"
 import { aiVerifierNote, inlineEligible } from "../../src/altimate/review/format"
@@ -1459,5 +1460,44 @@ describe("runAiVerify: findings left unreviewed when a batch stops", () => {
       new Promise((_, reject) => req.abort.addEventListener("abort", () => reject(new Error("aborted"))))
     const { findings } = await verify(two(), llm, {}, { timeoutMs: 20, env: { ALTIMATE_REVIEW_AI_VERIFY_FAIL: "closed" } })
     expect(findings).toEqual([])
+  })
+})
+
+describe("envelope tier of a finding the verifier moved to the summary", () => {
+  test("it is summary in the envelope, while a kept AI finding on an inline rule stays inline", async () => {
+    const kept = aiFinding()
+    const moved = toSummary(aiFinding({ title: "fct: Second claim", body: "Another claim." }), "unreviewed")
+    const head = Array.from({ length: 12 }, (_, i) => (i === 10 ? "  coalesce(amount_cents, 0) / 100 as amount," : `-- line ${i + 1}`)).join("\n")
+    const env = await runReview({
+      changedFiles: [{ path: "models/fct.sql", status: "modified", diff: DIFF }],
+      config: { ...DEFAULT_REVIEW_CONFIG },
+      rubric: DEFAULT_RUBRIC,
+      mode: "comment",
+      runner: {
+        async impact() {
+          return { hasManifest: true, severity: "SAFE", directCount: 0, transitiveCount: 0, testCount: 0 }
+        },
+        async grade() {
+          return { grade: "B" }
+        },
+        async check() {
+          return { issues: [], ran: true }
+        },
+        async equivalence() {
+          return { decided: true, equivalent: true }
+        },
+        async detectPii() {
+          return { columns: [] }
+        },
+      } as ReviewRunner,
+      forceTier: "full",
+      getContent: async (_f, side) => (side === "old" ? "select 1" : head),
+      generatedAt: "2026-11-17T00:00:00Z",
+      isSymlink: async () => false,
+      aiReview: async () => ({ findings: [kept, moved], status: { state: "ok" } }),
+    })
+    const tierOf = (title: string) => env.findings.find((f) => f.title === title)?.tier
+    expect(tierOf(kept.title)).toBe("inline")
+    expect(tierOf(moved.title)).toBe("summary")
   })
 })

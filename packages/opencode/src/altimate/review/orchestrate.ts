@@ -13,6 +13,7 @@ import {
   publicEvidence,
   SEVERITY_ORDER,
   ruleId,
+  verifierDemoted,
 } from "./finding"
 import {
   type ChangedFile,
@@ -4236,10 +4237,17 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
       })
     // Per-rule posting policy: `off` rules are dropped from what is shown (and
     // so never ground the AI lane), unless `keepOff` asks for them (the verdict
-    // and the withheld counts); the rest are marked for inline or summary-only posting.
+    // and the withheld counts); the rest are marked for inline or summary-only posting. A finding
+    // the AI verifier moved to the summary stays there whatever its rule's tier.
     out = out
       .filter((f) => keepOff || !hiddenReason(f))
-      .map((f) => ({ ...f, tier: ruleTier(f.rule, input.config.rules, dialect) === "inline" ? ("inline" as const) : ("summary" as const) }))
+      .map((f) => ({
+        ...f,
+        tier:
+          !verifierDemoted(f) && ruleTier(f.rule, input.config.rules, dialect) === "inline"
+            ? ("inline" as const)
+            : ("summary" as const),
+      }))
     // Cross-engine portability advice from the regex catalog is noise for a
     // project that runs on one known engine. Core's dialect-aware check (a
     // function missing on THIS engine) is a real error and is kept.
