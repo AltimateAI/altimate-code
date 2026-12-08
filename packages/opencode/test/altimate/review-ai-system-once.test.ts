@@ -124,8 +124,11 @@ describe("AI review requests carry the system prompt once", () => {
           ? { success: true, data: { prompt: PROMPT } }
           : (call as any)(method, params)) as any),
     )
+    // An operator prompt file would replace the mocked PROMPT, so both overrides are cleared.
     const prev = process.env.ALTIMATE_REVIEW_AI_VERIFY
+    const prevPromptFile = process.env.ALTIMATE_REVIEW_AI_SYSTEM_PROMPT_FILE
     delete process.env.ALTIMATE_REVIEW_AI_VERIFY
+    delete process.env.ALTIMATE_REVIEW_AI_SYSTEM_PROMPT_FILE
     try {
       await inInstance(() =>
         runAiReview({
@@ -135,6 +138,7 @@ describe("AI review requests carry the system prompt once", () => {
       )
     } finally {
       if (prev !== undefined) process.env.ALTIMATE_REVIEW_AI_VERIFY = prev
+      if (prevPromptFile !== undefined) process.env.ALTIMATE_REVIEW_AI_SYSTEM_PROMPT_FILE = prevPromptFile
     }
     expect(language.doStreamCalls.length).toBeGreaterThan(0)
     for (let i = 0; i < language.doStreamCalls.length; i++) expect(systemCount(language, i)).toBe(1)
