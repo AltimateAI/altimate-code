@@ -1,7 +1,7 @@
 import { describe, test, expect } from "bun:test"
 import { buildEnvelope } from "../../src/altimate/review/verdict"
 import { makeFinding, type Finding } from "../../src/altimate/review/finding"
-import { inlineComments, postedFindingIds } from "../../src/altimate/review/format"
+import { FOLD_MAX, inlineComments, postedFindingIds, verdictHeadline } from "../../src/altimate/review/format"
 import { postGitHubReview } from "../../src/altimate/review/post-github"
 
 const BOT = "github-actions[bot]"
@@ -47,11 +47,45 @@ function onPr(findings: Finding[], line?: (f: Finding) => number | null) {
   }))
 }
 
-/** A stub GitHub client recording every write; `replyFails` makes every reply call throw. */
-function fakeClient(reviewComments: any[], opts: { replyFails?: boolean } = {}) {
+/** The review an earlier run of this tool left on the PR for `findings`, as GitHub lists it. */
+const priorReview = (findings: Finding[]) => ({ id: 5, state: "COMMENTED", body: verdictHeadline(env(findings)), user: { login: BOT } })
+
+/** A stub GitHub client recording every write. `replyFails`/`reviewFails` make every reply or
+ *  review call throw; `reviews` are the reviews already on the PR; `files` the PR's files (no
+ *  patch: every line may take a comment); `resolved` the comment ids whose thread a maintainer
+ *  resolved; `graphqlFails` makes the review-thread query throw. */
+function fakeClient(
+  reviewComments: any[],
+  opts: {
+    replyFails?: boolean
+    reviewFails?: boolean
+    reviews?: any[]
+    files?: string[]
+    resolved?: number[]
+    graphqlFails?: boolean
+  } = {},
+) {
   const calls: Array<[string, any]> = []
   const octo = {
     paginate: async (fn: (p: any) => Promise<any[]>, p: any) => fn(p),
+    graphql: async (query: string, vars: any) => {
+      calls.push(["graphql", { query, vars }])
+      if (opts.graphqlFails) throw Object.assign(new Error("graphql error"), { status: 502 })
+      const roots = reviewComments.filter((c) => !c.in_reply_to_id)
+      return {
+        repository: {
+          pullRequest: {
+            reviewThreads: {
+              pageInfo: { hasNextPage: false, endCursor: null },
+              nodes: roots.map((c) => ({
+                isResolved: (opts.resolved ?? []).includes(c.id),
+                comments: { nodes: [{ databaseId: c.id }] },
+              })),
+            },
+          },
+        },
+      }
+    },
     rest: {
       issues: {
         listComments: async () => [],
@@ -61,11 +95,14 @@ function fakeClient(reviewComments: any[], opts: { replyFails?: boolean } = {}) 
       users: { getAuthenticated: async () => ({ data: { login: BOT } }) },
       pulls: {
         listReviewComments: async () => reviewComments,
-        listReviews: async () => [],
-        // No patch: every line of the file may take a comment.
-        listFiles: async () => [{ filename: FILE }],
+        listReviews: async () => opts.reviews ?? [],
+        listFiles: async () => (opts.files ?? [FILE]).map((filename) => ({ filename })),
         get: async () => ({ data: { head: { sha: "abc" } } }),
-        createReview: async (p: any) => (calls.push(["createReview", p]), { data: { id: 9 } }),
+        createReview: async (p: any) => {
+          calls.push(["createReview", p])
+          if (opts.reviewFails) throw Object.assign(new Error("server error"), { status: 500 })
+          return { data: { id: 9 } }
+        },
         createReplyForReviewComment: async (p: any) => {
           calls.push(["createReply", p])
           if (opts.replyFails) throw Object.assign(new Error("server error"), { status: 500 })
@@ -81,20 +118,30 @@ function fakeClient(reviewComments: any[], opts: { replyFails?: boolean } = {}) 
   return { octo: octo as any, calls, threads, replies, summary }
 }
 
+/** The summary's "Inline" section: one pointer per finding on the PR as a comment or reply. */
+function inlineSection(summary: string): string {
+  const m = /### Inline \(\d+\)\n\n([\s\S]*?)\n\n/.exec(summary)
+  return m ? m[0] : ""
+}
+
 describe("an AI finding next to an earlier AI comment of its category is a reply in that thread", () => {
   test("a reworded finding on the same line becomes a reply, not a new thread", async () => {
     const existing = onPr([ai(BEFORE, 10)])
     const again = ai(AFTER, 10)
-    const c = fakeClient(existing)
+    // The earlier run's review carries the same headline: nothing new inline, so no new review.
+    const c = fakeClient(existing, { reviews: [priorReview([again])] })
     const r = await postGitHubReview(env([again]), target, c.octo)
     expect(c.threads()).toHaveLength(0)
+    expect(c.calls.some((x) => x[0] === "createReview")).toBe(false)
+    expect(r.reviewSkipped).toBe(true)
     expect(c.replies()).toHaveLength(1)
     expect(c.replies()[0].comment_id).toBe(existing[0].id)
     expect(c.replies()[0].body).toContain(again.body)
     expect(postedFindingIds([c.replies()[0].body])).toEqual(new Set([again.id]))
     expect(r.inlineReplied).toBe(1)
-    // The summary points at the thread's line.
-    expect(c.summary()).toContain("`models/m.sql:10`")
+    // The summary lists the finding as a pointer to the thread, not in full: the reply carries the text.
+    expect(inlineSection(c.summary())).toContain("- `models/m.sql:10` — ")
+    expect(c.summary()).not.toContain("the full explanation of this problem")
   })
 
   test("a finding moved within the window becomes a reply that names its own line", async () => {
@@ -238,5 +285,141 @@ describe("an AI finding next to an earlier AI comment of its category is a reply
     expect(c.replies()).toHaveLength(1)
     expect(c.replies()[0].body).toContain("select 1")
     expect(c.replies()[0].body).not.toContain("```suggestion")
+  })
+})
+
+describe("the summary points only at comments and replies that landed", () => {
+  const OTHER_FILE = "models/o.sql"
+  /** A lead AI finding on FILE with one finding folded into it from another file, same text. */
+  function crossFile(leadLine: number, title = AFTER) {
+    const lead = ai(title, leadLine)
+    const folded = ai(`${title} (o)`, 40, { file: OTHER_FILE, model: "o", groupedInto: lead.id, body: lead.body })
+    return [lead, folded]
+  }
+
+  test("a finding folded in from another file keeps its own location when its lead is a reply", async () => {
+    const c = fakeClient(onPr([ai(BEFORE, 10)]), { files: [FILE, OTHER_FILE] })
+    const [lead, folded] = crossFile(12)
+    const r = await postGitHubReview(env([lead, folded]), target, c.octo)
+    expect(r.inlineReplied).toBe(1)
+    expect(postedFindingIds([c.replies()[0].body])).toEqual(new Set([lead.id, folded.id]))
+    const inline = inlineSection(c.summary())
+    expect(inline).toContain("- `models/m.sql:10` — ")
+    expect(inline).toContain("- `models/o.sql:40` — ")
+    expect(inline).not.toContain("models/o.sql:10")
+  })
+
+  test("on a later run a folded finding from another file keeps its own location, not its lead comment's line", async () => {
+    const findings = crossFile(10)
+    const existing = onPr(findings)
+    expect(postedFindingIds([existing[0].body])).toEqual(new Set(findings.map((f) => f.id)))
+    const c = fakeClient(existing, { files: [FILE, OTHER_FILE], reviews: [priorReview(findings)] })
+    const r = await postGitHubReview(env(findings), target, c.octo)
+    expect(r.reviewSkipped).toBe(true)
+    expect(c.replies()).toHaveLength(0)
+    const inline = inlineSection(c.summary())
+    expect(inline).toContain("- `models/m.sql:10` — ")
+    expect(inline).toContain("- `models/o.sql:40` — ")
+    expect(inline).not.toContain("models/o.sql:10")
+  })
+
+  test("a reply that landed stays a pointer when the review then fails; the new comment's finding is listed in full", async () => {
+    const c = fakeClient(onPr([ai(BEFORE, 10)]), { reviewFails: true })
+    const again = ai(AFTER, 12)
+    const far = ai(OTHER, 30)
+    const r = await postGitHubReview(env([again, far]), target, c.octo)
+    expect(c.replies()).toHaveLength(1)
+    expect(r.inlineReplied).toBe(1)
+    expect(r.postError).toBeDefined()
+    expect(r.reviewId).toBeUndefined()
+    const inline = inlineSection(c.summary())
+    expect(inline).toContain("- `models/m.sql:10` — ")
+    // The comment that never landed is not a pointer: its finding is in full.
+    expect(inline).not.toContain("models/m.sql:30")
+    expect(c.summary()).toContain("fans out orders: the full explanation of this problem.")
+  })
+
+  test("a reply that landed becomes a pointer even when the review with no comments fails", async () => {
+    const c = fakeClient(onPr([ai(BEFORE, 10)]), { reviewFails: true })
+    const r = await postGitHubReview(env([ai(AFTER, 12)]), target, c.octo)
+    expect(r.inlineReplied).toBe(1)
+    expect(r.postError).toBeDefined()
+    expect(inlineSection(c.summary())).toContain("- `models/m.sql:10` — ")
+    expect(c.summary()).not.toContain("the full explanation of this problem")
+  })
+
+  test("a finding folded past the cap, never posted, is not a pointer after its lead replied", async () => {
+    // FOLD_MAX + 2 findings fold into one AI lead: the lead's comment lists FOLD_MAX of them, the
+    // last two are deferred to the summary. The lead goes as a reply in an earlier thread.
+    const lead = ai(AFTER, 10)
+    const folded = Array.from({ length: FOLD_MAX + 2 }, (_, i) =>
+      ai(`passthrough: repeat ${i}`, 100 + i, { groupedInto: lead.id, body: lead.body }),
+    )
+    const c = fakeClient(onPr([ai(BEFORE, 10)]))
+    const r = await postGitHubReview(env([lead, ...folded]), target, c.octo)
+    expect(r.inlineReplied).toBe(1)
+    expect(postedFindingIds([c.replies()[0].body]).size).toBe(FOLD_MAX + 1)
+    expect(c.threads()).toHaveLength(0)
+    const inline = inlineSection(c.summary())
+    expect(inline).toContain(`### Inline (${FOLD_MAX + 1})`)
+    for (const f of folded.slice(FOLD_MAX)) expect(inline).not.toContain(`models/m.sql:${f.startLine}\``)
+  })
+})
+
+describe("a thread a maintainer resolved never takes a reply", () => {
+  test("a finding next to a resolved thread posts a new comment", async () => {
+    const existing = onPr([ai(BEFORE, 10)])
+    const c = fakeClient(existing, { resolved: [existing[0].id] })
+    const r = await postGitHubReview(env([ai(AFTER, 11)]), target, c.octo)
+    expect(c.replies()).toHaveLength(0)
+    expect(c.threads().map((x) => x.line)).toEqual([11])
+    expect(r.inlineReplied).toBeUndefined()
+  })
+
+  test("with a resolved thread and an unresolved one in reach, the unresolved one takes the reply", async () => {
+    const existing = onPr([ai(BEFORE, 10), ai(OTHER, 14)])
+    const c = fakeClient(existing, { resolved: [existing[0].id] })
+    await postGitHubReview(env([ai(AFTER, 11)]), target, c.octo)
+    expect(c.replies().map((x) => x.comment_id)).toEqual([existing[1].id])
+  })
+
+  test("when the thread state cannot be read, the finding posts a new comment", async () => {
+    const c = fakeClient(onPr([ai(BEFORE, 10)]), { graphqlFails: true })
+    const r = await postGitHubReview(env([ai(AFTER, 11)]), target, c.octo)
+    expect(c.calls.some((x) => x[0] === "graphql")).toBe(true)
+    expect(c.replies()).toHaveLength(0)
+    expect(c.threads().map((x) => x.line)).toEqual([11])
+    expect(r.inlineReplied).toBeUndefined()
+  })
+
+  test("an unresolved thread takes the reply; the thread state is read only when a reply is possible", async () => {
+    const existing = onPr([ai(BEFORE, 10)])
+    const c = fakeClient(existing)
+    await postGitHubReview(env([ai(AFTER, 11)]), target, c.octo)
+    expect(c.replies().map((x) => x.comment_id)).toEqual([existing[0].id])
+    const q = c.calls.find((x) => x[0] === "graphql")![1]
+    expect(q.vars).toMatchObject({ owner: "o", repo: "r", number: 7 })
+    expect(q.query).toContain("isResolved")
+    const far = fakeClient(onPr([ai(BEFORE, 10)]))
+    await postGitHubReview(env([ai(AFTER, 30)]), target, far.octo)
+    expect(far.calls.some((x) => x[0] === "graphql")).toBe(false)
+  })
+
+  test("thread pages are followed until the last one", async () => {
+    const existing = onPr([ai(BEFORE, 10)])
+    const c = fakeClient(existing)
+    const pages = [
+      { pageInfo: { hasNextPage: true, endCursor: "c1" }, nodes: [{ isResolved: false, comments: { nodes: [{ databaseId: 1 }] } }] },
+      { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ isResolved: true, comments: { nodes: [{ databaseId: existing[0].id }] } }] },
+    ]
+    const cursors: any[] = []
+    c.octo.graphql = async (_q: string, vars: any) => {
+      cursors.push(vars.cursor)
+      return { repository: { pullRequest: { reviewThreads: pages[cursors.length - 1] } } }
+    }
+    await postGitHubReview(env([ai(AFTER, 11)]), target, c.octo)
+    expect(cursors).toEqual([null, "c1"])
+    // The thread on the second page is resolved: no reply.
+    expect(c.replies()).toHaveLength(0)
   })
 })

@@ -179,9 +179,14 @@ function ownState(login: string | undefined, reviewComments: ListedComment[], re
   // commit moved or removed it) no longer shows on the diff: its finding is posted again.
   const shown = reviewComments.filter((c) => c.user?.login === login && c.line !== null)
   const posted = postedFindingIds(shown.map((c) => c.body))
-  // The line each posted finding's comment shows on (a reply's is its thread's), for the summary pointers.
+  // The line each comment's lead finding shows on (a reply's is its thread's), for the summary
+  // pointers. Only the lead (its marker comes first): a folded finding keeps its own location,
+  // which may be on another file.
   const lines = new Map<string, number>()
-  for (const c of shown) for (const id of postedFindingIds([c.body])) if (typeof c.line === "number") lines.set(id, c.line)
+  for (const c of shown) {
+    const [lead] = postedFindingIds([c.body])
+    if (lead && typeof c.line === "number") lines.set(lead, c.line)
+  }
   // Still on the PR, so still counted toward the inline budget.
   const outdated = postedFindingIds(
     reviewComments.filter((c) => c.user?.login === login && c.line === null).map((c) => c.body),
@@ -199,6 +204,57 @@ function ownState(login: string | undefined, reviewComments: ListedComment[], re
     lastHeadline: mine.at(-1)?.body?.trim(),
     blockStands: decisive.at(-1)?.state === "CHANGES_REQUESTED",
   }
+}
+
+/** Each review thread on the PR, whether resolved, and the database id of its first comment. */
+const REVIEW_THREADS_QUERY = `query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) {
+      reviewThreads(first: 100, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes { isResolved comments(first: 1) { nodes { databaseId } } }
+      }
+    }
+  }
+}`
+
+type ThreadPage = {
+  repository?: {
+    pullRequest?: {
+      reviewThreads?: {
+        pageInfo?: { hasNextPage?: boolean; endCursor?: string | null }
+        nodes?: Array<{ isResolved?: boolean; comments?: { nodes?: Array<{ databaseId?: number | null } | null> } } | null>
+      }
+    }
+  }
+}
+
+/** The ids of the comments that start a review thread no one resolved. REST does not report
+ *  resolution, so this reads GraphQL. Undefined when the threads cannot be read. */
+async function unresolvedThreadRoots(
+  octo: Octokit,
+  owner: string,
+  repo: string,
+  number: number,
+): Promise<Set<number> | undefined> {
+  const out = new Set<number>()
+  try {
+    let cursor: string | null = null
+    do {
+      const page: ThreadPage = await octo.graphql<ThreadPage>(REVIEW_THREADS_QUERY, { owner, repo, number, cursor })
+      const threads = page.repository?.pullRequest?.reviewThreads
+      if (!threads) throw new Error("no review threads in the response")
+      for (const t of threads.nodes ?? []) {
+        const id = t?.comments?.nodes?.[0]?.databaseId
+        if (t && t.isResolved === false && typeof id === "number") out.add(id)
+      }
+      cursor = threads.pageInfo?.hasNextPage ? (threads.pageInfo.endCursor ?? null) : null
+    } while (cursor)
+  } catch (e) {
+    postFailure("graphql.reviewThreads", e)
+    return undefined
+  }
+  return out
 }
 
 const BLOCK_STANDS =
@@ -301,7 +357,7 @@ export async function postGitHubReview(
         : blockMayStand && VCS_EVENT[env.verdict] !== "REQUEST_CHANGES"
           ? BLOCK_MAY_STAND
           : undefined
-  // Findings this run posted as a reply in an earlier comment's thread, mapped to that thread's line.
+  // Lead findings this run posted as a reply in an earlier comment's thread, mapped to that thread's line.
   const threadLine = new Map<string, number>()
   const render = (
     allowSilent: boolean,
@@ -394,6 +450,7 @@ export async function postGitHubReview(
 
   const plan = inlineComments(env, own.posted, commentable, own.outdated)
   const foldedNow = plan.folded
+  const withFolded = (f: (typeof plan.posted)[number]) => [f, ...foldedNow.filter((x) => x.groupedInto === f.id)]
   const posting = postingPolicy(env)
   result.inlineSkippedAsPosted = env.findings.filter(
     (f) => inlineEligible(f, posting, commentable) && own.posted.has(f.id),
@@ -418,26 +475,33 @@ export async function postGitHubReview(
   // An AI finding next to an earlier AI comment of the same category (reworded, moved, or a
   // related problem) is posted as a reply in that comment's thread, not as a new thread. A reply
   // counts toward the inline budget like a comment. A reply that fails is posted as a normal
-  // inline comment instead.
-  const threads = aiThreadTargets(env, own.shown, own.posted, commentable)
+  // inline comment instead. A thread a maintainer resolved takes no reply; when the threads'
+  // state cannot be read, none does.
+  let threads = aiThreadTargets(env, own.shown, plan.posted)
+  if (threads.size) {
+    const open = await unresolvedThreadRoots(octo, owner, repo, prNumber)
+    const shownOpen = own.shown.filter((c) => typeof c.id === "number" && open?.has(c.id))
+    threads = open ? aiThreadTargets(env, shownOpen, plan.posted) : new Map()
+  }
+  // What is on the PR as a comment or a reply: the summary's pointers are built from it, never
+  // from a new plan, so a finding that did not land is listed in full.
+  const landed = new Set(own.posted)
   const comments: typeof plan.comments = []
   const postedNow: typeof plan.posted = []
   for (const [i, f] of plan.posted.entries()) {
     const thread = threads.get(f.id)
     if (thread) {
-      const folded = foldedNow.filter((x) => x.groupedInto === f.id)
+      const members = withFolded(f)
       try {
         await octo.rest.pulls.createReplyForReviewComment({
           owner,
           repo,
           pull_number: prNumber,
           comment_id: thread.commentId,
-          body: replyBody(f, folded),
+          body: replyBody(f, members.slice(1)),
         })
-        for (const x of [f, ...folded]) {
-          own.posted.add(x.id)
-          threadLine.set(x.id, thread.line)
-        }
+        for (const x of members) landed.add(x.id)
+        threadLine.set(f.id, thread.line)
         result.inlineReplied = (result.inlineReplied ?? 0) + 1
         continue
       } catch (e) {
@@ -447,6 +511,9 @@ export async function postGitHubReview(
     comments.push(plan.comments[i])
     postedNow.push(f)
   }
+  /** `landed` plus the given new comments' findings and the findings folded into them. */
+  const landedWith = (posted: typeof plan.posted) =>
+    new Set([...landed, ...posted.flatMap(withFolded).map((x) => x.id)])
 
   // Nothing new inline, not blocking, and this bot's latest review already says
   // the same thing: the updated summary comment covers it; another identical
@@ -455,7 +522,7 @@ export async function postGitHubReview(
   if (!comments.length && event === "COMMENT" && own.lastHeadline === reviewBody) {
     result.reviewSkipped = true
     // Replies landed: their findings become pointers in the summary.
-    if (threadLine.size) await rewriteSummary({})
+    if (threadLine.size) await rewriteSummary({ onPr: landed })
     return result
   }
 
@@ -484,7 +551,7 @@ export async function postGitHubReview(
     result.reviewId = r.data.id
     result.event = event
     // The inline comments landed: their findings become pointers in the summary.
-    if (comments.length || threadLine.size) await rewriteSummary({})
+    if (comments.length || threadLine.size) await rewriteSummary({ onPr: landedWith(postedNow) })
     return result
   } catch (e: any) {
     const isPositioning = isPositioningError(e)
@@ -506,16 +573,10 @@ export async function postGitHubReview(
         result.event = event
         result.inlineFellBack = false
         result.inlineDropped = comments.length - verified.length
-        // Only the comments that landed (and earlier ones) are pointers; every
-        // dropped finding renders in full in the summary.
-        const onPr = new Set(own.posted)
-        // A landed lead carries the findings folded into it: they are on the PR too.
-        comments.forEach((c, i) => {
-          if (!commentable!.get(c.path)) return
-          onPr.add(postedNow[i].id)
-          for (const f of foldedNow) if (f.groupedInto === postedNow[i].id) onPr.add(f.id)
-        })
-        await rewriteSummary({ onPr })
+        // Only the comments that landed (with the findings folded into them), the replies and
+        // earlier comments are pointers; every dropped finding renders in full in the summary.
+        const landedNow = postedNow.filter((_, i) => commentable!.get(comments[i].path))
+        await rewriteSummary({ onPr: landedWith(landedNow) })
         return result
       } catch (e3: any) {
         // Another positioning 422 falls through to the event-only review; any
@@ -524,9 +585,9 @@ export async function postGitHubReview(
         else result.postError = postFailure("pulls.createReview", e3)
       }
     }
-    // The summary listed inline findings as one-line pointers; with the inline
-    // comments gone, rewrite it with every finding in full so none loses its body.
-    if (comments.length) await rewriteSummary({ inline: false })
+    // With this run's inline comments gone, only the replies that landed and earlier comments
+    // are pointers; every other finding renders in full so none loses its body.
+    if (comments.length || threadLine.size) await rewriteSummary({ onPr: landed })
     try {
       const r = await create(event)
       result.reviewId = r.data.id

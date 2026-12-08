@@ -98,8 +98,9 @@ export interface RenderOptions {
   /** A sentence about the earlier blocking review this run leaves standing
    *  (see post-github.ts), shown under the headline. */
   priorBlockNote?: string
-  /** Findings mapped to the line of the comment that carries them on the PR (for a reply in an
-   *  earlier comment's thread, see `aiThreadTargets`, the thread's line): their pointer names it. */
+  /** Lead findings mapped to the line of the comment that carries them on the PR (for a reply in
+   *  an earlier comment's thread, see `aiThreadTargets`, the thread's line): their pointer names it.
+   *  Only leads: a finding folded into a lead keeps its own location, which may be on another file. */
   threadLine?: Map<string, number>
 }
 
@@ -253,7 +254,7 @@ function renderSummaryWith(env: VerdictEnvelope, opts: RenderOptions): string {
     opts.inline === false
       ? []
       : (opts.onPr
-          ? eligibleInOrder(env, opts.commentable).filter((f) => opts.onPr!.has(f.id))
+          ? onPrPointers(env, opts.onPr, opts.commentable)
           : inlinePointers(env, opts.alreadyPosted ?? new Set(), opts.commentable, opts.outdated)
         ).filter((f) => !foldedWithOwnText(f, env.findings))
   const inlineIds = new Set(inline.map((f) => f.id))
@@ -1380,14 +1381,15 @@ function aiCommentCategory(body: string | null | undefined): string | undefined 
   return /<!-- altimate-ai:([\w-]+) -->\s*(?:<!-- altimate-finding:[\w-]+ -->\s*)+$/.exec(body ?? "")?.[1]
 }
 
-/** The line a finding's inline comment sits on (see `inlineComments`). */
-const commentLine = (f: Finding) => f.suggestion?.endLine ?? f.startLine!
+/** The line a finding's inline comment sits on: a suggestion's last line (GitHub applies it to
+ *  the comment's range), else the finding's start line. */
+export const commentLine = (f: Finding) => f.suggestion?.endLine ?? f.startLine!
 
 /**
  * The thread each of this run's AI findings is posted into as a reply instead of a new comment: the
  * model reworded or moved a finding (so its id changed), or found another problem of the same kind
- * next to an earlier one. A finding takes part when it is inline-eligible, AI, and has no comment of
- * its own (`posted`). A thread qualifies when it starts with one of this tool's AI inline comments
+ * next to an earlier one. Only the AI findings this run posts inline take part (`planned`: the
+ * `posted` list of `inlineComments`). A thread qualifies when it starts with one of this tool's AI inline comments
  * (`comments`: GitHub still shows it on the diff; replies cannot be replied to) on the same file, of
  * the same category, within AI_MATCH_WINDOW lines, whose own finding is not in this run. The nearest
  * thread wins; ties go to the lower line, then the lower comment id. Several findings may share one
@@ -1396,10 +1398,8 @@ const commentLine = (f: Finding) => f.suggestion?.endLine ?? f.startLine!
 export function aiThreadTargets(
   env: VerdictEnvelope,
   comments: OwnInlineComment[],
-  posted: Set<string>,
-  commentable?: Map<string, Set<number> | undefined>,
+  planned: Finding[],
 ): Map<string, { commentId: number; line: number }> {
-  const posting = postingPolicy(env)
   const known = new Set(env.findings.map((f) => f.id))
   const threads = comments.flatMap((c) => {
     const category = aiCommentCategory(c.body)
@@ -1408,8 +1408,8 @@ export function aiThreadTargets(
     return [{ id: c.id, path: c.path, line: c.line, category }]
   })
   const out = new Map<string, { commentId: number; line: number }>()
-  for (const f of env.findings) {
-    if (!isAi(f) || posted.has(f.id) || !inlineEligible(f, posting, commentable)) continue
+  for (const f of planned) {
+    if (!isAi(f)) continue
     const line = commentLine(f)
     const [t] = threads
       .filter((c) => c.path === f.file && c.category === f.category && Math.abs(c.line - line) <= AI_MATCH_WINDOW)
@@ -1511,6 +1511,19 @@ function inlinePointers(
   // Folded findings are shown through their lead's comment, whatever their own line.
   return eligibleInOrder(env).filter(
     (f) => folded.has(f.id) || (inlineEligible(f, posting, commentable) && (alreadyPosted.has(f.id) || fresh.has(f.id))),
+  )
+}
+
+/** The pointers for findings on the PR as an inline comment or a reply (`onPr`): those
+ *  inline-eligible on the diff, and those folded into a lead on the PR, whatever their own line. */
+function onPrPointers(
+  env: VerdictEnvelope,
+  onPr: Set<string>,
+  commentable?: Map<string, Set<number> | undefined>,
+): Finding[] {
+  const posting = postingPolicy(env)
+  return eligibleInOrder(env).filter(
+    (f) => onPr.has(f.id) && (inlineEligible(f, posting, commentable) || (!!f.groupedInto && onPr.has(f.groupedInto))),
   )
 }
 
@@ -1622,10 +1635,10 @@ export function inlineComments(
     const s = f.suggestion
     // GitHub applies a suggestion to the comment's line range, so the
     // comment spans exactly the replaced lines.
-    if (!s) return { path: f.file, line: f.startLine!, side: "RIGHT", body }
+    if (!s) return { path: f.file, line: commentLine(f), side: "RIGHT", body }
     return {
       path: f.file,
-      line: s.endLine,
+      line: commentLine(f),
       side: "RIGHT",
       ...(s.startLine !== s.endLine ? { start_line: s.startLine, start_side: "RIGHT" as const } : {}),
       body,
