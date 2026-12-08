@@ -31,7 +31,7 @@ import {
   verifySystemPrompt,
 } from "../../src/altimate/review/ai-verify"
 import { makeFinding, type Finding } from "../../src/altimate/review/finding"
-import { inlineEligible } from "../../src/altimate/review/format"
+import { aiVerifierNote, inlineEligible } from "../../src/altimate/review/format"
 import { DEFAULT_POSTING_POLICY } from "../../src/altimate/review/verdict"
 import type { AiReviewFile } from "../../src/altimate/review/ai-review"
 import { runAiReview } from "../../src/altimate/review/ai-review"
@@ -777,7 +777,9 @@ describe("runAiVerify: the bounded tool loop", () => {
     )
     // One read (about 2,500 characters) spends the 2,000-character budget: the next call must answer.
     expect(narrow.calls.map((c) => c.toolChoice)).toEqual(["auto", "none"])
-    expect(res.status.state).toBe("budget")
+    // The forced answer gave the finding a verdict: ok, with the early answer in the reason.
+    expect(res.status.state).toBe("ok")
+    expect(res.status.reason).toBe("answered early to stay within the token or tool-output budget")
   })
 
   test("a round is planned at its typical tool output, not the worst case, so a batch of 8 can use tools", async () => {
@@ -792,14 +794,17 @@ describe("runAiVerify: the bounded tool loop", () => {
     expect(calls[0].toolChoice).toBe("auto")
   })
 
-  test("a spent token budget forces the answer early and reports budget", async () => {
+  test("a spent token budget forces the answer early; with every finding answered the state is ok", async () => {
     const big = { tokens: { input: 30_000, inputTotal: 30_000, output: 10, reasoning: 0, cacheRead: 0 }, cost: 0.1 }
     const { llm, calls } = scripted((req) =>
       req.toolChoice === "none" ? { text: JSON.stringify([verdict("c1")]) } : toolStep([["pr_description", {}]], big),
     )
     const { findings, status } = await verify([aiFinding()], llm)
     expect(calls.map((c) => c.toolChoice)).toEqual(["auto", "none"])
-    expect(status.state).toBe("budget")
+    expect(status.state).toBe("ok")
+    expect(status.reason).toBe("answered early to stay within the token or tool-output budget")
+    expect(status.unreviewed ?? 0).toBe(0)
+    expect(aiVerifierNote({ ai: { state: "ok", verifier: status } })).toStartWith("Advisory AI verifier checked the AI findings:")
     expect(status.tokens?.inputTotal).toBe(30_000)
     expect(status.cost).toBeCloseTo(0.1, 10)
     // The forced answer still counts.
@@ -817,7 +822,8 @@ describe("runAiVerify: the bounded tool loop", () => {
     expect(a.calls.map((c) => c.toolChoice)).toEqual(["none"])
     expect(a.calls[0].messages).toHaveLength(1)
     expect(String(a.calls[0].messages[0].content).endsWith(ANSWER_DIRECT)).toBe(true)
-    expect(res.status.state).toBe("budget")
+    expect(res.status.state).toBe("ok")
+    expect(res.status.reason).toBe("answered early to stay within the token or tool-output budget")
 
     // An unparsable forced answer is an error, not budget: every finding went unreviewed.
     const empty = scripted(() => ({ text: "[]" }))
@@ -889,7 +895,8 @@ describe("runAiVerify: the bounded tool loop", () => {
     spent.length = 0
     const { status } = await verify([aiFinding()], llm, { readFile: async () => long })
     expect(status.turns).toBe(2)
-    expect(status.state).toBe("budget")
+    expect(status.state).toBe("ok")
+    expect(status.reason).toBe("answered early to stay within the token or tool-output budget")
     expect(spent.reduce((a, b) => a + b, 0)).toBeLessThanOrEqual(12_000)
   })
 

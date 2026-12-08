@@ -176,6 +176,23 @@ describe("rulesOnly: only a refutation grounded in a tool result of its batch ma
     expect(JSON.stringify(one.seen[0].messages)).not.toContain(ANSWER_DIRECT)
   })
 
+  test("an answer forced early by the budget is budget only when a finding got no verdict", async () => {
+    const big = { tokens: { input: 30_000, inputTotal: 30_000, output: 10, reasoning: 0, cacheRead: 0 }, cost: 0 }
+    // One tool round reports a spent budget, so the next call is forced to answer.
+    const forced = (answerFor: (ids: string[]) => string[]): VerifierLlm => async (req) =>
+      req.toolChoice === "auto"
+        ? { ...toolStep("read_file", { path: "models/marts/m.sql", side: "new" }), usage: big }
+        : answer(JSON.stringify(answerFor(idsOf(req)).map((id) => verdict(id, "confirmed"))))
+    const all = await verify([rule(1), rule(2)], forced((ids) => ids))
+    expect(all.batches?.map((b) => b.state)).toEqual(["budget"])
+    expect(all.reviewed).toBe(2)
+    expect(all.state).toBe("ok")
+    expect(all.reason).toBe("answered early to stay within the token or tool-output budget")
+    const some = await verify([rule(1), rule(2)], forced((ids) => ids.slice(0, 1)))
+    expect(some.reviewed).toBe(1)
+    expect(some.state).toBe("budget")
+  })
+
   test("`sent` counts only batches that reached the model: one the deadline kept from starting is not sent", async () => {
     // A budget large enough for every batch; the first two batches outlive the deadline.
     const llm: VerifierLlm = (req) =>
