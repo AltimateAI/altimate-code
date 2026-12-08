@@ -1567,6 +1567,13 @@ verified on every run until the entry is fixed or removed.
   review only updates the summary. An AI finding within 3 lines of an earlier AI
   comment of the same category on the same file (reworded, moved, or a related
   problem) is posted as a reply in that comment's thread, not as a new thread.
+  It is posted as a new inline comment instead when the earlier comment is
+  outdated (a later commit moved its line, so GitHub no longer shows it on the
+  diff), when the earlier comment's own finding is still reported in this run,
+  when the earlier comment has no AI category marker (rule findings, and AI
+  comments from releases before this behavior), when a maintainer resolved the
+  earlier comment's thread, or when the thread state cannot be read or the reply
+  fails. The summary points only at comments and replies that were posted.
 - **PII:** flagged only for PII columns the change newly exposes, not for
   columns the base already surfaced. PII findings are always shown: no PII rule
   is on the not-posted list. A table read under another schema is the
