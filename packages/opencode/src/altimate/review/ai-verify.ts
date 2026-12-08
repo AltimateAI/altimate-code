@@ -1880,7 +1880,10 @@ export async function runAiVerify(
 }
 
 /** A `rulesOnly` run's result: findings unchanged, the verdict records, and the run's state over its
- *  batches (a timeout wins; every sent batch failing is an error; a batch not sent is budget). */
+ *  batches (a timeout wins; every sent batch failing is an error; a batch not sent is budget). The
+ *  budget reason is `NO_TOOL_ROUND` whenever a batch was not sent, even if another batch answered
+ *  early without every verdict (it is true for the unsent batch); `ANSWERED_EARLY_PARTIAL` only
+ *  when every batch was sent. */
 function ruleRun(
   findings: Finding[],
   batches: Array<{ idx: number[]; ids: string[] }>,
