@@ -23,7 +23,7 @@ import {
 } from "../../src/altimate/review/multi-project"
 import { buildEnvelope, isOutsideProjectReason, reviewIncomplete, signEnvelope, verifyEnvelope, type VerdictEnvelope } from "../../src/altimate/review/verdict"
 import { makeFinding } from "../../src/altimate/review/finding"
-import { renderSummary, REVIEW_MARKER, verdictHeadline } from "../../src/altimate/review/format"
+import { renderSummary, REVIEW_MARKER, summaryMarker, verdictHeadline } from "../../src/altimate/review/format"
 import { postGitHubReview } from "../../src/altimate/review/post-github"
 import { verifierPaths } from "../../src/altimate/review/ai-verify"
 import { DEFAULT_REVIEW_CONFIG, resolveRubric } from "../../src/altimate/review/config"
@@ -892,7 +892,9 @@ describe("telemetry and posting", () => {
     const fourth = client([], [{ id: 77, body, user: { login: BOT } }])
     await postGitHubReview(clean("a"), target, fourth.octo)
     expect(fourth.calls.filter((c) => c[0] === "updateComment").map((c) => c[1].comment_id)).not.toContain(77)
-    expect(fourth.calls.filter((c) => c[0] === "createComment")).toHaveLength(1)
+    // `clean` turns `silentWhenClean` off, so the clean run for `a` posts a summary: its own, keyed on `a`.
+    const created = fourth.calls.filter((c) => c[0] === "createComment").map((c) => c[1].body as string)
+    expect(created.map((b) => b.split("\n")[0])).toEqual([summaryMarker("a")])
   })
 })
 

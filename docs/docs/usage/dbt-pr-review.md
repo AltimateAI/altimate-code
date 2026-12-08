@@ -395,13 +395,29 @@ complete, copy-paste workflow lives at
 Re-pushing commits updates the same summary comment in place; fixed findings are
 dropped on the next run. Each dbt project keeps its own summary: when several
 workflows on one PR each review a different project (`--cwd` pointing at each),
-none overwrites another's. A summary for a project below the repository root carries
-the marker `<!-- altimate-code-review project=<path> -->`. The repository-root project
-and an `--all-projects` run share the bare `<!-- altimate-code-review -->` marker,
-which earlier versions wrote for every project. A run that finds no `dbt_project.yml`
-uses the bare marker too. A subproject's summary written by an earlier release keeps
-the bare marker and is no longer updated; delete it by hand once each project has
-posted its own. `--post` targets **GitHub** PRs (it reads `GITHUB_TOKEN` /
+none overwrites another's. A project is the nearest directory at or above `--cwd`,
+inside the repository, that holds a `dbt_project.yml` or `dbt_project.yaml`. A summary
+for a project below the repository root carries the marker
+`<!-- altimate-code-review project=<path> -->`, where `<path>` is the project's
+directory relative to the repository root, with `/` between directories and every
+other character outside `A-Z a-z 0-9 . _` percent-encoded (`dbt/my-project` appears
+as `dbt/my%2Dproject`). The repository-root project and an `--all-projects` run share
+the bare `<!-- altimate-code-review -->` marker, which earlier versions wrote for every
+project. A run that finds no project file uses the bare marker too.
+
+Upgrading from a version that wrote the bare marker for every project:
+
+- A repository-root or `--all-projects` run takes over the existing bare-marker
+  summary from its own account and replaces its content, even if an earlier release
+  wrote it for a subproject.
+- A subproject run never edits or deletes a bare-marker summary. Its first run posts
+  the project's own summary instead. If that run is clean and a bare-marker summary
+  from this tool's account is on the PR, it still posts its own summary once, with a
+  note that the older summary may be outdated and can be deleted. Clean runs after
+  that update the project's own summary and post nothing new.
+- Delete an older bare-marker summary by hand once each project has posted its own.
+
+`--post` targets **GitHub** PRs (it reads `GITHUB_TOKEN` /
 `GITHUB_REPOSITORY` and posts via the GitHub API). On other platforms (e.g. GitLab),
 run with `--json`/`--output` and post the verdict using that platform's own API —
 native GitLab posting is not yet built in.

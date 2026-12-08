@@ -187,6 +187,8 @@ const BLOCK_MAY_STAND =
   "A request for changes carrying this tool's marker, from an account this run cannot confirm as its own, is in place on this pull request; " +
   "if this tool posted it, it still stands. This tool never dismisses or replaces a review. " +
   "Set `ALTIMATE_REVIEW_BOT_LOGIN` to the account this tool posts as; a maintainer can dismiss the request once the findings are resolved."
+export const OLDER_SUMMARY_NOTE =
+  "A summary above from a previous version of this tool may be outdated for this project and can be deleted."
 const REVIEWS_UNREAD =
   "Earlier reviews on this PR could not be read, so an earlier request for changes from this tool may still be in place. " +
   "A maintainer can dismiss it once the findings are resolved."
@@ -283,6 +285,8 @@ export async function postGitHubReview(
         : blockMayStand && VCS_EVENT[env.verdict] !== "REQUEST_CHANGES"
           ? BLOCK_MAY_STAND
           : undefined
+  // Set once the run knows whether it is silent (below); `render(true)` is "" either way.
+  let olderSummary = false
   const render = (
     allowSilent: boolean,
     extra: { commentable?: typeof commentable; inline?: boolean; onPr?: Set<string> } = {},
@@ -295,6 +299,7 @@ export async function postGitHubReview(
       onPr: extra.onPr,
       allowSilent,
       priorBlockNote: priorBlockNote(),
+      olderSummaryNote: olderSummary ? OLDER_SUMMARY_NOTE : undefined,
     })
   // Silent only when nothing of ours can be standing: with an unknown account
   // and a marked review on the PR, the run posts so the account becomes known.
@@ -307,6 +312,16 @@ export async function postGitHubReview(
   const guessMissed = loginGuessed && sameProject.length > 0 && candidates.length === 0
   const silent =
     render(true) === "" && !own.blockStands && !ownUnknown && !reviewsUnread && !blockMayStand && !guessMissed
+  // Earlier versions wrote every summary under the bare marker, so a subproject's summary from
+  // before the upgrade looks like the root project's and is not adopted here. A clean run for a
+  // subproject with no summary of its own yet still writes one (no review), saying the older
+  // summary may be stale. The older one is not touched: another project may own it.
+  olderSummary =
+    silent &&
+    project !== "" &&
+    candidates.length === 0 &&
+    !!selfLogin &&
+    markers.some((c) => markerProject(c.body) === "" && c.user?.login === selfLogin)
   // Until this run's inline comments have landed, the summary carries their findings in full:
   // pointers only for comments already on the PR. Switched to pointers once the review lands.
   const firstPass = () => render(false, { onPr: new Set(own.posted) })
@@ -339,7 +354,7 @@ export async function postGitHubReview(
     // An unknown or guessed account is replaced by the author of the summary this run wrote.
     if (!selfLogin || loginGuessed) botLogin = upserted.data.user?.login ?? botLogin
   }
-  if (!silent || candidates.length) await writeSummary(summary)
+  if (!silent || candidates.length || olderSummary) await writeSummary(summary)
   if (botLogin && botLogin !== selfLogin) {
     // The account became known (or the guess was corrected) from the comment this run wrote:
     // read what it already has on the PR, and re-render the summary if that changes it. That

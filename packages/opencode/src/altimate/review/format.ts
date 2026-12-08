@@ -24,7 +24,8 @@ export const REVIEW_MARKER = "<!-- altimate-code-review -->"
 const SUMMARY_MARKER_RE = /^<!-- altimate-code-review(?: project=([A-Za-z0-9%._/]+))? -->/
 
 /** A project root relative to the repository root, with forward slashes and no leading `./`
- *  or trailing slash; `""` for the repository root. */
+ *  or trailing slash; `""` for the repository root. A `\` counts as a separator, as everywhere
+ *  else in the review: roots come from `repoRelative` in run.ts, which already turns `\` into `/`. */
 export function normalizeProjectRoot(root: string | undefined): string {
   return (root ?? "")
     .replace(/\\/g, "/")
@@ -52,16 +53,19 @@ export function summaryMarker(projectRoot: string | undefined): string {
 }
 
 /** The project a comment's leading summary marker names (`""` for the bare marker), or
- *  `undefined` when the comment does not start with one or its value does not decode. */
+ *  `undefined` when the comment does not start with one, its value does not decode, or it is not
+ *  the exact marker `summaryMarker` writes for that project (`project=.`, `project=a//b`). */
 export function markerProject(body: string | null | undefined): string | undefined {
   const m = SUMMARY_MARKER_RE.exec(body ?? "")
   if (!m) return undefined
   if (m[1] === undefined) return ""
+  let project: string
   try {
-    return normalizeProjectRoot(decodeURIComponent(m[1]))
+    project = decodeURIComponent(m[1])
   } catch {
     return undefined
   }
+  return summaryMarker(project) === m[0] ? project : undefined
 }
 
 /** The project a review's summary is keyed on: the reviewed project's root, or the repository
@@ -152,6 +156,8 @@ export interface RenderOptions {
   /** A sentence about the earlier blocking review this run leaves standing
    *  (see post-github.ts), shown under the headline. */
   priorBlockNote?: string
+  /** A sentence about an older summary this run leaves standing (see post-github.ts), shown under the headline. */
+  olderSummaryNote?: string
 }
 
 /**
@@ -214,6 +220,7 @@ function renderSummaryWith(env: VerdictEnvelope, opts: RenderOptions): string {
   if (opts.allowSilent !== false && isSilentClean(env)) return ""
   const lines: string[] = [summaryMarker(summaryProject(env)), "", `## ${verdictHeadline(env)}`, ""]
   if (opts.priorBlockNote) lines.push(`> ℹ️ ${opts.priorBlockNote}`, "")
+  if (opts.olderSummaryNote) lines.push(`> ℹ️ ${opts.olderSummaryNote}`, "")
   const projects = env.scope?.projects ?? []
   lines.push(...projectLines(projects))
   // In a multi-project review the banner names the lint-only projects when not every project is.
