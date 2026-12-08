@@ -1419,7 +1419,7 @@ function requestChars(fixedChars: number, messages: ModelMessage[]): number {
 }
 
 /** Reason for a run where a batch answered early to stay within its budget (fixed text). */
-const ANSWERED_EARLY = "answered early to stay within the token or tool-output budget"
+export const ANSWERED_EARLY = "answered early to stay within the token or tool-output budget"
 
 /** Which verifier a failure is reported for (failure.ts `AI_STAGE`). */
 type VerifierStage = "verifier" | "rule_verifier"

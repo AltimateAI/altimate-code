@@ -122,7 +122,7 @@ import { capabilityFor } from "./adapter-capabilities"
 
 /** Where an unusable `consumerColumnLists` entry is reported. */
 const REVIEW_POLICY_PATH = ".altimate/review.yml"
-import { type AiVerifyEvidence, inertEvidence } from "./ai-verify"
+import { ANSWERED_EARLY, type AiVerifyEvidence, inertEvidence } from "./ai-verify"
 import { type MacroCard, type ModelCard, attachContextCards } from "./ai-context-card"
 import { type AiSwitches, switchOn } from "./ai-switches"
 import { isAiOtherFile, isCiOrEnvFile } from "./ai-other-files"
@@ -2725,7 +2725,7 @@ function publicRuleVerifier(rv: RuleVerifierStatus, candidates: number, engineFa
   const count = (n: unknown) => (typeof n === "number" && Number.isInteger(n) && n >= 0 ? n : 0)
   const state = (["ok", "skipped", "timeout", "error", "budget"] as const).find((s) => s === rv?.state) ?? "error"
   const reason = {
-    ok: undefined,
+    ok: rv?.reason === ANSWERED_EARLY ? ANSWERED_EARLY : undefined,
     budget: "the budget left some batches no tool round; their findings are posted unverified",
     timeout: rv?.reason === RULE_VERIFIER_DEADLINE ? RULE_VERIFIER_DEADLINE : "the rule verifier timed out; rule findings are shown unverified",
     error: "the rule verifier failed; rule findings are shown unverified. See the job log.",
