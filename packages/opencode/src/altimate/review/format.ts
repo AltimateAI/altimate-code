@@ -68,8 +68,8 @@ const tokenCount = (t: AiTokens | undefined) => (t ? t.inputTotal + t.output : 0
 const fmtTokens = (n: number) => n.toLocaleString("en-US")
 
 /** The footer's token count: finder, verifier and rule verifier together, broken down when more
- *  than the finder spent tokens. A replayed run's finder tokens were spent by the earlier run:
- *  they are named, not counted. */
+ *  than one part is named. A replayed run's finder tokens were spent by the earlier run: they are
+ *  named, not counted. */
 function tokenFooter(env: VerdictEnvelope): string {
   const ai = env.ai
   if (!ai) return ""
@@ -83,7 +83,7 @@ function tokenFooter(env: VerdictEnvelope): string {
     ...(verifier ? [`verifier ${fmtTokens(verifier)}`] : []),
     ...(ruleVerifier ? [`rule verifier ${fmtTokens(ruleVerifier)}`] : []),
   ]
-  const breakdown = total === finder ? "" : ` (${parts.join(" · ")})`
+  const breakdown = parts.length > 1 ? ` (${parts.join(" · ")})` : ""
   return ` · tokens ${fmtTokens(total)}${breakdown}`
 }
 

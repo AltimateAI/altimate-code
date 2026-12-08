@@ -553,8 +553,17 @@ describe("footer token count", () => {
     expect(footer(env)).toContain("· tokens 13,418 (finder 4,612 · verifier 7,806 · rule verifier 1,000)</sub>")
   })
 
-  test("finder tokens alone: no breakdown", () => {
+  test("one part alone: no breakdown that repeats the total", () => {
     expect(footer(withAi({ state: "ok", tokens: usage(1_500, 300) }))).toContain("· tokens 1,800</sub>")
+    // Only the verifier spent tokens (the finder reported none).
+    expect(footer(withAi({ state: "ok", verifier: { state: "ok", tokens: usage(7_118, 688) } }))).toContain("· tokens 7,806</sub>")
+    const rv = { state: "ok" as const, tokens: usage(900, 100), turns: 1, toolCalls: 1, candidates: 1, sent: 1, reviewed: 1, withheld: 0 }
+    expect(footer(withAi({ state: "ok", ruleVerifier: rv }))).toContain("· tokens 1,000</sub>")
+  })
+
+  test("two parts: broken down", () => {
+    const env = withAi({ state: "ok", verifier: { state: "ok", tokens: usage(7_118, 688) }, tokens: usage(1_500, 300) })
+    expect(footer(env)).toContain("· tokens 9,606 (finder 1,800 · verifier 7,806)</sub>")
   })
 
   test("a replayed run counts only this run's verifier tokens and names the replayed finder", () => {
