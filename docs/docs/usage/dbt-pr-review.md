@@ -396,7 +396,9 @@ Re-pushing commits updates the same summary comment in place; fixed findings are
 dropped on the next run. Each dbt project keeps its own summary: when several
 workflows on one PR each review a different project (`--cwd` pointing at each),
 none overwrites another's. A project is the nearest directory at or above `--cwd`,
-inside the repository, that holds a `dbt_project.yml` or `dbt_project.yaml`. A summary
+inside the repository, that holds a `dbt_project.yml` or `dbt_project.yaml`; when there
+is none, it is the project that owns the `--manifest` file (the directory holding its
+`target/`), so `--cwd .` with `--manifest dbt/target/manifest.json` keys on `dbt`. A summary
 for a project below the repository root carries the marker
 `<!-- altimate-code-review project=<path> -->`, where `<path>` is the project's
 directory relative to the repository root, with `/` between directories and every
