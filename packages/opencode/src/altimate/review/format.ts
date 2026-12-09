@@ -98,8 +98,8 @@ export interface RenderOptions {
   /** A sentence about the earlier blocking review this run leaves standing
    *  (see post-github.ts), shown under the headline. */
   priorBlockNote?: string
-  /** Lead findings mapped to the line of the comment that carries them on the PR (for a reply in
-   *  an earlier comment's thread, see `aiThreadTargets`, the thread's line): their pointer names it.
+  /** Lead findings posted as a reply in an earlier comment's thread (see `aiThreadTargets`) mapped
+   *  to the thread's line: their pointer names it, and they stay pointers whatever their own line.
    *  Only leads: a finding folded into a lead keeps its own location, which may be on another file. */
   threadLine?: Map<string, number>
 }
@@ -254,7 +254,7 @@ function renderSummaryWith(env: VerdictEnvelope, opts: RenderOptions): string {
     opts.inline === false
       ? []
       : (opts.onPr
-          ? onPrPointers(env, opts.onPr, opts.commentable)
+          ? onPrPointers(env, opts.onPr, opts.commentable, opts.threadLine)
           : inlinePointers(env, opts.alreadyPosted ?? new Set(), opts.commentable, opts.outdated)
         ).filter((f) => !foldedWithOwnText(f, env.findings))
   const inlineIds = new Set(inline.map((f) => f.id))
@@ -1515,15 +1515,19 @@ function inlinePointers(
 }
 
 /** The pointers for findings on the PR as an inline comment or a reply (`onPr`): those
- *  inline-eligible on the diff, and those folded into a lead on the PR, whatever their own line. */
+ *  inline-eligible on the diff, and, whatever their own line, those posted as a reply (in
+ *  `threadLine`: shown through the thread) and those folded into a lead on the PR. */
 function onPrPointers(
   env: VerdictEnvelope,
   onPr: Set<string>,
   commentable?: Map<string, Set<number> | undefined>,
+  threadLine?: Map<string, number>,
 ): Finding[] {
   const posting = postingPolicy(env)
   return eligibleInOrder(env).filter(
-    (f) => onPr.has(f.id) && (inlineEligible(f, posting, commentable) || (!!f.groupedInto && onPr.has(f.groupedInto))),
+    (f) =>
+      onPr.has(f.id) &&
+      (inlineEligible(f, posting, commentable) || !!threadLine?.has(f.id) || (!!f.groupedInto && onPr.has(f.groupedInto))),
   )
 }
 
@@ -1553,12 +1557,14 @@ function sameAppliesLine(folded: Finding[]): string {
 /** One inline comment body. Titles and bodies go through `safeText` (model text through
  *  `plainText`), so PR text or model output can neither ping, inject HTML, nor forge the
  *  marker appended last. The flagged source line is never quoted: the comment sits on it. */
-function inlineBody(f: Finding, folded: Finding[] = [], reply = false): string {
+function inlineBody(f: Finding, folded: Finding[] = [], replyLine?: number): string {
+  const reply = replyLine !== undefined
   const ai = findingOrigin(f) === "ai"
   const title = ai ? plainText(clip(oneLine(f.title), INLINE_TITLE_MAX), true) : clipTitle(safeText(oneLine(f.title)), INLINE_TITLE_MAX)
   const parts = [`${SEVERITY_EMOJI[f.severity]} **${title}**`]
-  // A reply sits on its thread's line, not the finding's: it names the finding's own line.
-  if (reply) parts.unshift(`Also at ${codeSpan(`${ledgerPath(f.file)}:${f.startLine}`)}, next to this comment:`)
+  // A reply sits on its thread's line: when the finding's own line differs, it names that line.
+  if (reply && replyLine !== f.startLine)
+    parts.unshift(`Also at ${codeSpan(`${ledgerPath(f.file)}:${f.startLine}`)}, next to this comment:`)
   parts.push(ai ? plainText(clampBody(f.body)) : safeText(clampBody(f.body)))
   // The folded findings' locations are their own part, after the clamp, so a long body cannot cut them.
   if (folded.length) parts.push(sameAppliesLine(folded))
@@ -1570,11 +1576,11 @@ function inlineBody(f: Finding, folded: Finding[] = [], reply = false): string {
   return parts.join("\n\n")
 }
 
-/** The body of a reply posting `f` (and the findings folded into it) in an earlier comment's
- *  thread (see `aiThreadTargets`): the inline comment's text and markers, after a line naming
- *  where the finding is. */
-export function replyBody(f: Finding, folded: Finding[] = []): string {
-  return inlineBody(f, folded, true)
+/** The body of a reply posting `f` (and the findings folded into it) in the thread of an earlier
+ *  comment on `threadLine` (see `aiThreadTargets`): the inline comment's text and markers, after a
+ *  line naming where the finding is when that is not the thread's line. */
+export function replyBody(f: Finding, threadLine: number, folded: Finding[] = []): string {
+  return inlineBody(f, folded, threadLine)
 }
 
 /**

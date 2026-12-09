@@ -179,13 +179,14 @@ function ownState(login: string | undefined, reviewComments: ListedComment[], re
   // commit moved or removed it) no longer shows on the diff: its finding is posted again.
   const shown = reviewComments.filter((c) => c.user?.login === login && c.line !== null)
   const posted = postedFindingIds(shown.map((c) => c.body))
-  // The line each comment's lead finding shows on (a reply's is its thread's), for the summary
-  // pointers. Only the lead (its marker comes first): a folded finding keeps its own location,
-  // which may be on another file.
+  // The thread line each reply's lead finding shows on, for the summary pointers. Only replies:
+  // a new comment's pointer is its finding's own line (GitHub reports a multi-line suggestion's
+  // comment on its last line). Only the lead (its marker comes first): a folded finding keeps its
+  // own location, which may be on another file.
   const lines = new Map<string, number>()
   for (const c of shown) {
     const [lead] = postedFindingIds([c.body])
-    if (lead && typeof c.line === "number") lines.set(lead, c.line)
+    if (lead && typeof c.line === "number" && c.in_reply_to_id) lines.set(lead, c.line)
   }
   // Still on the PR, so still counted toward the inline budget.
   const outdated = postedFindingIds(
@@ -514,7 +515,7 @@ export async function postGitHubReview(
           repo,
           pull_number: prNumber,
           comment_id: thread.commentId,
-          body: replyBody(f, members.slice(1)),
+          body: replyBody(f, thread.line, members.slice(1)),
         })
         for (const x of members) landed.add(x.id)
         threadLine.set(f.id, thread.line)

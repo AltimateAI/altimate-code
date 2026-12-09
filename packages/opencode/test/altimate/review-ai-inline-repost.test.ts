@@ -3,6 +3,7 @@ import { buildEnvelope } from "../../src/altimate/review/verdict"
 import { makeFinding, type Finding } from "../../src/altimate/review/finding"
 import { FOLD_MAX, inlineComments, postedFindingIds, verdictHeadline } from "../../src/altimate/review/format"
 import { MAX_THREAD_PAGES, postGitHubReview } from "../../src/altimate/review/post-github"
+import { postOutcomeLine } from "../../src/cli/cmd/review"
 
 const BOT = "github-actions[bot]"
 const target = { token: "placeholder", owner: "o", repo: "r", prNumber: 7, botLogin: BOT }
@@ -52,7 +53,7 @@ const priorReview = (findings: Finding[]) => ({ id: 5, state: "COMMENTED", body:
 
 /** A stub GitHub client recording every write. `replyFails`/`reviewFails` make every reply or
  *  review call throw; `reviews` are the reviews already on the PR; `files` the PR's files (no
- *  patch: every line may take a comment); `resolved` the comment ids whose thread a maintainer
+ *  patch: every line may take a comment; `patches` gives some a patch); `resolved` the comment ids whose thread a maintainer
  *  resolved; `graphqlFails` makes the review-thread query throw. */
 function fakeClient(
   reviewComments: any[],
@@ -61,6 +62,7 @@ function fakeClient(
     reviewFails?: boolean
     reviews?: any[]
     files?: string[]
+    patches?: Record<string, string>
     resolved?: number[]
     graphqlFails?: boolean
   } = {},
@@ -96,7 +98,7 @@ function fakeClient(
       pulls: {
         listReviewComments: async () => reviewComments,
         listReviews: async () => opts.reviews ?? [],
-        listFiles: async () => (opts.files ?? [FILE]).map((filename) => ({ filename })),
+        listFiles: async () => (opts.files ?? [FILE]).map((filename) => ({ filename, patch: opts.patches?.[filename] })),
         get: async () => ({ data: { head: { sha: "abc" } } }),
         createReview: async (p: any) => {
           calls.push(["createReview", p])
@@ -137,6 +139,8 @@ describe("an AI finding next to an earlier AI comment of its category is a reply
     expect(c.replies()).toHaveLength(1)
     expect(c.replies()[0].comment_id).toBe(existing[0].id)
     expect(c.replies()[0].body).toContain(again.body)
+    // The reply sits on the finding's own line: no line naming where it is.
+    expect(c.replies()[0].body).not.toContain("Also at")
     expect(postedFindingIds([c.replies()[0].body])).toEqual(new Set([again.id]))
     expect(r.inlineReplied).toBe(1)
     // The summary lists the finding as a pointer to the thread, not in full: the reply carries the text.
@@ -500,5 +504,59 @@ describe("a finding folded into an earlier comment stays a pointer when its own 
     const inline = inlineSection(c.summary())
     expect(inline).toContain("- `models/m.sql:20` — ")
     expect(inline).toContain("- `models/b.sql:40` — ")
+  })
+})
+
+describe("summary pointers keep their line across runs", () => {
+  test("a rule finding with a multi-line suggestion points at its start line on every run", async () => {
+    const r = makeFinding({
+      severity: "warning",
+      category: "sql_correctness",
+      title: "m: NOT IN over a nullable column",
+      body: "the rule explanation.",
+      file: FILE,
+      startLine: 10,
+      endLine: 12,
+      tier: "inline",
+      evidence: { tool: "regex", result: {} },
+      suggestion: { startLine: 10, endLine: 12, replacement: "select 1\nfrom t\nwhere x" },
+    })
+    const first = fakeClient([])
+    await postGitHubReview(env([r]), target, first.octo)
+    expect(first.threads().map((x) => x.line)).toEqual([12])
+    expect(inlineSection(first.summary())).toContain("- `models/m.sql:10` — ")
+    // GitHub lists the comment on the suggestion's last line.
+    const listed = onPr([r])
+    expect(listed[0].line).toBe(12)
+    const second = fakeClient(listed)
+    await postGitHubReview(env([r]), target, second.octo)
+    expect(second.threads()).toHaveLength(0)
+    expect(inlineSection(second.summary())).toContain("- `models/m.sql:10` — ")
+    expect(second.summary()).not.toContain("models/m.sql:12")
+  })
+
+  // The reply sits on thread line 10; the finding's own line 13 is off the next run's patch (9-11).
+  for (const fresh of [false, true]) {
+    test(`a reply whose finding's own line left the diff stays a pointer${fresh ? " after a new comment lands" : ""}`, async () => {
+      const existing = onPr([ai(BEFORE, 10)])
+      const moved = ai(BEFORE, 13)
+      const first = fakeClient(existing)
+      await postGitHubReview(env([moved]), target, first.octo)
+      const [reply] = first.replies()
+      const listed = [...existing, { id: 903, in_reply_to_id: reply.comment_id, path: FILE, line: 10, body: reply.body, user: { login: BOT } }]
+      const findings = [moved, ...(fresh ? [ai("passthrough: unrelated", 9, { category: "join_risk" })] : [])]
+      const second = fakeClient(listed, { patches: { [FILE]: "@@ -9,3 +9,3 @@\n a\n b\n c" } })
+      await postGitHubReview(env(findings), target, second.octo)
+      expect(second.replies()).toHaveLength(0)
+      expect(second.threads().map((x) => x.line)).toEqual(fresh ? [9] : [])
+      expect(inlineSection(second.summary())).toContain("- `models/m.sql:10` — ")
+      expect(second.summary()).not.toContain("the full explanation of this problem")
+    })
+  }
+
+  test("when inline comments could not be posted, the outcome line does not claim every finding is listed in full", () => {
+    const line = postOutcomeLine({ inlineFellBack: true, reviewId: 1 }, "o/r#1")
+    expect(line).toContain("the summary lists their findings in full")
+    expect(line).not.toContain("every finding")
   })
 })

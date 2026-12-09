@@ -252,7 +252,7 @@ export function postOutcomeLine(r: PostResult, where: string): string {
   if (r.silent && !r.summaryWritten) return `Nothing posted to ${where} (clean run)`
   return (
     (r.silent ? `Updated the summary on ${where} (clean run; no review posted)` : `Posted review to ${where}`) +
-    (r.inlineFellBack ? " (inline comments could not be posted; the summary lists every finding in full)" : "") +
+    (r.inlineFellBack ? " (inline comments could not be posted; the summary lists their findings in full)" : "") +
     (r.inlineDropped ? ` (${r.inlineDropped} inline comment(s) on files without a known patch dropped; listed in full in the summary)` : "") +
     (r.inlineSkippedAsPosted ? ` (${r.inlineSkippedAsPosted} inline already on the PR)` : "") +
     (r.inlineReplied ? ` (${r.inlineReplied} inline posted as a reply in an earlier comment's thread)` : "") +
