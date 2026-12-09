@@ -29,6 +29,7 @@ import { reportFailure } from "./failure"
 import { projectLabel } from "./format"
 import { parseDbtProjectLayout } from "./compiled"
 import { aiLaneTimeoutMs } from "./ai-review"
+import { NO_TOOL_ROUND } from "./ai-verify"
 import { relativeToRoot, resolvedLayoutDirs, type ChangedFile } from "./diff-filter"
 
 /**
@@ -772,13 +773,16 @@ function sumTokens(vals: Array<AiStatus["tokens"]>): AiStatus["tokens"] {
     : undefined
 }
 
-/** Every project's verifier: the worst state (with its project's reason), summed usage and counters, all decisions. */
+/** Every project's verifier: the worst state (with the reason of the first project at that state
+ *  that has one, so an `ok` project's early-answer reason is kept whatever the project order),
+ *  summed usage and counters, all decisions. */
 function mergeVerifier(runs: Array<{ root: string; v: AiStatus["verifier"] }>): AiStatus["verifier"] {
   const present = runs.filter((r): r is { root: string; v: VerifierStatus } => r.v !== undefined)
   if (!present.length) return undefined
   if (present.length === 1) return present[0].v
   const vs = present.map((r) => r.v)
-  const worstRun = present.reduce((a, b) => (VERIFIER_STATE_RANK[b.v.state] > VERIFIER_STATE_RANK[a.v.state] ? b : a))
+  const worst = present.reduce((a, b) => (VERIFIER_STATE_RANK[b.v.state] > VERIFIER_STATE_RANK[a.v.state] ? b : a))
+  const worstRun = present.find((r) => r.v.state === worst.v.state && r.v.reason) ?? worst
   const dropped = vs.flatMap((v) => v.dropped ?? [])
   const decisions = vs.flatMap((v) => v.decisions ?? [])
   return {
@@ -815,12 +819,16 @@ function mergeNotPosted(lists: Array<AiStatus["notPosted"]>): AiStatus["notPoste
 type RuleVerifier = NonNullable<AiStatus["ruleVerifier"]>
 const RULE_VERIFIER_STATE_RANK: Record<RuleVerifier["state"], number> = { skipped: 0, ok: 1, budget: 2, timeout: 3, error: 4 }
 
-/** Every project's rule verifier: the worst state (its fixed reason), summed counts and usage, every
+/** Every project's rule verifier: the worst state with a fixed reason chosen whatever the project
+ *  order (`NO_TOOL_ROUND` when any project at that state has it, as in `ruleRun`; else the first
+ *  reason at that state, so an `ok` run keeps `ANSWERED_EARLY`), summed counts and usage, every
  *  verdict with its batch index offset by the batches of earlier projects. */
 function mergeRuleVerifier(runs: Array<AiStatus["ruleVerifier"]>): AiStatus["ruleVerifier"] {
   const rs = runs.filter((r): r is RuleVerifier => r !== undefined)
   if (rs.length <= 1) return rs[0]
-  const worstRun = rs.reduce((a, b) => (RULE_VERIFIER_STATE_RANK[b.state] > RULE_VERIFIER_STATE_RANK[a.state] ? b : a))
+  const worst = rs.reduce((a, b) => (RULE_VERIFIER_STATE_RANK[b.state] > RULE_VERIFIER_STATE_RANK[a.state] ? b : a))
+  const atWorst = rs.filter((r) => r.state === worst.state)
+  const worstRun = atWorst.find((r) => r.reason === NO_TOOL_ROUND) ?? atWorst.find((r) => r.reason) ?? worst
   let offset = 0
   const verdicts: NonNullable<RuleVerifier["verdicts"]> = []
   const batches: NonNullable<RuleVerifier["batches"]> = []

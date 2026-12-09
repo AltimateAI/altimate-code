@@ -25,7 +25,7 @@ import { buildEnvelope, isOutsideProjectReason, reviewIncomplete, signEnvelope, 
 import { makeFinding } from "../../src/altimate/review/finding"
 import { renderSummary, verdictHeadline } from "../../src/altimate/review/format"
 import { postGitHubReview } from "../../src/altimate/review/post-github"
-import { verifierPaths } from "../../src/altimate/review/ai-verify"
+import { ANSWERED_EARLY, ANSWERED_EARLY_PARTIAL, NO_TOOL_ROUND, verifierPaths } from "../../src/altimate/review/ai-verify"
 import { DEFAULT_REVIEW_CONFIG, resolveRubric } from "../../src/altimate/review/config"
 import { emitReviewRun } from "../../src/altimate/review/telemetry"
 import { Telemetry } from "../../src/altimate/telemetry"
@@ -1007,6 +1007,33 @@ describe("mergeProjectEnvelopes: combining rules", () => {
       ["m_a", "h_a"],
       ["m_b", "h_b"],
     ])
+  })
+
+  test("verifier reasons do not depend on project order: no tool round wins at budget, an early answer is kept at ok", () => {
+    const rv = (state: "ok" | "budget", reason?: string) => ({
+      state,
+      ...(reason ? { reason } : {}),
+      turns: 1,
+      toolCalls: 1,
+      candidates: 1,
+      sent: 1,
+      reviewed: 1,
+      withheld: 0,
+    })
+    const v = (state: "ok" | "budget", reason?: string) => ({ state, ...(reason ? { reason } : {}) })
+    const mk = (root: string, r: ReturnType<typeof rv>, ver: ReturnType<typeof v>) =>
+      env(root, { ai: { state: "ok", calls: 1, ruleVerifier: r, verifier: ver } })
+    const both = (a: VerdictEnvelope, b: VerdictEnvelope) =>
+      [
+        [{ root: "a", paths: [], env: a }, { root: "b", paths: [], env: b }],
+        [{ root: "b", paths: [], env: b }, { root: "a", paths: [], env: a }],
+      ].map((runs) => mergeProjectEnvelopes(runs).ai)
+    for (const ai of both(mk("a", rv("budget", ANSWERED_EARLY_PARTIAL), v("ok")), mk("b", rv("budget", NO_TOOL_ROUND), v("ok"))))
+      expect(ai?.ruleVerifier).toMatchObject({ state: "budget", reason: NO_TOOL_ROUND })
+    for (const ai of both(mk("a", rv("ok"), v("ok")), mk("b", rv("ok", ANSWERED_EARLY), v("ok", ANSWERED_EARLY)))) {
+      expect(ai?.ruleVerifier).toMatchObject({ state: "ok", reason: ANSWERED_EARLY })
+      expect(ai?.verifier).toMatchObject({ state: "ok", reason: `\`b\`: ${ANSWERED_EARLY}` })
+    }
   })
 
   test("assignment: the deepest base project, a base resource path, a new project, and both sides of a cross-project move", () => {
