@@ -229,8 +229,13 @@ type ThreadPage = {
   }
 }
 
+/** Most pages of review threads read (100 threads each). */
+export const MAX_THREAD_PAGES = 50
+
 /** The ids of the comments that start a review thread no one resolved. REST does not report
- *  resolution, so this reads GraphQL. Undefined when the threads cannot be read. */
+ *  resolution, so this reads GraphQL. Undefined when the threads cannot be read. Past
+ *  MAX_THREAD_PAGES, or when a page repeats its cursor, reading stops: the threads not read are
+ *  left out, so they take no reply. */
 async function unresolvedThreadRoots(
   octo: Octokit,
   owner: string,
@@ -238,9 +243,14 @@ async function unresolvedThreadRoots(
   number: number,
 ): Promise<Set<number> | undefined> {
   const out = new Set<number>()
+  const seen = new Set<string>()
   try {
     let cursor: string | null = null
-    do {
+    for (let pages = 0; ; pages++) {
+      if (pages === MAX_THREAD_PAGES) {
+        postFailure("graphql.reviewThreads", new Error(`stopped after ${MAX_THREAD_PAGES} pages of review threads`))
+        break
+      }
       const page: ThreadPage = await octo.graphql<ThreadPage>(REVIEW_THREADS_QUERY, { owner, repo, number, cursor })
       const threads = page.repository?.pullRequest?.reviewThreads
       if (!threads) throw new Error("no review threads in the response")
@@ -249,7 +259,13 @@ async function unresolvedThreadRoots(
         if (t && t.isResolved === false && typeof id === "number") out.add(id)
       }
       cursor = threads.pageInfo?.hasNextPage ? (threads.pageInfo.endCursor ?? null) : null
-    } while (cursor)
+      if (!cursor) break
+      if (seen.has(cursor)) {
+        postFailure("graphql.reviewThreads", new Error("review thread cursor repeated"))
+        break
+      }
+      seen.add(cursor)
+    }
   } catch (e) {
     postFailure("graphql.reviewThreads", e)
     return undefined

@@ -2,7 +2,7 @@ import { describe, test, expect } from "bun:test"
 import { buildEnvelope } from "../../src/altimate/review/verdict"
 import { makeFinding, type Finding } from "../../src/altimate/review/finding"
 import { FOLD_MAX, inlineComments, postedFindingIds, verdictHeadline } from "../../src/altimate/review/format"
-import { postGitHubReview } from "../../src/altimate/review/post-github"
+import { MAX_THREAD_PAGES, postGitHubReview } from "../../src/altimate/review/post-github"
 
 const BOT = "github-actions[bot]"
 const target = { token: "placeholder", owner: "o", repo: "r", prNumber: 7, botLogin: BOT }
@@ -421,5 +421,84 @@ describe("a thread a maintainer resolved never takes a reply", () => {
     expect(cursors).toEqual([null, "c1"])
     // The thread on the second page is resolved: no reply.
     expect(c.replies()).toHaveLength(0)
+  })
+
+  test("a page that repeats its cursor ends the reading", async () => {
+    const existing = onPr([ai(BEFORE, 10)])
+    const c = fakeClient(existing)
+    const cursors: any[] = []
+    c.octo.graphql = async (_q: string, vars: any) => {
+      cursors.push(vars.cursor)
+      const nodes = cursors.length === 1 ? [{ isResolved: false, comments: { nodes: [{ databaseId: existing[0].id }] } }] : []
+      return { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: true, endCursor: "same" }, nodes } } } }
+    }
+    await postGitHubReview(env([ai(AFTER, 11)]), target, c.octo)
+    expect(cursors).toEqual([null, "same"])
+    // The thread read before the repeat is unresolved: it takes the reply.
+    expect(c.replies().map((x) => x.comment_id)).toEqual([existing[0].id])
+  })
+
+  test(`reading stops after ${MAX_THREAD_PAGES} pages; a thread not read takes no reply`, async () => {
+    const c = fakeClient(onPr([ai(BEFORE, 10)]))
+    let calls = 0
+    c.octo.graphql = async () => {
+      calls++
+      return { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: true, endCursor: `c${calls}` }, nodes: [] } } } }
+    }
+    await postGitHubReview(env([ai(AFTER, 11)]), target, c.octo)
+    expect(calls).toBe(MAX_THREAD_PAGES)
+    expect(c.replies()).toHaveLength(0)
+    expect(c.threads().map((x) => x.line)).toEqual([11])
+  })
+})
+
+describe("a finding folded into an earlier comment stays a pointer when its own line leaves the diff", () => {
+  const B_FILE = "models/b.sql"
+  /** A rule finding (deterministic, not AI) at `file:line`. */
+  const rule = (title: string, file: string, line: number, over: Partial<Parameters<typeof makeFinding>[0]> = {}) =>
+    makeFinding({
+      severity: "warning",
+      category: "sql_correctness",
+      title,
+      body: "the shared explanation of this rule finding.",
+      file,
+      startLine: line,
+      endLine: line,
+      tier: "inline",
+      evidence: { tool: "regex", result: {} },
+      ruleKey: `rule:${title}`,
+      ...over,
+    })
+
+  test("rule findings: after a new comment lands, the folded finding on a file out of the diff is a pointer", async () => {
+    const lead = rule("m: lead", FILE, 3)
+    const folded = rule("b: folded", B_FILE, 40, { groupedInto: lead.id })
+    // The earlier run posted the lead with the folded finding in its "same applies to" line.
+    const existing = onPr([lead, folded])
+    expect(postedFindingIds([existing[0].body])).toEqual(new Set([lead.id, folded.id]))
+    const fresh = rule("m: new", FILE, 5, { body: "another explanation." })
+    // b.sql is no longer in the PR's files: its line is not on the diff.
+    const c = fakeClient(existing, { files: [FILE] })
+    const r = await postGitHubReview(env([lead, folded, fresh]), target, c.octo)
+    expect(r.reviewId).toBe(9)
+    expect(c.threads().map((x) => x.line)).toEqual([5])
+    const inline = inlineSection(c.summary())
+    expect(inline).toContain("- `models/m.sql:5` — ")
+    expect(inline).toContain("- `models/b.sql:40` — ")
+  })
+
+  test("after a reply, with the review skipped, the folded finding on a file out of the diff is a pointer", async () => {
+    const lead = ai("passthrough: lead", 3, { category: "join_risk" })
+    const folded = ai("passthrough: folded", 40, { category: "join_risk", file: B_FILE, model: "b", groupedInto: lead.id, body: lead.body })
+    const existing = onPr([lead, folded, ai(BEFORE, 20)])
+    const again = ai(AFTER, 20)
+    const findings = [lead, folded, again]
+    const c = fakeClient(existing, { files: [FILE], reviews: [priorReview(findings)] })
+    const r = await postGitHubReview(env(findings), target, c.octo)
+    expect(r.reviewSkipped).toBe(true)
+    expect(r.inlineReplied).toBe(1)
+    const inline = inlineSection(c.summary())
+    expect(inline).toContain("- `models/m.sql:20` — ")
+    expect(inline).toContain("- `models/b.sql:40` — ")
   })
 })
