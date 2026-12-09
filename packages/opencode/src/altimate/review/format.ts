@@ -99,7 +99,7 @@ export interface RenderOptions {
    *  (see post-github.ts), shown under the headline. */
   priorBlockNote?: string
   /** Lead findings posted as a reply in an earlier comment's thread (see `aiThreadTargets`) mapped
-   *  to the thread's line: their pointer names it, and they stay pointers whatever their own line.
+   *  to the thread's line (see `pointerLine`); they stay pointers whatever their own line.
    *  Only leads: a finding folded into a lead keeps its own location, which may be on another file. */
   threadLine?: Map<string, number>
 }
@@ -265,7 +265,7 @@ function renderSummaryWith(env: VerdictEnvelope, opts: RenderOptions): string {
       `### Inline (${inline.length})`,
       "",
       ...inline.map(
-        (f) => `- ${codeSpan(`${ledgerPath(f.file)}:${opts.threadLine?.get(f.id) ?? f.startLine}`)} — ${titleLine(f, f.title, BULLET_TITLE_MAX)}`,
+        (f) => `- ${codeSpan(`${ledgerPath(f.file)}:${pointerLine(f, opts.threadLine)}`)} — ${titleLine(f, f.title, BULLET_TITLE_MAX)}`,
       ),
       "",
     )
@@ -1531,6 +1531,13 @@ function onPrPointers(
   )
 }
 
+/** The line a pointer names: a reply's thread line, unless the finding's comment would sit on that
+ *  line anyway (a suggestion's comment sits on its last line), then the finding's start line. */
+function pointerLine(f: Finding, threadLine?: Map<string, number>): number {
+  const t = threadLine?.get(f.id)
+  return t !== undefined && t !== commentLine(f) ? t : f.startLine!
+}
+
 /** A finding folded into a lead (`groupedInto`) whose own body differs from the lead's (other
  *  names, a merged repeat): the lead lists only its location, so the summary shows it in full. */
 function foldedWithOwnText(f: Finding, findings: Finding[]): boolean {
@@ -1562,8 +1569,9 @@ function inlineBody(f: Finding, folded: Finding[] = [], replyLine?: number): str
   const ai = findingOrigin(f) === "ai"
   const title = ai ? plainText(clip(oneLine(f.title), INLINE_TITLE_MAX), true) : clipTitle(safeText(oneLine(f.title)), INLINE_TITLE_MAX)
   const parts = [`${SEVERITY_EMOJI[f.severity]} **${title}**`]
-  // A reply sits on its thread's line: when the finding's own line differs, it names that line.
-  if (reply && replyLine !== f.startLine)
+  // A reply sits on its thread's line: when the finding's comment would sit elsewhere, it names
+  // the finding's start line.
+  if (reply && replyLine !== commentLine(f))
     parts.unshift(`Also at ${codeSpan(`${ledgerPath(f.file)}:${f.startLine}`)}, next to this comment:`)
   parts.push(ai ? plainText(clampBody(f.body)) : safeText(clampBody(f.body)))
   // The folded findings' locations are their own part, after the clamp, so a long body cannot cut them.
@@ -1578,7 +1586,7 @@ function inlineBody(f: Finding, folded: Finding[] = [], replyLine?: number): str
 
 /** The body of a reply posting `f` (and the findings folded into it) in the thread of an earlier
  *  comment on `threadLine` (see `aiThreadTargets`): the inline comment's text and markers, after a
- *  line naming where the finding is when that is not the thread's line. */
+ *  line naming where the finding is when its comment would not sit on the thread's line. */
 export function replyBody(f: Finding, threadLine: number, folded: Finding[] = []): string {
   return inlineBody(f, folded, threadLine)
 }

@@ -560,3 +560,49 @@ describe("summary pointers keep their line across runs", () => {
     expect(line).not.toContain("every finding")
   })
 })
+
+describe("a reply whose comment would sit on the thread's line reads as if posted there", () => {
+  const sug = (title: string) =>
+    ai(title, 10, { endLine: 12, suggestion: { startLine: 10, endLine: 12, replacement: "select 1\nfrom t\nwhere x" } })
+
+  test("a reworded finding with the same suggestion range: no prefix, pointer at its start line, on this and later runs", async () => {
+    const before = sug(BEFORE)
+    const first = fakeClient([])
+    await postGitHubReview(env([before]), target, first.octo)
+    expect(inlineSection(first.summary())).toContain("- `models/m.sql:10` — ")
+    // GitHub lists the root comment on the suggestion's last line.
+    const existing = onPr([before])
+    expect(existing[0].line).toBe(12)
+    const again = sug(AFTER)
+    const second = fakeClient(existing)
+    await postGitHubReview(env([again]), target, second.octo)
+    expect(second.replies().map((x) => x.comment_id)).toEqual([existing[0].id])
+    expect(second.replies()[0].body).not.toContain("Also at")
+    expect(inlineSection(second.summary())).toContain("- `models/m.sql:10` — ")
+    expect(second.summary()).not.toContain("models/m.sql:12")
+    // A later run reads the reply back on the thread's GitHub line.
+    const listed = [...existing, { id: 904, in_reply_to_id: existing[0].id, path: FILE, line: 12, body: second.replies()[0].body, user: { login: BOT } }]
+    const third = fakeClient(listed)
+    await postGitHubReview(env([again]), target, third.octo)
+    expect(third.replies()).toHaveLength(0)
+    expect(inlineSection(third.summary())).toContain("- `models/m.sql:10` — ")
+    expect(third.summary()).not.toContain("models/m.sql:12")
+  })
+
+  test("a finding without a suggestion starting on the root's line: no prefix, points at that line", async () => {
+    const existing = onPr([sug(BEFORE)])
+    const c = fakeClient(existing)
+    await postGitHubReview(env([ai(AFTER, 12)]), target, c.octo)
+    expect(c.replies()).toHaveLength(1)
+    expect(c.replies()[0].body).not.toContain("Also at")
+    expect(inlineSection(c.summary())).toContain("- `models/m.sql:12` — ")
+  })
+
+  test("a finding moved off the root's line keeps the prefix and points at the thread", async () => {
+    const existing = onPr([sug(BEFORE)])
+    const c = fakeClient(existing)
+    await postGitHubReview(env([ai(AFTER, 14)]), target, c.octo)
+    expect(c.replies()[0].body).toContain("Also at `models/m.sql:14`, next to this comment:")
+    expect(inlineSection(c.summary())).toContain("- `models/m.sql:12` — ")
+  })
+})
