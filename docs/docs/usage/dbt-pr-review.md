@@ -406,8 +406,8 @@ one summary marked `<!-- altimate-code-review project=/ -->`; a run that finds n
 project file uses it too.
 
 Upgrading from a version that wrote the bare `<!-- altimate-code-review -->` marker
-for every project: this version never writes the bare marker, so a summary that
-starts with it was posted by an older release.
+for every project: this version's dbt PR review never writes the bare marker on
+GitHub, so a summary that starts with it was posted by an older release.
 
 - A repository-root or `--all-projects` run updates its own `project=/` summary. If it
   has none, it takes over one bare-marker summary from its own account, even if an

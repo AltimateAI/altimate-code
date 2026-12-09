@@ -15,7 +15,8 @@ import {
  */
 
 /** The bare summary marker. Releases before per-project summaries wrote it for every project;
- *  this one writes it nowhere, so a summary that starts with it is an older release's. */
+ *  this release's dbt PR review never writes it (the GitLab merge-request review still does, on
+ *  GitLab), so a GitHub summary that starts with it is an older release's. */
 export const REVIEW_MARKER = "<!-- altimate-code-review -->"
 
 /** Summary marker of the repository-root project, and of a multi-project run. `/` cannot be the
