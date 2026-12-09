@@ -418,7 +418,11 @@ describe("the fact queries", () => {
   test("a bounce that starts just before the window's end is read whole and counted on the last day", () => {
     // Events are read up to 60 seconds past the end, as late as a second resume can fall; a bounce counts only
     // when its first resume lies in the window.
-    expect(SNOWFLAKE_RESTART_FACTS_SQL).toContain("AND TIMESTAMP < DATEADD(second, 60, TO_TIMESTAMP_TZ(?")
+    // The read reaches at least as far past the end as the longest gap a bounce can have.
+    const lookahead = Number(/AND TIMESTAMP < DATEADD\(second, (\d+), TO_TIMESTAMP_TZ\(\?/.exec(SNOWFLAKE_RESTART_FACTS_SQL)?.[1])
+    const longestGap = Number(/DATEDIFF\('millisecond', ts, t4\) < (\d+)/.exec(SNOWFLAKE_RESTART_FACTS_SQL)?.[1])
+    expect(lookahead * 1000).toBeGreaterThanOrEqual(longestGap)
+    expect(longestGap).toBe(60000)
     expect(SNOWFLAKE_RESTART_FACTS_SQL).toContain("TIMESTAMP < TO_TIMESTAMP_TZ(? || ' 00:00:00 +0000', 'YYYY-MM-DD HH24:MI:SS TZHTZM') AS in_window")
   })
 })

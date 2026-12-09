@@ -141,6 +141,9 @@ SELECT warehouse_id, warehouse_name, cluster_number,
 FROM per_period GROUP BY 1, 2, 3, 4, 5 ORDER BY 2, 3, 4, 5
 `
 
+/** A bounce's two resumes fall under this many seconds apart; the restart read extends this far past the window. */
+export const BOUNCE_MAX_SECONDS = 60
+
 /**
  * Per warehouse and day: how many times it resumed, suspended and resumed again less than a minute after
  * the first resume, by the whole seconds elapsed between the two resumes. The event log
@@ -154,7 +157,7 @@ WITH e AS (
          TO_TIMESTAMP_NTZ(CONVERT_TIMEZONE('UTC', TIMESTAMP)) AS ts, EVENT_NAME AS event_name,
          TIMESTAMP < ${WINDOW_END} AS in_window
   FROM SNOWFLAKE.ACCOUNT_USAGE.WAREHOUSE_EVENTS_HISTORY
-  WHERE TIMESTAMP >= DATEADD(day, -7, ${WINDOW_END}) AND TIMESTAMP < DATEADD(second, 60, ${WINDOW_END})
+  WHERE TIMESTAMP >= DATEADD(day, -7, ${WINDOW_END}) AND TIMESTAMP < DATEADD(second, ${BOUNCE_MAX_SECONDS}, ${WINDOW_END})
     AND EVENT_NAME IN ('RESUME_WAREHOUSE', 'SUSPEND_WAREHOUSE', 'WAREHOUSE_CONSISTENT')
 ),
 s AS (
@@ -172,7 +175,7 @@ SELECT warehouse_id, warehouse_name, TO_VARCHAR(ts::DATE, 'YYYY-MM-DD') AS day,
 FROM s
 WHERE event_name = 'RESUME_WAREHOUSE' AND in_window AND n1 = 'WAREHOUSE_CONSISTENT' AND n2 = 'SUSPEND_WAREHOUSE'
   AND n3 = 'WAREHOUSE_CONSISTENT' AND n4 = 'RESUME_WAREHOUSE'
-  AND DATEDIFF('millisecond', ts, t4) < 60000
+  AND DATEDIFF('millisecond', ts, t4) < ${BOUNCE_MAX_SECONDS * 1000}
 GROUP BY 1, 2, 3, 4 ORDER BY 2, 3, 4
 `
 
@@ -667,10 +670,8 @@ export async function snowflakeSavings(
     // Read after the usage queries: only the price needs it, and a slow or unreadable rate sheet must not
     // cost a usage query its time. Most accounts cannot read it (it needs organization access); list price
     // stands in.
-    const rate = await read("credit rate", SNOWFLAKE_RATE_SQL).then(({ rows, cut }) => {
-      if (cut) limited.push("credit rate")
-      return rows
-    }, (e) => {
+    // The rate query returns one row, so it is never cut.
+    const rate = await read("credit rate", SNOWFLAKE_RATE_SQL).then(({ rows }) => rows, (e) => {
       if (signal?.aborted) throw e
       // An unreadable rate sheet is ordinary; a lookup the time limit stopped, or that may still be
       // running, is named, so the list price is not passed off as an unreadable rate sheet.
