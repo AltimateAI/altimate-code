@@ -19,9 +19,11 @@ export const V2Command = effectCmd({
       const all = (yield* catalog.provider.all()).sort((a, b) => a.id.localeCompare(b.id))
       const result = {
         providers,
-        default: catalog.model
+        // altimate_change start — upstream_fix: run the Effect; unrun, it was serialised as an Effect object
+        default: yield* catalog.model
           .default()
           .pipe(Effect.map(Option.map((item) => item.id)), Effect.map(Option.getOrUndefined)),
+        // altimate_change end
         small: Object.fromEntries(
           yield* Effect.all(
             all.map((provider) =>

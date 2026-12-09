@@ -153,6 +153,7 @@ function workspaceUseFields(sessionID: string, turn: number) {
 }
 // altimate_change end
 import { TraceContext } from "@/altimate/observability/trace-context" // altimate_change — client trace per turn
+import { errorKind, errorShape, logSmallModelFailure } from "@/altimate/debug/small-model-log" // altimate_change — small-model failures in opencode.log
 import * as OnboardingTelemetry from "@/altimate/telemetry/onboarding" // altimate_change — onboarding funnel
 import * as WorkspaceFirstEvents from "@/altimate/workspace/first-events" // altimate_change — a workspace's first prompt and job
 // altimate_change start — keyless public Zen predicate (flat module)
@@ -1559,6 +1560,7 @@ export namespace SessionPrompt {
           // altimate_change start — keep nudge delivery scoped to this prompt generation
           nudgeGeneration,
           // altimate_change end
+          workspaceId: turnWorkspace.workspace_id, // altimate_change — this turn's workspace, named explicitly
           // altimate_change start — reuse the one-pass full history hydration for the ledger
           unfilteredMessages: unfilteredCompactionHistory,
           // altimate_change end
@@ -1837,6 +1839,7 @@ export namespace SessionPrompt {
         // altimate_change start — keep nudge delivery scoped to this prompt generation
         nudgeGeneration,
         // altimate_change end
+        workspaceId: turnWorkspace.workspace_id, // altimate_change — this turn's workspace, named explicitly
       })
       using _ = defer(() => InstructionPrompt.clear(processor.message.id))
 
@@ -5126,6 +5129,19 @@ NOTE: At any point in time through this workflow you should feel free to ask the
         attempt,
         providerID,
         modelID,
+      })
+      // The line above reaches stderr only with print-logs on; this one reaches opencode.log, which
+      // `debug bundle` reads. Class and status only, no message text.
+      // `errorShape` is the one rule for both small-model calls (it also reads an in-band `data.statusCode`).
+      const shape = errorShape(err)
+      logSmallModelFailure({
+        purpose: "title",
+        providerID,
+        modelID,
+        errorType: shape.errorType,
+        errorClass: errorKind(shape.status ?? described.status, Telemetry.classifyError(described.message)),
+        status: shape.status ?? described.status,
+        attempt,
       })
       Telemetry.track({
         type: "title_generation_failed",

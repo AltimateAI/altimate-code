@@ -3655,4 +3655,20 @@ describe("saved login", () => {
       corrupt.mockRestore()
     }
   })
+
+  test("a blank field in the credentials file is signed out; a file that does not parse is still an error", async () => {
+    const file = AltimateApi.credentialsPath()
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    try {
+      for (const field of ["altimateUrl", "altimateInstanceName", "altimateApiKey"]) {
+        const login = { altimateUrl: "https://api.acme.example", altimateInstanceName: "acme", altimateApiKey: "fake-key" }
+        fs.writeFileSync(file, JSON.stringify({ ...login, [field]: "" }))
+        expect(await backend.backendConfig()).toBeNull()
+      }
+      fs.writeFileSync(file, "{ not json")
+      await expect(backend.backendConfig()).rejects.toThrow("Could not read your Altimate login")
+    } finally {
+      fs.rmSync(file, { force: true })
+    }
+  })
 })

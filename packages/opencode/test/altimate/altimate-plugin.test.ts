@@ -101,6 +101,25 @@ describe("buildCliContext", () => {
       expect(ctx["v"]).toBe(1)
     })
 
+    test("omits machine_id when DO_NOT_TRACK=1", async () => {
+      delete process.env.ALTIMATE_TELEMETRY_DISABLED
+      const saved = process.env.DO_NOT_TRACK
+      process.env.DO_NOT_TRACK = "1"
+      try {
+        await using dir = await tmpdir()
+        const idPath = path.join(dir.path, "machine-id")
+        fs.writeFileSync(idPath, VALID_UUID, "utf8")
+
+        const encoded = await buildCliContext(idPath)
+        const ctx = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8")) as Record<string, unknown>
+
+        expect(Object.prototype.hasOwnProperty.call(ctx, "machine_id")).toBe(false)
+      } finally {
+        if (saved === undefined) delete process.env.DO_NOT_TRACK
+        else process.env.DO_NOT_TRACK = saved
+      }
+    })
+
     test("omits machine_id when config.telemetry.disabled is set", async () => {
       delete process.env.ALTIMATE_TELEMETRY_DISABLED
       cfg.mockImplementation((async () => ({ telemetry: { disabled: true } })) as never)

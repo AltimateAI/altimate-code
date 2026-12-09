@@ -32,6 +32,9 @@ import type { AttachSnapshot } from "../../../src/altimate/workspace/attach-snap
 import { Telemetry } from "../../../src/altimate/telemetry"
 import { log } from "../../../src/altimate/workspace/engine-seams"
 import { DATAMATE_KEY } from "../../../src/altimate/datamate-transport"
+import { AltimateApi } from "../../../src/altimate/api/client"
+import { mkdirSync, rmSync, writeFileSync } from "node:fs"
+import path from "node:path"
 
 const DIR = "/tmp/analytics"
 const ORIGINAL_FLAG = process.env.ALTIMATE_DISABLE_WORKSPACE
@@ -1358,5 +1361,95 @@ describe("telemetry — the attach", () => {
     expect(errors[0]).toEqual(expect.objectContaining({ stage: "attach" }))
     expect(String(errors[0].message)).toContain("probe exploded")
     expect(String(errors[0].message)).not.toContain("/home/someone")
+  })
+})
+
+describe("a blank field in altimate.json — signed out, not an unreadable link", () => {
+  // The real binding read, against a credentials file under the test home.
+  const credsFile = () => AltimateApi.credentialsPath()
+  const writeCreds = (content: string) => {
+    mkdirSync(path.dirname(credsFile()), { recursive: true })
+    writeFileSync(credsFile(), content)
+  }
+  const creds = (overrides: Record<string, string>) =>
+    JSON.stringify({
+      altimateUrl: "https://api.acme.example",
+      altimateInstanceName: "acme",
+      altimateApiKey: "fake-key",
+      ...overrides,
+    })
+  const realRead = () => {
+    delete syncInternals.resolveBinding
+  }
+  afterEach(() => {
+    rmSync(credsFile(), { force: true })
+    delete process.env.TEST_BLANK_CRED
+  })
+
+  for (const field of ["altimateUrl", "altimateInstanceName", "altimateApiKey"]) {
+    test(`a blank ${field} reads as unbound, with no refusal announced`, async () => {
+      const h = install({ mcp: { datamate: HOSTED_ENTRY } })
+      realRead()
+      writeCreds(creds({ [field]: " " }))
+      await syncInternals.config!.get()
+      await beforeTurn("s1")
+      expect(settledOutcome("s1")).toEqual({ kind: "unbound" })
+      expect(h.toasts).toEqual([])
+      expect(h.lines).toEqual([])
+      // Left as an unbound directory leaves it: the user's own entry is untouched.
+      expect(h.config.mcp).toEqual({ datamate: HOSTED_ENTRY })
+      expect(h.removes).toBe(0)
+      expect(managedWorkspace()).toBeNull()
+    })
+  }
+
+  test("a field blank after ${env:…} resolution reads as unbound", async () => {
+    const h = install({})
+    realRead()
+    process.env.TEST_BLANK_CRED = ""
+    writeCreds(creds({ altimateApiKey: "${env:TEST_BLANK_CRED}" }))
+    await beforeTurn("s1")
+    expect(settledOutcome("s1")).toEqual({ kind: "unbound" })
+    expect(h.toasts).toEqual([])
+  })
+
+  test("blanking a field while attached releases the key without a refusal", async () => {
+    const h = install({})
+    await beforeTurn("s1")
+    expect(settledOutcome("s1")?.kind).toBe("attached")
+    realRead()
+    writeCreds(creds({ altimateInstanceName: "" }))
+    await beforeTurn("s1")
+    expect(settledOutcome("s1")).toEqual({ kind: "unbound" })
+    expect(h.removes).toBe(1)
+    expect(managedWorkspace()).toBeNull()
+    expect(h.toasts.map((t) => t.title)).not.toContain('Workspace "analytics": link could not be read')
+  })
+
+  test("a credentials file that does not parse still fails closed", async () => {
+    const h = install({})
+    realRead()
+    writeCreds("{ not json")
+    await beforeTurn("s1")
+    expect(settledOutcome("s1")).toEqual({ kind: "connect-failed", error: "the workspace link could not be read" })
+    expect(h.toasts.map((t) => t.title)).toEqual(["Workspace link could not be read"])
+  })
+
+  test("an unset ${env:…} variable still fails closed", async () => {
+    const h = install({})
+    realRead()
+    writeCreds(creds({ altimateApiKey: "${env:TEST_BLANK_CRED}" }))
+    await beforeTurn("s1")
+    expect(settledOutcome("s1")?.kind).toBe("connect-failed")
+    expect(h.toasts.map((t) => t.title)).toEqual(["Workspace link could not be read"])
+  })
+
+  test("a blank field next to another schema fault still fails closed", async () => {
+    const h = install({})
+    realRead()
+    writeCreds(JSON.stringify({ altimateUrl: "https://api.acme.example", altimateInstanceName: "", altimateApiKey: 7 }))
+    await beforeTurn("s1")
+    expect(settledOutcome("s1")?.kind).toBe("connect-failed")
+    expect(h.toasts).toHaveLength(1)
   })
 })

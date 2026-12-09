@@ -3,6 +3,9 @@ import { hideBin } from "yargs/helpers"
 // altimate_change start - stdin tool arguments
 import { foldStdinArgs } from "./altimate/tool-cli/argv"
 // altimate_change end
+// altimate_change start — core's models loader reads the catalogue this build already ships
+import "./altimate/models-snapshot-host"
+// altimate_change end
 import { RunCommand } from "./cli/cmd/run"
 import { GenerateCommand } from "./cli/cmd/generate"
 import { ConsoleCommand } from "./cli/cmd/account"
@@ -207,7 +210,12 @@ let cli = yargs(args)
       // The altimate log shim read its level when it was imported, before this ran.
       AltimateLog.setLevel("DEBUG")
     }
-    logStartup(InstallationVersion, { thread: "main", command: CLI_COMMAND_NAMES.has(firstPositional) ? firstPositional : "tui" })
+    // `launch` is the id this launch's telemetry events carry, so `debug bundle` can name it for support.
+    logStartup(InstallationVersion, {
+      thread: "main",
+      command: CLI_COMMAND_NAMES.has(firstPositional) ? firstPositional : "tui",
+      launch: Telemetry.launchId(),
+    })
     // `debug bundle --no-network` promises no network access; telemetry would send its events.
     // Any form of "no network" counts (`--no-network`, `--network=false`, `--network false`), as parsed by yargs.
     const noNetwork = firstPositional === "debug" && (opts as { network?: unknown }).network === false

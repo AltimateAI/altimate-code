@@ -28,10 +28,11 @@ import { format } from "node:util"
 import { xdgData } from "xdg-basedir"
 
 // Compute the log dir inline (no heavy imports that might log before the redirect is up).
-// Mirrors @opencode-ai/core/global Path.log: <xdgData>/opencode/log.
+// Mirrors @opencode-ai/core/global Path.log: <xdgData>/altimate-code/log (the fork's app name; `opencode`
+// left these files outside the folder `debug bundle` and support look in).
 function logFilePath(): string {
   const base = xdgData ?? path.join(os.homedir(), ".local", "share")
-  const dir = path.join(base, "opencode", "log")
+  const dir = path.join(base, "altimate-code", "log")
   fs.mkdirSync(dir, { recursive: true })
   return path.join(dir, `tui-worker-${process.pid}.log`)
 }
