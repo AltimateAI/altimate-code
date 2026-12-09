@@ -100,7 +100,8 @@ export interface PostResult {
    *  (the summary comment was updated). */
   reviewSkipped?: boolean
   /** True when a clean run under `silentWhenClean` posted no review (and no
-   *  summary, unless one from an earlier run needed replacing). Implies `reviewSkipped`. */
+   *  summary, unless one from an earlier run needed replacing, or the run created its project's
+   *  first summary next to an older release's bare-marker summary). Implies `reviewSkipped`. */
   silent?: boolean
   /** True when this tool's own latest decisive review on the PR requested
    *  changes, so that request still stands; the summary says so. */
@@ -191,7 +192,7 @@ const BLOCK_MAY_STAND =
   "if this tool posted it, it still stands. This tool never dismisses or replaces a review. " +
   "Set `ALTIMATE_REVIEW_BOT_LOGIN` to the account this tool posts as; a maintainer can dismiss the request once the findings are resolved."
 export const OLDER_SUMMARY_NOTE =
-  "A summary above from a previous version of this tool may be outdated for this project and can be deleted."
+  "A summary above from a previous version of this tool may be outdated for this project; it can be deleted once each project has posted its own summary."
 const REVIEWS_UNREAD =
   "Earlier reviews on this PR could not be read, so an earlier request for changes from this tool may still be in place. " +
   "A maintainer can dismiss it once the findings are resolved."
@@ -290,7 +291,7 @@ export async function postGitHubReview(
         : blockMayStand && VCS_EVENT[env.verdict] !== "REQUEST_CHANGES"
           ? BLOCK_MAY_STAND
           : undefined
-  // Set once the run knows whether it is silent (below); `render(true)` is "" either way.
+  // Set below, once the run's own summaries are known; `render(true)` is "" either way.
   let olderSummary = false
   const render = (
     allowSilent: boolean,
@@ -318,11 +319,11 @@ export async function postGitHubReview(
   const silent =
     render(true) === "" && !own.blockStands && !ownUnknown && !reviewsUnread && !blockMayStand && !guessMissed
   // Earlier versions wrote every summary under the bare marker, which this one never writes: a
-  // bare summary is an older release's, maybe for this subproject, and is not adopted here. A clean run for a
-  // subproject with no summary of its own yet still writes one (no review), saying the older
-  // summary may be stale. The older one is not touched: another project may own it.
+  // bare summary is an older release's, maybe for this subproject, and is not adopted here. A
+  // subproject run that creates its first summary next to one says the older summary may be
+  // stale; a clean run writes that summary (no review) for the note alone. The older one is not
+  // touched: another project may own it.
   olderSummary =
-    silent &&
     project !== "" &&
     candidates.length === 0 &&
     !!selfLogin &&

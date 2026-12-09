@@ -260,10 +260,35 @@ describe("posting one summary per project", () => {
     expect(other.calls).toEqual([])
   })
 
-  test("a subproject run with findings next to an older bare summary does not add the note", async () => {
+  test("a subproject run with findings next to an older bare summary adds the note to its first summary and posts its review", async () => {
     const pr = fakePr([{ id: 5, body: LEGACY, user: { login: BOT } }])
+    const first = await postGitHubReview(envFor("dbt/snowflake"), target, pr.octo)
+    expect(first.silent).toBeUndefined()
+    expect(first.summaryCreated).toBe(true)
+    expect(pr.comments).toHaveLength(2)
+    expect(pr.comments[0].body).toBe(LEGACY)
+    expect(summaryOf(pr.comments[1])).toBe("dbt/snowflake")
+    // Every write of this run's summary (in full, then with pointers) keeps the note.
+    expect(pr.comments[1].body).toContain(OLDER_SUMMARY_NOTE)
+    expect(pr.reviews).toHaveLength(1)
+    // A later run updates the project's own summary in place, without the note.
+    pr.calls.length = 0
+    await postGitHubReview(envFor("dbt/snowflake", "second"), target, pr.octo)
+    expect([...new Set(pr.calls)]).toEqual(["update 100"])
+    expect(pr.comments[0].body).toBe(LEGACY)
+    expect(pr.comments[1].body).not.toContain(OLDER_SUMMARY_NOTE)
+  })
+
+  test("a subproject run with findings and no older bare summary of its account adds no note", async () => {
+    const pr = fakePr([{ id: 5, body: LEGACY, user: { login: "mallory" } }])
     await postGitHubReview(envFor("dbt/snowflake"), target, pr.octo)
     expect(pr.comments[1].body).not.toContain(OLDER_SUMMARY_NOTE)
+  })
+
+  test("the note does not claim the older summary is this project's alone", () => {
+    expect(OLDER_SUMMARY_NOTE).toContain("may be outdated for this project")
+    expect(OLDER_SUMMARY_NOTE).toContain("once each project has posted its own summary")
+    expect(OLDER_SUMMARY_NOTE).not.toMatch(/outdated for this project and can be deleted/)
   })
 
   test("another account's summary for the same project is not adopted", async () => {

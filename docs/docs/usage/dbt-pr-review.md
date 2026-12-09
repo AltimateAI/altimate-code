@@ -414,11 +414,14 @@ GitHub, so a summary that starts with it was posted by an older release.
   earlier release wrote it for a subproject, and rewrites it with the `project=/`
   marker.
 - A subproject run never edits or deletes a bare-marker or `project=/` summary. Until
-  the project has a summary of its own, a run with something to post creates one. A
-  clean run, which posts nothing under `silentWhenClean`, still creates one if a
-  bare-marker summary from this tool's account is on the PR, with a note that the
-  older summary may be outdated and can be deleted. Once the project has its own
-  summary, every run updates it in place, and a clean run posts nothing else.
+  the project has a summary of its own, a run with something to post creates one; if a
+  bare-marker summary from this tool's account is on the PR, that first summary carries
+  the note "A summary above from a previous version of this tool may be outdated for this
+  project; it can be deleted once each project has posted its own summary." A clean run,
+  which posts nothing under `silentWhenClean`, still creates its first summary, with the
+  note and no review, when such a bare-marker summary is on the PR. Once the project has
+  its own summary, every run updates it in place, the note is dropped, and a clean run
+  posts nothing else.
 - Delete an older bare-marker summary by hand once each project has posted its own.
 - A run of an older release on the same PR does not recognise the new markers: it posts
   (or updates) its own bare-marker summary.
