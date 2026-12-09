@@ -309,9 +309,11 @@ const wordList = (list: string[]) => new RegExp(`^(?:${list.join("|")})$`, "i")
 const ENDS_EXPRESSION = wordList(LITERAL_WORDS)
 /**
  * Words after which the next word is an operand, not an alias: the operators, and words that take one (`interval`,
- * `at time zone`). `isnull` and `notnull` end an expression, so the word after them is an alias (`x isnull flag`).
+ * `at time zone`). `isnull` and `notnull` end an expression, and `filter` is followed by `(` (`count(*) filter (where …)`),
+ * so the word right after any of them is an alias (`x isnull flag`, `filter _1`).
  */
-const TAKES_OPERAND = wordList([...OPERATOR_WORDS.filter((word) => word !== "isnull" && word !== "notnull"), "to", "interval", "distinct", "by", "as", "at", "zone"])
+const NO_OPERAND = ["isnull", "notnull", "filter"]
+const TAKES_OPERAND = wordList([...OPERATOR_WORDS.filter((word) => !NO_OPERAND.includes(word)), "to", "interval", "distinct", "by", "as", "at", "zone"])
 /** Words a type name never holds: an item with one after `::` is more than a cast (`amount::numeric is not null`). */
 const NOT_TYPE = wordList([...OPERATOR_WORDS, ...LITERAL_WORDS, "as", "at"])
 /** An interval's fields: after a complete interval literal (`interval '1' day`) the word is part of it, not an alias. */

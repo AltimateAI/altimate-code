@@ -1232,8 +1232,8 @@ describe("both tools: names at the edges", () => {
       "t.mod id": "id", "t.div total": "total", "interval '' id": "id", "interval 1 day total": "total",
       // A quoted name drops its own doubled quote; Unicode names are names.
       '"a""b"': 'a"b', 'x as "a""b"': 'a"b', "`a``b`": "a`b", '"a``b"': "a``b", "allé": "allé", "x allé": "allé", "t.日本": "日本",
-      // `isnull` and `notnull` end an expression: the next word is its alias.
-      "x isnull flag": "flag", "x notnull flag": "flag" }
+      // `isnull` and `notnull` end an expression, and `filter` takes `(`: the next word is an alias.
+      "x isnull flag": "flag", "x notnull flag": "flag", "filter _1": "_1", "count(*) filter (where x) n": "n" }
     for (const [item, name] of Object.entries(named)) expect(itemName(item)).toBe(name)
     for (const item of ["x is null", "x is not true", "case when a > 0 then 1 else 0 end", "sum(x) over w", "a and b", "a + b",
       "a div b", "a mod b", "a xor b", "x between a and b", "interval '' day", "interval 1 day", "interval 1.5 hour", "interval '' days",
@@ -1436,6 +1436,10 @@ describe("both tools: names at the edges", () => {
     expect(everySelectItems(nested)).toEqual([["array[[1]]", "(select 42 as _1)", "array[2]"], ["42 as _1"]])
     // The subquery writes `_1`, so it isn't the engine's.
     expect(engineMade("_1", nested)).toBe(false)
+  })
+
+  test("a column named filter, given an engine-style alias without AS, writes that alias", () => {
+    expect(engineMade("_1", stripSql("select filter _1 from f"))).toBe(false)
   })
 
   test("a star's qualifier may be a name in any script", () => {
