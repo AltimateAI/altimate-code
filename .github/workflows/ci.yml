@@ -924,6 +924,17 @@ jobs:
         run: bun test test/cli/serve/fresh-start.test.ts --timeout 90000
   # altimate_change end
 
+      # altimate_change start — Bedrock with each AWS credential source, run by the same compiled binary against
+      # local fakes of Bedrock, STS, SSO, IMDS and ECS (no AWS account or secrets). Every run has its own timeout.
+      # It runs after the cold-start check, and its own limit covers nine 45 s runs with margin (~35 s normally).
+      - name: Bedrock credential sources (compiled)
+        timeout-minutes: 8
+        working-directory: packages/opencode
+        env:
+          OPENCODE_TEST_CLI: ${{ github.workspace }}/packages/opencode/dist/@altimateai/altimate-code-linux-x64/bin/altimate-code
+        run: bun test test/provider/bedrock-compiled-credentials.test.ts
+      # altimate_change end
+
   marker-guard:
     name: Marker Guard
     runs-on: ubuntu-latest
