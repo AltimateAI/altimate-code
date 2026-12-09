@@ -78,14 +78,15 @@ const CLIENT_SHAPES: [RegExp, string][] = [
   // An upper-case variable with a suffix after its credential word (`SNOWFLAKE_PASSWORD_DEV=`). Only with `=`: an
   // error code reads the same before a `:` (`ACCESS_TOKEN_EXPIRED: sign in again`).
   [
-    /\b([A-Z0-9_]{0,40}?(?:PASSWORD|PASSWD|PWD|PASSPHRASE|SECRET|TOKEN|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY)_[A-Z0-9_]{0,40})(\s{0,16}=\s{0,16})\S+/g,
+    /\b([A-Z0-9_]{0,40}?(?:PASSWORD|PASSWD|PWD|PASSPHRASE|SECRET|TOKEN|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY)_[A-Z0-9_]{0,40})(\s{0,16}=\s{0,16})(?:"(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.)*(?:'|$)|\S+)/g,
     `$1$2${REDACTED}`,
   ],
   // A quoted value right after a password word (`password "<value>"`), and a netrc entry's password (`machine <host>
-  // login <user> password <value>`).
-  [/\b([\w-]{0,40}?(?:passw(?:or)?d|passphrase|pwd)\s{1,16})(["'\x60])(?:(?!\2)[^\n])*\2?/gi, `$1${REDACTED}`],
+  // login <user> password <value>`). A quoted value runs to its closing quote, escapes and line breaks included, or to
+  // the end of the text, as in the shared masker.
+  [/\b([\w-]{0,40}?(?:passw(?:or)?d|passphrase|pwd)\s{1,16})(["'\x60])(?:\\[\s\S]|(?!\2)[^\\])*(?:\2|$)/gi, `$1${REDACTED}`],
   [
-    /\b((?:machine\s{1,16}(?:"[^"\n]*"|\S+)|default)(?:\s{1,16}(?:login|account)\s{1,16}(?:"[^"\n]*"|\S+)){0,2}\s{1,16}password\s{1,16})\S+/gi,
+    /\b((?:machine\s{1,16}(?:"(?:[^"\\\n]|\\.){0,256}"|\S+)|default)(?:\s{1,16}(?:login|account)\s{1,16}(?:"(?:[^"\\\n]|\\.){0,256}"|\S+)){0,2}\s{1,16}password\s{1,16})\S+/gi,
     `$1${REDACTED}`,
   ],
   // Google API keys, Stripe secret and restricted keys, AWS access key ids.
@@ -96,7 +97,7 @@ const CLIENT_SHAPES: [RegExp, string][] = [
   // `user/password@db` (the password may be quoted), but not a model's `name@20250514` or `name@latest`, or a
   // package's `@scope/name@1.2.3`.
   [/(?<![\w.%+\-\/\\:@])([\w.%+-]{1,64}):(?!\/\/)[^\s@'"\x60]{1,256}@(?=[\w[])/g, `$1:${REDACTED}@`],
-  [/(?<![\w.%+\-\/\\:@$#])([\w$#]{1,30})\/(?:"[^"\n]{0,128}"|[^\s@\/'"\x60]{1,128})@(?!\d+(?![\w.])|latest\b)(?=[\w(\/])/g, `$1/${REDACTED}@`],
+  [/(?<![\w.%+\-\/\\:@$#])([\w$#]{1,30})\/(?:"(?:[^"\\\n]|\\.){0,128}"|[^\s@\/'"\x60]{1,128})@(?!\d+(?![\w.])|latest\b)(?=[\w(\/])/g, `$1/${REDACTED}@`],
 ]
 
 /** `mysql -p<password>` on a line that names the client, first, so no other shape can mask that name; then the

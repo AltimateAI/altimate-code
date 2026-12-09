@@ -229,6 +229,11 @@ describe("clientMessage", () => {
       [`Invalid option -p${pw} for sql/mysql@orcl`, `Invalid option -p[REDACTED]${WITHHELD}`],
       [`machine db.example.com login "build bot" password ${pw}`, 'machine db.example.com login "build bot" password [REDACTED]'],
       [`SNOWFLAKE_PASSWORD_DEV_=${pw}`, "SNOWFLAKE_PASSWORD_DEV_=[REDACTED]"],
+      [`SNOWFLAKE_PASSWORD_DEV="${pw}\n${value}"`, "SNOWFLAKE_PASSWORD_DEV=[REDACTED]"],
+      [`password "${pw}\n${value}"`, "password [REDACTED]"],
+      [`password "${pw}\\" ${value}"`, "password [REDACTED]"],
+      [`connect scott/"${pw}\\"x"@orcl`, `connect scott/[REDACTED]${WITHHELD}`],
+      [`machine db login "build \\"ops\\"" password ${pw}`, 'machine db login "build \\"ops\\"" password [REDACTED]'],
     ]
     for (const [input, masked] of edges) {
       const msg = clientMessage(new Error(input))
