@@ -5,6 +5,7 @@ import {
   commentableLines,
   inlineComments,
   inlineEligible,
+  LEGACY_SUMMARY,
   markerProject,
   postedFindingIds,
   postingPolicy,
@@ -249,11 +250,13 @@ export async function postGitHubReview(
   // to adopt, so `/user` is not read and the account is learned from the
   // summary this run writes.
   // Every summary of this tool counts toward learning the account; only one keyed on this
-  // run's project (a bare marker is the repository-root project's) is adopted and updated, so
-  // each dbt project reviewed on its own keeps its own summary.
+  // run's project is adopted and updated, so each dbt project reviewed on its own keeps its own
+  // summary. A root or `--all-projects` run falls back to an older release's bare summary, which
+  // its first write rekeys; a subproject run never takes one over.
   const project = summaryProject(env)
   const markers = existing.filter((c) => markerProject(c.body) !== undefined)
-  const sameProject = markers.filter((c) => markerProject(c.body) === project)
+  const legacy = markers.filter((c) => markerProject(c.body) === LEGACY_SUMMARY)
+  const sameProject = [...markers.filter((c) => markerProject(c.body) === project), ...(project === "" ? legacy : [])]
   let selfLogin = target.botLogin
   // The Actions fallback is a guess: an app token in Actions posts as the app, not as
   // `github-actions[bot]`.
@@ -314,8 +317,8 @@ export async function postGitHubReview(
   const guessMissed = loginGuessed && sameProject.length > 0 && candidates.length === 0
   const silent =
     render(true) === "" && !own.blockStands && !ownUnknown && !reviewsUnread && !blockMayStand && !guessMissed
-  // Earlier versions wrote every summary under the bare marker, so a subproject's summary from
-  // before the upgrade looks like the root project's and is not adopted here. A clean run for a
+  // Earlier versions wrote every summary under the bare marker, which this one never writes: a
+  // bare summary is an older release's, maybe for this subproject, and is not adopted here. A clean run for a
   // subproject with no summary of its own yet still writes one (no review), saying the older
   // summary may be stale. The older one is not touched: another project may own it.
   olderSummary =
@@ -323,7 +326,7 @@ export async function postGitHubReview(
     project !== "" &&
     candidates.length === 0 &&
     !!selfLogin &&
-    markers.some((c) => markerProject(c.body) === "" && c.user?.login === selfLogin)
+    legacy.some((c) => c.user?.login === selfLogin)
   // Until this run's inline comments have landed, the summary carries their findings in full:
   // pointers only for comments already on the PR. Switched to pointers once the review lands.
   const firstPass = () => render(false, { onPr: new Set(own.posted) })

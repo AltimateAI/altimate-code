@@ -402,21 +402,26 @@ for a project below the repository root carries the marker
 directory relative to the repository root, with `/` between directories and every
 other character outside `A-Z a-z 0-9 . _` percent-encoded (`dbt/my-project` appears
 as `dbt/my%2Dproject`). The repository-root project and an `--all-projects` run share
-the bare `<!-- altimate-code-review -->` marker, which earlier versions wrote for every
-project. A run that finds no project file uses the bare marker too.
+one summary marked `<!-- altimate-code-review project=/ -->`; a run that finds no
+project file uses it too.
 
-Upgrading from a version that wrote the bare marker for every project:
+Upgrading from a version that wrote the bare `<!-- altimate-code-review -->` marker
+for every project: this version never writes the bare marker, so a summary that
+starts with it was posted by an older release.
 
-- A repository-root or `--all-projects` run takes over the existing bare-marker
-  summary from its own account and replaces its content, even if an earlier release
-  wrote it for a subproject.
-- A subproject run never edits or deletes a bare-marker summary. Until the project has
-  a summary of its own, a run with something to post creates one. A clean run, which
-  posts nothing under `silentWhenClean`, still creates one if a bare-marker summary
-  from this tool's account is on the PR, with a note that the older summary may be
-  outdated and can be deleted. Once the project has its own summary, every run updates
-  it in place, and a clean run posts nothing else.
+- A repository-root or `--all-projects` run updates its own `project=/` summary. If it
+  has none, it takes over one bare-marker summary from its own account, even if an
+  earlier release wrote it for a subproject, and rewrites it with the `project=/`
+  marker.
+- A subproject run never edits or deletes a bare-marker or `project=/` summary. Until
+  the project has a summary of its own, a run with something to post creates one. A
+  clean run, which posts nothing under `silentWhenClean`, still creates one if a
+  bare-marker summary from this tool's account is on the PR, with a note that the
+  older summary may be outdated and can be deleted. Once the project has its own
+  summary, every run updates it in place, and a clean run posts nothing else.
 - Delete an older bare-marker summary by hand once each project has posted its own.
+- A run of an older release on the same PR does not recognise the new markers: it posts
+  (or updates) its own bare-marker summary.
 
 `--post` targets **GitHub** PRs (it reads `GITHUB_TOKEN` /
 `GITHUB_REPOSITORY` and posts via the GitHub API). On other platforms (e.g. GitLab),

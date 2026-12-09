@@ -14,8 +14,16 @@ import {
  * (GitHub/GitLab/TUI) share one renderer.
  */
 
-/** Summary marker of the repository-root project, and of a multi-project run. */
+/** The bare summary marker. Releases before per-project summaries wrote it for every project;
+ *  this one writes it nowhere, so a summary that starts with it is an older release's. */
 export const REVIEW_MARKER = "<!-- altimate-code-review -->"
+
+/** Summary marker of the repository-root project, and of a multi-project run. `/` cannot be the
+ *  encoding of a subproject: every segment of one is non-empty. */
+export const ROOT_SUMMARY_MARKER = "<!-- altimate-code-review project=/ -->"
+
+/** What `markerProject` returns for the bare marker: an older release's summary, project unknown. */
+export const LEGACY_SUMMARY: unique symbol = Symbol("legacy summary")
 
 /** A summary marker at the very start of a comment, where `renderSummary` writes it: the bare one,
  *  or one keyed on a project (`summaryMarker`). Group 1 is the encoded project. Anchored, so a
@@ -44,28 +52,29 @@ function encodeSegment(s: string): string {
   return out
 }
 
-/** The summary marker for a project: the bare marker for the repository root, so single-project
- *  repositories keep the marker they always had; otherwise `<!-- altimate-code-review project=<root> -->`. */
+/** The summary marker for a project: `ROOT_SUMMARY_MARKER` for the repository root, otherwise
+ *  `<!-- altimate-code-review project=<root> -->` with each segment percent-encoded. */
 export function summaryMarker(projectRoot: string | undefined): string {
   const root = normalizeProjectRoot(projectRoot)
-  if (!root) return REVIEW_MARKER
+  if (!root) return ROOT_SUMMARY_MARKER
   return `<!-- altimate-code-review project=${root.split("/").map(encodeSegment).join("/")} -->`
 }
 
-/** The project a comment's leading summary marker names (`""` for the bare marker), or
- *  `undefined` when the comment does not start with one, its value does not decode, or it is not
- *  the exact marker `summaryMarker` writes for that project (`project=.`, `project=a//b`). */
-export function markerProject(body: string | null | undefined): string | undefined {
+/** The project a comment's leading summary marker names (`""` for the repository root),
+ *  `LEGACY_SUMMARY` for the bare marker, or `undefined` when the comment does not start with a
+ *  marker, its value does not decode, or it is not the exact marker `summaryMarker` writes for
+ *  that project (`project=.`, `project=a//b`). */
+export function markerProject(body: string | null | undefined): string | typeof LEGACY_SUMMARY | undefined {
   const m = SUMMARY_MARKER_RE.exec(body ?? "")
   if (!m) return undefined
-  if (m[1] === undefined) return ""
+  if (m[1] === undefined) return LEGACY_SUMMARY
   let project: string
   try {
     project = decodeURIComponent(m[1])
   } catch {
     return undefined
   }
-  return summaryMarker(project) === m[0] ? project : undefined
+  return summaryMarker(project) === m[0] ? normalizeProjectRoot(project) : undefined
 }
 
 /** The project a review's summary is keyed on: the reviewed project's root, or the repository

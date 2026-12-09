@@ -36,8 +36,8 @@ function live(md: string, opts: { headings?: boolean } = {}): string[] {
   const noCode = html.replace(/<pre>[\s\S]*?<\/pre>/g, "").replace(/<code>[\s\S]*?<\/code>/g, "")
   const out: string[] = []
   // The one HTML comment allowed is the summary's own marker, first thing in the comment, in the
-  // exact shape `summaryMarker` writes (bare, or a percent-encoded project).
-  if (/<!--/.test(noCode.replace(/^<!-- altimate-code-review(?: project=[A-Za-z0-9%._/]+)? -->\n/, "")))
+  // exact shape `summaryMarker` writes (the root's `project=/`, or a percent-encoded project).
+  if (/<!--/.test(noCode.replace(/^<!-- altimate-code-review project=(?:\/|[A-Za-z0-9%._]+(?:\/[A-Za-z0-9%._]+)*) -->\n/, "")))
     out.push("html-comment")
   for (const m of noCode.matchAll(/<(img|details|summary|a\s|table|script|iframe|h[1-6])/g))
     if (!(opts.headings && (m[1] === "h2" || m[1] === "h3"))) out.push("tag:" + m[1])

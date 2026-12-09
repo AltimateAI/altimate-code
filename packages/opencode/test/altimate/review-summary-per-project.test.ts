@@ -1,11 +1,19 @@
 import { describe, test, expect } from "bun:test"
 import { buildEnvelope, type VerdictEnvelope } from "../../src/altimate/review/verdict"
-import { markerProject, renderSummary, REVIEW_MARKER, summaryMarker } from "../../src/altimate/review/format"
+import {
+  LEGACY_SUMMARY,
+  markerProject,
+  renderSummary,
+  REVIEW_MARKER,
+  ROOT_SUMMARY_MARKER,
+  summaryMarker,
+} from "../../src/altimate/review/format"
 import { OLDER_SUMMARY_NOTE, postGitHubReview } from "../../src/altimate/review/post-github"
 import { makeFinding } from "../../src/altimate/review/finding"
 
 // One summary per dbt project on a pull request: each project's review keeps its own summary,
-// and the repository-root project keeps the bare marker earlier versions wrote.
+// the repository-root project's is keyed `project=/`, and the bare marker earlier releases wrote
+// for every project marks an older release's summary.
 
 const BOT = "github-actions[bot]"
 const target = { token: "t", owner: "o", repo: "r", prNumber: 7, actions: true }
@@ -79,21 +87,27 @@ function cleanFor(projectRoot: string): VerdictEnvelope {
 /** A summary an older release posted for a subproject: bare marker, findings that may be stale. */
 const LEGACY = `${REVIEW_MARKER}\n\n## Changes requested\n\nold findings`
 
-/** The project a posted comment's leading marker names; read here, not through the code under test. */
-const summaryOf = (c: { body: string }) => /^<!-- altimate-code-review(?: project=([^ ]+))? -->/.exec(c.body)?.[1] ?? (c.body.startsWith(REVIEW_MARKER) ? "" : undefined)
+/** The encoded project a posted comment's leading marker names (`/` for the root, "bare" for the
+ *  bare marker); read here, not through the code under test. */
+const summaryOf = (c: { body: string }) => {
+  const m = /^<!-- altimate-code-review(?: project=([^ ]+))? -->/.exec(c.body)
+  return m ? (m[1] ?? "bare") : undefined
+}
 
 /** File names that carry a summary marker: a PR controls its file paths, and the summary shows them. */
 const BARE_IN_PATH = "models/<!-- altimate-code-review -->.sql"
 const B_IN_PATH = "models/<!-- altimate-code-review project=b -->.sql"
 
 describe("summary marker per project", () => {
-  test("the repository root writes the bare marker; a subproject writes its own", () => {
-    expect(summaryMarker("")).toBe(REVIEW_MARKER)
-    expect(summaryMarker(".")).toBe(REVIEW_MARKER)
-    expect(summaryMarker(undefined)).toBe(REVIEW_MARKER)
+  test("the repository root writes the root marker; a subproject writes its own", () => {
+    expect(ROOT_SUMMARY_MARKER).toBe("<!-- altimate-code-review project=/ -->")
+    expect(summaryMarker("")).toBe(ROOT_SUMMARY_MARKER)
+    expect(summaryMarker(".")).toBe(ROOT_SUMMARY_MARKER)
+    expect(summaryMarker("/")).toBe(ROOT_SUMMARY_MARKER)
+    expect(summaryMarker(undefined)).toBe(ROOT_SUMMARY_MARKER)
     expect(summaryMarker("./dbt/snowflake/")).toBe("<!-- altimate-code-review project=dbt/snowflake -->")
     expect(summaryMarker("dbt\\databricks")).toBe("<!-- altimate-code-review project=dbt/databricks -->")
-    expect(renderSummary(envFor("")).startsWith(`${REVIEW_MARKER}\n`)).toBe(true)
+    expect(renderSummary(envFor("")).startsWith(`${ROOT_SUMMARY_MARKER}\n`)).toBe(true)
     expect(renderSummary(envFor("analytics")).startsWith("<!-- altimate-code-review project=analytics -->\n")).toBe(true)
   })
 
@@ -109,15 +123,18 @@ describe("summary marker per project", () => {
   })
 
   test("only the exact marker summaryMarker writes is read: no `project=.` or other spelling of a root", () => {
-    for (const v of [".", "./a", "a/", "a//b", "a/./b", "%2E", "%61"])
+    for (const v of [".", "./a", "a/", "/a", "//", "a//b", "a/./b", "%2E", "%2F", "%61"])
       expect([v, markerProject(`<!-- altimate-code-review project=${v} -->\nx`)]).toEqual([v, undefined])
     expect(markerProject(`${summaryMarker("a/b")}\nx`)).toBe("a/b")
+    expect(markerProject(`${ROOT_SUMMARY_MARKER}\nx`)).toBe("")
+    // A directory named `%2F` encodes as `%252F`, never as the root marker.
+    expect(summaryMarker("%2F")).toBe("<!-- altimate-code-review project=%252F -->")
   })
 
   test("markers are parsed defensively", () => {
     expect(markerProject(undefined)).toBeUndefined()
     expect(markerProject("no marker here")).toBeUndefined()
-    expect(markerProject(`${REVIEW_MARKER}\nold`)).toBe("")
+    expect(markerProject(`${REVIEW_MARKER}\nold`)).toBe(LEGACY_SUMMARY)
     expect(markerProject("<!-- altimate-code-review project=%E0%A4 -->")).toBeUndefined()
     expect(markerProject("<!-- altimate-code-review project=a b -->")).toBeUndefined()
     expect(markerProject("<!-- altimate-code-review:verdict -->")).toBeUndefined()
@@ -131,10 +148,10 @@ describe("summary marker per project", () => {
     expect(markerProject(renderSummary(envFor("a", "t", B_IN_PATH)))).toBe("a")
   })
 
-  test("a multi-project run keeps one combined summary under the bare marker", () => {
+  test("a multi-project run keeps one combined summary under the root marker", () => {
     const env = envFor("dbt/snowflake")
     const merged = { ...env, scope: { ...env.scope!, projects: [] } } as VerdictEnvelope
-    expect(renderSummary(merged).startsWith(`${REVIEW_MARKER}\n`)).toBe(true)
+    expect(renderSummary(merged).startsWith(`${ROOT_SUMMARY_MARKER}\n`)).toBe(true)
   })
 })
 
@@ -161,12 +178,39 @@ describe("posting one summary per project", () => {
     expect(pr.comments[1].body).not.toContain("second")
   })
 
-  test("the root project adopts an existing bare-marker summary", async () => {
+  test("the root project adopts an existing bare-marker summary and rekeys it; a later clean subproject run stays silent", async () => {
     const pr = fakePr([{ id: 5, body: `${REVIEW_MARKER}\nold`, user: { login: BOT } }])
     await postGitHubReview(envFor(""), target, pr.octo)
     expect(pr.comments).toHaveLength(1)
-    expect(pr.comments[0].body.startsWith(`${REVIEW_MARKER}\n`)).toBe(true)
+    expect(summaryOf(pr.comments[0])).toBe("/")
     expect(pr.comments[0].body).not.toContain("old")
+    pr.calls.length = 0
+    pr.reviews.length = 0
+    expect((await postGitHubReview(cleanFor("integration_tests"), target, pr.octo)).silent).toBe(true)
+    expect(pr.calls).toEqual([])
+    expect(pr.reviews).toEqual([])
+  })
+
+  test("a root run with a finding, then a clean nested project run: nothing posted for the nested one", async () => {
+    const pr = fakePr()
+    await postGitHubReview(envFor(""), target, pr.octo)
+    expect(pr.comments.map(summaryOf)).toEqual(["/"])
+    pr.calls.length = 0
+    pr.reviews.length = 0
+    const nested = await postGitHubReview(cleanFor("integration_tests"), target, pr.octo)
+    expect(nested.silent).toBe(true)
+    expect(pr.calls).toEqual([])
+    expect(pr.reviews).toEqual([])
+  })
+
+  test("a root run prefers its own keyed summary over an older bare one, and leaves the bare one", async () => {
+    const pr = fakePr([
+      { id: 5, body: `${REVIEW_MARKER}\nold`, user: { login: BOT } },
+      { id: 6, body: `${ROOT_SUMMARY_MARKER}\nmine`, user: { login: BOT } },
+    ])
+    await postGitHubReview(envFor(""), target, pr.octo)
+    expect([...new Set(pr.calls)]).toEqual(["update 6"])
+    expect(pr.comments[0].body).toBe(`${REVIEW_MARKER}\nold`)
   })
 
   test("a subproject run leaves an old bare-marker summary alone", async () => {
@@ -204,6 +248,7 @@ describe("posting one summary per project", () => {
     const root = fakePr([{ id: 5, body: LEGACY, user: { login: BOT } }])
     await postGitHubReview(cleanFor(""), target, root.octo)
     expect(root.calls).toEqual(["update 5"])
+    expect(summaryOf(root.comments[0])).toBe("/")
     expect(root.comments[0].body).not.toContain("old findings")
     expect(root.comments[0].body).not.toContain(OLDER_SUMMARY_NOTE)
     const none = fakePr()
@@ -232,7 +277,7 @@ describe("posting one summary per project", () => {
     const root = fakePr()
     await postGitHubReview(envFor("a", "t", BARE_IN_PATH), target, root.octo)
     await postGitHubReview(envFor(""), target, root.octo)
-    expect(root.comments.map(summaryOf)).toEqual(["a", ""])
+    expect(root.comments.map(summaryOf)).toEqual(["a", "/"])
     expect(root.comments[0].body).toContain(BARE_IN_PATH)
     const b = fakePr()
     await postGitHubReview(envFor("a", "t", B_IN_PATH), target, b.octo)
