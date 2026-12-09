@@ -205,6 +205,26 @@ describe("rulesOnly: only a refutation grounded in a tool result of its batch ma
     expect(some.reason).toBe(ANSWERED_EARLY_PARTIAL)
   })
 
+  test("an early answer with every verdict in one batch while another sent batch failed: budget, partial-answer reason", async () => {
+    // Nine findings: batches of 8 and 1, both sent. The 8 answer early with every verdict; the 1's call fails.
+    const huge = { tokens: { input: 2_000_000, inputTotal: 2_000_000, output: 10, reasoning: 0, cacheRead: 0 }, cost: 0 }
+    const llm: VerifierLlm = async (req) => {
+      if (idsOf(req).length === 1) throw new Error("provider 503")
+      return req.toolChoice === "auto"
+        ? { ...toolStep("read_file", { path: "models/marts/m.sql", side: "new" }), usage: huge }
+        : answer(JSON.stringify(idsOf(req).map((id) => verdict(id, "confirmed"))))
+    }
+    const s = await verify(
+      Array.from({ length: 9 }, (_, i) => rule(i)),
+      llm,
+      { env: { ALTIMATE_REVIEW_AI_VERIFY_MAX_TOKENS: "2000000" } },
+    )
+    expect(s.batches?.map((b) => b.state)).toEqual(["budget", "error"])
+    expect(s.reviewed).toBe(8)
+    expect(s.state).toBe("budget")
+    expect(s.reason).toBe(ANSWERED_EARLY_PARTIAL)
+  })
+
   test("`sent` counts only batches that reached the model: one the deadline kept from starting is not sent", async () => {
     // A budget large enough for every batch; the first two batches outlive the deadline.
     const llm: VerifierLlm = (req) =>

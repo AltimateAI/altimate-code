@@ -1794,19 +1794,19 @@ export async function runAiVerify(
 
     const usage = outcomes.flatMap((o) => (o.usage ? [o.usage] : []))
     const spent = usage.length ? usage.reduce(addUsage) : undefined
-    // A timeout wins; every batch failing is an error; an early forced answer that left a
-    // finding without a verdict is budget. An early answer that gave every finding a verdict is
-    // ok, with the reason saying it answered early. A partial failure is reported, not hidden.
+    // A timeout wins; every batch failing is an error; an early forced answer while any finding
+    // has no verdict (whatever left it without one, e.g. another batch failing) is budget. An
+    // early answer with every finding answered is ok, with the reason saying it answered early.
+    // A partial failure is reported, not hidden.
     const errors = outcomes.filter((o) => o.state === "error")
     const timeout = outcomes.find((o) => o.state === "timeout")
-    const early = batches.filter((_, k) => outcomes[k].state === "budget")
+    const early = outcomes.some((o) => o.state === "budget")
     let state: VerifierStatus["state"] = "ok"
     let reason: string | undefined
     if (timeout) [state, reason] = ["timeout", timeout.reason]
     else if (errors.length === outcomes.length) [state, reason] = ["error", errors[0].reason]
-    else if (early.some((b) => b.idx.some((i) => model[i] === undefined)))
-      [state, reason] = ["budget", ANSWERED_EARLY]
-    else if (early.length) reason = ANSWERED_EARLY
+    else if (early && model.some((m) => m === undefined)) [state, reason] = ["budget", ANSWERED_EARLY]
+    else if (early) reason = ANSWERED_EARLY
     if (errors.length && state !== "error")
       reason = [reason, `${errors.length} of ${outcomes.length} batches failed: ${errors[0].reason}`]
         .filter(Boolean)
@@ -1880,10 +1880,10 @@ export async function runAiVerify(
 }
 
 /** A `rulesOnly` run's result: findings unchanged, the verdict records, and the run's state over its
- *  batches (a timeout wins; every sent batch failing is an error; a batch not sent is budget). The
- *  budget reason is `NO_TOOL_ROUND` whenever a batch was not sent, even if another batch answered
- *  early without every verdict (it is true for the unsent batch); `ANSWERED_EARLY_PARTIAL` only
- *  when every batch was sent. */
+ *  batches (a timeout wins; every sent batch failing is an error; a batch not sent, or an early
+ *  answer while any finding has no verdict, is budget). The budget reason is `NO_TOOL_ROUND`
+ *  whenever a batch was not sent, even if another batch answered early without every verdict (it
+ *  is true for the unsent batch); `ANSWERED_EARLY_PARTIAL` only when every batch was sent. */
 function ruleRun(
   findings: Finding[],
   batches: Array<{ idx: number[]; ids: string[] }>,
@@ -1898,11 +1898,12 @@ function ruleRun(
   const sent = outcomes.filter((o) => o.state !== "not_sent")
   const timeout = outcomes.find((o) => o.state === "timeout")
   const errors = sent.filter((o) => o.state === "error")
-  // Budget only when a batch was not sent or answered early without a verdict for one of its
-  // findings; an early answer that covered every finding is ok, with the reason saying so.
-  const early = batches.filter((_, k) => outcomes[k].state === "budget")
+  // Budget when a batch was not sent, or a batch answered early while any finding has no verdict
+  // (whatever left it without one, e.g. another batch failing); an early answer with every
+  // finding answered is ok, with the reason saying so.
+  const early = outcomes.some((o) => o.state === "budget")
   const notSent = outcomes.some((o) => o.state === "not_sent")
-  const cutShort = notSent || early.some((b) => b.idx.some((i) => rules.verdicts[i].verdict === null))
+  const cutShort = notSent || (early && rules.verdicts.some((v) => v.verdict === null))
   const state: VerifierStatus["state"] = timeout
     ? "timeout"
     : sent.length && errors.length === sent.length
@@ -1912,7 +1913,7 @@ function ruleRun(
         : "ok"
   // Fixed text only: a batch's own reason is in the job log.
   const reason = {
-    ok: early.length ? ANSWERED_EARLY : undefined,
+    ok: early ? ANSWERED_EARLY : undefined,
     timeout: VERIFIER_TIMEOUT,
     error: "every rule-verifier call failed; see the job log",
     // "No tool round" only when a batch truly got none; otherwise an early answer left a verdict out.

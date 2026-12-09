@@ -30,6 +30,7 @@ import {
   verifyBudget,
   verifySystemPrompt,
   toSummary,
+  ANSWERED_EARLY,
 } from "../../src/altimate/review/ai-verify"
 import { makeFinding, type Finding } from "../../src/altimate/review/finding"
 import { aiVerifierNote, inlineEligible } from "../../src/altimate/review/format"
@@ -1453,6 +1454,21 @@ describe("runAiVerify: findings left unreviewed when a batch stops", () => {
       findings.map((f) => [f.id, "summary", "unreviewed_stopped"]),
     )
     expect(retriage(status.decisions!, { ...DEFAULT_TRIAGE_KNOBS, failMode: "closed" }).counts.discarded).toBe(2)
+  })
+
+  test("an early answer with every verdict in one batch while another batch failed: budget, with the failure in the reason", async () => {
+    // Nine findings: batches of 8 and 1. The 8 answer early with every verdict; the 1's call fails.
+    const nine = Array.from({ length: 9 }, (_, i) => aiFinding({ title: `fct: claim ${i}`, ruleKey: `k${i}` }))
+    const ids = (req: VerifierStepRequest) => [...String(req.messages[0].content).matchAll(/^id: (c\d+)$/gm)].map((m) => m[1])
+    const { llm } = scripted((req) => {
+      if (ids(req).length === 1) throw new Error("provider 503")
+      return req.toolChoice === "none" ? { text: JSON.stringify(ids(req).map((id) => verdict(id))) } : toolStep([["pr_description", {}]], big)
+    })
+    const { status } = await verify(nine, llm)
+    expect(status.reviewed).toBe(8)
+    expect(status.unreviewed).toBe(1)
+    expect(status.state).toBe("budget")
+    expect(status.reason).toStartWith(`${ANSWERED_EARLY}; 1 of 2 batches failed: `)
   })
 
   test("the closed fail mode still discards them on a timeout", async () => {
