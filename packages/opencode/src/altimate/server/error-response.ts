@@ -78,13 +78,13 @@ const CLIENT_SHAPES: [RegExp, string][] = [
   // An upper-case variable with a suffix after its credential word (`SNOWFLAKE_PASSWORD_DEV=`). Only with `=`: an
   // error code reads the same before a `:` (`ACCESS_TOKEN_EXPIRED: sign in again`).
   [
-    /\b([A-Z0-9_]{0,40}?(?:PASSWORD|PASSWD|PWD|PASSPHRASE|SECRET|TOKEN|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY)_[A-Z0-9_]{0,40})(\s{0,16}=\s{0,16})(?:"(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.)*(?:'|$)|\S+)/g,
+    /\b([A-Z0-9_]{0,40}?(?:PASSWORD|PASSWD|PWD|PASSPHRASE|SECRET|TOKEN|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY)_[A-Z0-9_]{0,40})(\s{0,16}=\s{0,16})(?:"(?:[^"\\]|\\[\s\S])*\\?(?:"|$)|'(?:[^'\\]|\\[\s\S])*\\?(?:'|$)|\S+)/g,
     `$1$2${REDACTED}`,
   ],
   // A quoted value right after a password word (`password "<value>"`), and a netrc entry's password (`machine <host>
   // login <user> password <value>`). A quoted value runs to its closing quote, escapes and line breaks included, or to
-  // the end of the text, as in the shared masker.
-  [/\b([\w-]{0,40}?(?:passw(?:or)?d|passphrase|pwd)\s{1,16})(["'\x60])(?:\\[\s\S]|(?!\2)[^\\])*(?:\2|$)/gi, `$1${REDACTED}`],
+  // the end of the text (a lone `\` there too), as in the shared masker.
+  [/\b([\w-]{0,40}?(?:passw(?:or)?d|passphrase|pwd)\s{1,16})(["'\x60])(?:\\[\s\S]|(?!\2)[^\\])*\\?(?:\2|$)/gi, `$1${REDACTED}`],
   [
     /\b((?:machine\s{1,16}(?:"(?:[^"\\\n]|\\.){0,256}"|\S+)|default)(?:\s{1,16}(?:login|account)\s{1,16}(?:"(?:[^"\\\n]|\\.){0,256}"|\S+)){0,2}\s{1,16}password\s{1,16})\S+/gi,
     `$1${REDACTED}`,

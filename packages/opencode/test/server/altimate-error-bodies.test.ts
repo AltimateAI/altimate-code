@@ -232,6 +232,8 @@ describe("clientMessage", () => {
       [`SNOWFLAKE_PASSWORD_DEV="${pw}\n${value}"`, "SNOWFLAKE_PASSWORD_DEV=[REDACTED]"],
       [`password "${pw}\n${value}"`, "password [REDACTED]"],
       [`password "${pw}\\" ${value}"`, "password [REDACTED]"],
+      [`password "${pw}\\`, "password [REDACTED]"],
+      [`SNOWFLAKE_PASSWORD_DEV="${pw}\\\n${value}\\`, "SNOWFLAKE_PASSWORD_DEV=[REDACTED]"],
       [`connect scott/"${pw}\\"x"@orcl`, `connect scott/[REDACTED]${WITHHELD}`],
       [`machine db login "build \\"ops\\"" password ${pw}`, 'machine db login "build \\"ops\\"" password [REDACTED]'],
     ]
