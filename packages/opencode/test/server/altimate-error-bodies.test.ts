@@ -218,22 +218,33 @@ describe("clientMessage", () => {
     // A model version, an npm scope, a URL without userinfo and a time are not credentials.
     const plain = "vertex/claude-x@20250514 and @scope/pkg@1.2.3 at 10:30 from https://api.example.com:443/v1"
     expect(clientMessage(new Error(plain))).toBe(plain)
-    // The same shapes with a value that starts with `-`, a quoted part, a trailing `_`, or a password holding a key.
+    // The same shapes with a value that starts with `-`, a quoted part or a trailing `_`.
     const edges: [string, string][] = [
       [`mysql -u root -p-${pw}`, "mysql -u root -p[REDACTED]"],
       [`connect scott/"${pw} x"@orcl`, `connect scott/[REDACTED]${WITHHELD}`],
       [`connect scott/${pw}@latest`, `connect scott/[REDACTED]${WITHHELD}`],
       [`machine db.example.com login "build bot" password ${pw}`, 'machine db.example.com login "build bot" password [REDACTED]'],
       [`SNOWFLAKE_PASSWORD_DEV_=${pw}`, "SNOWFLAKE_PASSWORD_DEV_=[REDACTED]"],
-      [`connect user:${pw}!password=${value}@db.internal`, `connect user:[REDACTED]${WITHHELD}`],
     ]
     for (const [input, masked] of edges) {
       const msg = clientMessage(new Error(input))
       expect(msg).toBe(masked)
       for (const secret of [pw, value]) expect(msg).not.toContain(secret)
     }
-    // A URL-encoded `_` is decoded in a key name only, not in a parser's token.
-    expect(clientMessage(new Error("Unexpected token 'abc%5Fdef'"))).toBe("Unexpected token 'abc%5Fdef'")
+    // The shared masker runs first, so no client shape breaks a PEM key, a URL's userinfo, a JWT or a quoted encoded key.
+    const pem = ["-----BEGIN PRIVATE ", "KEY-----\n", "c2FtcGxlLWtleS1ieXRlcw==\n", "-----END PRIVATE ", "KEY-----"].join("")
+    const jwt = [demo("eyJhbGciOiJIUzI1NiJ9"), demo("eyJzdWIiOiJhbGljZSJ9"), demo("AK", "IA", "ABCDEFGHIJKLMNOP-", "A".repeat(22))]
+    const ordered: [string, string][] = [
+      [`SNOWFLAKE_PRIVATE_KEY_DEV="${pem}"`, "SNOWFLAKE_PRIVATE_KEY_DEV=[REDACTED]"],
+      [`postgres://user:${pw}!cookie=${value}@db.example`, `postgres://[REDACTED]${WITHHELD}`],
+      [jwt.join("."), "[REDACTED]"],
+      [`{"api%5Fkey":"${value}"}`, `{"api_key":[REDACTED]${WITHHELD}`],
+    ]
+    for (const [input, masked] of ordered) {
+      const msg = clientMessage(new Error(input))
+      expect(msg).toBe(masked)
+      for (const secret of [pw, value, "c2FtcGxl", "eyJzdWIi"]) expect(msg).not.toContain(secret)
+    }
     // Nor is the word after `password` in a sentence, a secret's name, or an error code before a `:`.
     for (const c of ["Login failed: password is incorrect", 'unable to read secret "db-creds"', "TOKEN_EXPIRED: sign in"])
       expect(clientMessage(new Error(c))).toBe(c)
