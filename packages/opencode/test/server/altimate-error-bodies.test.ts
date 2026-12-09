@@ -218,11 +218,15 @@ describe("clientMessage", () => {
     // A model version, an npm scope, a URL without userinfo and a time are not credentials.
     const plain = "vertex/claude-x@20250514 and @scope/pkg@1.2.3 at 10:30 from https://api.example.com:443/v1"
     expect(clientMessage(new Error(plain))).toBe(plain)
+    expect(clientMessage(new Error("Unexpected token 'vertex/claude-x@latest' at line 1"))).toBe(
+      "Unexpected token 'vertex/claude-x@latest' at line 1",
+    )
+    expect(clientMessage(new Error('open "/home/alice/tool@latest/out.log" failed'))).toBe('open "[path]" failed')
     // The same shapes with a value that starts with `-`, a quoted part or a trailing `_`.
     const edges: [string, string][] = [
       [`mysql -u root -p-${pw}`, "mysql -u root -p[REDACTED]"],
       [`connect scott/"${pw} x"@orcl`, `connect scott/[REDACTED]${WITHHELD}`],
-      [`connect scott/${pw}@latest`, `connect scott/[REDACTED]${WITHHELD}`],
+      [`Invalid option -p${pw} for sql/mysql@orcl`, `Invalid option -p[REDACTED]${WITHHELD}`],
       [`machine db.example.com login "build bot" password ${pw}`, 'machine db.example.com login "build bot" password [REDACTED]'],
       [`SNOWFLAKE_PASSWORD_DEV_=${pw}`, "SNOWFLAKE_PASSWORD_DEV_=[REDACTED]"],
     ]

@@ -93,18 +93,19 @@ const CLIENT_SHAPES: [RegExp, string][] = [
   [/\b([rs]k_(?:live|test)_)[A-Za-z0-9]{8,}/g, `$1${REDACTED}`],
   [/\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g, REDACTED],
   // A schemeless `user:password@host` (a URL's `scheme://` userinfo is the shared masker's), and Oracle's
-  // `user/password@db` (the password may be quoted), but not a model's `name@20250514` or a package's
-  // `@scope/name@1.2.3`.
+  // `user/password@db` (the password may be quoted), but not a model's `name@20250514` or `name@latest`, or a
+  // package's `@scope/name@1.2.3`.
   [/(?<![\w.%+\-\/\\:@])([\w.%+-]{1,64}):(?!\/\/)[^\s@'"\x60]{1,256}@(?=[\w[])/g, `$1:${REDACTED}@`],
-  [/(?<![\w.%+\-\/\\:@$#])([\w$#]{1,30})\/(?:"[^"\n]{0,128}"|[^\s@\/'"\x60]{1,128})@(?!\d+(?![\w.]))(?=[\w(\/])/g, `$1/${REDACTED}@`],
+  [/(?<![\w.%+\-\/\\:@$#])([\w$#]{1,30})\/(?:"[^"\n]{0,128}"|[^\s@\/'"\x60]{1,128})@(?!\d+(?![\w.])|latest\b)(?=[\w(\/])/g, `$1/${REDACTED}@`],
 ]
 
-/** The credential shapes only the client's text masks, then `mysql -p<password>` on a line that names the client. */
+/** `mysql -p<password>` on a line that names the client, first, so no other shape can mask that name; then the
+ *  credential shapes only the client's text masks. */
 function maskClientShapes(text: string): string {
-  const masked = CLIENT_SHAPES.reduce((out, [re, to]) => out.replace(re, to), text)
-  return masked.replace(/^.*\b(?:mysql|mariadb)\w*\b.*$/gim, (line) =>
+  const mysql = text.replace(/^.*\b(?:mysql|mariadb)\w*\b.*$/gim, (line) =>
     line.replace(/(^|\s)(-p)\S+/g, `$1$2${REDACTED}`),
   )
+  return CLIENT_SHAPES.reduce((out, [re, to]) => out.replace(re, to), mysql)
 }
 
 /** Each line cut after its first masked value, as the review job log does (`logDetail` in review/failure.ts): the
