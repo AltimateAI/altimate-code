@@ -10,7 +10,7 @@ import {
   type SqlLineageRequest,
   type SqlLineageResponse,
 } from "../api/sql-lineage"
-import { dbtAdapterFor } from "./dbt-adapter-access"
+import { dbtAdapterFor, fusionMissingReason } from "./dbt-adapter-access"
 
 const FINAL_SELECT = "__final_select__"
 
@@ -265,6 +265,16 @@ function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
   })
 }
 
+/** A failure of a dbt step, the manifest parse or the model's compile, which a missing dbt Fusion explains; not the model lookup or the backend's answer. */
+class DbtStepError extends Error {}
+
+/** `work`'s result, or its failure marked as a dbt step's, its message kept. */
+function dbtStep<T>(work: Promise<T>): Promise<T> {
+  return work.catch((e: unknown) => {
+    throw new DbtStepError(e instanceof Error ? e.message : String(e), { cause: e })
+  })
+}
+
 /** Compile the model, read its parents' columns, ask the backend, and return the remapped graph. */
 export async function buildSqlGraph(
   adapter: SqlGraphAdapter,
@@ -273,9 +283,9 @@ export async function buildSqlGraph(
   signal: AbortSignal,
 ): Promise<SqlGraph> {
   signal.throwIfAborted()
-  const manifest = await untilAborted(adapter.parseManifest(), signal)
+  const manifest = await untilAborted(dbtStep(adapter.parseManifest()), signal)
   signal.throwIfAborted()
-  if (!manifest) throw new Error("the dbt manifest is not available")
+  if (!manifest) throw new DbtStepError("the dbt manifest is not available")
   const node = manifest.nodeMetaMap.lookupByUniqueId(model) ?? manifest.nodeMetaMap.lookupByBaseName(model)
   if (!node) throw new Error(`no model named ${model} in the manifest`)
   // A seed, snapshot or analysis shares the node map: only a model's .sql file is compiled and sent.
@@ -283,9 +293,9 @@ export async function buildSqlGraph(
     throw new Error(`${node.name} is not a dbt model with a SQL file`)
   const file = path.isAbsolute(node.path) ? node.path : path.join(deps.projectRoot ?? "", node.path)
   signal.throwIfAborted()
-  const compiled = await untilAborted(adapter.unsafeCompileQuery(deps.readFile(file), node.name), signal)
+  const compiled = await untilAborted(dbtStep(adapter.unsafeCompileQuery(deps.readFile(file), node.name)), signal)
   signal.throwIfAborted()
-  if (!compiled) throw new Error(`unable to compile ${node.name}`)
+  if (!compiled) throw new DbtStepError(`unable to compile ${node.name}`)
 
   const parentIds = adapter.getNonEphemeralParents([node.unique_id])
   const requests: { unique_id: string; name: string; resource_type: string; table?: string }[] = []
@@ -440,7 +450,8 @@ export const DbtSqlGraphTool = Tool.define("dbt_sql_graph", {
       }
     } catch (e) {
       if (ctx.abort.aborted) throw e
-      const msg = e instanceof Error ? e.message : String(e)
+      const msg = (e instanceof DbtStepError && (await fusionMissingReason(access.adapter))) || (e instanceof Error ? e.message : String(e))
+      if (ctx.abort.aborted) throw e
       return {
         title: "dbt SQL graph: ERROR",
         metadata: { success: false, model: args.model, error: msg },
