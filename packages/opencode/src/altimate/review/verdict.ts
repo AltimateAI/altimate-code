@@ -815,7 +815,8 @@ function maskSecretValues(text: string): string {
   })
 }
 
-// Known limits of `errorReason` (not masked): more than 16 spaces or tabs
+// Known limits of `errorReason` and `maskErrorText` (not masked; the server's
+// `clientMessage` masks several for its own text): more than 16 spaces or tabs
 // between a key, its separator and its value, or after `Bearer`; a quoted
 // `"Authorization"` key; `Cookie:`/`Set-Cookie:` values; a key with a suffix
 // after the credential word (`SNOWFLAKE_PASSWORD_DEV`) and singular

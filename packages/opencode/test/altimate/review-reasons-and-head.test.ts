@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process"
 import path from "node:path"
 import { createDispatcherRunner } from "../../src/altimate/review/runner"
 import { Dispatcher } from "../../src/altimate/native"
-import { buildEnvelope, errorReason, signEnvelope } from "../../src/altimate/review/verdict"
+import { buildEnvelope, errorReason, maskErrorText, signEnvelope } from "../../src/altimate/review/verdict"
 import { renderSummary } from "../../src/altimate/review/format"
 import { reviewPullRequest } from "../../src/altimate/review/run"
 import { resolveHeadRef, resolveReviewBase } from "../../src/altimate/review/git"
@@ -119,6 +119,14 @@ describe("engine error reasons carry no credentials", () => {
       expect(errorReason(c)).toBe(c)
     expect(errorReason(`Bearer token is ${value}.)`)).toBe("Bearer token is [REDACTED].)")
     expect(errorReason(`password=${value}.`)).toBe("password=[REDACTED]")
+  })
+
+  test("maskErrorText masks as errorReason does but keeps the lines, the spacing and the length", () => {
+    const text = "load failed\n  password=fake-secret-value  \n\tconnect postgresql://fake-user:fake-pass@db/x"
+    expect(maskErrorText(text)).toBe("load failed\n  password=[REDACTED]  \n\tconnect postgresql://[REDACTED]@db/x")
+    expect(errorReason(text)).toBe("load failed password=[REDACTED] connect postgresql://[REDACTED]@db/x")
+    const long = "word ".repeat(100) + "password=fake-secret-value"
+    expect(maskErrorText(long)).toBe("word ".repeat(100) + "password=[REDACTED]")
   })
 
   test("only the shell's own PWD/OLDPWD keep a directory value", () => {

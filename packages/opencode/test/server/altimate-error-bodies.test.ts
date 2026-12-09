@@ -40,6 +40,9 @@ function capturingLog() {
 }
 
 describe("clientMessage", () => {
+  // What replaces the rest of a line after a masked value.
+  const WITHHELD = " (rest withheld after a masked value)"
+
   test("drops stack-frame lines and keeps the rest", () => {
     const err = new Error(
       "failed to load\n    at fetch (/srv/app/src/x.ts:10:5)\n    at <anonymous> (native:7:39)\nat least one model is required",
@@ -75,7 +78,7 @@ describe("clientMessage", () => {
     const msg = clientMessage(err)
     expect(msg).toBe(
       "connection failed\nDSN: Driver={ODBC};Server=db.internal;UID=svc;PWD=[REDACTED]\n" +
-        "retry with postgres://[REDACTED]@db.internal:5432/app failed",
+        `retry with postgres://[REDACTED]${WITHHELD}`,
     )
     expect(msg).not.toContain("fake-pw-123")
     expect(msg).not.toContain("fake-pass")
@@ -102,7 +105,7 @@ describe("clientMessage", () => {
       message: `request failed: Authorization: Bearer ${token}\napi_key=fake-key-0123456789 rejected\nkey sk-fakefakefake1234 is invalid`,
     })
     const msg = clientMessage(err)
-    expect(msg).toBe("request failed: Authorization: [REDACTED]\napi_key=[REDACTED] rejected\nkey sk-[REDACTED] is invalid")
+    expect(msg).toBe(`request failed: Authorization: [REDACTED]\napi_key=[REDACTED]${WITHHELD}\nkey sk-[REDACTED]${WITHHELD}`)
   })
 
   test("caps the lines and characters, after masking", () => {
@@ -126,7 +129,7 @@ describe("clientMessage", () => {
   test("masks credentials before paths, so a one-letter URL scheme is not read as a drive", () => {
     const pw = demo("demo-", "pass", "word")
     const msg = clientMessage(new Error(`connect a://demo:;${pw}@db.invalid failed`))
-    expect(msg).toBe("connect a://[REDACTED]@db.invalid failed")
+    expect(msg).toBe(`connect a://[REDACTED]${WITHHELD}`)
     expect(msg).not.toContain(pw)
   })
 
@@ -186,6 +189,63 @@ describe("clientMessage", () => {
     expect(clientMessage(new Error("\n\nfailed to load\n\nat least one model is required\n\n"))).toBe(
       "failed to load\n\nat least one model is required",
     )
+  })
+
+  test("masks the credential shapes the shared masker does not know", () => {
+    const pw = demo("demo-", "pw-", "9876")
+    const value = demo("demo", "Value", "0123")
+    const google = demo("AI", "za", "SyDEMO", "0123456789", "abcdefghij", "KLMNOPQ")
+    const cases: [string, string][] = [
+      [`API key not valid: ${google}`, "API key not valid: AIza[REDACTED]"],
+      [`Cookie: session=${value}; theme=dark`, "Cookie: [REDACTED]"],
+      [`Set-Cookie: sid=${value}; Path=/; HttpOnly`, "Set-Cookie: [REDACTED]"],
+      [`{"Authorization": "Token ${value}", "x": 1}`, `{"Authorization": "[REDACTED]`],
+      [`SNOWFLAKE_PASSWORD_DEV=${pw}`, "SNOWFLAKE_PASSWORD_DEV=[REDACTED]"],
+      [`login refused: password "${pw}"`, "login refused: password [REDACTED]"],
+      [`machine api.example.com login bot password ${pw}`, "machine api.example.com login bot password [REDACTED]"],
+      [`mysql -u root -p${pw}`, "mysql -u root -p[REDACTED]"],
+      [`stripe: ${demo("sk", "_live_")}${value}`, `stripe: ${demo("sk", "_live_")}[REDACTED]`],
+      [`aws: ${demo("AK", "IA")}DEMO0123456789AB`, "aws: [REDACTED]"],
+      [`connect demo-user:${pw}@db.internal`, `connect demo-user:[REDACTED]${WITHHELD}`],
+      [`connect scott/${pw}@orcl`, `connect scott/[REDACTED]${WITHHELD}`],
+      [`GET https://api.example.com/v1?api%5Fkey=${value}`, "GET https://api.example.com/v1?api_key=[REDACTED]"],
+    ]
+    for (const [input, masked] of cases) {
+      const msg = clientMessage(new Error(input))
+      expect(msg).toBe(masked)
+      for (const secret of [pw, value, google.slice(4)]) expect(msg).not.toContain(secret)
+    }
+    // A model version, an npm scope, a URL without userinfo and a time are not credentials.
+    const plain = "vertex/claude-x@20250514 and @scope/pkg@1.2.3 at 10:30 from https://api.example.com:443/v1"
+    expect(clientMessage(new Error(plain))).toBe(plain)
+    // Nor is the word after `password` in a sentence, a secret's name, or an error code before a `:`.
+    for (const c of ["Login failed: password is incorrect", 'unable to read secret "db-creds"', "TOKEN_EXPIRED: sign in"])
+      expect(clientMessage(new Error(c))).toBe(c)
+  })
+
+  test("withholds the rest of a line after a masked value, whose end the masker can misjudge", () => {
+    const [head, tail] = [demo("demo", "Head"), demo("demo", "Tail")]
+    // A bare value followed by a quoted part with a space: the masker ends the value at the space.
+    const msg = clientMessage(new Error(`password=${head}"x ${tail}" rejected\nnext step failed`))
+    expect(msg).toBe(`password=[REDACTED]${WITHHELD}\nnext step failed`)
+    expect(msg).not.toContain(tail)
+    // A `user:password@host` password holding `@`: what follows its first `@` is withheld.
+    const at = clientMessage(new Error(`connect demo:${head}@${tail}@db.internal failed`))
+    expect(at).toBe(`connect demo:[REDACTED]${WITHHELD}`)
+  })
+
+  test("masks a token cut by the 1,000-character cap, since masking comes first", () => {
+    // Cut first, the token would keep 7 characters: too short to read as a provider key.
+    const msg = clientMessage(new Error("word ".repeat(198) + "sk-" + demo("demo", "Token", "123456")))
+    expect(msg.length).toBeLessThanOrEqual(1_001)
+    expect(msg).not.toContain("demoTok")
+  })
+
+  test("masks a backtick-quoted path and a `~user/` path", () => {
+    expect(clientMessage(new Error("open `/home/alice/x.yml` failed"))).toBe("open `[path]` failed")
+    expect(clientMessage(new Error("open ~alice/dbt/profiles.yml failed"))).toBe("open [path] failed")
+    // A `~` before a number is not a home directory.
+    expect(clientMessage(new Error("about ~5/10 failed"))).toBe("about ~5/10 failed")
   })
 })
 
