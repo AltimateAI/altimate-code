@@ -128,12 +128,13 @@ function namesItsOutputs(outputs: string[]): boolean {
   return names.length > 0 && new Set(names).size === names.length
 }
 
-const QUOTED = '"(?:[^"]|"")*"|`(?:[^`]|``)*`|\\[(?:[^\\]]|\\]\\])*\\]'
-/** A name's text, lower-cased; a quoted one loses its quotes and unescapes only its own doubled quote (`"a""b"` is a"b). */
+// A bracketed name holds no `]`: brackets are also array literals and subscripts (`a[b[1]]`), where `]]` closes two.
+const QUOTED = '"(?:[^"]|"")*"|`(?:[^`]|``)*`|\\[[^\\]]*\\]'
+/** A name's text, lower-cased; a quoted one loses its quotes, and a `"` or `` ` `` one unescapes its own doubled quote (`"a""b"` is a"b). */
 function unquoteName(name: string): string {
   const q = name[0]
   if (q === '"' || q === "`") return name.slice(1, -1).replaceAll(q + q, q).toLowerCase()
-  if (q === "[") return name.slice(1, -1).replaceAll("]]", "]").toLowerCase()
+  if (q === "[") return name.slice(1, -1).toLowerCase()
   return name.toLowerCase()
 }
 /** A name's characters, unquoted: letters and digits in any script, `_` and `$`. */

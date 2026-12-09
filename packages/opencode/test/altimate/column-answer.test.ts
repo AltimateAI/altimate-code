@@ -5,7 +5,7 @@ import { join } from "node:path"
 import { ENGINE, MAX_ANSWER_COLUMNS, columnAnswer, describeAnswer, type ColumnAnswer } from "../../src/altimate/native/dbt/column-answer"
 import { columnReach, namesColumn } from "../../src/altimate/native/dbt/column-reach"
 import { dbtLineage } from "../../src/altimate/native/dbt/lineage"
-import { castColumn, clearLineageCaches, everySelectItems, hasNestedWith, howOf, itemName, quotingIsClear, relationUse, selectItems, shapeFlags, starQualifier, stripAggFilter, stripSql } from "../../src/altimate/native/dbt/project-lineage"
+import { castColumn, clearLineageCaches, engineMade, everySelectItems, hasNestedWith, howOf, itemName, quotingIsClear, relationUse, selectItems, shapeFlags, starQualifier, stripAggFilter, stripSql } from "../../src/altimate/native/dbt/project-lineage"
 
 const dirs: string[] = []
 afterEach(() => {
@@ -1428,6 +1428,14 @@ describe("both tools: names at the edges", () => {
       ["réunion((select max(x) as top from t)) as n"],
       ["max(x) as top"],
     ])
+  })
+
+  test("brackets that close two arrays or subscripts (`]]`) end there, so no SELECT item or list is hidden", () => {
+    expect(selectItems(stripSql("select a[b[1]] as x, c[2] as y from t"))).toEqual(["a[b[1]] as x", "c[2] as y"])
+    const nested = stripSql("select array[[1]], (select 42 as _1), array[2]")
+    expect(everySelectItems(nested)).toEqual([["array[[1]]", "(select 42 as _1)", "array[2]"], ["42 as _1"]])
+    // The subquery writes `_1`, so it isn't the engine's.
+    expect(engineMade("_1", nested)).toBe(false)
   })
 
   test("a star's qualifier may be a name in any script", () => {
