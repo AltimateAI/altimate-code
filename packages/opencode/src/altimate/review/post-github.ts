@@ -315,19 +315,23 @@ export async function postGitHubReview(
   const candidates = selfLogin ? sameProject.filter((c) => c.user?.login === selfLogin) : []
   // A guessed account that owns none of the marked summaries: one of them may be this tool's
   // under its real account, so a clean run writes a new summary instead of leaving it standing.
-  const guessMissed = loginGuessed && sameProject.length > 0 && candidates.length === 0
+  // For a subproject an older release's bare summary from another account counts too, though
+  // it is never adopted.
+  const mayBeOurs = project === "" ? sameProject : [...sameProject, ...legacy.filter((c) => c.user?.login !== selfLogin)]
+  const guessMissed = loginGuessed && mayBeOurs.length > 0 && candidates.length === 0
   const silent =
     render(true) === "" && !own.blockStands && !ownUnknown && !reviewsUnread && !blockMayStand && !guessMissed
   // Earlier versions wrote every summary under the bare marker, which this one never writes: a
   // bare summary is an older release's, maybe for this subproject, and is not adopted here. A
   // subproject run that creates its first summary next to one says the older summary may be
   // stale; a clean run writes that summary (no review) for the note alone. The older one is not
-  // touched: another project may own it.
+  // touched: another project may own it. Under a guessed account any bare summary may be this
+  // tool's under its real account.
   olderSummary =
     project !== "" &&
     candidates.length === 0 &&
     !!selfLogin &&
-    legacy.some((c) => c.user?.login === selfLogin)
+    legacy.some((c) => loginGuessed || c.user?.login === selfLogin)
   // Until this run's inline comments have landed, the summary carries their findings in full:
   // pointers only for comments already on the PR. Switched to pointers once the review lands.
   const firstPass = () => render(false, { onPr: new Set(own.posted) })

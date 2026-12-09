@@ -442,8 +442,9 @@ read `/user`, so set `ALTIMATE_REVIEW_BOT_LOGIN` to the app's bot login (for exa
 rather than risk editing another bot's comment. Inside Actions, an App token without
 the variable is first treated as `github-actions[bot]`, then as the author of the
 summary the run writes: it never finds the summary it posted earlier, so it adds a
-new one on every run (a clean run too, rather than leave an older summary standing),
-but it recognises its own inline comments and does not post them again. If the PR
+new one on every run (a clean run too, rather than leave an older summary standing;
+for a subproject that includes another account's bare-marker summary, and the new
+summary then carries the older-summary note), but it recognises its own inline comments and does not post them again. If the PR
 already has a `github-actions[bot]` summary it updates that one. A request for
 changes carrying this tool's marker from another account keeps a clean run from
 being silent, and the summary says it may still be in place. Set `ALTIMATE_REVIEW_BOT_LOGIN` whenever

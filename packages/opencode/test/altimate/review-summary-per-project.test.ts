@@ -22,6 +22,7 @@ const target = { token: "t", owner: "o", repo: "r", prNumber: 7, actions: true }
 function fakePr(
   initial: Array<{ id: number; body: string; user: { login: string } }> = [],
   files: Array<{ filename: string; patch?: string }> = [],
+  poster = BOT,
 ) {
   const comments = initial.map((c) => ({ ...c }))
   let nextId = 100
@@ -35,7 +36,7 @@ function fakePr(
       issues: {
         listComments: async () => comments.map((c) => ({ ...c })),
         createComment: async (p: { body: string }) => {
-          const c = { id: nextId++, body: p.body, user: { login: BOT } }
+          const c = { id: nextId++, body: p.body, user: { login: poster } }
           comments.push(c)
           calls.push(`create ${c.id}`)
           writes.push(p.body)
@@ -261,9 +262,9 @@ describe("posting one summary per project", () => {
     const none = fakePr()
     expect((await postGitHubReview(cleanFor("dbt/snowflake"), target, none.octo)).silent).toBe(true)
     expect(none.calls).toEqual([])
-    // Another account's bare summary is not this tool's older summary.
+    // Under a known login, another account's bare summary is not this tool's older summary.
     const other = fakePr([{ id: 5, body: LEGACY, user: { login: "mallory" } }])
-    await postGitHubReview(cleanFor("dbt/snowflake"), target, other.octo)
+    await postGitHubReview(cleanFor("dbt/snowflake"), { ...target, botLogin: BOT }, other.octo)
     expect(other.calls).toEqual([])
   })
 
@@ -298,9 +299,9 @@ describe("posting one summary per project", () => {
     expect(pr.comments[1].body).not.toContain(OLDER_SUMMARY_NOTE)
   })
 
-  test("a subproject run with findings and no older bare summary of its account adds no note", async () => {
+  test("a subproject run with findings and no older bare summary of its known account adds no note", async () => {
     const pr = fakePr([{ id: 5, body: LEGACY, user: { login: "mallory" } }])
-    await postGitHubReview(envFor("dbt/snowflake"), target, pr.octo)
+    await postGitHubReview(envFor("dbt/snowflake"), { ...target, botLogin: BOT }, pr.octo)
     expect(pr.comments[1].body).not.toContain(OLDER_SUMMARY_NOTE)
   })
 
@@ -308,6 +309,36 @@ describe("posting one summary per project", () => {
     expect(OLDER_SUMMARY_NOTE).toContain("may be outdated for this project")
     expect(OLDER_SUMMARY_NOTE).toContain("once each project has posted its own summary")
     expect(OLDER_SUMMARY_NOTE).not.toMatch(/outdated for this project and can be deleted/)
+  })
+
+  test("an app token that cannot read its login: a clean subproject run next to the app's older bare summary posts its own with the note", async () => {
+    const APP = "my-app[bot]"
+    const pr = fakePr([{ id: 5, body: LEGACY, user: { login: APP } }], [], APP)
+    // The login is guessed as github-actions[bot], which owns nothing here: the bare summary may
+    // be this tool's under its real account, so the run does not stay silent.
+    const r = await postGitHubReview(cleanFor("dbt/snowflake"), target, pr.octo)
+    expect(r.silent).toBeUndefined()
+    expect(r.summaryCreated).toBe(true)
+    expect(pr.comments).toHaveLength(2)
+    expect(pr.comments[0].body).toBe(LEGACY)
+    expect(summaryOf(pr.comments[1])).toBe("dbt/snowflake")
+    expect(pr.comments[1].body).toContain(OLDER_SUMMARY_NOTE)
+    expect(pr.calls.filter((c) => c === "update 5")).toEqual([])
+  })
+
+  test("with the app's login configured, a clean subproject run next to its older bare summary posts its own once, silently", async () => {
+    const APP = "my-app[bot]"
+    const pr = fakePr([{ id: 5, body: LEGACY, user: { login: APP } }], [], APP)
+    const r = await postGitHubReview(cleanFor("dbt/snowflake"), { ...target, botLogin: APP }, pr.octo)
+    expect(r.silent).toBe(true)
+    expect(pr.calls).toEqual(["create 100"])
+    expect(pr.reviews).toEqual([])
+    expect(pr.comments[0].body).toBe(LEGACY)
+    expect(pr.comments[1].body).toContain(OLDER_SUMMARY_NOTE)
+    // Another account's bare summary under a known login is not this tool's: nothing posted.
+    const other = fakePr([{ id: 5, body: LEGACY, user: { login: "mallory" } }], [], APP)
+    expect((await postGitHubReview(cleanFor("dbt/snowflake"), { ...target, botLogin: APP }, other.octo)).silent).toBe(true)
+    expect(other.calls).toEqual([])
   })
 
   test("another account's summary for the same project is not adopted", async () => {
