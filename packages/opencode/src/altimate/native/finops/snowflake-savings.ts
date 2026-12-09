@@ -144,18 +144,21 @@ FROM per_period GROUP BY 1, 2, 3, 4, 5 ORDER BY 2, 3, 4, 5
 /**
  * Per warehouse and day: how many times it resumed, suspended and resumed again less than a minute after
  * the first resume, by the whole seconds elapsed between the two resumes. The event log
- * repeats each warehouse-level event, so events are made distinct first.
+ * repeats each warehouse-level event, so events are made distinct first. Events are read up to 60 seconds past
+ * the window's end, as late as a bounce's second resume can fall, so a bounce that starts on the last day is
+ * whole; only bounces whose first resume lies in the window count.
  */
 export const SNOWFLAKE_RESTART_FACTS_SQL = `
 WITH e AS (
   SELECT DISTINCT WAREHOUSE_ID AS warehouse_id, WAREHOUSE_NAME AS warehouse_name,
-         TO_TIMESTAMP_NTZ(CONVERT_TIMEZONE('UTC', TIMESTAMP)) AS ts, EVENT_NAME AS event_name
+         TO_TIMESTAMP_NTZ(CONVERT_TIMEZONE('UTC', TIMESTAMP)) AS ts, EVENT_NAME AS event_name,
+         TIMESTAMP < ${WINDOW_END} AS in_window
   FROM SNOWFLAKE.ACCOUNT_USAGE.WAREHOUSE_EVENTS_HISTORY
-  WHERE TIMESTAMP >= DATEADD(day, -7, ${WINDOW_END}) AND TIMESTAMP < ${WINDOW_END}
+  WHERE TIMESTAMP >= DATEADD(day, -7, ${WINDOW_END}) AND TIMESTAMP < DATEADD(second, 60, ${WINDOW_END})
     AND EVENT_NAME IN ('RESUME_WAREHOUSE', 'SUSPEND_WAREHOUSE', 'WAREHOUSE_CONSISTENT')
 ),
 s AS (
-  SELECT warehouse_id, warehouse_name, ts, event_name,
+  SELECT warehouse_id, warehouse_name, ts, event_name, in_window,
          LEAD(event_name, 1) OVER (PARTITION BY warehouse_id ORDER BY ts, event_name) AS n1,
          LEAD(event_name, 2) OVER (PARTITION BY warehouse_id ORDER BY ts, event_name) AS n2,
          LEAD(event_name, 3) OVER (PARTITION BY warehouse_id ORDER BY ts, event_name) AS n3,
@@ -167,7 +170,7 @@ SELECT warehouse_id, warehouse_name, TO_VARCHAR(ts::DATE, 'YYYY-MM-DD') AS day,
        TRUNC(DATEDIFF('millisecond', ts, t4) / 1000) AS gap_seconds, COUNT(*) AS bounces,
        DATE_PART(epoch_second, MIN(ts)) AS first_start
 FROM s
-WHERE event_name = 'RESUME_WAREHOUSE' AND n1 = 'WAREHOUSE_CONSISTENT' AND n2 = 'SUSPEND_WAREHOUSE'
+WHERE event_name = 'RESUME_WAREHOUSE' AND in_window AND n1 = 'WAREHOUSE_CONSISTENT' AND n2 = 'SUSPEND_WAREHOUSE'
   AND n3 = 'WAREHOUSE_CONSISTENT' AND n4 = 'RESUME_WAREHOUSE'
   AND DATEDIFF('millisecond', ts, t4) < 60000
 GROUP BY 1, 2, 3, 4 ORDER BY 2, 3, 4
@@ -608,28 +611,27 @@ export async function snowflakeSavings(
     const limited: string[] = []
     // Every parameter is the window's end date.
     const binds = (sql: string) => Array.from({ length: sql.split("?").length - 1 }, () => window.end)
+    // Each caller decides what a result cut at the row limit means for it.
     const read = async (what: string, sql: string, rowLimit = ROW_LIMIT) => {
       const result = await run.query(connector, what, sql, rowLimit, binds(sql))
-      if (result.truncated) limited.push(what)
-      return records(result)
-    }
-    // A fact query cut at the row limit can end part-way through a warehouse's history, and rules run on
-    // part of a warehouse's periods, restarts or queries can report savings its full history would not.
-    const readWhole = async (what: string, sql: string) => {
-      const result = await run.query(connector, what, sql, ROW_LIMIT, binds(sql))
       return { rows: records(result), cut: result.truncated }
     }
     const cutReason = (what: string) =>
       `the ${what} query returned more than ${ROW_LIMIT.toLocaleString("en-US")} rows, which can cut a warehouse's history part-way, so none of it was used`
-    const warehouses = await read("warehouses", SNOWFLAKE_WAREHOUSES_SQL, SHOW_ROW_LIMIT)
+    // A warehouse list cut at its limit is still used, and the answer names the cut.
+    const listed = await read("warehouses", SNOWFLAKE_WAREHOUSES_SQL, SHOW_ROW_LIMIT)
+    if (listed.cut) limited.push("warehouses")
+    const warehouses = listed.rows
     if (warehouses.length === 0) return failed("SHOW WAREHOUSES lists no warehouse this connection's role can see.")
 
     // A view the role may not read stops only the checks that need it; the rest still report.
     const skipped: { check: string; reason: string }[] = []
     let checksMissing = 0
+    // A fact query cut at the row limit can end part-way through a warehouse's history, and rules run on
+    // part of a warehouse's periods, restarts or queries can report savings its full history would not.
     const optional = async (check: string, what: string, sql: string) => {
       try {
-        const { rows, cut } = await readWhole(what, sql)
+        const { rows, cut } = await read(what, sql)
         if (!cut) return rows
         checksMissing++
         skipped.push({ check, reason: cutReason(what) })
@@ -642,7 +644,7 @@ export async function snowflakeSavings(
       }
     }
     // Every check prices from metering, so a cut metering read leaves nothing to check.
-    const metering = await readWhole("metering", SNOWFLAKE_METERING_FACTS_SQL)
+    const metering = await read("metering", SNOWFLAKE_METERING_FACTS_SQL)
     if (metering.cut) {
       const reason = cutReason("metering")
       return failed(`No check could run: ${reason}.`)
@@ -665,7 +667,10 @@ export async function snowflakeSavings(
     // Read after the usage queries: only the price needs it, and a slow or unreadable rate sheet must not
     // cost a usage query its time. Most accounts cannot read it (it needs organization access); list price
     // stands in.
-    const rate = await read("credit rate", SNOWFLAKE_RATE_SQL).catch((e) => {
+    const rate = await read("credit rate", SNOWFLAKE_RATE_SQL).then(({ rows, cut }) => {
+      if (cut) limited.push("credit rate")
+      return rows
+    }, (e) => {
       if (signal?.aborted) throw e
       // An unreadable rate sheet is ordinary; a lookup the time limit stopped, or that may still be
       // running, is named, so the list price is not passed off as an unreadable rate sheet.

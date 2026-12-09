@@ -401,7 +401,7 @@ describe("the fact queries", () => {
   test("a bounce is the full resume, suspend, resume sequence on distinct events", () => {
     expect(SNOWFLAKE_RESTART_FACTS_SQL).toContain("SELECT DISTINCT")
     expect(SNOWFLAKE_RESTART_FACTS_SQL).toContain(
-      "event_name = 'RESUME_WAREHOUSE' AND n1 = 'WAREHOUSE_CONSISTENT' AND n2 = 'SUSPEND_WAREHOUSE'",
+      "event_name = 'RESUME_WAREHOUSE' AND in_window AND n1 = 'WAREHOUSE_CONSISTENT' AND n2 = 'SUSPEND_WAREHOUSE'",
     )
     expect(SNOWFLAKE_RESTART_FACTS_SQL).toContain("n3 = 'WAREHOUSE_CONSISTENT' AND n4 = 'RESUME_WAREHOUSE'")
     expect(SNOWFLAKE_RESTART_FACTS_SQL).toContain("TRUNC(DATEDIFF('millisecond', ts, t4) / 1000) AS gap_seconds")
@@ -413,6 +413,13 @@ describe("the fact queries", () => {
     // Each lookahead runs over the warehouse's whole window, so a resume at 23:59:40 still sees the one at 00:00:20.
     expect(SNOWFLAKE_RESTART_FACTS_SQL.match(/OVER \(PARTITION BY warehouse_id ORDER BY ts, event_name\)/g)).toHaveLength(5)
     expect(SNOWFLAKE_RESTART_FACTS_SQL).toContain("SELECT warehouse_id, warehouse_name, TO_VARCHAR(ts::DATE, 'YYYY-MM-DD') AS day,")
+  })
+
+  test("a bounce that starts just before the window's end is read whole and counted on the last day", () => {
+    // Events are read up to 60 seconds past the end, as late as a second resume can fall; a bounce counts only
+    // when its first resume lies in the window.
+    expect(SNOWFLAKE_RESTART_FACTS_SQL).toContain("AND TIMESTAMP < DATEADD(second, 60, TO_TIMESTAMP_TZ(?")
+    expect(SNOWFLAKE_RESTART_FACTS_SQL).toContain("TIMESTAMP < TO_TIMESTAMP_TZ(? || ' 00:00:00 +0000', 'YYYY-MM-DD HH24:MI:SS TZHTZM') AS in_window")
   })
 })
 
