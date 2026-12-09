@@ -1573,7 +1573,8 @@ verified on every run until the entry is fixed or removed.
   when the earlier comment has no AI category marker (rule findings, and AI
   comments from releases before this behavior), when a maintainer resolved the
   earlier comment's thread, or when the thread state cannot be read or the reply
-  fails. The summary points only at comments and replies that were posted.
+  fails. The summary points only at comments and replies that were posted, or,
+  for a finding folded into one, at its own location.
 - **PII:** flagged only for PII columns the change newly exposes, not for
   columns the base already surfaced. PII findings are always shown: no PII rule
   is on the not-posted list. A table read under another schema is the
