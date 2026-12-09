@@ -4,6 +4,9 @@
 // rationale (this is the systemic fix for the log-flood class that regresses on every upstream merge).
 import "./worker-console-guard"
 // altimate_change end
+// altimate_change start — core's models loader reads the catalogue this build already ships
+import "@/altimate/models-snapshot-host"
+// altimate_change end
 import { Server } from "@/server/server"
 import { InstanceRuntime } from "@/project/instance-runtime"
 import { Rpc } from "@/util/rpc"

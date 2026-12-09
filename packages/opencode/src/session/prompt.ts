@@ -1560,6 +1560,7 @@ export namespace SessionPrompt {
           // altimate_change start — keep nudge delivery scoped to this prompt generation
           nudgeGeneration,
           // altimate_change end
+          workspaceId: turnWorkspace.workspace_id, // altimate_change — this turn's workspace, named explicitly
           // altimate_change start — reuse the one-pass full history hydration for the ledger
           unfilteredMessages: unfilteredCompactionHistory,
           // altimate_change end
@@ -1838,6 +1839,7 @@ export namespace SessionPrompt {
         // altimate_change start — keep nudge delivery scoped to this prompt generation
         nudgeGeneration,
         // altimate_change end
+        workspaceId: turnWorkspace.workspace_id, // altimate_change — this turn's workspace, named explicitly
       })
       using _ = defer(() => InstructionPrompt.clear(processor.message.id))
 

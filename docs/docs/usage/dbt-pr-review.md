@@ -36,10 +36,12 @@ a model's opinion:
     *required the altimate bot's review approval*, remove that requirement — the
     bot no longer issues one, so those merges would otherwise stay blocked.
 
-On top of that deterministic core, an **LLM reviewer** adds the contextual
-judgment a static analyzer cannot — intent vs. the PR description, misleading
-names, business-logic risk, and test coverage for the change — as **advisory**
-comments that never block. The verdict is signed into a replayable envelope keyed
+On top of that deterministic core, an **LLM reviewer** looks for the defects a
+static analyzer cannot prove: wrong join, grain, filter or aggregation logic,
+dbt config and YAML mistakes, tests that are wrong or weakened, and defects in
+macros and Python files. It reports them as **advisory** comments that never
+block. It does not comment on a mismatch with the PR description, or on a
+missing test, unless it can name the defect. The verdict is signed into a replayable envelope keyed
 to your dbt manifest, so it is tamper-evident and reproducible.
 
 ## Architecture — three layers
@@ -52,8 +54,8 @@ below it fill gaps and add context without ever overriding a proof.
 ┌──────────────────────────────────────────────────────────────────────┐
 │ 3. LLM reviewer (advisory)                                             │
 │    Reasons over the diff + compiled SQL + the PR description, GROUNDED  │
-│    in layers 1–2. Catches intent mismatch, misleading names, business- │
-│    logic risk, missing tests, cross-model inconsistency. Clamped to     │
+│    in layers 1–2. Finds concrete defects in the changed dbt files it    │
+│    is sent: SQL logic, dbt config and YAML, tests, macros. Clamped to   │
 │    ≤ warning — enriches the review, never blocks.                       │
 ├──────────────────────────────────────────────────────────────────────┤
 │ 2. Deterministic catalog (fallback)                                    │
@@ -512,6 +514,22 @@ severity and never sees or changes the engine's findings, so **it never changes
 the verdict**. It is on by default; `ai: { verify: false }` or
 `ALTIMATE_REVIEW_AI_VERIFY=0` turns it off.
 
+From altimate-code 0.12.14 (altimate-core 0.10.0), the finder's prompt asks for every defect,
+small ones included, because the verifier filters them. When the verifier is off
+(`ai: { verify: false }` or `ALTIMATE_REVIEW_AI_VERIFY=0`), that request would post
+unfiltered comments, so the finder is instead asked for the defects it is
+confident about. A prompt you supply with
+`ALTIMATE_REVIEW_AI_SYSTEM_PROMPT_FILE` is not changed by this swap: if it says a
+verifier checks each comment and you turn the verifier off, remove that sentence
+yourself.
+
+If the AI comments are more than your team wants, keep the verifier on, raise
+`inlineSeverityFloor` (see [Posting policy](#posting-policy-rules-and-posting))
+so lower severities stay in the summary, or turn the lane off with
+`ai: { enabled: false }` or `--no-ai`. None of these lets an AI finding block a
+PR, but with the lane off a run whose only findings were AI ones can approve
+instead of commenting.
+
 What its tools can read:
 
 - the dbt files the AI lane was given, plus their manifest parents and direct
@@ -549,15 +567,16 @@ masked and cut to one line of at most 240 characters; it is kept in the envelope
 (`evidence.result.verification`) and never added to a posted finding: the comment
 carries only the verifier's fixed note with its counts.
 
-If the verifier fails, the findings it did not review stay as they were
-(fail-open); if it times out or runs out of budget, they move to the summary. With `ALTIMATE_REVIEW_AI_VERIFY_FAIL=closed`
-they are discarded instead. An answer with no parseable verdicts is an error,
+A finding the verifier did not review, because it failed, skipped the finding, timed
+out or ran out of budget, moves to the summary and is never posted inline
+(fail-open). With `ALTIMATE_REVIEW_AI_VERIFY_FAIL=closed` it is discarded instead. An answer with no parseable verdicts is an error,
 never a clean result. The whole AI lane (finder and verifier) has one deadline,
 `ALTIMATE_REVIEW_AI_LANE_TIMEOUT_MS` (default 15 minutes). Past it the files the
 AI did not review are named in the comment's AI line and the review continues. The PR comment carries
-one line on what the verifier did, for example *Advisory AI verifier timed out: 2
-AI finding(s) discarded, 0 moved to the summary, 2 not reviewed.* Error details
-go to the job log only.
+one line on what the verifier did, for example *Advisory AI verifier timed out: 0
+AI finding(s) discarded, 2 moved to the summary, 2 not reviewed.* (with
+`ALTIMATE_REVIEW_AI_VERIFY_FAIL=closed`: *2 discarded, 0 moved to the summary*).
+Error details go to the job log only.
 
 ### Fewer low-value rule comments
 
@@ -2043,7 +2062,8 @@ across 12 dialects all plan; anything still unrecognized stays *undecidable*, ne
    regex twins (layer 2) for checks the engine covers are then dropped.
 3. **AI reviewer lane (layer 3).** When a model is configured, the LLM reviewer
    runs **after** the deterministic lanes, grounded in their findings, and adds
-   advisory contextual comments (intent, naming, business logic, test coverage).
+   advisory comments on concrete defects in the changed files, graded by
+   severity and confidence.
    It sees every changed dbt file, not only models: macros, singular data tests,
    snapshots, schema/source yml, seeds (the CSV header and row counts only, no
    data row) and project config such as `packages.yml` and `dbt_project.yml`, each

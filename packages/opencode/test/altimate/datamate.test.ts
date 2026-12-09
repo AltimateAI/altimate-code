@@ -208,13 +208,31 @@ describe("getCredentials", () => {
     try {
       // A set-but-empty variable is substituted (only an unset one is "not found"), and a blank
       // instance name or key is refused: loaded, it sent gateway requests with no usable credential.
-      const error = String(await AltimateApi.getCredentials().catch((e) => e))
+      const thrown = await AltimateApi.getCredentials().catch((e) => e)
+      const error = String(thrown)
       expect(error).toContain("altimateInstanceName")
       expect(error).toContain("must not be blank")
       expect(error).not.toContain("not found")
+      // A typed, plain-worded refusal callers can read as signed out, never Zod's issue JSON.
+      expect(thrown).toBeInstanceOf(AltimateApi.IncompleteCredentials)
+      expect(thrown.fields).toEqual(["altimateInstanceName"])
+      expect(error).toContain("sign in again")
+      expect(error).not.toContain('"code"')
     } finally {
       delete process.env.TEST_EMPTY_VAR
     }
+  })
+
+  test("a blank field beside another schema fault is not read as an incomplete sign-in", async () => {
+    const altDir = path.join(testHome, ".altimate")
+    await fsp.mkdir(altDir, { recursive: true })
+    await fsp.writeFile(
+      path.join(altDir, "altimate.json"),
+      JSON.stringify({ altimateUrl: "https://api.myaltimate.com", altimateInstanceName: "", altimateApiKey: 7 }),
+    )
+    const thrown = await AltimateApi.getCredentials().catch((e) => e)
+    expect(thrown).toBeInstanceOf(Error)
+    expect(thrown).not.toBeInstanceOf(AltimateApi.IncompleteCredentials)
   })
 
   test("leaves literal values unchanged when no substitution syntax present", async () => {

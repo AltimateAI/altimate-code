@@ -636,6 +636,16 @@ describe("repeated convention findings become one comment", () => {
       rule: "ai-review:sql-quality",
     })
 
+  test("a finding the verifier moved to the summary never leads one that may go inline", () => {
+    const body = "Per models/CLAUDE.md every model needs a description."
+    // The unchecked one is more severe and first by path, so it would lead without the tier rule.
+    const unchecked = { ...f("models/a.sql", "fct_a", "Missing model description", body, "warning"), tier: "summary" as const }
+    const confirmed = f("models/z.sql", "fct_z", "Missing model description", body)
+    const out = groupConventionFindings([unchecked, confirmed], conv)
+    expect(out[1].groupedInto).toBeUndefined()
+    expect(out[0].groupedInto).toBe(confirmed.id)
+  })
+
   test("same convention, same issue, same text on three files: folded into the most severe; no text changes", () => {
     const body = "Per models/CLAUDE.md every model needs a description."
     const list = [

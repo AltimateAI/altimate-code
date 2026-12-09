@@ -63,7 +63,7 @@ export async function dbtAdapterFor(ctx: Pick<Tool.Context, "abort" | "agent" | 
     )
     const hint = async () =>
       getDbtIntegration() === "fusion"
-        ? fusionHint((await bounded(import("../../../../dbt-tools/src/check"))).fusionPlaces(getDbtPythonPath()))
+        ? `: ${fusionAdvice((await bounded(import("../../../../dbt-tools/src/check"))).fusionPlaces(getDbtPythonPath()))}`
         : pythonHint(getDbtPythonPath(), await bounded(savedDbtConfig()))
     const project = await bounded(sessionProject())
     if (project?.other) {
@@ -121,8 +121,30 @@ function pythonHint(python: string | undefined, saved: boolean): string {
  * missing is that binary where dbt-integration looks (`places`). Only ~/.altimate-code/dbt.json sets Fusion
  * mode, so that is where to turn it off.
  */
-function fusionHint(places: string): string {
-  return `: dbt runs as dbt Fusion, which needs no Python but a dbt whose \`--version\` reports 2.x ${places}. Run \`altimate-dbt doctor\` to check for one, install dbt Fusion, or set dbtIntegration to core in ~/.altimate-code/dbt.json, ${RESTART}`
+function fusionAdvice(places: string): string {
+  return `dbt runs as dbt Fusion, which needs no Python but a dbt whose \`--version\` reports 2.x ${places}. Run \`altimate-dbt doctor\` to check for one, install dbt Fusion, or set dbtIntegration to core in ~/.altimate-code/dbt.json, ${RESTART}`
+}
+
+/**
+ * Why a started adapter's dbt commands fail when it runs as dbt Fusion and found no dbt 2.x binary, with the
+ * fix; undefined otherwise. The adapter starts without the binary and every dbt command then fails with
+ * dbt-integration's own message, which is written for the editor ("reload the window"): a tool answers
+ * with this instead. The signal is the Fusion integration's record of the missing binary, not that text.
+ */
+export async function fusionMissingReason(adapter: unknown): Promise<string | undefined> {
+  try {
+    const { getDbtIntegration, getDbtPythonPath } = await import("../native/connections/register")
+    // dbt Cloud's Fusion variant runs on the same integration, but its fix isn't Fusion mode's.
+    if (getDbtIntegration() !== "fusion") return undefined
+    const integration = (adapter as { currentIntegration?: { fusionBinaryMissing?: unknown } } | undefined)
+      ?.currentIntegration
+    if (typeof integration?.fusionBinaryMissing !== "function" || integration.fusionBinaryMissing() !== true) return undefined
+    const { fusionPlaces } = await import("../../../../dbt-tools/src/check")
+    return `dbt Fusion was not found. ${fusionAdvice(fusionPlaces(getDbtPythonPath()))}`
+  } catch {
+    // The tool's own answer stands.
+    return undefined
+  }
 }
 
 const RESTART = "then start a new session, or run `altimate-code tool daemon stop` for the `tool run` daemon"

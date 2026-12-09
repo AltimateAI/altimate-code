@@ -5,7 +5,7 @@
 // House style, matching memory-sync.test.ts: no `mock.module()`. Real files in a
 // real sandbox, network stubbed at `globalThis.fetch` so assertions are about the
 // requests actually issued — method, path, body — rather than a mock's call log.
-import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test"
+import { afterAll, afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test"
 import {
   closeSync,
   ftruncateSync,
@@ -1477,5 +1477,84 @@ describe("refusal codes for clients", () => {
     const mod = await import("../../../src/altimate/workspace/skill-publish")
     expect(mod.explainPublishError(new mod.NotLinkedError())).toBe(new mod.NotLinkedError().message)
     expect(mod.explainPublishError(new Error("boom"))).toBeNull()
+  })
+})
+
+describe("workspace_api_error on the publish flow", () => {
+  // A status the publish handles as an answer (recreate, adopt) is not a failed call; one it does not is.
+  // Only the skill calls: the stub's server has no review, which its summary route answers with a 404.
+  let rows: { status?: number; endpoint: string }[] = []
+  let trackSpy: ReturnType<typeof spyOn>
+  beforeEach(async () => {
+    const { Telemetry } = await import("../../../src/altimate/telemetry")
+    rows = []
+    trackSpy = spyOn(Telemetry, "track").mockImplementation((e: any) => {
+      if (e.type === "workspace_api_error" && e.endpoint.includes(" /skills")) rows.push({ status: e.status, endpoint: e.endpoint })
+    })
+  })
+  afterEach(() => trackSpy.mockRestore())
+
+  const withOwnSkill = (items = [{ name: "deploy", public_id: "pub-mine", created_by: 7 }]) => {
+    const base = globalThis.fetch
+    globalThis.fetch = (async (input: any, init?: any) => {
+      const url = typeof input === "string" ? input : input.url
+      if ((init?.method ?? "GET").toUpperCase() === "GET" && /\/skills\?/.test(url))
+        return new Response(JSON.stringify({ items, pages: 1 }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        })
+      return base(input, init)
+    }) as typeof fetch
+  }
+
+  test.each([403, 404])("an update answered %i, then created again, reports nothing", async (status) => {
+    await publish()
+    rows = []
+    statuses.PATCH = status
+
+    expect((await publish()).action).toBe("created")
+    expect(rows).toEqual([])
+  })
+
+  test("a create answered 409 under replace, then adopted, reports nothing", async () => {
+    statuses.POST = 409
+    withOwnSkill()
+
+    expect((await publish({ replace: true })).action).toBe("updated")
+    expect(rows).toEqual([])
+  })
+
+  test("a 409 under replace that finds no skill of this user's to adopt still reports", async () => {
+    statuses.POST = 409
+    withOwnSkill([])
+
+    await expect(publish({ replace: true })).rejects.toBeInstanceOf(SkillNameConflictError)
+    expect(rows).toEqual([{ status: 409, endpoint: "POST /skills" }])
+  })
+
+  test("a 409 under replace whose lookup fails reports both the 409 and the lookup", async () => {
+    statuses.POST = 409
+    const base = globalThis.fetch
+    globalThis.fetch = (async (input: any, init?: any) => {
+      const url = typeof input === "string" ? input : input.url
+      if ((init?.method ?? "GET").toUpperCase() === "GET" && /\/skills\?/.test(url))
+        return new Response("{}", { status: 500, headers: { "content-type": "application/json" } })
+      return base(input, init)
+    }) as typeof fetch
+
+    await expect(publish({ replace: true })).rejects.toBeDefined()
+    expect(rows.map((r) => r.status).sort()).toEqual([409, 500])
+  })
+
+  test("a 409 without replace, and an adopted update's 404, still report", async () => {
+    statuses.POST = 409
+    await publish().catch(() => {})
+    expect(rows.map((r) => r.status)).toEqual([409])
+
+    rows = []
+    statuses.PATCH = 404
+    withOwnSkill()
+    await publish({ replace: true }).catch(() => {})
+    expect(rows.map((r) => r.status)).toEqual([404])
   })
 })

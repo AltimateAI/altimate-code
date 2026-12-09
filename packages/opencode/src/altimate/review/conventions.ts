@@ -742,9 +742,10 @@ function issueKey(f: Pick<Finding, "title" | "file" | "model">): string {
 /**
  * One comment per repeated convention finding (pure): AI findings in one review that name the
  * same convention for the same issue (same category, title without the file's own names, and
- * the same body once names are blanked) on two or more files are covered by one lead: the most
- * severe, then the first by path and line. A finding with a suggestion is never folded (its
- * suggestion needs its own comment). Folded findings are kept in place, unchanged but for
+ * the same body once names are blanked) on two or more files are covered by one lead: one that
+ * may go inline before one the verifier moved to the summary, then the most severe, then the
+ * first by path and line, so a summary-only lead never takes an inline finding with it.
+ * A finding with a suggestion is never folded (its suggestion needs its own comment). Folded findings are kept in place, unchanged but for
  * `groupedInto` (the lead's id), so the envelope keeps them and the verdict's counts are
  * unchanged; the lead's text is never changed. The renderer lists each folded finding's
  * location in the lead's comment and shows one whose text differs in the summary in full.
@@ -763,8 +764,10 @@ export function groupConventionFindings(findings: Finding[], conventions: Conven
   const replace = new Map<number, Finding>()
   for (const idx of groups.values()) {
     if (new Set(idx.map((i) => findings[i].file)).size < 2) continue
+    const summaryOnly = (i: number) => (findings[i].tier === "summary" ? 1 : 0)
     const order = [...idx].sort(
       (a, b) =>
+        summaryOnly(a) - summaryOnly(b) ||
         SEVERITY_ORDER[findings[b].severity] - SEVERITY_ORDER[findings[a].severity] ||
         findings[a].file.localeCompare(findings[b].file) ||
         (findings[a].startLine ?? 0) - (findings[b].startLine ?? 0) ||
