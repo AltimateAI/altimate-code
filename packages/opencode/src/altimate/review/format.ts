@@ -99,9 +99,16 @@ export interface RenderOptions {
    *  (see post-github.ts), shown under the headline. */
   priorBlockNote?: string
   /** Lead findings posted as a reply in an earlier comment's thread (see `aiThreadTargets`) mapped
-   *  to the thread's line (see `pointerLine`); they stay pointers whatever their own line.
+   *  to the thread's lines (see `pointerLine`); they stay pointers whatever their own line.
    *  Only leads: a finding folded into a lead keeps its own location, which may be on another file. */
-  threadLine?: Map<string, number>
+  threadRange?: Map<string, ThreadRange>
+}
+
+/** The lines a review thread shows on the diff, as GitHub reports its comments: `start` is
+ *  `start_line` (a multi-line comment) or else `line`. */
+export interface ThreadRange {
+  start: number
+  line: number
 }
 
 /**
@@ -254,7 +261,7 @@ function renderSummaryWith(env: VerdictEnvelope, opts: RenderOptions): string {
     opts.inline === false
       ? []
       : (opts.onPr
-          ? onPrPointers(env, opts.onPr, opts.commentable, opts.threadLine)
+          ? onPrPointers(env, opts.onPr, opts.commentable, opts.threadRange)
           : inlinePointers(env, opts.alreadyPosted ?? new Set(), opts.commentable, opts.outdated)
         ).filter((f) => !foldedWithOwnText(f, env.findings))
   const inlineIds = new Set(inline.map((f) => f.id))
@@ -265,7 +272,7 @@ function renderSummaryWith(env: VerdictEnvelope, opts: RenderOptions): string {
       `### Inline (${inline.length})`,
       "",
       ...inline.map(
-        (f) => `- ${codeSpan(`${ledgerPath(f.file)}:${pointerLine(f, opts.threadLine)}`)} — ${titleLine(f, f.title, BULLET_TITLE_MAX)}`,
+        (f) => `- ${codeSpan(`${ledgerPath(f.file)}:${pointerLine(f, opts.threadRange?.get(f.id))}`)} — ${titleLine(f, f.title, BULLET_TITLE_MAX)}`,
       ),
       "",
     )
@@ -1371,8 +1378,15 @@ interface OwnInlineComment {
   id?: number
   path?: string
   line?: number | null
+  start_line?: number | null
   body?: string | null
   in_reply_to_id?: number
+}
+
+/** The lines a review comment shows on (see `ThreadRange`); undefined when it has no `line`. */
+export function commentRange(c: { line?: number | null; start_line?: number | null }): ThreadRange | undefined {
+  if (typeof c.line !== "number") return undefined
+  return { start: typeof c.start_line === "number" ? c.start_line : c.line, line: c.line }
 }
 
 /** The category an AI finding's inline comment carries, read only from the marker right before
@@ -1399,22 +1413,22 @@ export function aiThreadTargets(
   env: VerdictEnvelope,
   comments: OwnInlineComment[],
   planned: Finding[],
-): Map<string, { commentId: number; line: number }> {
+): Map<string, { commentId: number } & ThreadRange> {
   const known = new Set(env.findings.map((f) => f.id))
   const threads = comments.flatMap((c) => {
     const category = aiCommentCategory(c.body)
     if (!category || !c.path || typeof c.line !== "number" || typeof c.id !== "number" || c.in_reply_to_id) return []
     if ([...postedFindingIds([c.body])].some((id) => known.has(id))) return []
-    return [{ id: c.id, path: c.path, line: c.line, category }]
+    return [{ id: c.id, path: c.path, line: c.line, start: commentRange(c)!.start, category }]
   })
-  const out = new Map<string, { commentId: number; line: number }>()
+  const out = new Map<string, { commentId: number } & ThreadRange>()
   for (const f of planned) {
     if (!isAi(f)) continue
     const line = commentLine(f)
     const [t] = threads
       .filter((c) => c.path === f.file && c.category === f.category && Math.abs(c.line - line) <= AI_MATCH_WINDOW)
       .sort((a, b) => Math.abs(a.line - line) - Math.abs(b.line - line) || a.line - b.line || a.id - b.id)
-    if (t) out.set(f.id, { commentId: t.id, line: t.line })
+    if (t) out.set(f.id, { commentId: t.id, start: t.start, line: t.line })
   }
   return out
 }
@@ -1516,26 +1530,30 @@ function inlinePointers(
 
 /** The pointers for findings on the PR as an inline comment or a reply (`onPr`): those
  *  inline-eligible on the diff, and, whatever their own line, those posted as a reply (in
- *  `threadLine`: shown through the thread) and those folded into a lead on the PR. */
+ *  `threadRange`: shown through the thread) and those folded into a lead on the PR. */
 function onPrPointers(
   env: VerdictEnvelope,
   onPr: Set<string>,
   commentable?: Map<string, Set<number> | undefined>,
-  threadLine?: Map<string, number>,
+  threadRange?: Map<string, ThreadRange>,
 ): Finding[] {
   const posting = postingPolicy(env)
   return eligibleInOrder(env).filter(
     (f) =>
       onPr.has(f.id) &&
-      (inlineEligible(f, posting, commentable) || !!threadLine?.has(f.id) || (!!f.groupedInto && onPr.has(f.groupedInto))),
+      (inlineEligible(f, posting, commentable) || !!threadRange?.has(f.id) || (!!f.groupedInto && onPr.has(f.groupedInto))),
   )
 }
 
-/** The line a pointer names: a reply's thread line, unless the finding's comment would sit on that
- *  line anyway (a suggestion's comment sits on its last line), then the finding's start line. */
-function pointerLine(f: Finding, threadLine?: Map<string, number>): number {
-  const t = threadLine?.get(f.id)
-  return t !== undefined && t !== commentLine(f) ? t : f.startLine!
+/** The lines a finding's own inline comment would span: its start line through `commentLine`. */
+const findingRange = (f: Finding): ThreadRange => ({ start: f.startLine!, line: commentLine(f) })
+
+const sameRange = (a: ThreadRange, b: ThreadRange) => a.start === b.start && a.line === b.line
+
+/** The line a pointer names: the finding's start line, or for a reply (`thread`: its thread's
+ *  lines) whose finding would span other lines, the thread's line, where the reply shows. */
+function pointerLine(f: Finding, thread?: ThreadRange): number {
+  return thread && !sameRange(thread, findingRange(f)) ? thread.line : f.startLine!
 }
 
 /** A finding folded into a lead (`groupedInto`) whose own body differs from the lead's (other
@@ -1564,15 +1582,17 @@ function sameAppliesLine(folded: Finding[]): string {
 /** One inline comment body. Titles and bodies go through `safeText` (model text through
  *  `plainText`), so PR text or model output can neither ping, inject HTML, nor forge the
  *  marker appended last. The flagged source line is never quoted: the comment sits on it. */
-function inlineBody(f: Finding, folded: Finding[] = [], replyLine?: number): string {
-  const reply = replyLine !== undefined
+function inlineBody(f: Finding, folded: Finding[] = [], thread?: ThreadRange): string {
+  const reply = thread !== undefined
   const ai = findingOrigin(f) === "ai"
   const title = ai ? plainText(clip(oneLine(f.title), INLINE_TITLE_MAX), true) : clipTitle(safeText(oneLine(f.title)), INLINE_TITLE_MAX)
   const parts = [`${SEVERITY_EMOJI[f.severity]} **${title}**`]
-  // A reply sits on its thread's line: when the finding's comment would sit elsewhere, it names
-  // the finding's start line.
-  if (reply && replyLine !== commentLine(f))
-    parts.unshift(`Also at ${codeSpan(`${ledgerPath(f.file)}:${f.startLine}`)}, next to this comment:`)
+  // A reply shows on its thread's lines: when the finding's own lines differ, it names them.
+  const own = findingRange(f)
+  if (thread && !sameRange(thread, own)) {
+    const lines = own.start === own.line ? `${own.start}` : `${own.start}–${own.line}`
+    parts.unshift(`Also at ${codeSpan(`${ledgerPath(f.file)}:${lines}`)}, next to this comment:`)
+  }
   parts.push(ai ? plainText(clampBody(f.body)) : safeText(clampBody(f.body)))
   // The folded findings' locations are their own part, after the clamp, so a long body cannot cut them.
   if (folded.length) parts.push(sameAppliesLine(folded))
@@ -1585,10 +1605,10 @@ function inlineBody(f: Finding, folded: Finding[] = [], replyLine?: number): str
 }
 
 /** The body of a reply posting `f` (and the findings folded into it) in the thread of an earlier
- *  comment on `threadLine` (see `aiThreadTargets`): the inline comment's text and markers, after a
- *  line naming where the finding is when its comment would not sit on the thread's line. */
-export function replyBody(f: Finding, threadLine: number, folded: Finding[] = []): string {
-  return inlineBody(f, folded, threadLine)
+ *  comment on `thread`'s lines (see `aiThreadTargets`): the inline comment's text and markers, after
+ *  a line naming the finding's own lines when they differ from the thread's. */
+export function replyBody(f: Finding, thread: ThreadRange, folded: Finding[] = []): string {
+  return inlineBody(f, folded, thread)
 }
 
 /**

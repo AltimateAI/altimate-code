@@ -6,11 +6,13 @@ import {
   inlineComments,
   inlineEligible,
   aiThreadTargets,
+  commentRange,
   postedFindingIds,
   postingPolicy,
   renderSummary,
   replyBody,
   REVIEW_MARKER,
+  type ThreadRange,
   verdictHeadline,
 } from "./format"
 import { reportFailure } from "./failure"
@@ -158,6 +160,7 @@ type ListedComment = {
   body?: string | null
   user?: { login?: string } | null
   line?: number | null
+  start_line?: number | null
   path?: string
   in_reply_to_id?: number
 }
@@ -170,7 +173,7 @@ function ownState(login: string | undefined, reviewComments: ListedComment[], re
       posted: new Set<string>(),
       outdated: new Set<string>(),
       shown: [],
-      lines: new Map<string, number>(),
+      ranges: new Map<string, ThreadRange>(),
       lastHeadline: undefined,
       blockStands: false,
     }
@@ -179,14 +182,15 @@ function ownState(login: string | undefined, reviewComments: ListedComment[], re
   // commit moved or removed it) no longer shows on the diff: its finding is posted again.
   const shown = reviewComments.filter((c) => c.user?.login === login && c.line !== null)
   const posted = postedFindingIds(shown.map((c) => c.body))
-  // The thread line each reply's lead finding shows on, for the summary pointers. Only replies:
-  // a new comment's pointer is its finding's own line (GitHub reports a multi-line suggestion's
-  // comment on its last line). Only the lead (its marker comes first): a folded finding keeps its
-  // own location, which may be on another file.
-  const lines = new Map<string, number>()
+  // The thread lines each reply's lead finding shows on (a reply reports its thread's), for the
+  // summary pointers. Only replies: a new comment's pointer is its finding's own line (GitHub
+  // reports a multi-line suggestion's comment on its last line). Only the lead (its marker comes
+  // first): a folded finding keeps its own location, which may be on another file.
+  const ranges = new Map<string, ThreadRange>()
   for (const c of shown) {
     const [lead] = postedFindingIds([c.body])
-    if (lead && typeof c.line === "number" && c.in_reply_to_id) lines.set(lead, c.line)
+    const range = commentRange(c)
+    if (lead && range && c.in_reply_to_id) ranges.set(lead, range)
   }
   // Still on the PR, so still counted toward the inline budget.
   const outdated = postedFindingIds(
@@ -201,7 +205,7 @@ function ownState(login: string | undefined, reviewComments: ListedComment[], re
     posted,
     outdated,
     shown,
-    lines,
+    ranges,
     lastHeadline: mine.at(-1)?.body?.trim(),
     blockStands: decisive.at(-1)?.state === "CHANGES_REQUESTED",
   }
@@ -374,8 +378,8 @@ export async function postGitHubReview(
         : blockMayStand && VCS_EVENT[env.verdict] !== "REQUEST_CHANGES"
           ? BLOCK_MAY_STAND
           : undefined
-  // Lead findings this run posted as a reply in an earlier comment's thread, mapped to that thread's line.
-  const threadLine = new Map<string, number>()
+  // Lead findings this run posted as a reply in an earlier comment's thread, mapped to that thread's lines.
+  const threadRange = new Map<string, ThreadRange>()
   const render = (
     allowSilent: boolean,
     extra: { commentable?: typeof commentable; inline?: boolean; onPr?: Set<string> } = {},
@@ -388,7 +392,7 @@ export async function postGitHubReview(
       onPr: extra.onPr,
       allowSilent,
       priorBlockNote: priorBlockNote(),
-      threadLine: new Map([...own.lines, ...threadLine]),
+      threadRange: new Map([...own.ranges, ...threadRange]),
     })
   // Silent only when nothing of ours can be standing: with an unknown account
   // and a marked review on the PR, the run posts so the account becomes known.
@@ -515,10 +519,10 @@ export async function postGitHubReview(
           repo,
           pull_number: prNumber,
           comment_id: thread.commentId,
-          body: replyBody(f, thread.line, members.slice(1)),
+          body: replyBody(f, thread, members.slice(1)),
         })
         for (const x of members) landed.add(x.id)
-        threadLine.set(f.id, thread.line)
+        threadRange.set(f.id, { start: thread.start, line: thread.line })
         result.inlineReplied = (result.inlineReplied ?? 0) + 1
         continue
       } catch (e) {
@@ -539,7 +543,7 @@ export async function postGitHubReview(
   if (!comments.length && event === "COMMENT" && own.lastHeadline === reviewBody) {
     result.reviewSkipped = true
     // Replies landed: their findings become pointers in the summary.
-    if (threadLine.size) await rewriteSummary({ onPr: landed })
+    if (threadRange.size) await rewriteSummary({ onPr: landed })
     return result
   }
 
@@ -568,7 +572,7 @@ export async function postGitHubReview(
     result.reviewId = r.data.id
     result.event = event
     // The inline comments landed: their findings become pointers in the summary.
-    if (comments.length || threadLine.size) await rewriteSummary({ onPr: landedWith(postedNow) })
+    if (comments.length || threadRange.size) await rewriteSummary({ onPr: landedWith(postedNow) })
     return result
   } catch (e: any) {
     const isPositioning = isPositioningError(e)
@@ -604,7 +608,7 @@ export async function postGitHubReview(
     }
     // With this run's inline comments gone, only the replies that landed and earlier comments
     // are pointers; every other finding renders in full so none loses its body.
-    if (comments.length || threadLine.size) await rewriteSummary({ onPr: landed })
+    if (comments.length || threadRange.size) await rewriteSummary({ onPr: landed })
     try {
       const r = await create(event)
       result.reviewId = r.data.id

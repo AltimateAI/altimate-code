@@ -37,16 +37,29 @@ function ai(title: string, line: number, over: Partial<Parameters<typeof makeFin
 const env = (findings: Finding[]) => buildEnvelope({ findings, tier: "lite", mode: "comment" })
 
 let nextId = 100
-/** The inline comments an earlier run left on the PR, as GitHub lists them (`line`: where GitHub shows it now). */
+/** The inline comments an earlier run left on the PR, as GitHub lists them (`line`: where GitHub
+ *  shows it now; `start_line`: a multi-line comment's first line, else null). */
 function onPr(findings: Finding[], line?: (f: Finding) => number | null) {
   return inlineComments(env(findings)).comments.map((c, i) => ({
     id: nextId++,
     path: c.path,
     line: line ? line(findings[i]) : c.line,
+    start_line: line ? null : (c.start_line ?? null),
     body: c.body,
     user: { login: BOT },
   }))
 }
+
+/** A reply in `root`'s thread as GitHub lists it: it reports the thread's lines. */
+const readBack = (root: { id: number; path: string; line: number | null; start_line: number | null }, body: string) => ({
+  id: nextId++,
+  in_reply_to_id: root.id,
+  path: root.path,
+  line: root.line,
+  start_line: root.start_line,
+  body,
+  user: { login: BOT },
+})
 
 /** The review an earlier run of this tool left on the PR for `findings`, as GitHub lists it. */
 const priorReview = (findings: Finding[]) => ({ id: 5, state: "COMMENTED", body: verdictHeadline(env(findings)), user: { login: BOT } })
@@ -561,48 +574,77 @@ describe("summary pointers keep their line across runs", () => {
   })
 })
 
-describe("a reply whose comment would sit on the thread's line reads as if posted there", () => {
-  const sug = (title: string) =>
-    ai(title, 10, { endLine: 12, suggestion: { startLine: 10, endLine: 12, replacement: "select 1\nfrom t\nwhere x" } })
+describe("a reply's prefix and pointer compare the finding's lines with the thread's", () => {
+  /** An AI finding over `start..end` with a suggestion over the same lines. */
+  const sug = (title: string, start: number, end: number) =>
+    ai(title, start, { endLine: end, suggestion: { startLine: start, endLine: end, replacement: "select 1\nfrom t\nwhere x" } })
 
-  test("a reworded finding with the same suggestion range: no prefix, pointer at its start line, on this and later runs", async () => {
-    const before = sug(BEFORE)
-    const first = fakeClient([])
-    await postGitHubReview(env([before]), target, first.octo)
-    expect(inlineSection(first.summary())).toContain("- `models/m.sql:10` — ")
-    // GitHub lists the root comment on the suggestion's last line.
-    const existing = onPr([before])
-    expect(existing[0].line).toBe(12)
-    const again = sug(AFTER)
-    const second = fakeClient(existing)
-    await postGitHubReview(env([again]), target, second.octo)
-    expect(second.replies().map((x) => x.comment_id)).toEqual([existing[0].id])
-    expect(second.replies()[0].body).not.toContain("Also at")
-    expect(inlineSection(second.summary())).toContain("- `models/m.sql:10` — ")
-    expect(second.summary()).not.toContain("models/m.sql:12")
-    // A later run reads the reply back on the thread's GitHub line.
-    const listed = [...existing, { id: 904, in_reply_to_id: existing[0].id, path: FILE, line: 12, body: second.replies()[0].body, user: { login: BOT } }]
-    const third = fakeClient(listed)
-    await postGitHubReview(env([again]), target, third.octo)
-    expect(third.replies()).toHaveLength(0)
-    expect(inlineSection(third.summary())).toContain("- `models/m.sql:10` — ")
-    expect(third.summary()).not.toContain("models/m.sql:12")
+  /** Replies `found` next to the single earlier comment for `root`; returns the reply's body and
+   *  the summary's Inline section on the reply run and on a later run that reads the reply back. */
+  async function replyAndReadBack(root: Finding, found: Finding) {
+    const existing = onPr([root])
+    const first = fakeClient(existing)
+    await postGitHubReview(env([found]), target, first.octo)
+    expect(first.threads()).toHaveLength(0)
+    expect(first.replies().map((x) => x.comment_id)).toEqual([existing[0].id])
+    const body = first.replies()[0].body
+    const later = fakeClient([...existing, readBack(existing[0], body)])
+    await postGitHubReview(env([found]), target, later.octo)
+    expect(later.replies()).toHaveLength(0)
+    expect(later.threads()).toHaveLength(0)
+    return { body, now: inlineSection(first.summary()), later: inlineSection(later.summary()) }
+  }
+
+  test("equal ranges (suggestions over 10-12): no prefix, pointer at the start line, also on read-back", async () => {
+    const root = sug(BEFORE, 10, 12)
+    expect(onPr([root])[0]).toMatchObject({ start_line: 10, line: 12 })
+    const r = await replyAndReadBack(root, sug(AFTER, 10, 12))
+    expect(r.body).not.toContain("Also at")
+    for (const s of [r.now, r.later]) {
+      expect(s).toContain("- `models/m.sql:10` — ")
+      expect(s).not.toContain("models/m.sql:12")
+    }
   })
 
-  test("a finding without a suggestion starting on the root's line: no prefix, points at that line", async () => {
-    const existing = onPr([sug(BEFORE)])
-    const c = fakeClient(existing)
-    await postGitHubReview(env([ai(AFTER, 12)]), target, c.octo)
-    expect(c.replies()).toHaveLength(1)
-    expect(c.replies()[0].body).not.toContain("Also at")
-    expect(inlineSection(c.summary())).toContain("- `models/m.sql:12` — ")
+  test("equal single lines: no prefix, pointer at that line", async () => {
+    const r = await replyAndReadBack(ai(BEFORE, 10), ai(AFTER, 10))
+    expect(r.body).not.toContain("Also at")
+    for (const s of [r.now, r.later]) expect(s).toContain("- `models/m.sql:10` — ")
   })
 
-  test("a finding moved off the root's line keeps the prefix and points at the thread", async () => {
-    const existing = onPr([sug(BEFORE)])
-    const c = fakeClient(existing)
-    await postGitHubReview(env([ai(AFTER, 14)]), target, c.octo)
-    expect(c.replies()[0].body).toContain("Also at `models/m.sql:14`, next to this comment:")
-    expect(inlineSection(c.summary())).toContain("- `models/m.sql:12` — ")
+  test("a single-line root at 10 and a finding over 10-12: the prefix names the range, the pointer the thread", async () => {
+    const r = await replyAndReadBack(ai(BEFORE, 10), sug(AFTER, 10, 12))
+    expect(r.body).toContain("Also at `models/m.sql:10–12`, next to this comment:")
+    for (const s of [r.now, r.later]) expect(s).toContain("- `models/m.sql:10` — ")
+  })
+
+  test("a single-line root at 12 and a finding over 10-12: the prefix names the range, the pointer the thread's line", async () => {
+    const r = await replyAndReadBack(ai(BEFORE, 12), sug(AFTER, 10, 12))
+    expect(r.body).toContain("Also at `models/m.sql:10–12`, next to this comment:")
+    for (const s of [r.now, r.later]) {
+      expect(s).toContain("- `models/m.sql:12` — ")
+      expect(s).not.toContain("models/m.sql:10")
+    }
+  })
+
+  test("a root over 8-10 and a finding over 10-12: the prefix names the finding's range", async () => {
+    const r = await replyAndReadBack(sug(BEFORE, 8, 10), sug(AFTER, 10, 12))
+    expect(r.body).toContain("Also at `models/m.sql:10–12`, next to this comment:")
+    for (const s of [r.now, r.later]) expect(s).toContain("- `models/m.sql:10` — ")
+  })
+
+  test("a single-line finding at the last line of a root over 10-12: prefixed, pointer at that line", async () => {
+    const r = await replyAndReadBack(sug(BEFORE, 10, 12), ai(AFTER, 12))
+    expect(r.body).toContain("Also at `models/m.sql:12`, next to this comment:")
+    for (const s of [r.now, r.later]) expect(s).toContain("- `models/m.sql:12` — ")
+  })
+
+  test("a single-line finding moved to 14 next to a root at 12: prefix names 14, pointer the thread's 12", async () => {
+    const r = await replyAndReadBack(ai(BEFORE, 12), ai(AFTER, 14))
+    expect(r.body).toContain("Also at `models/m.sql:14`, next to this comment:")
+    for (const s of [r.now, r.later]) {
+      expect(s).toContain("- `models/m.sql:12` — ")
+      expect(s).not.toContain("models/m.sql:14")
+    }
   })
 })
