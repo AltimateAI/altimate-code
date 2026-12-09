@@ -19,10 +19,15 @@ const BOT = "github-actions[bot]"
 const target = { token: "t", owner: "o", repo: "r", prNumber: 7, actions: true }
 
 /** A pull request whose issue comments persist across runs. */
-function fakePr(initial: Array<{ id: number; body: string; user: { login: string } }> = []) {
+function fakePr(
+  initial: Array<{ id: number; body: string; user: { login: string } }> = [],
+  files: Array<{ filename: string; patch?: string }> = [],
+) {
   const comments = initial.map((c) => ({ ...c }))
   let nextId = 100
   const calls: string[] = []
+  /** Every body written to a comment, in order. */
+  const writes: string[] = []
   const reviews: unknown[] = []
   const octo = {
     paginate: async (fn: (p: unknown) => Promise<unknown[]>, p: Record<string, unknown>) => fn(p),
@@ -33,6 +38,7 @@ function fakePr(initial: Array<{ id: number; body: string; user: { login: string
           const c = { id: nextId++, body: p.body, user: { login: BOT } }
           comments.push(c)
           calls.push(`create ${c.id}`)
+          writes.push(p.body)
           return { data: { ...c } }
         },
         updateComment: async (p: { comment_id: number; body: string }) => {
@@ -40,6 +46,7 @@ function fakePr(initial: Array<{ id: number; body: string; user: { login: string
           if (!c) throw Object.assign(new Error("Not Found"), { status: 404 })
           c.body = p.body
           calls.push(`update ${c.id}`)
+          writes.push(p.body)
           return { data: { ...c } }
         },
       },
@@ -51,13 +58,13 @@ function fakePr(initial: Array<{ id: number; body: string; user: { login: string
       pulls: {
         listReviewComments: async () => [],
         listReviews: async () => [],
-        listFiles: async () => [],
+        listFiles: async () => files,
         get: async () => ({ data: { head: { sha: "abc" } } }),
         createReview: async (p: unknown) => (reviews.push(p), { data: { id: 9 } }),
       },
     },
   }
-  return { octo: octo as any, comments, calls, reviews }
+  return { octo: octo as any, comments, calls, writes, reviews }
 }
 
 function envFor(projectRoot: string | undefined, title = "a finding", file = "models/m.sql"): VerdictEnvelope {
@@ -261,16 +268,28 @@ describe("posting one summary per project", () => {
   })
 
   test("a subproject run with findings next to an older bare summary adds the note to its first summary and posts its review", async () => {
-    const pr = fakePr([{ id: 5, body: LEGACY, user: { login: BOT } }])
-    const first = await postGitHubReview(envFor("dbt/snowflake"), target, pr.octo)
+    // A commentable line, so the inline comment lands and the summary is rewritten with pointers.
+    const pr = fakePr(
+      [{ id: 5, body: LEGACY, user: { login: BOT } }],
+      [{ filename: "dbt/snowflake/models/m.sql", patch: "@@ -0,0 +1,2 @@\n+select 1\n+from t" }],
+    )
+    const env = envFor("dbt/snowflake")
+    env.findings[0].startLine = 1
+    env.findings[0].endLine = 1
+    env.findings[0].tier = "inline"
+    const first = await postGitHubReview(env, target, pr.octo)
     expect(first.silent).toBeUndefined()
     expect(first.summaryCreated).toBe(true)
     expect(pr.comments).toHaveLength(2)
     expect(pr.comments[0].body).toBe(LEGACY)
     expect(summaryOf(pr.comments[1])).toBe("dbt/snowflake")
-    // Every write of this run's summary (in full, then with pointers) keeps the note.
-    expect(pr.comments[1].body).toContain(OLDER_SUMMARY_NOTE)
     expect(pr.reviews).toHaveLength(1)
+    expect((pr.reviews[0] as { comments?: unknown[] }).comments).toHaveLength(1)
+    // Both writes of this run's summary (in full, then with pointers) keep the note.
+    expect(pr.calls).toEqual(["create 100", "update 100"])
+    expect(pr.writes).toHaveLength(2)
+    expect(pr.writes[0]).not.toBe(pr.writes[1])
+    for (const body of pr.writes) expect(body).toContain(OLDER_SUMMARY_NOTE)
     // A later run updates the project's own summary in place, without the note.
     pr.calls.length = 0
     await postGitHubReview(envFor("dbt/snowflake", "second"), target, pr.octo)
