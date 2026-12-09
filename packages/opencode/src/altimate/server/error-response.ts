@@ -55,7 +55,7 @@ const QUOTED_PATH = new RegExp(String.raw`(["'\x60])${PATH_START}(?:(?!\1)[^\n])
 const SEGMENT_START = String.raw`(?=[\p{L}\p{N}_.~@\-]|\[REDACTED\])`
 const BARE_PATH = new RegExp(
   String.raw`(?:(?<![\p{L}\p{N}_.~:\/\\\-])` +
-    String.raw`(?:file:\/\/|${HOME}${SEGMENT_START}|[a-z]:(?:\\|\/(?!\/))|\\\\(?=[^\s"'\x60]))` +
+    String.raw`(?:file:\/\/|~[a-z_][\w.\-]{0,31}\/|${HOME}${SEGMENT_START}|[a-z]:(?:\\|\/(?!\/))|\\\\(?=[^\s"'\x60]))` +
     String.raw`|(?<=:)\/${SEGMENT_START})` +
     String.raw`(?:\[REDACTED\]|[^\s"'\x60,;)\]])*`,
   "giu",
@@ -70,21 +70,22 @@ const REDACTED = "[REDACTED]"
 const WITHHELD = " (rest withheld after a masked value)"
 
 // Credential shapes the shared masker leaves alone (its "Known limits" in review/verdict.ts), masked here only so
-// `errorReason` stays as it is. A value whose end is unclear (a `@` in a password) is covered by `withholdAfterMasked`.
+// `errorReason` stays as it is, and before it, so its masking can't take part of their value (a password holding
+// `password=`). A value whose end is unclear (a `@` in a password) is covered by `withholdAfterMasked`.
 const CLIENT_SHAPES: [RegExp, string][] = [
   // `Cookie` and `Set-Cookie` headers and a quoted `"Authorization"` key: the rest of the line.
   [/\b((?:set-)?cookie|(?:proxy-)?authorization)(["']?\s{0,16}[:=]\s{0,16}["']?)\S.*$/gim, `$1$2${REDACTED}`],
   // An upper-case variable with a suffix after its credential word (`SNOWFLAKE_PASSWORD_DEV=`). Only with `=`: an
   // error code reads the same before a `:` (`ACCESS_TOKEN_EXPIRED: sign in again`).
   [
-    /\b([A-Z0-9_]{0,40}?(?:PASSWORD|PASSWD|PWD|PASSPHRASE|SECRET|TOKEN|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY)_[A-Z0-9_]{0,40}[A-Z0-9])(\s{0,16}=\s{0,16})\S+/g,
+    /\b([A-Z0-9_]{0,40}?(?:PASSWORD|PASSWD|PWD|PASSPHRASE|SECRET|TOKEN|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY)_[A-Z0-9_]{0,40})(\s{0,16}=\s{0,16})\S+/g,
     `$1$2${REDACTED}`,
   ],
   // A quoted value right after a password word (`password "<value>"`), and a netrc entry's password (`machine <host>
   // login <user> password <value>`).
   [/\b([\w-]{0,40}?(?:passw(?:or)?d|passphrase|pwd)\s{1,16})(["'\x60])(?:(?!\2)[^\n])*\2?/gi, `$1${REDACTED}`],
   [
-    /\b((?:machine\s{1,16}\S+|default)(?:\s{1,16}(?:login|account)\s{1,16}\S+){0,2}\s{1,16}password\s{1,16})\S+/gi,
+    /\b((?:machine\s{1,16}(?:"[^"\n]*"|\S+)|default)(?:\s{1,16}(?:login|account)\s{1,16}(?:"[^"\n]*"|\S+)){0,2}\s{1,16}password\s{1,16})\S+/gi,
     `$1${REDACTED}`,
   ],
   // Google API keys, Stripe secret and restricted keys, AWS access key ids.
@@ -92,16 +93,17 @@ const CLIENT_SHAPES: [RegExp, string][] = [
   [/\b([rs]k_(?:live|test)_)[A-Za-z0-9]{8,}/g, `$1${REDACTED}`],
   [/\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g, REDACTED],
   // A schemeless `user:password@host` (a URL's `scheme://` userinfo is the shared masker's), and Oracle's
-  // `user/password@db`, but not a model's `name@20250514` or a package's `@scope/name@1.2.3`.
+  // `user/password@db` (the password may be quoted), but not a model's `name@20250514` or a package's
+  // `@scope/name@1.2.3`.
   [/(?<![\w.%+\-\/\\:@])([\w.%+-]{1,64}):(?!\/\/)[^\s@'"\x60]{1,256}@(?=[\w[])/g, `$1:${REDACTED}@`],
-  [/(?<![\w.%+\-\/\\:@$#])([\w$#]{1,30})\/[^\s@\/'"\x60]{1,128}@(?!\d+(?![\w.])|latest\b)(?=[\w(\/])/g, `$1/${REDACTED}@`],
+  [/(?<![\w.%+\-\/\\:@$#])([\w$#]{1,30})\/(?:"[^"\n]{0,128}"|[^\s@\/'"\x60]{1,128})@(?!\d+(?![\w.]))(?=[\w(\/])/g, `$1/${REDACTED}@`],
 ]
 
 /** The credential shapes only the client's text masks, then `mysql -p<password>` on a line that names the client. */
 function maskClientShapes(text: string): string {
   const masked = CLIENT_SHAPES.reduce((out, [re, to]) => out.replace(re, to), text)
   return masked.replace(/^.*\b(?:mysql|mariadb)\w*\b.*$/gim, (line) =>
-    line.replace(/(\s-p)[^\s-]\S*/g, `$1${REDACTED}`),
+    line.replace(/(^|\s)(-p)\S+/g, `$1$2${REDACTED}`),
   )
 }
 
@@ -129,11 +131,11 @@ function rawMessage(err: unknown): string {
 /**
  * An error's message for a client that has to tell a user why their own request failed (a session's error event):
  * without stack-frame lines, with credentials masked (`errorReason`'s masking: URL userinfo, `password=`/`PWD=` values,
- * DSN fields, bearer and provider tokens, keys; then CLIENT_SHAPES and `mysql -p`), the rest of each line after its
+ * DSN fields, bearer and provider tokens, keys; CLIENT_SHAPES and `mysql -p` before it), the rest of each line after its
  * first masked value withheld, and then absolute paths masked, and cut to CLIENT_MAX_LINES lines and CLIENT_MAX_CHARS
  * characters after masking. Lines end at CR LF, CR or LF; a run of more than 16 white-space characters other than a
- * line break (more than the credential masker reads between a key and its value) counts as one space; and a key
- * name's URL-encoded `_` or `-` (`api%5Fkey`) is decoded. The full error goes to the server log only.
+ * line break (more than the credential masker reads between a key and its value) counts as one space; and a URL-encoded
+ * `_` or `-` in a key name before `=` or `:` (`api%5Fkey=`) is decoded. The full error goes to the server log only.
  */
 export function clientMessage(err: unknown): string {
   let text = rawMessage(err)
@@ -141,7 +143,7 @@ export function clientMessage(err: unknown): string {
     .filter((line) => !FRAME.test(line))
     .join("\n")
     .replace(/[^\S\n]{17,}/g, " ")
-    .replace(/(?<=[a-z0-9])%(?:5f|2d)(?=[a-z0-9])/gi, (code) => (code[1] === "5" ? "_" : "-"))
+    .replace(/(?<![\w%-])[\w%-]+(?=\s{0,16}[:=])/g, (key) => key.replace(/%5f/gi, "_").replace(/%2d/gi, "-"))
     .trim()
   let cut = false
   if (text.length > CLIENT_SCAN_CHARS) {
@@ -150,7 +152,7 @@ export function clientMessage(err: unknown): string {
     text = text.slice(0, end).trimEnd()
     cut = true
   }
-  const lines = maskPaths(withholdAfterMasked(maskClientShapes(maskErrorText(text))))
+  const lines = maskPaths(withholdAfterMasked(maskErrorText(maskClientShapes(text))))
     .split("\n")
     .map((line) => line.trimEnd())
   if (lines.length > CLIENT_MAX_LINES) cut = true

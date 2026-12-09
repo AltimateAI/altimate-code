@@ -218,6 +218,22 @@ describe("clientMessage", () => {
     // A model version, an npm scope, a URL without userinfo and a time are not credentials.
     const plain = "vertex/claude-x@20250514 and @scope/pkg@1.2.3 at 10:30 from https://api.example.com:443/v1"
     expect(clientMessage(new Error(plain))).toBe(plain)
+    // The same shapes with a value that starts with `-`, a quoted part, a trailing `_`, or a password holding a key.
+    const edges: [string, string][] = [
+      [`mysql -u root -p-${pw}`, "mysql -u root -p[REDACTED]"],
+      [`connect scott/"${pw} x"@orcl`, `connect scott/[REDACTED]${WITHHELD}`],
+      [`connect scott/${pw}@latest`, `connect scott/[REDACTED]${WITHHELD}`],
+      [`machine db.example.com login "build bot" password ${pw}`, 'machine db.example.com login "build bot" password [REDACTED]'],
+      [`SNOWFLAKE_PASSWORD_DEV_=${pw}`, "SNOWFLAKE_PASSWORD_DEV_=[REDACTED]"],
+      [`connect user:${pw}!password=${value}@db.internal`, `connect user:[REDACTED]${WITHHELD}`],
+    ]
+    for (const [input, masked] of edges) {
+      const msg = clientMessage(new Error(input))
+      expect(msg).toBe(masked)
+      for (const secret of [pw, value]) expect(msg).not.toContain(secret)
+    }
+    // A URL-encoded `_` is decoded in a key name only, not in a parser's token.
+    expect(clientMessage(new Error("Unexpected token 'abc%5Fdef'"))).toBe("Unexpected token 'abc%5Fdef'")
     // Nor is the word after `password` in a sentence, a secret's name, or an error code before a `:`.
     for (const c of ["Login failed: password is incorrect", 'unable to read secret "db-creds"', "TOKEN_EXPIRED: sign in"])
       expect(clientMessage(new Error(c))).toBe(c)
@@ -244,6 +260,7 @@ describe("clientMessage", () => {
   test("masks a backtick-quoted path and a `~user/` path", () => {
     expect(clientMessage(new Error("open `/home/alice/x.yml` failed"))).toBe("open `[path]` failed")
     expect(clientMessage(new Error("open ~alice/dbt/profiles.yml failed"))).toBe("open [path] failed")
+    expect(clientMessage(new Error("open ~alice/ failed"))).toBe("open [path] failed")
     // A `~` before a number is not a home directory.
     expect(clientMessage(new Error("about ~5/10 failed"))).toBe("about ~5/10 failed")
   })
