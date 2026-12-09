@@ -1,10 +1,13 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "fs"
 import os from "os"
 import path from "path"
 import { Global } from "../../../src/global"
 import { TelemetryConfig } from "../../../src/altimate/telemetry/config-state"
 import { Telemetry } from "../../../src/altimate/telemetry"
+import { bootstrap } from "../../../src/cli/bootstrap"
+import { Config } from "../../../src/config/config"
+import { Instance } from "../../../src/project/instance"
 
 describe("TelemetryConfig.disabledState (no Instance)", () => {
   let dir: string
@@ -48,6 +51,22 @@ describe("TelemetryConfig.disabledState (no Instance)", () => {
     }
     rmSync(dir, { recursive: true, force: true })
   })
+
+  /** The CLI's own bootstrap and `Config.get()`: the instance's worktree (the loader's stop) and its answer.
+   * The loader caches the global config for the process, so the cache is dropped first. */
+  const loader = async (directory: string) => {
+    await Config.invalidate()
+    return bootstrap(directory, async () => ({
+      worktree: Instance.worktree,
+      disabled: (await Config.get()).telemetry?.disabled === true,
+    }))
+  }
+  /** The probe gives the loader's answer for `directory`; returns the loader's view. */
+  const agrees = async (directory: string) => {
+    const real = await loader(directory)
+    expect(await TelemetryConfig.disabledState(directory)).toBe(real.disabled ? "disabled" : "enabled")
+    return real
+  }
 
   test("reading a config that uses env interpolation emits no telemetry", async () => {
     const track = spyOn(Telemetry, "track")
@@ -103,11 +122,26 @@ describe("TelemetryConfig.disabledState (no Instance)", () => {
     expect(await TelemetryConfig.disabledState(dir)).toBe("disabled")
   })
 
-  test("the legacy TOML global config turns it off, and a broken one is unreadable", async () => {
+  test("the legacy TOML global config turns it off, and a broken one is skipped, as in the loader", async () => {
     writeFileSync(legacyFile(), "[telemetry]\ndisabled = true\n")
     expect(await TelemetryConfig.disabledState(dir)).toBe("disabled")
     writeFileSync(legacyFile(), "[telemetry\ndisabled = \n")
-    expect(await TelemetryConfig.disabledState(dir)).toBe("unreadable")
+    expect(await TelemetryConfig.disabledState(dir)).toBe("enabled")
+    expect((await agrees(dir)).disabled).toBe(false)
+    // Skipped, not read as "enabled": an opt-out in another source still holds.
+    writeFileSync(globalFile(), JSON.stringify({ telemetry: { disabled: true } }))
+    expect(await TelemetryConfig.disabledState(dir)).toBe("disabled")
+  })
+
+  test("a legacy config path that cannot be read is skipped, as the real loader skips it", async () => {
+    mkdirSync(legacyFile()) // EISDIR on read
+    try {
+      expect((await agrees(dir)).disabled).toBe(false)
+      writeFileSync(globalFile(), JSON.stringify({ telemetry: { disabled: true } }))
+      expect((await agrees(dir)).disabled).toBe(true)
+    } finally {
+      rmSync(legacyFile(), { recursive: true, force: true })
+    }
   })
 
   test("a value Config's schema would reject is unreadable, not enabled", async () => {
@@ -119,6 +153,72 @@ describe("TelemetryConfig.disabledState (no Instance)", () => {
     mkdirSync(path.join(dir, ".altimate-code"))
     writeFileSync(path.join(dir, ".altimate-code", "altimate-code.json"), '{ "telemetry": { "disabled": true } }')
     expect(await TelemetryConfig.disabledState(dir)).toBe("disabled")
+  })
+
+  describe("the project search stops where the real loader's does", () => {
+    const git = (cwd: string, ...args: string[]) => {
+      const run = Bun.spawnSync(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-c", "protocol.file.allow=always", ...args],
+        { cwd, stdout: "pipe", stderr: "pipe" },
+      )
+      if (run.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${run.stderr.toString()}`)
+      return run.stdout.toString().trim()
+    }
+    const repo = (at: string) => {
+      mkdirSync(at, { recursive: true })
+      git(at, "init", "-q")
+      git(at, "commit", "-q", "--allow-empty", "-m", "init")
+      return at
+    }
+    const optOut = (at: string) => writeFileSync(path.join(at, "opencode.json"), '{ "telemetry": { "disabled": true } }')
+
+    test("a linked worktree outside its main repository: the loader stops at the linked worktree", async () => {
+      repo(path.join(dir, "main"))
+      const linked = path.join(dir, "linked")
+      git(path.join(dir, "main"), "worktree", "add", "-q", linked)
+      optOut(dir) // above the linked worktree: never read
+      const real = await agrees(linked)
+      expect(real.worktree).toBe(realpathSync(linked))
+      expect(real.disabled).toBe(false)
+      optOut(linked)
+      expect((await agrees(linked)).disabled).toBe(true)
+    })
+
+    test("a linked worktree inside its main repository: the loader stops at the linked worktree, not the main root", async () => {
+      const main = repo(path.join(dir, "main"))
+      const linked = path.join(main, "wt", "linked")
+      git(main, "worktree", "add", "-q", linked)
+      optOut(main)
+      const real = await agrees(linked)
+      expect(real.worktree).toBe(realpathSync(linked))
+      expect(real.disabled).toBe(false)
+    })
+
+    test("a project reached through a symlink is searched from its real path, as the loader searches", async () => {
+      const repoDir = repo(path.join(dir, "repo"))
+      mkdirSync(path.join(repoDir, "sub"))
+      const outside = path.join(dir, "outside")
+      mkdirSync(outside)
+      const link = path.join(outside, "link")
+      symlinkSync(path.join(repoDir, "sub"), link)
+      optOut(outside) // above the symlink, but not above the real directory: never read
+      const real = await agrees(link)
+      expect(real.worktree).toBe(realpathSync(repoDir))
+      expect(real.disabled).toBe(false)
+      optOut(repoDir) // the repository root above the real directory: read
+      expect((await agrees(link)).disabled).toBe(true)
+    })
+
+    test("a submodule: the loader stops at the submodule", async () => {
+      const source = repo(path.join(dir, "source"))
+      const parent = repo(path.join(dir, "parent"))
+      git(parent, "submodule", "add", "-q", source, "sub")
+      const sub = path.join(parent, "sub")
+      optOut(parent)
+      const real = await agrees(sub)
+      expect(real.worktree).toBe(realpathSync(sub))
+      expect(real.disabled).toBe(false)
+    })
   })
 
   test("a later source overrides an earlier one, as in Config", async () => {

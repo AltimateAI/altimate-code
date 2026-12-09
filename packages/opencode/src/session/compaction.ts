@@ -1577,6 +1577,9 @@ export namespace SessionCompaction {
     // altimate_change start — keep nudge delivery scoped to the active prompt generation
     nudgeGeneration?: NudgeArbiter.Generation
     // altimate_change end
+    // altimate_change start — the turn's workspace, for the summary's `generation` rows
+    workspaceId?: number
+    // altimate_change end
     // altimate_change start — optional one-pass history hydration from prompt loop
     unfilteredMessages?: MessageV2.WithParts[]
     // altimate_change end
@@ -1733,6 +1736,7 @@ export namespace SessionCompaction {
       // altimate_change start - the prompt owns the current request's committed answer
       recoverCommittedAnswer: input.recoverCommittedAnswer,
       // altimate_change end
+      workspaceId: input.workspaceId, // altimate_change — the turn's workspace
     })
     // Allow plugins to inject context or replace compaction prompt
     const compacting = await Plugin.trigger(

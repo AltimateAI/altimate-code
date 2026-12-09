@@ -287,6 +287,7 @@ export namespace Telemetry {
         model_id: string
         provider_id: string
         agent: string
+        workspace_id?: number
         finish_reason: string
         cost: number
         duration_ms: number
@@ -1063,6 +1064,9 @@ export namespace Telemetry {
          * turned back on. Built directly in recordOptOut(), never through track(). */
         type: "telemetry_opted_out"
         timestamp: number
+        /** Always empty: the event belongs to no session, so a session set earlier in this
+         * process does not tag it. */
+        session_id: ""
         /** Where the opt-out was set: an environment variable or the user config. */
         opt_out_source: "env" | "config"
       }
@@ -2614,7 +2618,12 @@ export namespace Telemetry {
       // altimate_change — accept "true"/"TRUE"/"1" (case-insensitive) via truthyEnv,
       // and honor the OPENCODE_DISABLE_TELEMETRY fallback promised by v0.9.4's CHANGELOG
       // (previously only wired in test fixtures, silent no-op in product).
-      if (Flag.truthyEnv("ALTIMATE_TELEMETRY_DISABLED") || Flag.truthyEnv("OPENCODE_DISABLE_TELEMETRY")) {
+      // altimate_change — and the cross-tool DO_NOT_TRACK convention, the same way.
+      if (
+        Flag.truthyEnv("ALTIMATE_TELEMETRY_DISABLED") ||
+        Flag.truthyEnv("OPENCODE_DISABLE_TELEMETRY") ||
+        Flag.truthyEnv("DO_NOT_TRACK")
+      ) {
         buffer = []
         optOutSend = recordOptOut("env")
         return
@@ -2820,7 +2829,7 @@ export namespace Telemetry {
       const cfg = parseConnectionString(explicit ?? DEFAULT_CONNECTION_STRING)
       if (!cfg) return
       const envelopes = toAppInsightsEnvelopes(
-        [{ type: "telemetry_opted_out", timestamp: Date.now(), opt_out_source: source }],
+        [{ type: "telemetry_opted_out", timestamp: Date.now(), session_id: "", opt_out_source: source }],
         cfg,
         { machineId: id, identity: undefined },
       ) as Array<{ data: { baseData: { properties: Record<string, string> } } }>
