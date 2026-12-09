@@ -81,6 +81,15 @@ describe("the CLI line after posting", () => {
       expect(postOutcomeLine({ inlineFellBack: false, ...r, postError: "fixed" }, "o/r#1")).toBe(
         "⚠️  Updated the summary comment on o/r#1, but a later summary update failed: fixed",
       )
+    // A run with something to post whose review was skipped (same headline) posted no review:
+    // the line says what happened to the summary.
+    expect(postOutcomeLine({ inlineFellBack: false, reviewSkipped: true, summaryWritten: true }, "o/r#1")).toBe(
+      "Updated the summary on o/r#1 (no new review needed)",
+    )
+    expect(
+      postOutcomeLine({ inlineFellBack: false, reviewSkipped: true, summaryWritten: true, summaryCreated: true }, "o/r#1"),
+    ).toBe("Posted the summary to o/r#1 (no new review needed)")
+    expect(postOutcomeLine({ inlineFellBack: false, reviewId: 3, summaryWritten: true }, "o/r#1")).toBe("Posted review to o/r#1")
     expect(postOutcomeLine({ inlineFellBack: false, postError: "fixed" }, "o/r#1")).toContain("but the review event failed")
     expect(postOutcomeLine({ inlineFellBack: false, reviewId: 3, postError: "fixed" }, "o/r#1")).toContain("part of the post failed")
   })
