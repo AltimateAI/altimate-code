@@ -7,6 +7,9 @@ import type {
 } from "@modelcontextprotocol/sdk/shared/auth.js"
 import { Effect } from "effect"
 import { McpAuth } from "./auth"
+// altimate_change start — see `oauthConfigOf`
+import type { ConfigMCPV1 } from "@opencode-ai/core/v1/config/mcp"
+// altimate_change end
 
 const OAUTH_CALLBACK_PORT = 19876
 const OAUTH_CALLBACK_PATH = "/mcp/oauth/callback"
@@ -18,6 +21,16 @@ export interface McpOAuthConfig {
   callbackPort?: number
   redirectUri?: string
 }
+
+// altimate_change start — one projection of a server's configured `oauth` block, shared by connecting
+// an MCP server and by `apps`, which refreshes a stored sign-in with the same client
+/** The `McpOAuthConfig` a remote MCP server's configured `oauth` setting gives; `{}` when it has none. */
+export function oauthConfigOf(oauth: ConfigMCPV1.OAuth | false | undefined): McpOAuthConfig {
+  if (typeof oauth !== "object") return {}
+  const { clientId, clientSecret, scope, callbackPort, redirectUri } = oauth
+  return { clientId, clientSecret, scope, callbackPort, redirectUri }
+}
+// altimate_change end
 
 export interface McpOAuthCallbacks {
   onRedirect: (url: URL) => void | Promise<void>

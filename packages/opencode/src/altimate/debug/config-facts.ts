@@ -51,8 +51,11 @@ function errorName(err: unknown): string {
 
 type Parsed = { source: string; data: Record<string, unknown> }
 
-/** Every source, read and validated as the loader does. Only sources that exist are listed. */
-async function readSources(directory: string): Promise<{ files: ConfigFileFact[]; parsed: Parsed[] }> {
+/**
+ * Every source, read and validated as the loader does, in its merge order. Only sources that exist are
+ * listed. Reads only: no file is written, unlike a full config load (`$schema`, `.gitignore`).
+ */
+export async function readSources(directory: string): Promise<{ files: ConfigFileFact[]; parsed: Parsed[] }> {
   const files: ConfigFileFact[] = []
   const parsed: Parsed[] = []
   const parse = async (text: string, input: string | { source: string; dir: string }) => {
