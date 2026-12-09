@@ -30,6 +30,7 @@ altimate --agent analyst
 | `check`     | Run deterministic SQL checks (no LLM required) -- see [SQL Check](check.md) |
 | `tool`      | Run the data tools without a model, optionally via a warm daemon -- see [Tool CLI](tool.md) |
 | `integrations` | Connect GitHub, Jira and Linear with your own credentials -- see [Integrations](#integrations) |
+| `apps`      | Connect your apps (Linear, GitHub, Jira, ...) through your Dippr workspace -- see [Apps through Dippr](#apps-through-dippr) |
 | `serve`     | Start the HTTP API server      |
 | `web`       | Start the web UI               |
 | `agent`     | Agent management               |
@@ -46,7 +47,7 @@ altimate --agent analyst
 | `trace`     | List and view session traces (recordings of agent sessions) |
 | `github`    | GitHub integration             |
 | `pr`        | Pull request tools             |
-| `debug`     | Troubleshooting tools -- `debug bundle` writes a diagnostic report to send to support; see [Debug Mode](../reference/troubleshooting.md#debug-mode) |
+| `debug`     | Troubleshooting tools -- `debug bundle` writes a diagnostic report to send to support and sends no model requests; `debug probe` starts the project and sends one live request each to the chat and title models (counted as provider usage); see [Debug Mode](../reference/troubleshooting.md#debug-mode) |
 | `upgrade`   | Upgrade to latest version      |
 | `uninstall` | Uninstall altimate             |
 
@@ -93,6 +94,36 @@ altimate-code integrations connect jira           # check the credential with th
 - `connect` checks the credential with the provider before saving it. With `--local-only` it stays on this machine. Otherwise it is saved to the linked workspace. Attaching it to a workspace that is not private, so its members can use it, needs `--share`.
 - `update <provider>` saves a new credential and keeps the sync mode. `sync [provider] | --all` pushes credentials to the workspace. `block` and `unblock` keep a provider on this machine only or allow it to sync again. `block` refuses a provider whose connection is saved only in the workspace; when the workspace can't be checked it blocks anyway, and a copy already saved there stays until you `disconnect` it. `discard` forgets fields typed in but not connected. `disconnect` removes the local credential and the workspace connection.
 - On macOS, secrets are kept in the keychain, unless `ALTIMATE_INTEGRATIONS_DIR` is set, which keeps them in a file in that folder. On Linux and Windows they are kept in a file in your altimate-code data directory (or `ALTIMATE_INTEGRATIONS_DIR`), readable only by you on Linux (mode 0600). Windows does not apply that mode.
+
+### Apps through Dippr
+
+`altimate-code apps` connects your own apps (Linear, GitHub, Jira, ...) through your Dippr workspace. Unlike `integrations`, the apps' own credentials are never kept on this machine or in an Altimate workspace: Dippr runs the sign-in in your browser, keeps the login, and serves the app's tools to your AI. This machine keeps only your Dippr connection: a Dippr key in `DIPPR_API_KEY` or `~/.altimate/dippr.json`, or the MCP sign-in tokens from `altimate-code mcp auth`. Every subcommand accepts `--json`.
+
+```bash
+altimate-code apps list                       # each app, whether you are connected, and its sign-in methods
+altimate-code apps connect                    # choose an app (or one to reconnect) and how to sign in
+altimate-code apps connect linear --method api_key
+altimate-code apps disconnect linear
+```
+
+- `connect` prints Dippr's one-use sign-in link and opens it in your browser (`--no-open` only prints it; with `--json` the browser opens only with `--open`). A link that is not https (loopback http is accepted only when the MCP URL is itself loopback http, for local development), or that contains spaces, quotes, `$`, backticks or control characters, is refused and never opened. An app Dippr turns on without a sign-in is reported connected.
+- An app is connected when Dippr reports its connection as connected. One whose connection expired or was revoked is offered as "Reconnect". Apps that need access approved by an admin are not offered; `apps list` shows them. Without a terminal, name the app: `apps connect <app>`.
+
+**Configuration.** The Dippr MCP URL and key are read as a pair from one place: `DIPPR_MCP_URL` and `DIPPR_API_KEY` when either is set, otherwise `mcpUrl` and `apiKey` in `~/.altimate/dippr.json` (`${env:NAME}` in that file is replaced by the variable's value). The environment variables take precedence over the file, which is then not read. With only `DIPPR_MCP_URL` set, `apps` uses altimate-code's own sign-in to that URL (below) if there is one; otherwise it fails and says the two are read as a pair and the file is ignored. With only `DIPPR_API_KEY` set it always fails that way. A malformed MCP URL is reported as such, naming where it was set:
+
+```json
+{ "mcpUrl": "https://<workspace>.mcp.us.dippr.ai", "apiKey": "${env:DIPPR_TOKEN}" }
+```
+
+Dippr connects apps only for a person, so the credential sent is the first that applies:
+
+1. A key that is not a Dippr API key (`alt_...`), i.e. a token issued to you.
+2. altimate-code's own sign-in to that MCP URL: add it as a remote MCP server and sign in once. Tokens are refreshed automatically, with the server's `oauth.clientId` / `clientSecret` when it uses a pre-registered client and is still configured at the URL it signed in to (read from your local config files; remote and account configs are not read). If more than one MCP server is signed in to the same URL, `apps` refuses until you sign out of the extras with `altimate-code mcp logout <name>`.
+   ```bash
+   altimate-code mcp add --type remote --name dippr --url https://<workspace>.mcp.us.dippr.ai
+   altimate-code mcp auth dippr
+   ```
+3. A Dippr API key (`alt_...`). It acts as a service user, so `apps list` works but Dippr refuses `connect`; the error then names the two steps above.
 
 ## Global Flags
 

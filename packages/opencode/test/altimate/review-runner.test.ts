@@ -233,3 +233,300 @@ describe("isParseFailure", () => {
       expect(isParseFailure(m)).toBe(false)
   })
 })
+
+describe("column lineage and consumers from the manifest", () => {
+  function manifest(dir: string) {
+    const p = path.join(dir, "manifest.json")
+    writeFileSync(
+      p,
+      JSON.stringify({
+        metadata: { adapter_type: "duckdb" },
+        nodes: {
+          "model.demo.fct": {
+            resource_type: "model",
+            name: "fct",
+            original_file_path: "models/fct.sql",
+            config: { materialized: "table", contract: { enforced: true } },
+            depends_on: { nodes: [] },
+            columns: { id: { name: "id", data_type: "integer" }, amount: { name: "amount", data_type: "double" } },
+          },
+        },
+        sources: {},
+        exposures: {
+          "exposure.demo.dash": { name: "dash", type: "dashboard", depends_on: { nodes: ["model.demo.fct"] } },
+          "exposure.demo.other": { name: "other", type: "ml", depends_on: { nodes: ["model.demo.x"] } },
+        },
+      }),
+    )
+    return p
+  }
+
+  test("a partial schema that yields no lineage is retried without it", async () => {
+    await using tmp = await tmpdir()
+    const calls: unknown[] = []
+    dispatcherSpy = spyOn(Dispatcher, "call").mockImplementation((async (_m: string, params: any) => {
+      calls.push(params.schema_context)
+      return { data: { column_lineage: params.schema_context ? [] : [{ source: '"stg"."id"', target: "id" }] } }
+    }) as any)
+    const runner = createDispatcherRunner({ manifestPath: manifest(tmp.path) })
+    expect(await runner.columnLineage!("select id from stg", "duckdb")).toEqual([{ source: '"stg"."id"', target: "id" }])
+    expect(calls).toHaveLength(2)
+    expect(calls[1]).toBeUndefined()
+  })
+
+  test("exposures and the enforced contract are read for a model", async () => {
+    await using tmp = await tmpdir()
+    const runner = createDispatcherRunner({ manifestPath: manifest(tmp.path) })
+    expect(await runner.modelConsumers!("fct")).toEqual({
+      exposures: [{ name: "dash", type: "dashboard" }],
+      contractEnforced: true,
+      contractColumns: ["id", "amount"],
+      name: "fct",
+    })
+    expect(await runner.modelConsumers!("missing")).toBeUndefined()
+  })
+})
+
+describe("validation against a partial schema", () => {
+  // The engine's real shape: the error type is under `kind`.
+  const notFound = { data: { validation: { errors: [{ code: "E001", message: "Table 'stg' not found", kind: { type: "TableNotFound", table: "stg" } }] } } }
+
+  test("manifest-only schema: an undocumented table is not reported as missing", async () => {
+    await using tmp = await tmpdir()
+    const manifestPath = path.join(tmp.path, "manifest.json")
+    writeFileSync(
+      manifestPath,
+      JSON.stringify({
+        nodes: {
+          "model.d.fct": { resource_type: "model", name: "fct", depends_on: { nodes: [] }, columns: { id: { name: "id", data_type: "int" } } },
+        },
+        sources: {},
+      }),
+    )
+    dispatcherSpy = spyOn(Dispatcher, "call").mockImplementation((async () => notFound) as any)
+    const runner = createDispatcherRunner({ manifestPath })
+    const res = await runner.check("select id from stg", "duckdb")
+    expect(res.issues?.some((i) => i.rule === "validate")).toBe(false)
+    // Not silent either: the column references of that model were not checked.
+    expect(res.unresolvedColumns).toBe(true)
+  })
+
+  // The engine reports a missing column only once every relation resolved, i.e.
+  // against a relation whose columns are documented: the error is real (as on main).
+  test("manifest-only schema: a column missing from a documented relation is still reported", async () => {
+    await using tmp = await tmpdir()
+    const manifestPath = path.join(tmp.path, "manifest.json")
+    writeFileSync(
+      manifestPath,
+      JSON.stringify({
+        nodes: {
+          "model.d.fct": { resource_type: "model", name: "fct", depends_on: { nodes: [] }, columns: { id: { name: "id", data_type: "int" } } },
+        },
+        sources: {},
+      }),
+    )
+    const colNotFound = { data: { validation: { errors: [{ message: "Column 'name' not found in table 'fct'" }] } } }
+    dispatcherSpy = spyOn(Dispatcher, "call").mockImplementation((async () => colNotFound) as any)
+    const runner = createDispatcherRunner({ manifestPath })
+    const res = await runner.check("select id, name from fct", "duckdb")
+    expect(res.issues?.filter((i) => i.rule === "validate").map((i) => [i.message, i.severity])).toEqual([
+      ["Column 'name' not found in table 'fct'", "error"],
+    ])
+    expect(res.unresolvedColumns).toBeUndefined()
+  })
+
+  test("manifest-only schema: a missing column next to an undocumented relation abstains, never reported or silent", async () => {
+    await using tmp = await tmpdir()
+    const manifestPath = path.join(tmp.path, "manifest.json")
+    writeFileSync(
+      manifestPath,
+      JSON.stringify({
+        nodes: {
+          "model.d.fct": { resource_type: "model", name: "fct", depends_on: { nodes: [] }, columns: { id: { name: "id", data_type: "int" } } },
+        },
+        sources: {},
+      }),
+    )
+    const both = {
+      data: {
+        validation: {
+          errors: [notFound.data.validation.errors[0], { code: "E002", message: "Column 'x' not found", kind: { type: "ColumnNotFound", column: "x", table: null } }],
+        },
+      },
+    }
+    dispatcherSpy = spyOn(Dispatcher, "call").mockImplementation((async () => both) as any)
+    const runner = createDispatcherRunner({ manifestPath })
+    const res = await runner.check("select f.id, x from fct f join stg s on f.id = s.id", "duckdb")
+    expect(res.issues?.some((i) => i.rule === "validate")).toBe(false)
+    expect(res.unresolvedColumns).toBe(true)
+  })
+
+  test("catalog schema: a missing table is still reported", async () => {
+    await using tmp = await tmpdir()
+    dispatcherSpy = spyOn(Dispatcher, "call").mockImplementation((async () => notFound) as any)
+    const runner = createDispatcherRunner({
+      manifestPath: path.join(tmp.path, "none.json"),
+      schemaContext: { tables: { fct: { columns: [{ name: "id", type: "int" }] } }, version: "1" },
+    })
+    expect((await runner.check("select id from stg", "duckdb")).issues?.some((i) => i.rule === "validate")).toBe(true)
+  })
+})
+
+describe("planner errors over yml columns with no data_type", () => {
+  const SUM_UTF8 =
+    "Error during planning: Execution error: Function 'sum' user-defined coercion failed with \"Sum not supported for Utf8\""
+  const NONAGG = "Error during planning: Projection references non-aggregate values: Expression stg.status could not be resolved"
+  const errors = (...messages: string[]) => ({ data: { validation: { errors: messages.map((message) => ({ code: "E099", message })) } } })
+  // `stg.amount` documented without `data_type`.
+  const manifestAt = (dir: string) => {
+    const manifestPath = path.join(dir, "manifest.json")
+    const model = (name: string, columns: Record<string, unknown>) => ({ resource_type: "model", name, depends_on: { nodes: [] }, columns })
+    writeFileSync(
+      manifestPath,
+      JSON.stringify({
+        nodes: {
+          "model.d.stg": model("stg", {
+            id: { name: "id", data_type: "int" },
+            status: { name: "status", data_type: "varchar" },
+            amount: { name: "amount" },
+          }),
+        },
+        sources: {},
+      }),
+    )
+    return manifestPath
+  }
+  const engine = (answer: unknown) => {
+    const calls: any[] = []
+    dispatcherSpy = spyOn(Dispatcher, "call").mockImplementation((async (_m: string, params: any) => {
+      calls.push(params)
+      return answer
+    }) as any)
+    return calls
+  }
+
+  test("every planner message is the engine's validate error, as on main: one check call, nothing abstains", async () => {
+    await using tmp = await tmpdir()
+    for (const [sql, message] of [
+      ["select sum(amount) from stg", SUM_UTF8],
+      ["select status, sum(amount) from stg group by id", NONAGG],
+      ["select upper(status), sum(amount) from stg group by upper(status)", SUM_UTF8],
+    ] as const) {
+      const calls = engine(errors(message))
+      const runner = createDispatcherRunner({ manifestPath: manifestAt(tmp.path) })
+      const res = await runner.check(sql, "snowflake")
+      expect(res.issues?.filter((i) => i.rule === "validate").map((i) => i.message)).toEqual([message])
+      expect(Object.keys(res).sort()).toEqual(["issues", "piiAbstained", "piiColumns", "ran"])
+      expect(calls).toHaveLength(1)
+      expect(runner.failures?.()).toEqual([])
+      dispatcherSpy?.mockRestore()
+    }
+  })
+
+  test("a PII pass that fails with a planner type error is an engine fault, as on main", async () => {
+    await using tmp = await tmpdir()
+    const calls = engine({ data: { pii: { parse_error: SUM_UTF8 } } })
+    const runner = createDispatcherRunner({ manifestPath: manifestAt(tmp.path) })
+    const res = await runner.check("select sum(amount) from stg", "snowflake")
+    expect(res.piiAbstained).toBe(true)
+    expect(calls).toHaveLength(1)
+    expect(runner.failures?.().map((f) => f.method)).toEqual(["check"])
+  })
+
+  test("the review keeps a type error over an untyped column as main's warning and lists nothing", async () => {
+    const { runReview } = await import("../../src/altimate/review/orchestrate")
+    const { DEFAULT_REVIEW_CONFIG } = await import("../../src/altimate/review/config")
+    const { DEFAULT_RUBRIC } = await import("../../src/altimate/review/rubric")
+    const sql = "select customer_id, sum(amount) as revenue from stg group by customer_id"
+    for (const message of [NONAGG, SUM_UTF8]) {
+      const warned = await runReview({
+        changedFiles: [{ path: "models/rpt.sql", status: "modified", diff: "@@ -1 +1,2 @@\n+-- revenue\n " + sql }],
+        config: { ...DEFAULT_REVIEW_CONFIG, dialect: "snowflake" },
+        rubric: DEFAULT_RUBRIC,
+        mode: "gate",
+        runner: {
+          grade: async () => ({ score: 1, issues: [] }),
+          check: async () => ({ ran: true, piiColumns: [], issues: [{ rule: "validate", message, severity: "error" }] }),
+          equivalence: async () => ({ decided: true, equivalent: true }),
+          impact: async () => ({ hasManifest: true, severity: "SAFE", directCount: 0, transitiveCount: 0, testCount: 0 }),
+          detectPii: async () => ({ columns: [] }),
+        } as any,
+        getContent: async (_f: string, side: "old" | "new") => (side === "old" ? sql : "-- revenue\n" + sql),
+      } as any)
+      expect(warned.engineErrors ?? []).toEqual([])
+      expect(warned.scope?.unverified ?? []).toEqual([])
+      expect(warned.verdict).toBe("COMMENT")
+      expect(warned.findings.filter((f) => f.title === "rpt: validate").map((f) => [f.severity, f.body])).toEqual([["warning", message]])
+    }
+  })
+})
+
+describe("modelConsumers: which manifest node a changed file is", () => {
+  const write = async (dir: string, metadata: Record<string, unknown>) => {
+    const manifestPath = path.join(dir, "manifest.json")
+    const node = (pkg: string) => ({
+      resource_type: "model",
+      name: "stg_orders",
+      package_name: pkg,
+      original_file_path: "models/stg_orders.sql",
+      depends_on: { nodes: [] },
+      config: { contract: { enforced: pkg === "shop" } },
+      columns: { id: { name: "id" } },
+    })
+    writeFileSync(
+      manifestPath,
+      JSON.stringify({ metadata, nodes: { "model.shop.stg_orders": node("shop"), "model.pkg.stg_orders": node("pkg") }, sources: {}, exposures: {} }),
+    )
+    return manifestPath
+  }
+
+  test("the root project is told by `project_id` when `project_name` is absent", async () => {
+    await using tmp = await tmpdir()
+    const { createHash } = await import("node:crypto")
+    const runner = createDispatcherRunner({ manifestPath: await write(tmp.path, { project_id: createHash("md5").update("shop").digest("hex") }) })
+    const hit = await runner.modelConsumers!("stg_orders", "models/stg_orders.sql")
+    expect(hit?.ambiguous).toBeUndefined()
+    expect(hit?.contractEnforced).toBe(true)
+  })
+
+  test("a file under a local package's own directory is that package's model, not the root project's", async () => {
+    await using tmp = await tmpdir()
+    const runner = createDispatcherRunner({ manifestPath: await write(tmp.path, { project_name: "shop" }) })
+    // `pkg`'s node has no enforced contract; the root's has.
+    const pkg = await runner.modelConsumers!("stg_orders", "packages/pkg/models/stg_orders.sql")
+    expect([pkg?.ambiguous, pkg?.contractEnforced]).toEqual([undefined, false])
+    // A project in a subdirectory still resolves to the root project's node.
+    expect((await runner.modelConsumers!("stg_orders", "dbt/models/stg_orders.sql"))?.contractEnforced).toBe(true)
+    expect((await runner.modelConsumers!("stg_orders", "models/stg_orders.sql"))?.contractEnforced).toBe(true)
+  })
+})
+
+describe("advisory AI work and engine failures", () => {
+  test("a failure of an engine call started by advisory work is the lane's, even when it settles after the work returned", async () => {
+    const stderr = spyOn(process.stderr, "write").mockImplementation(() => true)
+    const call = spyOn(Dispatcher, "call").mockImplementation(
+      (async () => {
+        await new Promise((r) => setTimeout(r, 30))
+        throw new Error("engine went away")
+      }) as any,
+    )
+    try {
+      const r = createDispatcherRunner({ manifestPath: path.join(path.sep, "nonexistent", "manifest.json") })
+      let late: Promise<unknown> | undefined
+      await r.advisory!(async () => {
+        late = r.equivalence("select 1", "select 2", "postgres")
+      })
+      // The work has returned; the call fails afterwards.
+      expect(r.advisoryFailures!().size).toBe(0)
+      await late
+      expect(r.failures!()).toEqual([])
+      expect(r.advisoryFailures!().get("equivalence")).toBe(1)
+      // Outside advisory work the same failure is an engine error of the review.
+      await r.equivalence("select 1", "select 2", "postgres")
+      expect(r.failures!().map((f) => f.method)).toEqual(["equivalence"])
+    } finally {
+      call.mockRestore()
+      stderr.mockRestore()
+    }
+  })
+})

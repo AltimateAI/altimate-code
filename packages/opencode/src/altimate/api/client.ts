@@ -99,9 +99,10 @@ export namespace AltimateApi {
   }
 
   /** A `${env:NAME}` in the credentials file names a variable that isn't set. */
-  class MissingEnvVar extends Error {}
+  export class MissingEnvVar extends Error {}
 
-  function resolveEnvVars(obj: unknown): unknown {
+  /** Replaces each `${env:NAME}` in the strings of a parsed JSON value; throws MissingEnvVar for an unset one. */
+  export function resolveEnvVars(obj: unknown): unknown {
     if (typeof obj === "string") {
       return obj.replace(/\$\{env:([^}]+)\}/g, (_, envVar) => {
         const value = process.env[envVar]
@@ -115,6 +116,22 @@ export namespace AltimateApi {
     return obj
   }
 
+  /** The credentials file is there but a required field is blank: signed out, not unreadable. */
+  export class IncompleteCredentials extends Error {
+    constructor(readonly fields: string[]) {
+      super(`Altimate sign-in is incomplete (${fields.join(", ")} must not be blank); sign in again`)
+      this.name = "IncompleteCredentials"
+    }
+  }
+
+  const REQUIRED_FIELDS = ["altimateUrl", "altimateInstanceName", "altimateApiKey"] as const
+
+  function blankRequiredFields(raw: unknown): string[] {
+    if (!raw || typeof raw !== "object") return []
+    const record = raw as Record<string, unknown>
+    return REQUIRED_FIELDS.filter((field) => typeof record[field] === "string" && record[field].trim() === "")
+  }
+
   export async function getCredentials(): Promise<AltimateCredentials> {
     const scoped = currentCredentials()
     if (scoped) return scoped
@@ -123,7 +140,15 @@ export namespace AltimateApi {
       throw new Error(`Altimate credentials not found at ${p}`)
     }
     const raw = resolveEnvVars(JSON.parse(await Filesystem.readText(p)))
-    const creds = AltimateCredentials.parse(raw)
+    const parsed = AltimateCredentials.safeParse(raw)
+    if (!parsed.success) {
+      const blank = blankRequiredFields(raw)
+      // Only blank required fields: a sign-in that was never finished, not a file that can't be read.
+      if (blank.length > 0 && parsed.error.issues.every((issue) => blank.includes(String(issue.path[0]))))
+        throw new IncompleteCredentials(blank)
+      throw parsed.error
+    }
+    const creds = parsed.data
     return {
       ...creds,
       altimateUrl: creds.altimateUrl.replace(/\/+$/, ""),

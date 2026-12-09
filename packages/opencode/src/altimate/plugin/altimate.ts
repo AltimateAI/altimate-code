@@ -82,11 +82,14 @@ const log = Log.create({ service: "altimate-plugin" })
 export async function buildCliContext(machineIdPath?: string, directory?: string): Promise<string> {
   // altimate_change start — honour both telemetry opt-out gates, mirroring
   // telemetry/index.ts::doInit:
-  //   1. ALTIMATE_TELEMETRY_DISABLED / OPENCODE_DISABLE_TELEMETRY env vars
+  //   1. ALTIMATE_TELEMETRY_DISABLED / OPENCODE_DISABLE_TELEMETRY / DO_NOT_TRACK env vars
   //      ("true"/"TRUE"/"1", case-insensitive — see Flag.truthyEnv)
   //   2. config.telemetry.disabled (resolved via the async Config.get())
   let disabled =
-    Flag.truthyEnv("ALTIMATE_TELEMETRY_DISABLED") || Flag.truthyEnv("OPENCODE_DISABLE_TELEMETRY") || Flag.assessmentMode()
+    Flag.truthyEnv("ALTIMATE_TELEMETRY_DISABLED") ||
+    Flag.truthyEnv("OPENCODE_DISABLE_TELEMETRY") ||
+    Flag.truthyEnv("DO_NOT_TRACK") ||
+    Flag.assessmentMode()
   if (!disabled) {
     try {
       const userConfig = (await Config.get()) as any

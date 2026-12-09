@@ -17,13 +17,14 @@ import * as postModule from "../../src/altimate/review/post-github"
 import * as freeTierModule from "../../src/altimate/free/client"
 import * as consentModule from "../../src/altimate/free/consent"
 import { createDispatcherRunner } from "../../src/altimate/review/runner"
-import { logDetail, reportFailure } from "../../src/altimate/review/failure"
+import { hasInternalFailure, logDetail, reportFailure } from "../../src/altimate/review/failure"
 import { resolveHeadRef } from "../../src/altimate/review/git"
 import { emitReviewRun } from "../../src/altimate/review/telemetry"
 import { Dispatcher } from "../../src/altimate/native"
 import { Telemetry } from "../../src/altimate/telemetry"
 import { NO_DEFAULT_MODEL, runAiReview } from "../../src/altimate/review/ai-review"
 import { Provider } from "../../src/provider/provider"
+import { Config } from "../../src/config/config"
 import { LLM } from "../../src/session/llm"
 
 /**
@@ -228,6 +229,7 @@ describe("no error text reaches the comment, the envelope or telemetry; the job 
       }),
     "the AI lane": (m) =>
       review({}, {
+        isSymlink: async () => false,
         aiReview: async () => {
           throw new Error(`provider said ${m}`)
         },
@@ -267,7 +269,7 @@ describe("no error text reaches the comment, the envelope or telemetry; the job 
       })
       expect(log).not.toContain(tail)
       expect(log).not.toContain(first)
-      expect(log).toContain("(rest withheld: the message holds a credential)")
+      expect(log).toContain("(rest withheld after a masked value)")
       expect(logDetail(new Error(message))).not.toContain(tail)
     }
     // A message without a credential is logged whole.
@@ -276,6 +278,16 @@ describe("no error text reaches the comment, the envelope or telemetry; the job 
       reportFailure("engine_error", { check: "check" }, new Error(plain))
     })
     expect(log).toBe(`altimate review: engine_error check=check: ${plain}\n`)
+  })
+
+  test("a long CI path that is over-masked gets the neutral suffix, not a claim of a credential", async () => {
+    const message =
+      "ENOENT: no such file or directory, open '/home/runner/work/analytics/analytics/target/compiled/proj/models/staging/stg_orders.sql'"
+    const { log } = await captured(async () => {
+      reportFailure("file_unreadable", { path: "models/staging/stg_orders.sql" }, new Error(message))
+    })
+    expect(log).toContain("ENOENT: no such file or directory, open '/[REDACTED] (rest withheld after a masked value)")
+    expect(log).not.toContain("credential")
   })
 
   // The production AI lane, with the provider and model stubbed to fail at each stage.
@@ -343,6 +355,25 @@ describe("no error text reaches the comment, the envelope or telemetry; the job 
       }
     })
 
+    test("a config that cannot be read is an AI error with fixed text, through the whole review", async () => {
+      const m = marker()
+      const spies = [
+        spyOn(Config, "get").mockImplementation((async () => {
+          throw new Error(`config said ${m}`)
+        }) as any),
+        spyOn(Dispatcher, "call").mockImplementation((async () => ({ success: true, data: { prompt: "p" } })) as any),
+      ]
+      try {
+        const { env, log, events } = await captured(() => review({}, { aiReview: runAiReview, isSymlink: async () => false }))
+        expect(env.ai).toMatchObject({ state: "error", reason: "no usable model. See the job log for details." })
+        expect(JSON.stringify(env) + renderSummary(env) + events).not.toContain(m)
+        expect(log).toContain("altimate review: ai_error check=model:")
+        expect(log).toContain(m)
+      } finally {
+        for (const spy of spies) spy.mockRestore()
+      }
+    })
+
     test("no configured model is a skip with fixed advice, not a logged error", async () => {
       const getModel = spyOn(Provider, "defaultModel").mockImplementation((async () => {
         throw new Error("no providers found")
@@ -354,7 +385,9 @@ describe("no error text reaches the comment, the envelope or telemetry; the job 
           return buildEnvelope({ findings: [], tier: "full", mode: "gate", ai: res.status })
         })
         expect(env.ai).toMatchObject({ state: "skipped", reason: NO_DEFAULT_MODEL })
-        expect(renderSummary(env)).toContain("pass --no-ai")
+        expect(renderSummary(env, { allowSilent: false })).toContain("pass --no-ai")
+        // A deliberate skip is not a coverage gap: a clean run stays silent by default.
+        expect(renderSummary(env)).toBe("")
         expect(log).not.toContain("ai_error")
       } finally {
         getModel.mockRestore()
@@ -448,16 +481,28 @@ describe("an internal exception fails the job in every mode", () => {
       }) as any),
       spyOn(process.stdout, "write").mockImplementation((() => true) as any),
     ]
+    // Bun does not clear an exit code assigned `undefined`: reset to 0, and
+    // restore with `?? 0`, so this test cannot change the run's own exit code.
     const saved = process.exitCode
-    process.exitCode = undefined
+    process.exitCode = 0
     try {
       await (ReviewCommand.handler as any)({ post: true, json: true, cwd: process.cwd() })
-      expect(exitCodeWhenPosting).toBeUndefined()
+      expect(exitCodeWhenPosting).toBe(0)
       expect(process.exitCode as number | undefined).toBe(EXIT_INTERNAL_FAILURE)
     } finally {
-      process.exitCode = saved
+      process.exitCode = saved ?? 0
       for (const spy of spies) spy.mockRestore()
     }
+  })
+
+  test("an internal failure is decided by category, whatever list holds the entry", () => {
+    const lane = (category: "engine_error" | "file_unreadable" | "internal_error") => ({ method: "lane", reason: "r", count: 1, category })
+    expect(hasInternalFailure([lane("engine_error")])).toBe(false)
+    expect(hasInternalFailure([lane("file_unreadable")])).toBe(false)
+    expect(hasInternalFailure([{ category: undefined }])).toBe(false)
+    expect(hasInternalFailure([lane("engine_error"), lane("internal_error")])).toBe(true)
+    const failedFile = { path: "models/a.sql", kind: "failed", category: "internal_error" as const }
+    expect(hasInternalFailure([failedFile])).toBe(true)
   })
 
   test("a side that could not be read keeps the run from approving but exits 0, as before", async () => {
@@ -731,7 +776,7 @@ describe("a model the manifest marks disabled", () => {
     expect(env.findings).toEqual([])
     expect(env.verdict).toBe("APPROVE")
     expect(renderSummary(env)).toContain(
-      "1 model(s) disabled in this manifest: dbt does not build them, so no compiled SQL is expected; the checks that read the model's own SQL still ran: `models/marts/fct_customers.sql`.",
+      "1 model(s) disabled in this manifest: dbt does not build them, so no compiled SQL is expected; checks that read the raw SQL may still have run; checks that need compiled SQL may have been skipped: `models/marts/fct_customers.sql`.",
     )
   }, 30000)
 })
@@ -767,6 +812,101 @@ describe("PII abstention", () => {
       reason: "the PII check could not analyse the base model",
       kind: "abstained",
     })
+  })
+
+  test("an unparseable base keeps the precise classifier's PII finding undecided, never critical", async () => {
+    // The base uses syntax the engine cannot parse, so its lineage resolves no
+    // column and its PII check abstains; `ssn` already existed in it.
+    const base = "select ssn from t |> select ssn"
+    const head = "select ssn from t"
+    const env = await runReview({
+      changedFiles: [{ path: "models/marts/a.sql", status: "modified" as const, diff: `-${base}\n+${head}\n` }],
+      config: { ...DEFAULT_REVIEW_CONFIG, reviewers: ["pii_exposure"] },
+      rubric: DEFAULT_RUBRIC,
+      mode: "gate",
+      runner: runner({
+        async detectPii(sql: string) {
+          return sql === base ? { columns: [], abstained: true } : { columns: ["ssn"] }
+        },
+        async columnLineage(sql: string) {
+          return sql === base ? [] : [{ source: "t.ssn", target: "ssn" }]
+        },
+        async classifyPii(columns: string[]) {
+          return columns.map((column) => ({ column, classification: "SSN", confidence: 0.99 }))
+        },
+      }),
+      getContent: async (_f, side) => (side === "new" ? head : base),
+    })
+    const pii = env.findings.filter((f) => f.category === "pii_exposure")
+    const precise = pii.find((f) => f.evidence?.tool === "altimate_core.classify_pii")
+    expect(precise).toMatchObject({ severity: "warning", confidence: "unknown" })
+    expect(precise?.body).toContain(
+      "The base model could not be analysed, so whether this column is new could not be decided.",
+    )
+    expect(pii.filter((f) => f.severity === "critical")).toEqual([])
+    expect(env.verdict).not.toBe("REQUEST_CHANGES")
+  })
+
+  test("a column the raw base never mentions stays critical, even if the base's PII pass abstained", async () => {
+    const base = "select id, array_agg(tag ignore nulls) as tags from t group by id"
+    const head = "select id, ssn from t"
+    const env = await runReview({
+      changedFiles: [{ path: "models/marts/a.sql", status: "modified" as const, diff: `-${base}\n+${head}\n` }],
+      config: { ...DEFAULT_REVIEW_CONFIG, reviewers: ["pii_exposure"] },
+      rubric: DEFAULT_RUBRIC,
+      mode: "gate",
+      runner: runner({
+        async detectPii(sql: string) {
+          return sql === base ? { columns: [], abstained: true } : { columns: ["ssn"] }
+        },
+        async columnLineage(sql: string) {
+          return sql === base
+            ? [{ source: "t.id", target: "id" }]
+            : [
+                { source: "t.id", target: "id" },
+                { source: "t.ssn", target: "ssn" },
+              ]
+        },
+        async classifyPii(columns: string[]) {
+          return columns.filter((c) => c === "ssn").map((column) => ({ column, classification: "SSN", confidence: 0.99 }))
+        },
+      }),
+      getContent: async (_f, side) => (side === "new" ? head : base),
+    })
+    const precise = env.findings.find((f) => f.category === "pii_exposure" && f.evidence?.tool === "altimate_core.classify_pii")
+    expect(precise).toMatchObject({ severity: "critical", confidence: "high" })
+    expect(precise?.body).not.toContain("could not be analysed")
+    expect(env.verdict).toBe("REQUEST_CHANGES")
+  })
+
+  test("a base with partial lineage and an abstained PII pass leaves a column the raw base has undecided", async () => {
+    // Lineage resolves only `id` in the base; `email` already existed there.
+    const base = "select id, any_value(email) as email, array_agg(tag ignore nulls) as tags from customers group by id"
+    const head = "select id, email, tags from customers_dedup"
+    const env = await runReview({
+      changedFiles: [{ path: "models/marts/dim_customers.sql", status: "modified" as const, diff: `-${base}\n+${head}\n` }],
+      config: { ...DEFAULT_REVIEW_CONFIG, reviewers: ["pii_exposure"] },
+      rubric: DEFAULT_RUBRIC,
+      mode: "gate",
+      runner: runner({
+        async detectPii(sql: string) {
+          return sql === base ? { columns: [], abstained: true } : { columns: ["email"] }
+        },
+        async columnLineage(sql: string) {
+          return sql === base
+            ? [{ source: "customers.id", target: "id" }]
+            : ["id", "email", "tags"].map((c) => ({ source: `customers_dedup.${c}`, target: c }))
+        },
+        async classifyPii(columns: string[]) {
+          return columns.filter((c) => c === "email").map((column) => ({ column, classification: "Email", confidence: 0.99 }))
+        },
+      }),
+      getContent: async (_f, side) => (side === "new" ? head : base),
+    })
+    const pii = env.findings.filter((f) => f.category === "pii_exposure")
+    expect(pii.filter((f) => f.severity === "critical")).toEqual([])
+    expect(pii.find((f) => f.evidence?.tool === "altimate_core.classify_pii")).toMatchObject({ severity: "warning", confidence: "unknown" })
+    expect(env.verdict).toBe("COMMENT")
   })
 
   test("a PII check that could not analyse the model is reported, not treated as clean", async () => {
@@ -809,7 +949,11 @@ describe("posting: dedup and no repeat reviews", () => {
         if (fn === client.rest.issues.listComments) return []
         if (fn === client.rest.pulls.listReviewComments) return state.reviewComments ?? []
         if (fn === client.rest.pulls.listReviews) return state.reviews ?? []
-        if (fn === client.rest.pulls.listFiles) return state.files ?? []
+        // No file list given: the diff is unknown, so every inline line is attempted.
+        if (fn === client.rest.pulls.listFiles) {
+          if (!state.files) throw new Error("file list unavailable")
+          return state.files
+        }
         return []
       },
       rest: {
@@ -852,7 +996,29 @@ describe("posting: dedup and no repeat reviews", () => {
       startLine: line,
       evidence: { tool: "altimate_core.check", result: {} },
       ruleKey: "q:select-star",
+      tier: "inline",
     })
+
+  test("a rejected inline review rewrites the summary with every finding in full", async () => {
+    const f = { ...engineFinding(3), title: "m: code marked temporary", body: "remove the debug sample before merge" }
+    const env = buildEnvelope({ findings: [f], tier: "lite", mode: "comment" })
+    const { client, calls } = fakeClient({})
+    let attempt = 0
+    ;(client.rest.pulls as any).createReview = async (a: any) => {
+      calls.createReview.push(a)
+      if (attempt++ === 0)
+        throw Object.assign(new Error("Unprocessable Entity"), { status: 422, response: { data: { errors: ["line must be part of the diff"] } } })
+      return { data: { id: 99 } }
+    }
+    const r = await postGitHubReview(env, target, client)
+    expect(r.inlineFellBack).toBe(true)
+    expect(calls.createReview[1].comments).toBeUndefined()
+    // The summary carries the full body until an inline review lands; none did, so it is never
+    // switched to a pointer.
+    expect(calls.createComment[0].body).not.toContain("### Inline")
+    expect(calls.createComment[0].body).toContain("remove the debug sample before merge")
+    for (const u of calls.updateComment) expect(u.body).toContain("remove the debug sample before merge")
+  })
 
   test("findings already on the PR are not re-posted, and with nothing new no review is added", async () => {
     const f = engineFinding(3)
@@ -875,6 +1041,76 @@ describe("posting: dedup and no repeat reviews", () => {
     expect(r.inlineSkippedAsPosted).toBe(1)
     expect(r.reviewSkipped).toBe(true)
     expect(calls.createReview).toHaveLength(0)
-    expect(calls.createComment.length + calls.updateComment.length).toBe(1)
+    // One summary comment, edited once more when the account learned from it shows the finding
+    // is already on the PR (its full text becomes a pointer). No review is added.
+    expect(calls.createComment.length).toBe(1)
+    expect(calls.createComment.length + calls.updateComment.length).toBeLessThanOrEqual(2)
+  })
+
+  test("a silent clean run makes no write calls", async () => {
+    const env = buildEnvelope({ findings: [], tier: "lite", mode: "comment" })
+    const { client, calls } = fakeClient({})
+    const r = await postGitHubReview(env, target, client)
+    expect(r.silent).toBe(true)
+    expect(Object.values(calls).flat()).toHaveLength(0)
+  })
+})
+
+describe("an AI answer is usable or an error", () => {
+  const files = [
+    { path: "dbt/models/m0.sql", model: "m0", status: "modified" as const, kind: "model_sql", diff: "@@ -1 +1 @@\n-select 1 as id\n+select 2 as id\n", sql: "select 2 as id" },
+  ]
+  const item = (file: string, i = 0) => ({ file, line: 1, severity: "warning", category: "sql_quality", title: `t${i}`, body: "b", confidence: "high" })
+  async function lane(answer: string) {
+    ;(await import("../../src/altimate/native/altimate-core")).registerAll()
+    const spies = [
+      spyOn(Provider, "parseModel").mockImplementation((() => ({ providerID: "p", modelID: "m" })) as any),
+      spyOn(Provider, "getModel").mockImplementation((async () => ({ providerID: "p", id: "m" })) as any),
+      spyOn(LLM, "stream").mockImplementation((async () => ({ fullStream: (async function* () {})(), text: Promise.resolve(answer) })) as any),
+      spyOn(process.stderr, "write").mockImplementation((() => true) as any),
+    ]
+    try {
+      return await runAiReview({ files: files as any, grounding: [], model: "p/m", switches: { verify: false } as any })
+    } finally {
+      for (const s of spies) s.mockRestore()
+    }
+  }
+  test("exactly an empty array (also fenced or after <think>) is a clean answer", async () => {
+    for (const answer of ["[]", "```json\n[ ]\n```", "<think>nothing</think>\n[]"]) {
+      const res = await lane(answer)
+      expect(res.status.state).toBe("ok")
+      expect(res.reviewedPaths).toEqual(["dbt/models/m0.sql"])
+    }
+  })
+  test("prose with a bracket, another shape, project-relative paths or only foreign files are errors: the file is not reviewed", async () => {
+    const answers = {
+      prose: "I'm sorry, but I can't help with reviewing this code. See note [1].",
+      wrongshape: JSON.stringify([{ id: "c1", verdict: "refuted" }]),
+      relpath: JSON.stringify([item("models/m0.sql")]),
+      wrongids: JSON.stringify([item("dbt/models/other.sql")]),
+      emptyText: "Here is the list: []",
+    }
+    for (const [mode, answer] of Object.entries(answers)) {
+      const res = await lane(answer)
+      expect([mode, res.status.state]).toEqual([mode, "error"])
+      expect(res.status.reason).toBe("the model's answer could not be parsed. See the job log for details.")
+      expect(res.findings).toEqual([])
+      expect(res.reviewedPaths ?? []).toEqual([])
+      // The comment names the file the AI did not review.
+      const env = buildEnvelope({ findings: [], tier: "full", mode: "gate", ai: res.status })
+      expect(renderSummary(env)).toContain("The advisory AI did not review 1 file(s): `dbt/models/m0.sql`.")
+    }
+  })
+  test("one finding on a file of the call is ok; more than the core keeps is recorded as capped", async () => {
+    const one = await lane(JSON.stringify([item("dbt/models/m0.sql"), item("models/m0.sql", 1)]))
+    expect(one.status.state).toBe("ok")
+    expect(one.findings).toHaveLength(1)
+    expect(one.status.capped).toBeUndefined()
+    const many = await lane(JSON.stringify(Array.from({ length: 12 }, (_, i) => ({ ...item("dbt/models/m0.sql", i), line: i + 1 }))))
+    expect(many.status.state).toBe("ok")
+    expect(many.findings).toHaveLength(8)
+    expect(many.status.capped).toBe(true)
+    const env = buildEnvelope({ findings: many.findings, tier: "full", mode: "gate", ai: many.status })
+    expect(renderSummary(env)).toContain("more findings than one call keeps (8)")
   })
 })
