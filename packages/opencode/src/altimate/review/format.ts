@@ -1545,8 +1545,9 @@ function onPrPointers(
   )
 }
 
-/** The lines a finding's own inline comment would span: its start line through `commentLine`. */
-const findingRange = (f: Finding): ThreadRange => ({ start: f.startLine!, line: commentLine(f) })
+/** The lines a finding's own inline comment would span: its suggestion's lines when it has one
+ *  (see `inlineComments`), else its start line through `commentLine`. */
+const findingRange = (f: Finding): ThreadRange => ({ start: f.suggestion?.startLine ?? f.startLine!, line: commentLine(f) })
 
 const sameRange = (a: ThreadRange, b: ThreadRange) => a.start === b.start && a.line === b.line
 

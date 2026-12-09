@@ -647,4 +647,25 @@ describe("a reply's prefix and pointer compare the finding's lines with the thre
       expect(s).not.toContain("models/m.sql:14")
     }
   })
+
+  /** A finding over 10-12 whose suggestion starts above it, over 8-12: its comment spans 8-12. */
+  const above = (title: string) =>
+    ai(title, 10, { endLine: 12, suggestion: { startLine: 8, endLine: 12, replacement: "select 1\nfrom t\nwhere x" } })
+
+  test("a suggestion starting above its finding, replying into a root over the suggestion's lines: no prefix", async () => {
+    const root = above(BEFORE)
+    expect(onPr([root])[0]).toMatchObject({ start_line: 8, line: 12 })
+    const r = await replyAndReadBack(root, above(AFTER))
+    expect(r.body).not.toContain("Also at")
+    for (const s of [r.now, r.later]) {
+      expect(s).toContain("- `models/m.sql:10` — ")
+      expect(s).not.toContain("models/m.sql:12")
+    }
+  })
+
+  test("a suggestion starting above its finding, replying into a single-line root at 10: the prefix names the suggestion's lines", async () => {
+    const r = await replyAndReadBack(ai(BEFORE, 10), above(AFTER))
+    expect(r.body).toContain("Also at `models/m.sql:8–12`, next to this comment:")
+    for (const s of [r.now, r.later]) expect(s).toContain("- `models/m.sql:10` — ")
+  })
 })
