@@ -157,3 +157,22 @@ nav:
     - Plugins: develop/plugins.md
     - Ecosystem: develop/ecosystem.md
 - Workspaces: https://help.altimate.ai/workspaces/
+- Claude Plugin:
+  - Overview: claude-plugin/index.md
+  - Install and setup: claude-plugin/setup.md
+  - Claude mods:
+    - Overview: claude-plugin/mods.md
+    - Lineage: claude-plugin/lineage.md
+    - Model context: claude-plugin/model-context.md
+    - Automatic compile and validation: claude-plugin/automatic-compile-and-validation.md
+    - Docs coverage and propagation: claude-plugin/docs-propagation.md
+    - Project health: claude-plugin/project-health.md
+    - Failed runs: claude-plugin/failed-runs.md
+    - dbt runs: claude-plugin/dbt-runs.md
+    - Query results: claude-plugin/query-results.md
+    - Defer and target: claude-plugin/defer-and-target.md
+    - BigQuery scan estimates: claude-plugin/bigquery-scan-estimates.md
+    - SQL graph: claude-plugin/sql-graph.md
+    - CTE profiling: claude-plugin/cte-profiling.md
+    - Raw SQL to a dbt model: claude-plugin/raw-sql-to-model.md
+    - Environment doctor: claude-plugin/environment-doctor.md
