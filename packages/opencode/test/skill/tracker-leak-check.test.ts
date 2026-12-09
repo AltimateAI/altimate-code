@@ -145,7 +145,7 @@ describe("scanner end-to-end (git behaviour)", () => {
   function commit(dir: string, text: string, message: string) {
     fs.appendFileSync(path.join(dir, "f.txt"), text + "\n")
     git(dir, "add", "-A")
-    git(dir, "commit", "-qm", message)
+    git(dir, "-c", "commit.gpgsign=false", "commit", "-qm", message)
   }
   function baseline(dir: string) {
     commit(dir, "base", "init")

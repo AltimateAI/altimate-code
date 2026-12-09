@@ -103,15 +103,15 @@ describe("opencode run: JSON output artifacts", () => {
         const answer = "The notes contain the current supported answer."
         yield* Effect.promise(() => Bun.write(inputPath, "current supported answer\n"))
         // The sleep is the workload being budgeted, not a synchronization delay.
-        // Five seconds leaves headroom for prompt setup and the final read after
-        // crossing the four-second soft deadline.
-        yield* llm.tool("bash", { command: "sleep 4.05", description: "Simulate a slow exploration tool" })
+        // The soft deadline is at 80% of the budget (eight seconds); the sleep crosses
+        // it, and the two seconds left are for the read and two model round trips.
+        yield* llm.tool("bash", { command: "sleep 8.05", description: "Simulate a slow exploration tool" })
         yield* llm.tool("read", { filePath: inputPath })
         yield* llm.text(answer)
 
         const result = yield* opencode.run("Read the notes and give the supported answer.", {
           format: "json",
-          extraArgs: ["--time-budget", "5", "--output", outputPath],
+          extraArgs: ["--time-budget", "10", "--output", outputPath],
           bunRun: true,
           env: {
             ALTIMATE_CLI_YOLO: "true",
@@ -131,7 +131,7 @@ describe("opencode run: JSON output artifacts", () => {
         expect(requests.filter(isBudgetFinalization)).toHaveLength(0)
 
         const events = opencode.parseJsonEvents(result.stdout)
-        expect(events.filter((event) => event.type === "time_budget_warning")).toMatchObject([{ limit_seconds: 5 }])
+        expect(events.filter((event) => event.type === "time_budget_warning")).toMatchObject([{ limit_seconds: 10 }])
         expect(events.filter((event) => event.type === "budget_exhausted")).toHaveLength(0)
         // altimate_change start — the soft deadline preserves a tool result after it finishes
         const tools = events.filter((event) => event.type === "tool_use").map((event) => event.part)
@@ -141,14 +141,14 @@ describe("opencode run: JSON output artifacts", () => {
         expect(JSON.stringify(requests[2])).toContain("current supported answer")
         // altimate_change end
         expect(events.filter((event) => event.type === "termination")).toMatchObject([
-          { why_harness_stopped: "none", time_budget_s: 5, time_budget_deadline: "soft" },
+          { why_harness_stopped: "none", time_budget_s: 10, time_budget_deadline: "soft" },
         ])
         const saved = events.filter((event) => event.type === "trace_saved")
         expect(saved).toHaveLength(1)
         const trace: TraceFile = yield* Effect.promise(() => Bun.file(saved[0]!.path as string).json())
-        expect(trace.metadata).toMatchObject({ time_budget_s: 5, time_budget_deadline: "soft" })
-        expect(trace.metadata.elapsed_s).toBeGreaterThanOrEqual(4)
-        expect(trace.metadata.elapsed_s).toBeLessThan(5)
+        expect(trace.metadata).toMatchObject({ time_budget_s: 10, time_budget_deadline: "soft" })
+        expect(trace.metadata.elapsed_s).toBeGreaterThanOrEqual(8)
+        expect(trace.metadata.elapsed_s).toBeLessThan(10)
         expect(yield* llm.pending).toBe(0)
       }),
     90_000,
@@ -209,8 +209,10 @@ describe("opencode run: JSON output artifacts", () => {
             expect(output).toBe(finalAnswer)
             expect(events.filter((event) => event.type === "silent_turn")).toHaveLength(0)
           } else {
+            // The unfinished reply follows the note (run-output.ts `preserveLastText`).
             expect(output).toBe(
-              "No final answer was produced: the work budget was exhausted and the best-effort reply did not provide an answer.",
+              "No final answer was produced: the work budget was exhausted and the best-effort reply did not provide an answer." +
+                "\n\nPartial assistant response (not finalized):\n\nLet me explore a little further before answering.",
             )
             expect(events.filter((event) => event.type === "silent_turn")).toHaveLength(1)
           }

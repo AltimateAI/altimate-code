@@ -54,13 +54,13 @@ it; lower layers fill gaps and add context but never override a proof.
 <!-- HUMAN-AUTHORED: End -->
 
 <!-- AI-GENERATED: Start -->
-<!-- Last updated: 2026-05-30 -->
+<!-- Last updated: 2026-12-03 -->
 
 ## Layer → file map
 
 | Layer | Files |
 |------|-------|
-| 1 — engine | `runner.ts` (Dispatcher-backed `ReviewRunner`: impact/equivalence/check/grade/PII), `compiled.ts` (compiled-SQL resolver), `schema-context.ts` |
+| 1 — engine | `runner.ts` (Dispatcher-backed `ReviewRunner`: impact/equivalence/check/grade/PII), `compiled.ts` (compiled-SQL resolver: HEAD next to the manifest, else the project's target path, else `target/compiled`; BASE `target-base/compiled`), `schema-context.ts` |
 | 2 — catalog | `dbt-patterns.ts` (programmatic detectors + literal-safe helpers), `rule-catalog.ts` (declarative self-verifying rules + `evaluateCatalog`), `rule-generators.ts` (portability/reserved/type/operator families) |
 | 3 — LLM | `ai-review.ts` (`runAiReview` — one-shot `LLM.stream` call, prompt + guardrails + JSON parse + clamp) |
 | orchestration | `orchestrate.ts` (`runReview`: tiering → lanes → layer reconciliation → verdict; `CORE_AST_COVERED`, portability dedup, AI-lane merge) |

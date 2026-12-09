@@ -31,7 +31,9 @@ const execFileAsync = promisify(execFile)
 // altimate_change end
 import { withTimeout } from "@/util/timeout"
 import { FSUtil } from "@opencode-ai/core/fs-util"
-import { McpOAuthProvider, OAUTH_CALLBACK_PATH } from "./oauth-provider"
+// altimate_change start — `oauthConfigOf`: the shared projection of a configured `oauth` block
+import { McpOAuthProvider, OAUTH_CALLBACK_PATH, oauthConfigOf } from "./oauth-provider"
+// altimate_change end
 import { McpOAuthCallback } from "./oauth-callback"
 import { McpAuth } from "./auth"
 import { EventV2Bridge } from "@/event-v2-bridge"
@@ -462,20 +464,19 @@ export const layer = Layer.effect(
       const oauthDisabled =
         oauthExplicitlyDisabled || (!oauthExplicitlyConfigured && hasAuthorizationHeader(mergedHeaders))
       // altimate_change end
-      const oauthConfig = typeof mcp.oauth === "object" ? mcp.oauth : undefined
+      // altimate_change start — the shared projection of the configured `oauth` block (`oauthConfigOf`),
+      // which `apps` uses too, instead of a field-by-field copy here
+      const oauthConfig = oauthConfigOf(mcp.oauth)
+      // altimate_change end
       let authProvider: McpOAuthProvider | undefined
 
       if (!oauthDisabled) {
         authProvider = new McpOAuthProvider(
           key,
           mcp.url,
-          {
-            clientId: oauthConfig?.clientId,
-            clientSecret: oauthConfig?.clientSecret,
-            scope: oauthConfig?.scope,
-            callbackPort: oauthConfig?.callbackPort,
-            redirectUri: oauthConfig?.redirectUri,
-          },
+          // altimate_change start — see `oauthConfig` above
+          oauthConfig,
+          // altimate_change end
           {
             onRedirect: async () => {},
           },
@@ -1512,6 +1513,14 @@ export const layer = Layer.effect(
       yield* Effect.tryPromise(() => open(result.authorizationUrl)).pipe(
         Effect.flatMap((subprocess) =>
           Effect.callback<void, Error>((resume) => {
+            // altimate_change start — on Windows `open` resolves only after the PowerShell launcher has
+            // closed, so its exit code is already set and the "exit" listener below never fires
+            const exited = subprocess.exitCode ?? 0
+            if (exited !== 0) {
+              resume(Effect.fail(new Error(`Browser open failed with exit code ${exited}`)))
+              return
+            }
+            // altimate_change end
             const timer = setTimeout(() => resume(Effect.void), 500)
             subprocess.on("error", (err) => {
               clearTimeout(timer)

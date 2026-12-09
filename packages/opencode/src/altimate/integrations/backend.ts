@@ -52,6 +52,7 @@ export async function backendConfig(): Promise<BackendConfig | null> {
   if (env.url && env.tenant && env.token) return { apiUrl: env.url.replace(/\/+$/, ""), tenant: env.tenant, token: env.token }
   const creds = await AltimateApi.getCredentials().catch((e) => {
     if (e instanceof Error && /credentials not found/i.test(e.message)) return null
+    if (e instanceof AltimateApi.IncompleteCredentials) return null
     throw new Error(`Could not read your Altimate login (${e instanceof Error ? e.message : e}). Fix or remove the credentials file, then sign in again.`)
   })
   const apiUrl = (creds?.altimateUrl || "").replace(/\/+$/, "")

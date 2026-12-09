@@ -26,14 +26,17 @@ import { validateLoaded } from "@/config/config"
  * - `enabled`: no source turns it off.
  * - `unreadable`: some source could not be read, parsed or validated as `Config` does (a missing
  *   `{file:}` reference, a value its schema rejects). `Config` would fail to load at all, so the
- *   answer is unknown. Callers fail closed for anything an opt-out forbids.
+ *   answer is unknown. Callers fail closed for anything an opt-out forbids. The legacy TOML file is
+ *   the exception: `Config` skips it when broken, and so does this read.
  */
 export type State = "disabled" | "enabled" | "unreadable"
 
 const DIR_FILES = ["altimate-code.json", "altimate-code.jsonc", "opencode.json", "opencode.jsonc"]
 const GLOBAL_FILES = ["config.json", "opencode.json", "opencode.jsonc", "altimate-code.json", "altimate-code.jsonc"]
 
-/** The git root above `directory`, which `Config` uses as the stop for its upward search. */
+/** The git root above `directory`, which `Config` uses as the stop for its upward search. The
+ * instance's worktree is git's top level (`sandbox` in project.ts), so for a linked worktree or a
+ * submodule it is that checkout's own root, the first ancestor with a `.git` entry. */
 function worktreeOf(directory: string): string | undefined {
   let dir = path.resolve(directory)
   while (true) {
@@ -46,6 +49,9 @@ function worktreeOf(directory: string): string | undefined {
 
 export async function disabledState(directory: string = process.cwd()): Promise<State> {
   try {
+    // The instance resolves its directory through symlinks before it loads config, so the search runs
+    // from the real path, not the symlink's parents.
+    const start = FSUtil.resolve(directory)
     let value: boolean | undefined
     // Any source that fails to read, parse or validate fails Config's whole load, so the answer
     // is unknown however the other sources set it.
@@ -81,21 +87,22 @@ export async function disabledState(directory: string = process.cwd()): Promise<
 
     for (const file of GLOBAL_FILES) await readFile(path.join(Global.Path.config, file))
     // The legacy TOML global config, which Config merges after the JSON files (and migrates).
+    // Config skips one it cannot read or parse, so a broken one leaves the answer as it was.
     const legacy = path.join(Global.Path.config, "config")
-    try {
-      take(Bun.TOML.parse(await fs.readFile(legacy, "utf-8")))
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") unknown = true
-    }
+    const legacyData = await fs
+      .readFile(legacy, "utf-8")
+      .then((text) => Bun.TOML.parse(text))
+      .catch(() => undefined)
+    if (legacyData) take(legacyData)
     if (Flag.OPENCODE_CONFIG) await readFile(Flag.OPENCODE_CONFIG)
 
-    const worktree = worktreeOf(directory)
+    const worktree = worktreeOf(start)
     const located = await Effect.runPromise(
       Effect.all([
         Flag.OPENCODE_DISABLE_PROJECT_CONFIG
           ? Effect.succeed([] as string[])
-          : ConfigPaths.files("opencode", directory, worktree),
-        ConfigPaths.directories(directory, worktree),
+          : ConfigPaths.files("opencode", start, worktree),
+        ConfigPaths.directories(start, worktree),
       ]).pipe(Effect.provide(FSUtil.defaultLayer)),
     )
     const [projectFiles, directories] = located
@@ -107,7 +114,7 @@ export async function disabledState(directory: string = process.cwd()): Promise<
     }
 
     const inline = flagEnv("OPENCODE_CONFIG_CONTENT")
-    if (inline) await readText(inline, "OPENCODE_CONFIG_CONTENT", directory)
+    if (inline) await readText(inline, "OPENCODE_CONFIG_CONTENT", start)
 
     const managedDir = ConfigManaged.managedConfigDir()
     if (existsSync(managedDir)) for (const file of DIR_FILES) await readFile(path.join(managedDir, file))

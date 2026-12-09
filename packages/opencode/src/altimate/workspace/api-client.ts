@@ -270,7 +270,8 @@ const ROUTES: Record<string, Array<[RegExp, string]>> = {
 
 /** "METHOD /base/path" with every dynamic segment replaced from the route table above. */
 export function endpointOf(method: string, basePath: string, subpath: string): string {
-  const shapes = ROUTES[basePath]
+  // Own keys only: a base path such as `constructor` must not resolve to an Object prototype member.
+  const shapes = Object.hasOwn(ROUTES, basePath) ? ROUTES[basePath] : undefined
   const maskAll = (p: string) =>
     p
       .split("/")
@@ -623,6 +624,12 @@ async function readBounded(res: Response, target: string): Promise<string> {
 }
 
 export { req as altimateRequest }
+
+/** The `workspace_api_error` row a caller held back with `expectedStatuses`, for an answer it then
+ * could not recover from after all. */
+export function reportUnrecoveredStatus(method: string, basePath: string, subpath: string, status: number) {
+  reportApiErrorRow({ endpoint: endpointOf(method, basePath, subpath), status, kind: status >= 500 ? "5xx" : "4xx" })
+}
 
 export namespace WorkspaceApi {
   /** Server-authoritative pre-check by git remote. Returns null on 404. */

@@ -10,7 +10,7 @@ import { Effect } from "effect"
 import type { Tool } from "@/tool/tool"
 import { SessionID, MessageID } from "@/session/schema"
 import { DBT_TOOL_TARGET_DIR, dbtAdapterInternals, dbtToolTargetPath, resetDbtAdapter } from "@/altimate/native/connections/register"
-import { dbtAdapterAccessInternals, dbtAdapterFor } from "@/altimate/tools/dbt-adapter-access"
+import { dbtAdapterAccessInternals, dbtAdapterFor, fusionMissingReason } from "@/altimate/tools/dbt-adapter-access"
 import { resultFailed } from "@/altimate/mcp-server/adapter"
 import { EXPOSED, MCP_OPEN_WRITE_TOOLS, WRITE_TOOLS } from "@/altimate/tool-cli/allow-list"
 import { AltimateApi } from "@/altimate/api/client"
@@ -289,6 +289,42 @@ describe("dbtAdapterFor", () => {
       expect(await refusal(config, true)).toBe(`the dbt adapter didn't load the project${advice}`)
       expect(await refusal(config, false)).toBe(`the dbt adapter didn't start${advice}`)
     }
+  })
+
+  /** fusionMissingReason for `adapter`, started from `config`. */
+  async function missingReason(config: Record<string, unknown>, adapter: Record<string, unknown>): Promise<string | undefined> {
+    resetDbtAdapter()
+    dbtAdapterInternals.readConfig = async () => ({ projectRoot: project, queryLimit: 500, ...config })
+    dbtAdapterInternals.create = async () => ({ isInitialized: () => true, dispose: async () => {}, ...adapter })
+    const access = await dbtAdapterFor(ctx)
+    expect(access.adapter).toBeDefined()
+    return fusionMissingReason(access.adapter)
+  }
+
+  test("in Fusion mode, an adapter that started without a dbt Fusion binary is told by its integration, with what Fusion needs", async () => {
+    const missing = { currentIntegration: { fusionBinaryMissing: () => true } }
+    expect(await missingReason({ dbtIntegration: "fusion", pythonPath: "/venv/bin/python" }, missing)).toBe(
+      `dbt Fusion was not found. dbt runs as dbt Fusion, which needs no Python but a dbt whose \`--version\` reports 2.x next to /venv/bin/python, in ~/.local/bin or on PATH. ${FUSION_FIX}`,
+    )
+    expect(await missingReason({ dbtIntegration: "fusion", pythonPath: "python3" }, missing)).toBe(
+      `dbt Fusion was not found. dbt runs as dbt Fusion, which needs no Python but a dbt whose \`--version\` reports 2.x in ~/.local/bin or on PATH. ${FUSION_FIX}`,
+    )
+  })
+
+  test("no Fusion advice when the integration found a binary, can't say, or the mode isn't Fusion", async () => {
+    const fusion = { dbtIntegration: "fusion", pythonPath: "/venv/bin/python" }
+    expect(await missingReason(fusion, { currentIntegration: { fusionBinaryMissing: () => false } })).toBeUndefined()
+    expect(await missingReason(fusion, { currentIntegration: {} })).toBeUndefined()
+    expect(await missingReason(fusion, {})).toBeUndefined()
+    expect(await missingReason(fusion, { currentIntegration: { fusionBinaryMissing: () => { throw new Error("gone") } } })).toBeUndefined()
+    // dbt Cloud's Fusion variant runs on the same integration; its fix isn't Fusion mode's.
+    for (const dbtIntegration of ["core", "corecommand", "cloud", undefined])
+      expect(
+        await missingReason({ dbtIntegration, pythonPath: "/venv/bin/python" }, { currentIntegration: { fusionBinaryMissing: () => true } }),
+      ).toBeUndefined()
+    // No adapter at all, in Fusion mode.
+    expect(await missingReason(fusion, {})).toBeUndefined()
+    expect(await fusionMissingReason(undefined)).toBeUndefined()
   })
 
   test("the tools' adapter is created with a dbt target folder of its own, inside the project's target", async () => {

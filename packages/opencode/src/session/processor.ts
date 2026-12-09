@@ -301,6 +301,9 @@ export namespace SessionProcessor {
     // altimate_change start - recover summarizer failures only when the prompt retains this request's committed answer
     recoverCommittedAnswer?: boolean
     // altimate_change end
+    // altimate_change start — the turn's workspace, named on its `generation` rows like its other rows
+    workspaceId?: number
+    // altimate_change end
   }) {
     // altimate_change start — Map (not plain object) so adversarial ids can
     // never resolve to inherited Object.prototype members.
@@ -1065,6 +1068,7 @@ export namespace SessionProcessor {
                     model_id: input.model.id,
                     provider_id: input.model.providerID,
                     agent: input.assistantMessage.agent,
+                    workspace_id: input.workspaceId,
                     finish_reason: value.finishReason ?? "unknown",
                     cost: usage.cost,
                     duration_ms: Date.now() - stepStartTime,
