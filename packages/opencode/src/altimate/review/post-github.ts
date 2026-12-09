@@ -373,6 +373,9 @@ export async function postGitHubReview(
     // read what it already has on the PR, and re-render the summary if that changes it. That
     // second write failing does not stop the review: the first summary stands.
     own = ownState(botLogin, reviewComments, reviews)
+    // An account unknown until now may own an older bare summary: the same rule as above.
+    if (!selfLogin)
+      olderSummary = project !== "" && candidates.length === 0 && legacy.some((c) => c.user?.login === botLogin)
     const again = firstPass()
     if (again !== summary) {
       try {

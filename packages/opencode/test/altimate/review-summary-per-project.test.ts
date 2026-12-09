@@ -341,6 +341,30 @@ describe("posting one summary per project", () => {
     expect(other.calls).toEqual([])
   })
 
+  test("an app token outside Actions with no known login: a subproject run next to the app's older bare summary ends with the note", async () => {
+    const APP = "my-app[bot]"
+    const pr = fakePr([{ id: 5, body: LEGACY, user: { login: APP } }], [], APP)
+    // The account is learned only from the summary this run writes; the rewrite carries the note.
+    const r = await postGitHubReview(envFor("dbt/snowflake"), { ...target, actions: false }, pr.octo)
+    expect(r.summaryCreated).toBe(true)
+    expect(pr.comments).toHaveLength(2)
+    expect(pr.comments[0].body).toBe(LEGACY)
+    expect(summaryOf(pr.comments[1])).toBe("dbt/snowflake")
+    expect(pr.comments[1].body).toContain(OLDER_SUMMARY_NOTE)
+    expect(pr.writes.at(-1)).toContain(OLDER_SUMMARY_NOTE)
+    expect(pr.calls.filter((c) => c === "update 5")).toEqual([])
+  })
+
+  test("an app token outside Actions with no known login: another account's older bare summary adds no note", async () => {
+    const APP = "my-app[bot]"
+    const pr = fakePr([{ id: 5, body: LEGACY, user: { login: "mallory" } }], [], APP)
+    await postGitHubReview(envFor("dbt/snowflake"), { ...target, actions: false }, pr.octo)
+    expect(pr.comments).toHaveLength(2)
+    expect(pr.comments[0].body).toBe(LEGACY)
+    expect(pr.writes.length).toBeGreaterThan(0)
+    for (const body of pr.writes) expect(body).not.toContain(OLDER_SUMMARY_NOTE)
+  })
+
   test("another account's summary for the same project is not adopted", async () => {
     const pr = fakePr([{ id: 5, body: `${summaryMarker("dbt/snowflake")}\nplanted`, user: { login: "mallory" } }])
     await postGitHubReview(envFor("dbt/snowflake"), target, pr.octo)
