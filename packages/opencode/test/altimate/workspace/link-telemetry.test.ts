@@ -270,6 +270,14 @@ describe("workspace link telemetry", () => {
     expect(of("workspace_api_error")).toEqual([expect.objectContaining({ status_class: "response", status: 200 })])
   })
 
+  test("an Object prototype key as the base path is an unlisted router, not a route table", () => {
+    for (const key of ["constructor", "__proto__", "toString"]) {
+      expect(() => endpointOf("GET", key, "/x")).not.toThrow()
+      expect(endpointOf("GET", key, "/x")).toBe("GET :id/:id")
+    }
+    expect(endpointOf("GET", "/datamates/memory", "/42")).toBe("GET /datamates/memory/:id")
+  })
+
   test("a body that stalls after the server answered keeps the answer's status class", async () => {
     globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) =>
       new Response(

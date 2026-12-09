@@ -36,6 +36,7 @@ describe("telemetry opt-out marker", () => {
     "APPLICATIONINSIGHTS_CONNECTION_STRING",
     "ALTIMATE_TELEMETRY_DISABLED",
     "OPENCODE_DISABLE_TELEMETRY",
+    "DO_NOT_TRACK",
     "ALTIMATE_TELEMETRY_FORCE",
     "OPENCODE_CONFIG_CONTENT",
   ]
@@ -66,6 +67,7 @@ describe("telemetry opt-out marker", () => {
     process.env.APPLICATIONINSIGHTS_CONNECTION_STRING = CS
     delete process.env.ALTIMATE_TELEMETRY_DISABLED
     delete process.env.OPENCODE_DISABLE_TELEMETRY
+    delete process.env.DO_NOT_TRACK
     delete process.env.ALTIMATE_TELEMETRY_FORCE
     homedirSpy = spyOn(os, "homedir").mockImplementation(() => home)
     // The auth store lives in the real data directory; never let a test read it.
@@ -143,6 +145,16 @@ describe("telemetry opt-out marker", () => {
     await new Promise((r) => setTimeout(r, 150))
     expect(trackPosts().length).toBe(posts)
     expect(optOuts()).toHaveLength(1)
+  })
+
+  test("the opt-out event names no session, even after a session set the context in this process", async () => {
+    writeMachineId()
+    await Telemetry.shutdown()
+    Telemetry.setContext({ sessionId: "ses_earlier", projectId: "proj_earlier" })
+    process.env.ALTIMATE_TELEMETRY_DISABLED = "1"
+    await Telemetry.init()
+    expect(await waitFor(() => optOuts().length > 0)).toBe(true)
+    expect(optOuts()[0].tags["ai.session.id"]).toBe("startup")
   })
 
   test("a short opted-out run that shuts down at once still writes the marker, so the next launch sends nothing", async () => {
@@ -299,6 +311,17 @@ describe("telemetry opt-out marker", () => {
     process.env.OPENCODE_DISABLE_TELEMETRY = "true"
     await Telemetry.shutdown()
     await Telemetry.init()
+    expect(await waitFor(() => optOuts().length === 1)).toBe(true)
+    expect(optOuts()[0].data.baseData.properties.opt_out_source).toBe("env")
+    expect(await waitFor(() => OptOutMarker.exists())).toBe(true)
+  })
+
+  test("DO_NOT_TRACK turns telemetry off and records the opt-out with source env", async () => {
+    writeMachineId()
+    process.env.DO_NOT_TRACK = "1"
+    await Telemetry.shutdown()
+    await Telemetry.init()
+    expect(Telemetry.isEnabled()).toBe(false)
     expect(await waitFor(() => optOuts().length === 1)).toBe(true)
     expect(optOuts()[0].data.baseData.properties.opt_out_source).toBe("env")
     expect(await waitFor(() => OptOutMarker.exists())).toBe(true)

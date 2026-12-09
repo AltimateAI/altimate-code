@@ -268,6 +268,8 @@ it.live("a pinned session with a different on-disk link names the pinned workspa
       expect(named("session_start").map((row) => row.workspace_id)).toEqual([PINNED])
       // The attached file's read and the model's read.
       expect(reads().map((row) => row.workspace_id)).toEqual([PINNED, PINNED])
+      // One generation row per model step: the read, then the answer.
+      expect(named("generation").map((row) => row.workspace_id)).toEqual([PINNED, PINNED])
       expect(rows.filter((row) => row.workspace_id === LINKED)).toEqual([])
     }),
     { git: true, config: providerCfg },
@@ -560,6 +562,7 @@ it.live("a later turn of the same session names the workspace it resolves, not t
 
       expect(named("task_outcome_signal").map((row) => row.workspace_id)).toEqual([LINKED, RELINKED])
       expect(reads().map((row) => row.workspace_id)).toEqual([LINKED, LINKED, RELINKED, RELINKED])
+      expect(named("generation").map((row) => row.workspace_id)).toEqual([LINKED, LINKED, RELINKED, RELINKED])
     }),
     { git: true, config: providerCfg },
   ),

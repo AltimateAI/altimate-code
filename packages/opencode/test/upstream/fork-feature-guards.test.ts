@@ -122,6 +122,8 @@ describe("fork feature presence guards (merge drop detection)", () => {
     expect(guard).toContain("console.log")
     expect(guard).toContain("console.error")
     expect(guard).toContain("console.warn")
+    // The redirect lands in the fork's log folder, where `debug bundle` and support look.
+    expect(guard).toContain('path.join(base, "altimate-code", "log")')
   })
 
   // MCP.remove: the v1.17.9 merge DELETED MCP.remove from mcp/index.ts (no marker) and rewired the

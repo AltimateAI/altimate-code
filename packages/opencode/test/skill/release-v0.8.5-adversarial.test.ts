@@ -160,46 +160,76 @@ describe("v0.8.5 adversarial - composite action", () => {
     ])
   })
 
-  test("hosted credentials are written owner-only and never printed", async () => {
-    await using tmp = await tmpdir()
-    const githubEnv = path.join(tmp.path, "github-env")
-    const secret = "alt-secret-that-must-not-leak"
-    const result = await runBash(await actionScript("Configure advisory reviewer model + credentials"), {
-      HOME: tmp.path,
-      GITHUB_ENV: githubEnv,
-      IN_ALT_KEY: secret,
-      IN_ALT_INSTANCE: "demo",
-      IN_ALT_URL: "https://api.example.test",
-      IN_MODEL: "",
-      IN_MODEL_API_KEY: "",
-    })
+  // The credentials exist only inside the review step (moved there so PR-head dbt in the
+  // prepare step can never read them); the check step sees only whether they are set.
+  const reviewEnv = (home: string, bin: string, extra: Record<string, string>) => ({
+    HOME: home,
+    PATH: `${bin}:${process.env.PATH}`,
+    IN_MODE: "comment",
+    IN_PROJECT_DIR: ".",
+    IN_MANIFEST: "target/manifest.json",
+    IN_SEVERITY: "suggestion",
+    IN_BASE: "",
+    IN_HEAD: "",
+    IN_POST: "false",
+    IN_ALT_URL: "https://api.example.test",
+    IN_MODEL: "",
+    IN_MODEL_API_KEY: "",
+    ...extra,
+  })
+  const stubAltimate = async (bin: string) => {
+    await fs.mkdir(bin, { recursive: true })
+    // Records the credential file as the review saw it.
+    await Bun.write(
+      path.join(bin, "altimate"),
+      `#!/usr/bin/env bash\nf="$HOME/.altimate/altimate.json"\nstat -f %Lp "$f" 2>/dev/null > "$SEEN_MODE" || stat -c %a "$f" > "$SEEN_MODE"\ncp "$f" "$SEEN_FILE"\n`,
+    )
+    await fs.chmod(path.join(bin, "altimate"), 0o755)
+  }
 
-    expect(result.exitCode).toBe(0)
+  test("hosted credentials are written owner-only for the review only, and never printed", async () => {
+    await using tmp = await tmpdir()
+    const bin = path.join(tmp.path, "bin")
+    await stubAltimate(bin)
+    const secret = "alt-secret-that-must-not-leak"
+    const result = await runBash(
+      await actionScript("Run dbt PR review"),
+      reviewEnv(tmp.path, bin, {
+        IN_ALT_KEY: secret,
+        IN_ALT_INSTANCE: "demo",
+        SEEN_MODE: path.join(tmp.path, "mode"),
+        SEEN_FILE: path.join(tmp.path, "seen.json"),
+      }),
+    )
+
+    expect(result.exitCode, result.stderr).toBe(0)
     expect(result.stdout + result.stderr).not.toContain(secret)
-    const credentialPath = path.join(tmp.path, ".altimate/altimate.json")
-    expect((await fs.stat(credentialPath)).mode & 0o777).toBe(0o600)
-    expect(JSON.parse(await fs.readFile(credentialPath, "utf8"))).toEqual({
+    expect((await fs.readFile(path.join(tmp.path, "mode"), "utf8")).trim()).toBe("600")
+    expect(JSON.parse(await fs.readFile(path.join(tmp.path, "seen.json"), "utf8"))).toEqual({
       altimateUrl: "https://api.example.test",
       altimateInstanceName: "demo",
       altimateApiKey: secret,
     })
+    // Gone once the step ends: no later step of the job can read it.
+    expect(
+      await fs
+        .stat(path.join(tmp.path, ".altimate/altimate.json"))
+        .then(() => true)
+        .catch(() => false),
+    ).toBe(false)
   })
 
   test("invalid credential combinations fail without leaking secrets", async () => {
     await using tmp = await tmpdir()
-    const secret = "must-not-appear-in-logs"
-    const result = await runBash(await actionScript("Configure advisory reviewer model + credentials"), {
+    const result = await runBash(await actionScript("Check advisory reviewer model inputs"), {
       HOME: tmp.path,
-      GITHUB_ENV: path.join(tmp.path, "github-env"),
-      IN_ALT_KEY: secret,
+      HAS_ALT_KEY: "true",
       IN_ALT_INSTANCE: "",
-      IN_ALT_URL: "https://api.example.test",
       IN_MODEL: "",
-      IN_MODEL_API_KEY: "",
+      HAS_MODEL_API_KEY: "false",
     })
 
     expect(result.exitCode).toBe(1)
-    expect(result.stdout + result.stderr).not.toContain(secret)
     expect(result.stdout + result.stderr).toContain("altimate_instance is empty")
     expect(
       await fs
@@ -207,6 +237,15 @@ describe("v0.8.5 adversarial - composite action", () => {
         .then(() => true)
         .catch(() => false),
     ).toBe(false)
+    const keyOnly = await runBash(await actionScript("Check advisory reviewer model inputs"), {
+      HOME: tmp.path,
+      HAS_ALT_KEY: "false",
+      IN_ALT_INSTANCE: "",
+      IN_MODEL: "",
+      HAS_MODEL_API_KEY: "true",
+    })
+    expect(keyOnly.exitCode).toBe(1)
+    expect(keyOnly.stdout + keyOnly.stderr).toContain("model_api_key is set but model is empty")
   })
 
   test("the committed archive contains regular, non-empty action dependencies", async () => {
@@ -238,7 +277,7 @@ describe("v0.8.5 adversarial - composite action", () => {
     const changelog = await fs.readFile(path.join(repoRoot, "CHANGELOG.md"), "utf8")
     expect(changelog).toContain(`## [${version}]`)
 
-    for (const relative of ["docs/docs/usage/dbt-pr-review.md", "github/review/examples/altimate-ingestion.yml"]) {
+    for (const relative of ["docs/docs/usage/dbt-pr-review.md", "github/review/examples/dbt-pr-review.yml"]) {
       const content = await fs.readFile(path.join(repoRoot, relative), "utf8")
       expect(content).toContain(`AltimateAI/altimate-code/github/review@v${version}`)
       expect(content).not.toContain("AltimateAI/altimate-code/github/review@v0.8.4")
@@ -316,18 +355,13 @@ describe("v0.8.5 adversarial - composite action", () => {
     // secret is delivered via the environment, not the process arg list.
     await Bun.write(path.join(bin, "jq"), `#!/usr/bin/env bash\nprintf '%s\\0' "$@" > "$JQ_ARGS"\n`)
     await fs.chmod(path.join(bin, "jq"), 0o755)
+    await Bun.write(path.join(bin, "altimate"), "#!/usr/bin/env bash\nexit 0\n")
+    await fs.chmod(path.join(bin, "altimate"), 0o755)
 
-    const result = await runBash(await actionScript("Configure advisory reviewer model + credentials"), {
-      HOME: tmp.path,
-      GITHUB_ENV: path.join(tmp.path, "github-env"),
-      JQ_ARGS: argsPath,
-      IN_ALT_KEY: secret,
-      IN_ALT_INSTANCE: "demo",
-      IN_ALT_URL: "https://api.example.test",
-      IN_MODEL: "",
-      IN_MODEL_API_KEY: "",
-      PATH: `${bin}:${process.env.PATH}`,
-    })
+    const result = await runBash(
+      await actionScript("Run dbt PR review"),
+      reviewEnv(tmp.path, bin, { JQ_ARGS: argsPath, IN_ALT_KEY: secret, IN_ALT_INSTANCE: "demo" }),
+    )
 
     expect(result.exitCode, result.stderr).toBe(0)
     const jqArgs = (await fs.readFile(argsPath, "utf8")).split("\0").filter(Boolean)

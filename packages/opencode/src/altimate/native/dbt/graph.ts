@@ -57,7 +57,7 @@ function relationOf(node: any): string | null {
 }
 
 /** Whether a package is the manifest's root project: by `project_name`, or by `project_id`, the MD5 of that name. */
-function isRootPackage(name: string, metadata: any): boolean {
+export function isRootPackage(name: string, metadata: any): boolean {
   if (typeof metadata?.project_name === "string" && metadata.project_name) return name === metadata.project_name
   if (typeof metadata?.project_id === "string" && metadata.project_id)
     return createHash("md5").update(name).digest("hex") === metadata.project_id

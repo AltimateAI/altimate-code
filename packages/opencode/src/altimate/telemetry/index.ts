@@ -287,6 +287,7 @@ export namespace Telemetry {
         model_id: string
         provider_id: string
         agent: string
+        workspace_id?: number
         finish_reason: string
         cost: number
         duration_ms: number
@@ -1074,6 +1075,9 @@ export namespace Telemetry {
          * turned back on. Built directly in recordOptOut(), never through track(). */
         type: "telemetry_opted_out"
         timestamp: number
+        /** Always empty: the event belongs to no session, so a session set earlier in this
+         * process does not tag it. */
+        session_id: ""
         /** Where the opt-out was set: an environment variable or the user config. */
         opt_out_source: "env" | "config"
       }
@@ -1661,10 +1665,64 @@ export namespace Telemetry {
         mode?: string
         tier?: string
         tier_forced?: boolean
-        /** The envelope's fidelity flag: no reviewable files, no usable manifest for the changed
-         *  models, OR a surfaced finding whose engine analysis was undecidable. It does NOT mean
-         *  merely "no warehouse". */
+        /** The envelope's fidelity flag: no reviewable files, or no changed model resolved against
+         *  a manifest (lint-only). An undecidable finding alone no longer sets it — see
+         *  `undecided`. It does NOT mean merely "no warehouse". */
         degraded?: boolean
+        /** Surfaced findings whose engine analysis was undecidable. */
+        undecided?: number
+        /** Distinct models without compiled SQL (engine lanes skipped on a side). */
+        unverified_models?: number
+        /** Distinct files whose review failed or whose content could not be read. */
+        failed_files?: number
+        /** Distinct models on which a check could not parse the SQL. */
+        abstained_models?: number
+        /** The run was held back from approval because it did not complete (an engine
+         *  error, a failed file, or a model without compiled head SQL). */
+        incomplete?: boolean
+        /** Advisory AI lane outcome: ok | skipped | timeout | error. */
+        ai_state?: string
+        ai_duration_ms?: number
+        /** AI lane tokens: input (including cached) plus output. Output includes reasoning. */
+        ai_tokens_total?: number
+        ai_tokens_input?: number
+        ai_tokens_output?: number
+        /** Estimated USD cost of the AI lane from the model's price table. */
+        ai_cost?: number
+        /** Model calls the AI lane made. */
+        ai_calls?: number
+        /** Calls of the AI lane that failed (a partial failure when fewer than `ai_calls`). */
+        ai_calls_failed?: number
+        /** The AI lane replayed stored generator findings: its tokens, cost and calls are from that earlier run. */
+        ai_replayed?: boolean
+        /** Opt-in AI verifier outcome: ok | skipped | timeout | error | budget. */
+        ai_verify_state?: string
+        /** Verifier tokens: input (including cached) plus output, across batches and tool rounds. */
+        ai_verify_tokens_total?: number
+        ai_verify_tool_calls?: number
+        /** AI findings the verifier kept and discarded; `kept` includes those moved to the summary (summary and unreviewed counts are not emitted). */
+        ai_verify_kept?: number
+        ai_verify_discarded?: number
+        /** The rule verifier's run (`verifyRules`): state, tokens (input incl. cached plus output), cost, findings sent. */
+        ai_rule_verify_state?: string
+        ai_rule_verify_tokens_total?: number
+        ai_rule_verify_cost?: number
+        ai_rule_verify_sent?: number
+        /** Rule findings not posted: on the not-posted list (AI-reviewed files), refuted by the rule verifier. */
+        rules_not_posted?: number
+        rules_refuted?: number
+        /** Where the review base came from (flag, github_event, default_branch, …). */
+        base_source?: string
+        /** Changed files outside the dbt project that no deterministic check covered. Its meaning is unchanged:
+         *  outside files the AI lane reviewed are still counted here (see `ai_reviewed_outside_files`). */
+        out_of_scope_files?: number
+        /** `--all-projects` runs only: the number of dbt projects the PR touched (absent on a
+         *  single-project run). The token, cost, file and finding counts are then sums over them. */
+        projects?: number
+        /** Of `out_of_scope_files`, those the AI lane reviewed (`pythonFiles`, opt-in; 0 by default). */
+        ai_reviewed_outside_files?: number
+        /** Engine calls that threw during the review (their checks did not run). */
+        engine_errors?: number
         stale_manifest?: boolean
         critical?: number
         warning?: number
@@ -2571,7 +2629,12 @@ export namespace Telemetry {
       // altimate_change — accept "true"/"TRUE"/"1" (case-insensitive) via truthyEnv,
       // and honor the OPENCODE_DISABLE_TELEMETRY fallback promised by v0.9.4's CHANGELOG
       // (previously only wired in test fixtures, silent no-op in product).
-      if (Flag.truthyEnv("ALTIMATE_TELEMETRY_DISABLED") || Flag.truthyEnv("OPENCODE_DISABLE_TELEMETRY")) {
+      // altimate_change — and the cross-tool DO_NOT_TRACK convention, the same way.
+      if (
+        Flag.truthyEnv("ALTIMATE_TELEMETRY_DISABLED") ||
+        Flag.truthyEnv("OPENCODE_DISABLE_TELEMETRY") ||
+        Flag.truthyEnv("DO_NOT_TRACK")
+      ) {
         buffer = []
         optOutSend = recordOptOut("env")
         return
@@ -2777,7 +2840,7 @@ export namespace Telemetry {
       const cfg = parseConnectionString(explicit ?? DEFAULT_CONNECTION_STRING)
       if (!cfg) return
       const envelopes = toAppInsightsEnvelopes(
-        [{ type: "telemetry_opted_out", timestamp: Date.now(), opt_out_source: source }],
+        [{ type: "telemetry_opted_out", timestamp: Date.now(), session_id: "", opt_out_source: source }],
         cfg,
         { machineId: id, identity: undefined },
       ) as Array<{ data: { baseData: { properties: Record<string, string> } } }>
