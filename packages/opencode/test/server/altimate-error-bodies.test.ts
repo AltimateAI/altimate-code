@@ -76,9 +76,10 @@ describe("clientMessage", () => {
         "retry with postgres://fake-user:fake-pass@db.internal:5432/app failed",
     )
     const msg = clientMessage(err)
-    expect(msg).toBe(
-      "connection failed\nDSN: Driver={ODBC};Server=db.internal;UID=svc;PWD=[REDACTED]\n" +
-        `retry with postgres://[REDACTED]${WITHHELD}`,
+    expect(msg).toBe(`connection failed\nDSN: Driver={ODBC};Server=db.internal;UID=svc;PWD=[REDACTED]${WITHHELD}`)
+    // Without the first, the URL's userinfo on the later line is masked.
+    expect(clientMessage(new Error("connection failed\nretry with postgres://fake-user:fake-pass@db.internal/app"))).toBe(
+      `connection failed\nretry with postgres://[REDACTED]${WITHHELD}`,
     )
     expect(msg).not.toContain("fake-pw-123")
     expect(msg).not.toContain("fake-pass")
@@ -105,7 +106,8 @@ describe("clientMessage", () => {
       message: `request failed: Authorization: Bearer ${token}\napi_key=fake-key-0123456789 rejected\nkey sk-fakefakefake1234 is invalid`,
     })
     const msg = clientMessage(err)
-    expect(msg).toBe(`request failed: Authorization: [REDACTED]\napi_key=[REDACTED]${WITHHELD}\nkey sk-[REDACTED]${WITHHELD}`)
+    expect(msg).toBe(`request failed: Authorization: [REDACTED]${WITHHELD}`)
+    for (const line of msg.split("\n")) expect(line).not.toMatch(/fake-key|fakefake|ghiJKL/)
   })
 
   test("caps the lines and characters, after masking", () => {
@@ -261,11 +263,16 @@ describe("clientMessage", () => {
       expect(clientMessage(new Error(c))).toBe(c)
   })
 
-  test("withholds the rest of a line after a masked value, whose end the masker can misjudge", () => {
+  test("withholds the rest of the message after a masked value, whose end the masker can misjudge", () => {
     const [head, tail] = [demo("demo", "Head"), demo("demo", "Tail")]
     // A bare value followed by a quoted part with a space: the masker ends the value at the space.
     const msg = clientMessage(new Error(`password=${head}"x ${tail}" rejected\nnext step failed`))
-    expect(msg).toBe(`password=[REDACTED]${WITHHELD}\nnext step failed`)
+    expect(msg).toBe(`password=[REDACTED]${WITHHELD}`)
+    // A bare value that swallows the next field's opening quote: the quoted rest is on the following line.
+    const next = clientMessage(new Error(`password=first;SNOWFLAKE_PASSWORD_DEV="${head}\n${tail}"`))
+    expect(next).toBe(`password=[REDACTED]${WITHHELD}`)
+    // Lines before the masked value stay.
+    expect(clientMessage(new Error(`load failed\npassword=${head}`))).toBe("load failed\npassword=[REDACTED]")
     expect(msg).not.toContain(tail)
     // A `user:password@host` password holding `@`: what follows its first `@` is withheld.
     const at = clientMessage(new Error(`connect demo:${head}@${tail}@db.internal failed`))

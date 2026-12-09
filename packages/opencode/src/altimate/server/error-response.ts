@@ -109,16 +109,13 @@ function maskClientShapes(text: string): string {
   return CLIENT_SHAPES.reduce((out, [re, to]) => out.replace(re, to), mysql)
 }
 
-/** Each line cut after its first masked value, as the review job log does (`logDetail` in review/failure.ts): the
- *  maskers can misjudge where a value ends, and the rest of the line is not needed to tell what failed. */
+/** The text cut after its first masked value, as the review job log does (`logDetail` in review/failure.ts): the
+ *  maskers can misjudge where a value ends, even across a line break, and the rest is not needed to tell what failed. */
 function withholdAfterMasked(text: string): string {
-  return text
-    .split("\n")
-    .map((line) => {
-      const end = line.indexOf(REDACTED) + REDACTED.length
-      return end >= REDACTED.length && line.slice(end).trim() ? line.slice(0, end) + WITHHELD : line
-    })
-    .join("\n")
+  const at = text.indexOf(REDACTED)
+  if (at === -1) return text
+  const end = at + REDACTED.length
+  return text.slice(end).trim() ? text.slice(0, end) + WITHHELD : text
 }
 
 /** The error's own text as a string, whatever was thrown: a non-string `message`, or a value without `toString`. */
@@ -133,8 +130,8 @@ function rawMessage(err: unknown): string {
 /**
  * An error's message for a client that has to tell a user why their own request failed (a session's error event):
  * without stack-frame lines, with credentials masked (`errorReason`'s masking: URL userinfo, `password=`/`PWD=` values,
- * DSN fields, bearer and provider tokens, keys; then CLIENT_SHAPES and `mysql -p`), the rest of each line after its
- * first masked value withheld, and then absolute paths masked, and cut to CLIENT_MAX_LINES lines and CLIENT_MAX_CHARS
+ * DSN fields, bearer and provider tokens, keys; then CLIENT_SHAPES and `mysql -p`), everything after the first masked
+ * value withheld, and then absolute paths masked, and cut to CLIENT_MAX_LINES lines and CLIENT_MAX_CHARS
  * characters after masking. Lines end at CR LF, CR or LF; a run of more than 16 white-space characters other than a
  * line break (more than the credential masker reads between a key and its value) counts as one space; and a URL-encoded
  * `_` or `-` between letters or digits is decoded, so an encoded key name (`api%5Fkey=`) is read as one. The full error goes to the server log only.
