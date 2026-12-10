@@ -190,8 +190,19 @@ export interface RenderOptions {
   /** A sentence about the earlier blocking review this run leaves standing
    *  (see post-github.ts), shown under the headline. */
   priorBlockNote?: string
+  /** Lead findings posted as a reply in an earlier comment's thread (see `aiThreadTargets`) mapped
+   *  to the thread's lines (see `pointerLine`); they stay pointers whatever their own line.
+   *  Only leads: a finding folded into a lead keeps its own location, which may be on another file. */
+  threadRange?: Map<string, ThreadRange>
   /** A sentence about an older summary this run leaves standing (see post-github.ts), shown under the headline. */
   olderSummaryNote?: string
+}
+
+/** The lines a review thread shows on the diff, as GitHub reports its comments: `start` is
+ *  `start_line` (a multi-line comment) or else `line`. */
+export interface ThreadRange {
+  start: number
+  line: number
 }
 
 /**
@@ -345,7 +356,7 @@ function renderSummaryWith(env: VerdictEnvelope, opts: RenderOptions): string {
     opts.inline === false
       ? []
       : (opts.onPr
-          ? eligibleInOrder(env, opts.commentable).filter((f) => opts.onPr!.has(f.id))
+          ? onPrPointers(env, opts.onPr, opts.commentable, opts.threadRange)
           : inlinePointers(env, opts.alreadyPosted ?? new Set(), opts.commentable, opts.outdated)
         ).filter((f) => !foldedWithOwnText(f, env.findings))
   const inlineIds = new Set(inline.map((f) => f.id))
@@ -355,7 +366,9 @@ function renderSummaryWith(env: VerdictEnvelope, opts: RenderOptions): string {
     lines.push(
       `### Inline (${inline.length})`,
       "",
-      ...inline.map((f) => `- ${codeSpan(`${ledgerPath(f.file)}:${f.startLine}`)} — ${titleLine(f, f.title, BULLET_TITLE_MAX)}`),
+      ...inline.map(
+        (f) => `- ${codeSpan(`${ledgerPath(f.file)}:${pointerLine(f, opts.threadRange?.get(f.id))}`)} — ${titleLine(f, f.title, BULLET_TITLE_MAX)}`,
+      ),
       "",
     )
   }
@@ -1445,6 +1458,76 @@ export function postedFindingIds(bodies: Array<string | null | undefined>): Set<
   return out
 }
 
+/** Hidden marker on an AI finding's inline comment, just before its finding markers: the
+ *  finding's category, so a rerun can reply in that comment's thread (see `aiThreadTargets`). */
+function aiFindingMarker(category: string): string {
+  return `<!-- altimate-ai:${category} -->`
+}
+
+/** Most lines from an AI finding an earlier AI comment of the same category may sit and still
+ *  take the finding as a reply in its thread. */
+const AI_MATCH_WINDOW = 3
+
+/** One of this tool's own inline comments on the PR, as GitHub lists it. */
+interface OwnInlineComment {
+  id?: number
+  path?: string
+  line?: number | null
+  start_line?: number | null
+  body?: string | null
+  in_reply_to_id?: number
+}
+
+/** The lines a review comment shows on (see `ThreadRange`); undefined when it has no `line`. */
+export function commentRange(c: { line?: number | null; start_line?: number | null }): ThreadRange | undefined {
+  if (typeof c.line !== "number") return undefined
+  return { start: typeof c.start_line === "number" ? c.start_line : c.line, line: c.line }
+}
+
+/** The category an AI finding's inline comment carries, read only from the marker right before
+ *  its trailing finding markers. Undefined for rule findings and for comments from earlier releases. */
+function aiCommentCategory(body: string | null | undefined): string | undefined {
+  return /<!-- altimate-ai:([\w-]+) -->\s*(?:<!-- altimate-finding:[\w-]+ -->\s*)+$/.exec(body ?? "")?.[1]
+}
+
+/** The line a finding's inline comment sits on: a suggestion's last line (GitHub applies it to
+ *  the comment's range), else the finding's start line. */
+export const commentLine = (f: Finding) => f.suggestion?.endLine ?? f.startLine!
+
+/**
+ * The thread each of this run's AI findings is posted into as a reply instead of a new comment: the
+ * model reworded or moved a finding (so its id changed), or found another problem of the same kind
+ * next to an earlier one. Only the AI findings this run posts inline take part (`planned`: the
+ * `posted` list of `inlineComments`). A thread qualifies when it starts with one of this tool's AI inline comments
+ * (`comments`: GitHub still shows it on the diff; replies cannot be replied to) on the same file, of
+ * the same category, within AI_MATCH_WINDOW lines, whose own finding is not in this run. The nearest
+ * thread wins; ties go to the lower line, then the lower comment id. Several findings may share one
+ * thread. Nothing is suppressed: every finding is still posted, only where changes.
+ */
+export function aiThreadTargets(
+  env: VerdictEnvelope,
+  comments: OwnInlineComment[],
+  planned: Finding[],
+): Map<string, { commentId: number } & ThreadRange> {
+  const known = new Set(env.findings.map((f) => f.id))
+  const threads = comments.flatMap((c) => {
+    const category = aiCommentCategory(c.body)
+    if (!category || !c.path || typeof c.line !== "number" || typeof c.id !== "number" || c.in_reply_to_id) return []
+    if ([...postedFindingIds([c.body])].some((id) => known.has(id))) return []
+    return [{ id: c.id, path: c.path, line: c.line, start: commentRange(c)!.start, category }]
+  })
+  const out = new Map<string, { commentId: number } & ThreadRange>()
+  for (const f of planned) {
+    if (!isAi(f)) continue
+    const line = commentLine(f)
+    const [t] = threads
+      .filter((c) => c.path === f.file && c.category === f.category && Math.abs(c.line - line) <= AI_MATCH_WINDOW)
+      .sort((a, b) => Math.abs(a.line - line) - Math.abs(b.line - line) || a.line - b.line || a.id - b.id)
+    if (t) out.set(f.id, { commentId: t.id, start: t.start, line: t.line })
+  }
+  return out
+}
+
 /** Line numbers on the head side of a unified diff that GitHub accepts for an
  *  inline comment: added lines and context lines inside a hunk. */
 export function commentableLines(diff: string | undefined): Set<number> {
@@ -1540,6 +1623,35 @@ function inlinePointers(
   )
 }
 
+/** The pointers for findings on the PR as an inline comment or a reply (`onPr`): those
+ *  inline-eligible on the diff, and, whatever their own line, those posted as a reply (in
+ *  `threadRange`: shown through the thread) and those folded into a lead on the PR. */
+function onPrPointers(
+  env: VerdictEnvelope,
+  onPr: Set<string>,
+  commentable?: Map<string, Set<number> | undefined>,
+  threadRange?: Map<string, ThreadRange>,
+): Finding[] {
+  const posting = postingPolicy(env)
+  return eligibleInOrder(env).filter(
+    (f) =>
+      onPr.has(f.id) &&
+      (inlineEligible(f, posting, commentable) || !!threadRange?.has(f.id) || (!!f.groupedInto && onPr.has(f.groupedInto))),
+  )
+}
+
+/** The lines a finding's own inline comment would span: its suggestion's lines when it has one
+ *  (see `inlineComments`), else its start line through `commentLine`. */
+const findingRange = (f: Finding): ThreadRange => ({ start: f.suggestion?.startLine ?? f.startLine!, line: commentLine(f) })
+
+const sameRange = (a: ThreadRange, b: ThreadRange) => a.start === b.start && a.line === b.line
+
+/** The line a pointer names: the finding's start line, or for a reply (`thread`: its thread's
+ *  lines) whose finding would span other lines, the thread's line, where the reply shows. */
+function pointerLine(f: Finding, thread?: ThreadRange): number {
+  return thread && !sameRange(thread, findingRange(f)) ? thread.line : f.startLine!
+}
+
 /** A finding folded into a lead (`groupedInto`) whose own body differs from the lead's (other
  *  names, a merged repeat): the lead lists only its location, so the summary shows it in full. */
 function foldedWithOwnText(f: Finding, findings: Finding[]): boolean {
@@ -1566,17 +1678,33 @@ function sameAppliesLine(folded: Finding[]): string {
 /** One inline comment body. Titles and bodies go through `safeText` (model text through
  *  `plainText`), so PR text or model output can neither ping, inject HTML, nor forge the
  *  marker appended last. The flagged source line is never quoted: the comment sits on it. */
-function inlineBody(f: Finding, folded: Finding[] = []): string {
+function inlineBody(f: Finding, folded: Finding[] = [], thread?: ThreadRange): string {
+  const reply = thread !== undefined
   const ai = findingOrigin(f) === "ai"
   const title = ai ? plainText(clip(oneLine(f.title), INLINE_TITLE_MAX), true) : clipTitle(safeText(oneLine(f.title)), INLINE_TITLE_MAX)
   const parts = [`${SEVERITY_EMOJI[f.severity]} **${title}**`]
+  // A reply shows on its thread's lines: when the finding's own lines differ, it names them.
+  const own = findingRange(f)
+  if (thread && !sameRange(thread, own)) {
+    const lines = own.start === own.line ? `${own.start}` : `${own.start}–${own.line}`
+    parts.unshift(`Also at ${codeSpan(`${ledgerPath(f.file)}:${lines}`)}, next to this comment:`)
+  }
   parts.push(ai ? plainText(clampBody(f.body)) : safeText(clampBody(f.body)))
   // The folded findings' locations are their own part, after the clamp, so a long body cannot cut them.
   if (folded.length) parts.push(sameAppliesLine(folded))
-  if (f.suggestion) parts.push(suggestionBlock(f.suggestion.replacement))
+  // GitHub applies a suggestion in a reply to the thread's lines, so a reply shows it as plain code.
+  if (f.suggestion) parts.push(reply ? codeBlock("", f.suggestion.replacement) : suggestionBlock(f.suggestion.replacement))
   // The lead's marker, then one per folded finding: the trailing run counts them as posted.
-  parts.push([f, ...folded].map((x) => findingMarker(x.id)).join("\n"))
+  // An AI finding's comment carries its category first (see `aiThreadTargets`).
+  parts.push([...(ai ? [aiFindingMarker(f.category)] : []), ...[f, ...folded].map((x) => findingMarker(x.id))].join("\n"))
   return parts.join("\n\n")
+}
+
+/** The body of a reply posting `f` (and the findings folded into it) in the thread of an earlier
+ *  comment on `thread`'s lines (see `aiThreadTargets`): the inline comment's text and markers, after
+ *  a line naming the finding's own lines when they differ from the thread's. */
+export function replyBody(f: Finding, thread: ThreadRange, folded: Finding[] = []): string {
+  return inlineBody(f, folded, thread)
 }
 
 /**
@@ -1637,10 +1765,10 @@ export function inlineComments(
     const s = f.suggestion
     // GitHub applies a suggestion to the comment's line range, so the
     // comment spans exactly the replaced lines.
-    if (!s) return { path: f.file, line: f.startLine!, side: "RIGHT", body }
+    if (!s) return { path: f.file, line: commentLine(f), side: "RIGHT", body }
     return {
       path: f.file,
-      line: s.endLine,
+      line: commentLine(f),
       side: "RIGHT",
       ...(s.startLine !== s.endLine ? { start_line: s.startLine, start_side: "RIGHT" as const } : {}),
       body,
