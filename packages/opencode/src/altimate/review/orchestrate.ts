@@ -13,6 +13,7 @@ import {
   publicEvidence,
   SEVERITY_ORDER,
   ruleId,
+  verifierDemoted,
 } from "./finding"
 import {
   type ChangedFile,
@@ -121,7 +122,7 @@ import { capabilityFor } from "./adapter-capabilities"
 
 /** Where an unusable `consumerColumnLists` entry is reported. */
 const REVIEW_POLICY_PATH = ".altimate/review.yml"
-import { type AiVerifyEvidence, inertEvidence } from "./ai-verify"
+import { ANSWERED_EARLY, ANSWERED_EARLY_PARTIAL, NO_TOOL_ROUND, type AiVerifyEvidence, inertEvidence } from "./ai-verify"
 import { type MacroCard, type ModelCard, attachContextCards } from "./ai-context-card"
 import { type AiSwitches, switchOn } from "./ai-switches"
 import { isAiOtherFile, isCiOrEnvFile } from "./ai-other-files"
@@ -2724,8 +2725,8 @@ function publicRuleVerifier(rv: RuleVerifierStatus, candidates: number, engineFa
   const count = (n: unknown) => (typeof n === "number" && Number.isInteger(n) && n >= 0 ? n : 0)
   const state = (["ok", "skipped", "timeout", "error", "budget"] as const).find((s) => s === rv?.state) ?? "error"
   const reason = {
-    ok: undefined,
-    budget: "the budget left some batches no tool round; their findings are posted unverified",
+    ok: rv?.reason === ANSWERED_EARLY ? ANSWERED_EARLY : undefined,
+    budget: rv?.reason === ANSWERED_EARLY_PARTIAL ? ANSWERED_EARLY_PARTIAL : NO_TOOL_ROUND,
     timeout: rv?.reason === RULE_VERIFIER_DEADLINE ? RULE_VERIFIER_DEADLINE : "the rule verifier timed out; rule findings are shown unverified",
     error: "the rule verifier failed; rule findings are shown unverified. See the job log.",
     skipped: "the rule verifier did not run; rule findings are shown unverified",
@@ -4236,10 +4237,17 @@ export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelop
       })
     // Per-rule posting policy: `off` rules are dropped from what is shown (and
     // so never ground the AI lane), unless `keepOff` asks for them (the verdict
-    // and the withheld counts); the rest are marked for inline or summary-only posting.
+    // and the withheld counts); the rest are marked for inline or summary-only posting. A finding
+    // the AI verifier moved to the summary stays there whatever its rule's tier.
     out = out
       .filter((f) => keepOff || !hiddenReason(f))
-      .map((f) => ({ ...f, tier: ruleTier(f.rule, input.config.rules, dialect) === "inline" ? ("inline" as const) : ("summary" as const) }))
+      .map((f) => ({
+        ...f,
+        tier:
+          !verifierDemoted(f) && ruleTier(f.rule, input.config.rules, dialect) === "inline"
+            ? ("inline" as const)
+            : ("summary" as const),
+      }))
     // Cross-engine portability advice from the regex catalog is noise for a
     // project that runs on one known engine. Core's dialect-aware check (a
     // function missing on THIS engine) is a real error and is kept.

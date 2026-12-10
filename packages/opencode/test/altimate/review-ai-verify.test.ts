@@ -29,9 +29,11 @@ import {
   VERIFY_SYSTEM_PROMPT,
   verifyBudget,
   verifySystemPrompt,
+  toSummary,
+  ANSWERED_EARLY,
 } from "../../src/altimate/review/ai-verify"
 import { makeFinding, type Finding } from "../../src/altimate/review/finding"
-import { inlineEligible } from "../../src/altimate/review/format"
+import { aiVerifierNote, inlineEligible } from "../../src/altimate/review/format"
 import { DEFAULT_POSTING_POLICY } from "../../src/altimate/review/verdict"
 import type { AiReviewFile } from "../../src/altimate/review/ai-review"
 import { runAiReview } from "../../src/altimate/review/ai-review"
@@ -777,7 +779,9 @@ describe("runAiVerify: the bounded tool loop", () => {
     )
     // One read (about 2,500 characters) spends the 2,000-character budget: the next call must answer.
     expect(narrow.calls.map((c) => c.toolChoice)).toEqual(["auto", "none"])
-    expect(res.status.state).toBe("budget")
+    // The forced answer gave the finding a verdict: ok, with the early answer in the reason.
+    expect(res.status.state).toBe("ok")
+    expect(res.status.reason).toBe("answered early to stay within the token or tool-output budget")
   })
 
   test("a round is planned at its typical tool output, not the worst case, so a batch of 8 can use tools", async () => {
@@ -792,14 +796,17 @@ describe("runAiVerify: the bounded tool loop", () => {
     expect(calls[0].toolChoice).toBe("auto")
   })
 
-  test("a spent token budget forces the answer early and reports budget", async () => {
+  test("a spent token budget forces the answer early; with every finding answered the state is ok", async () => {
     const big = { tokens: { input: 30_000, inputTotal: 30_000, output: 10, reasoning: 0, cacheRead: 0 }, cost: 0.1 }
     const { llm, calls } = scripted((req) =>
       req.toolChoice === "none" ? { text: JSON.stringify([verdict("c1")]) } : toolStep([["pr_description", {}]], big),
     )
     const { findings, status } = await verify([aiFinding()], llm)
     expect(calls.map((c) => c.toolChoice)).toEqual(["auto", "none"])
-    expect(status.state).toBe("budget")
+    expect(status.state).toBe("ok")
+    expect(status.reason).toBe("answered early to stay within the token or tool-output budget")
+    expect(status.unreviewed ?? 0).toBe(0)
+    expect(aiVerifierNote({ ai: { state: "ok", verifier: status } })).toStartWith("Advisory AI verifier checked the AI findings:")
     expect(status.tokens?.inputTotal).toBe(30_000)
     expect(status.cost).toBeCloseTo(0.1, 10)
     // The forced answer still counts.
@@ -817,7 +824,8 @@ describe("runAiVerify: the bounded tool loop", () => {
     expect(a.calls.map((c) => c.toolChoice)).toEqual(["none"])
     expect(a.calls[0].messages).toHaveLength(1)
     expect(String(a.calls[0].messages[0].content).endsWith(ANSWER_DIRECT)).toBe(true)
-    expect(res.status.state).toBe("budget")
+    expect(res.status.state).toBe("ok")
+    expect(res.status.reason).toBe("answered early to stay within the token or tool-output budget")
 
     // An unparsable forced answer is an error, not budget: every finding went unreviewed.
     const empty = scripted(() => ({ text: "[]" }))
@@ -889,7 +897,8 @@ describe("runAiVerify: the bounded tool loop", () => {
     spent.length = 0
     const { status } = await verify([aiFinding()], llm, { readFile: async () => long })
     expect(status.turns).toBe(2)
-    expect(status.state).toBe("budget")
+    expect(status.state).toBe("ok")
+    expect(status.reason).toBe("answered early to stay within the token or tool-output budget")
     expect(spent.reduce((a, b) => a + b, 0)).toBeLessThanOrEqual(12_000)
   })
 
@@ -1447,10 +1456,64 @@ describe("runAiVerify: findings left unreviewed when a batch stops", () => {
     expect(retriage(status.decisions!, { ...DEFAULT_TRIAGE_KNOBS, failMode: "closed" }).counts.discarded).toBe(2)
   })
 
+  test("an early answer with every verdict in one batch while another batch failed: budget, with the failure in the reason", async () => {
+    // Nine findings: batches of 8 and 1. The 8 answer early with every verdict; the 1's call fails.
+    const nine = Array.from({ length: 9 }, (_, i) => aiFinding({ title: `fct: claim ${i}`, ruleKey: `k${i}` }))
+    const ids = (req: VerifierStepRequest) => [...String(req.messages[0].content).matchAll(/^id: (c\d+)$/gm)].map((m) => m[1])
+    const { llm } = scripted((req) => {
+      if (ids(req).length === 1) throw new Error("provider 503")
+      return req.toolChoice === "none" ? { text: JSON.stringify(ids(req).map((id) => verdict(id))) } : toolStep([["pr_description", {}]], big)
+    })
+    const { status } = await verify(nine, llm)
+    expect(status.reviewed).toBe(8)
+    expect(status.unreviewed).toBe(1)
+    expect(status.state).toBe("budget")
+    expect(status.reason).toStartWith(`${ANSWERED_EARLY}; 1 of 2 batches failed: `)
+  })
+
   test("the closed fail mode still discards them on a timeout", async () => {
     const llm: VerifierLlm = (req) =>
       new Promise((_, reject) => req.abort.addEventListener("abort", () => reject(new Error("aborted"))))
     const { findings } = await verify(two(), llm, {}, { timeoutMs: 20, env: { ALTIMATE_REVIEW_AI_VERIFY_FAIL: "closed" } })
     expect(findings).toEqual([])
+  })
+})
+
+describe("envelope tier of a finding the verifier moved to the summary", () => {
+  test("it is summary in the envelope, while a kept AI finding on an inline rule stays inline", async () => {
+    const kept = aiFinding()
+    const moved = toSummary(aiFinding({ title: "fct: Second claim", body: "Another claim." }), "unreviewed")
+    const head = Array.from({ length: 12 }, (_, i) => (i === 10 ? "  coalesce(amount_cents, 0) / 100 as amount," : `-- line ${i + 1}`)).join("\n")
+    const env = await runReview({
+      changedFiles: [{ path: "models/fct.sql", status: "modified", diff: DIFF }],
+      config: { ...DEFAULT_REVIEW_CONFIG },
+      rubric: DEFAULT_RUBRIC,
+      mode: "comment",
+      runner: {
+        async impact() {
+          return { hasManifest: true, severity: "SAFE", directCount: 0, transitiveCount: 0, testCount: 0 }
+        },
+        async grade() {
+          return { grade: "B" }
+        },
+        async check() {
+          return { issues: [], ran: true }
+        },
+        async equivalence() {
+          return { decided: true, equivalent: true }
+        },
+        async detectPii() {
+          return { columns: [] }
+        },
+      } as ReviewRunner,
+      forceTier: "full",
+      getContent: async (_f, side) => (side === "old" ? "select 1" : head),
+      generatedAt: "2026-11-17T00:00:00Z",
+      isSymlink: async () => false,
+      aiReview: async () => ({ findings: [kept, moved], status: { state: "ok" } }),
+    })
+    const tierOf = (title: string) => env.findings.find((f) => f.title === title)?.tier
+    expect(tierOf(kept.title)).toBe("inline")
+    expect(tierOf(moved.title)).toBe("summary")
   })
 })
