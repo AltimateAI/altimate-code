@@ -7,6 +7,7 @@ import { columnReach } from "../native/dbt/column-reach"
 import { isRootPackage } from "../native/dbt/graph"
 import { isExistenceError } from "../native/existence-error"
 import {
+  ENGINE_GAP_MESSAGE,
   outputColumns,
   rawOutputColumns,
   type CheckResult,
@@ -88,6 +89,30 @@ function modelsWithKnownColumns(models: DbtModelInfo[], nodes: Record<string, an
     out.push({ name: model.name, schema_name: model.schema_name, database: model.database, columns })
   }
   return out
+}
+
+/** A planner message about types: it may come from a column typed only because it had to be. */
+const TYPE_MESSAGE = /coerc|\bcast\b|argument types?|not supported for|common (argument )?type|type mismatch/i
+
+/** `schema` with every untyped column typed as a number instead of as text. */
+function numericUntyped(schema: SchemaContext): SchemaContext {
+  const tables: SchemaContext["tables"] = {}
+  for (const [key, table] of Object.entries(schema.tables))
+    tables[key] = { ...table, columns: table.columns.map((c) => (c.type ? c : { ...c, type: "double" })) }
+  return { ...schema, tables }
+}
+
+/**
+ * The errors that do not depend on how untyped columns are typed: a message
+ * that is not about types (`TYPE_MESSAGE`) and comes back unchanged with those
+ * columns typed as numbers instead of text (`rerun`). Anything else may
+ * describe the missing types rather than the query, so it is dropped.
+ */
+async function typeIndependent(errors: any[], rerun: () => Promise<any[]>): Promise<any[]> {
+  const candidates = errors.filter((e: any) => !TYPE_MESSAGE.test(String(e?.message ?? "")))
+  if (!candidates.length) return []
+  const again = new Set((await rerun()).map((e: any) => String(e?.message ?? "")))
+  return candidates.filter((e: any) => again.has(String(e?.message ?? "")))
 }
 
 const NOT_FOUND_MESSAGE = /^(table|column) .+ not found/i
@@ -493,31 +518,40 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
    * Judge "column not found" against the relations whose complete column list
    * is known (`columnSchema`): the query is checked again with only those
    * relations. A query that reads any other relation (yml may document only
-   * some of its columns) is not checked: `errors` is undefined and the check
-   * abstains, as it does when that run stops on any other error before
-   * reporting a missing column. Otherwise that run's missing columns are the
-   * errors. A failed
-   * run is recorded like any engine failure and also leaves columns unchecked.
+   * some of its columns) is not checked (`unchecked`). Otherwise that run's
+   * missing columns are reported, and so is an engine gap (the review turns it
+   * into an engine error). Columns read from SQL have no type, so any other
+   * error is reported only when it is not about types (`typeIndependent`); an
+   * error about types, with no missing column, leaves the columns unchecked.
+   * A failed run is recorded like any engine failure and leaves them unchecked.
    */
-  async function judgeColumns(sql: string, dialect?: string, baseSql?: string): Promise<{ errors?: any[]; faulted?: boolean }> {
+  async function judgeColumns(
+    sql: string,
+    dialect?: string,
+    baseSql?: string,
+  ): Promise<{ errors: any[]; unchecked?: boolean; faulted?: boolean }> {
     try {
       const schema = (await loadManifest()).columnSchema?.()
-      if (!schema) return {}
-      const res = await callCore("altimate_core.check", {
-        sql,
-        schema_context: dialect ? { ...schema, dialect } : schema,
-        base_sql: baseSql,
-      })
-      const errors = asArray((res.data as any)?.validation?.errors)
-      if (errors.some((e: any) => existenceKind(e) === "table")) return {}
+      if (!schema) return { errors: [], unchecked: true }
+      const run = async (context: SchemaContext) => {
+        const res = await callCore("altimate_core.check", {
+          sql,
+          schema_context: dialect ? { ...context, dialect } : context,
+          base_sql: baseSql,
+        })
+        return asArray((res.data as any)?.validation?.errors)
+      }
+      const errors = await run(schema)
+      if (errors.some((e: any) => existenceKind(e) === "table")) return { errors: [], unchecked: true }
       const columns = errors.filter((e: any) => existenceKind(e) === "column")
-      // Columns read from SQL carry no type, so a planner error (`sum` over
-      // text) can stop the run before it checks columns: undecided.
-      if (!columns.length && errors.length) return {}
-      return { errors: columns }
+      const gaps = errors.filter((e: any) => !existenceKind(e) && ENGINE_GAP_MESSAGE.test(String(e?.message ?? "")))
+      const others = errors.filter((e: any) => !existenceKind(e) && !gaps.includes(e))
+      const kept = others.length ? await typeIndependent(others, () => run(numericUntyped(schema))) : []
+      const unchecked = !columns.length && kept.length < others.length
+      return { errors: [...columns, ...gaps, ...kept], ...(unchecked ? { unchecked } : {}) }
     } catch (err) {
       fail("check", err)
-      return err instanceof CoreParseError ? {} : { faulted: true }
+      return err instanceof CoreParseError ? { errors: [], unchecked: true } : { errors: [], unchecked: true, faulted: true }
     }
   }
 
@@ -567,12 +601,16 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
       const tableMissing = validationErrors.some((e: any) => existenceKind(e) === "table")
       const columnMissing = validationErrors.some((e: any) => existenceKind(e) === "column")
       const judged = manifestSchema && !tableMissing && columnMissing ? await judgeColumns(sql, dialect, baseSql) : undefined
-      const unresolvedColumns = manifestSchema && (tableMissing || (!!judged && !judged.errors))
+      const unresolvedColumns = manifestSchema && (tableMissing || !!judged?.unchecked)
+      const firstMessages = new Set(
+        validationErrors.filter((e: any) => existenceKind(e) === undefined).map((e: any) => String(e?.message ?? "")),
+      )
       const rawIssues = asArray(data.lint?.findings)
         .concat(
           validationErrors
             .filter((e: any) => !manifestSchema || existenceKind(e) === undefined)
-            .concat(judged?.errors ?? [])
+            // An error both checks gave (other than a missing relation part) is listed once.
+            .concat((judged?.errors ?? []).filter((e: any) => !firstMessages.has(String(e?.message ?? ""))))
             .map((e: any) => ({ ...e, rule: "validate", severity: "error" })),
         )
         .concat(

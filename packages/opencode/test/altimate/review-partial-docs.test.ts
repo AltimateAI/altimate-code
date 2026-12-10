@@ -257,6 +257,122 @@ describe("validate: a planner error over a column read from SQL", () => {
   }, 60_000)
 })
 
+describe("validate: other errors from the check against SQL-read columns", () => {
+  // Each upstream documents some columns in yml; the others are read from its
+  // SQL and have no type.
+  const models: Record<string, { docs: string[]; compiled: string }> = {
+    stg_orders: {
+      docs: ["order_id", "customer_id", "status"],
+      compiled: "select id as order_id, user_id as customer_id, status, amount from analytics.raw_shop.orders",
+    },
+    a: { docs: ["id"], compiled: "select id, x from analytics.raw_shop.a" },
+    b: { docs: ["id"], compiled: "select id, x, y from analytics.raw_shop.b" },
+  }
+  const check = async (sql: string) => {
+    await using tmp = await tmpdir()
+    const manifestPath = path.join(tmp.path, "manifest.json")
+    const nodes = Object.fromEntries(
+      Object.entries(models).map(([name, m]) => [
+        `model.demo.${name}`,
+        {
+          resource_type: "model",
+          name,
+          schema: "dbt",
+          database: "analytics",
+          language: "sql",
+          depends_on: { nodes: [] },
+          columns: Object.fromEntries(m.docs.map((c) => [c, { name: c, data_type: c === "status" ? "varchar" : "integer" }])),
+          compiled_code: m.compiled,
+        },
+      ]),
+    )
+    writeFileSync(manifestPath, JSON.stringify({ metadata: { adapter_type: "duckdb" }, nodes, sources: {} }))
+    const runner = createDispatcherRunner({ manifestPath })
+    const res = await runner.check(sql, "duckdb")
+    expect(res.faulted).toBeUndefined()
+    expect(runner.failures?.()).toEqual([])
+    return {
+      validate: (res.issues ?? []).filter((i) => i.rule === "validate").map((i) => i.message),
+      unresolved: !!res.unresolvedColumns,
+    }
+  }
+
+  test("query errors the missing types do not explain are reported, not listed as not checked", async () => {
+    for (const [sql, message] of [
+      [
+        "select o.customer_id, o.amount, count(*) as n from analytics.dbt.stg_orders o group by o.customer_id",
+        /^Error during planning: Projection references non-aggregate values: Expression o\.amount could not be resolved/,
+      ],
+      ["select x from analytics.dbt.a join analytics.dbt.b using (id)", /^Ambiguous reference to unqualified field 'x'$/],
+      [
+        "select order_id, amount from analytics.dbt.stg_orders union all select order_id from analytics.dbt.stg_orders",
+        /^Error during planning: UNION queries have different number of columns$/,
+      ],
+    ] as const) {
+      const res = await check(sql)
+      expect([sql, res.unresolved, res.validate.length]).toEqual([sql, false, 1])
+      expect(res.validate[0]).toMatch(message)
+    }
+  })
+
+  test("a type error over an untyped column stays not checked, even next to a GROUP BY bug", async () => {
+    expect(
+      await check(
+        "select o.customer_id, o.status, sum(o.amount) as r from analytics.dbt.stg_orders o group by o.customer_id",
+      ),
+    ).toEqual({ validate: [], unresolved: true })
+  })
+
+  const PIVOT =
+    "with c as (select order_id, status, amount from analytics.dbt.stg_orders), p as (select * from c pivot (sum(amount) for status in ('a', 'b'))) select * from p"
+
+  test("an engine gap is passed on as the engine's error, not listed as not checked", async () => {
+    const res = await check(PIVOT)
+    expect(res.unresolved).toBe(false)
+    expect(res.validate.map((m) => m.startsWith("This feature is not implemented"))).toEqual([true])
+  })
+
+  test("end to end: an engine gap holds back approval as an engine error", async () => {
+    await using tmp = await tmpdir()
+    const manifestPath = path.join(tmp.path, "manifest.json")
+    writeFileSync(
+      manifestPath,
+      JSON.stringify({
+        metadata: { adapter_type: "duckdb" },
+        sources: {},
+        nodes: {
+          "model.demo.stg_orders": {
+            resource_type: "model",
+            name: "stg_orders",
+            schema: "dbt",
+            database: "analytics",
+            language: "sql",
+            depends_on: { nodes: [] },
+            columns: { order_id: { name: "order_id", data_type: "integer" }, status: { name: "status", data_type: "varchar" } },
+            compiled_code: models.stg_orders.compiled,
+          },
+        },
+      }),
+    )
+    const env = await runReview({
+      changedFiles: [{ path: "models/marts/p.sql", status: "added", diff: "@@ -0,0 +1 @@\n+" + PIVOT }],
+      config: { ...structuredClone(DEFAULT_REVIEW_CONFIG), dialect: "duckdb", ai: false },
+      rubric: DEFAULT_RUBRIC,
+      mode: "gate",
+      runner: createDispatcherRunner({ manifestPath }),
+      getContent: async (_p: string, side: "old" | "new") => (side === "new" ? PIVOT : undefined),
+      getCompiled: async (_p: string, side: "old" | "new") => (side === "new" ? PIVOT : undefined),
+      isDisabledModel: () => false,
+      generatedAt: "2026-12-10T00:00:00Z",
+      dialectKnown: true,
+      aiDisabledReason: "disabled by --no-ai",
+    } as any)
+    expect((env.engineErrors ?? []).length).toBeGreaterThan(0)
+    expect(env.verdict).not.toBe("APPROVE")
+    expect((env.scope?.unverified ?? []).filter((u: any) => u.reason === UNRESOLVED_COLUMNS_REASON)).toEqual([])
+  })
+})
+
 describe("review of a model reading a partially documented upstream", () => {
   const FCT = "select o.order_id, o.customer_id from analytics.dbt.stg_orders as o\n"
   const review = async (up: Upstream) => {

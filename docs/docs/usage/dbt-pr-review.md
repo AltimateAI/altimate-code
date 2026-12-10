@@ -1156,8 +1156,11 @@ Notes on a few rules:
   parser cannot name), or a model with no documented columns, even a typo
   against another, readable model is not reported: the model is listed as not
   fully verified (*column references were not checked*), as it is when that
-  check stops on a planner error (columns read from SQL have no type) before it
-  reaches the columns. Generate `catalog.json` to have these checked. Planner
+  check stops on a type error over a column read from SQL (such columns have no
+  type) before it reaches the columns. Its other errors (a column missing from
+  `GROUP BY`, an ambiguous column, `UNION` arity, an unimplemented feature) are
+  handled as from the first check. Generate `catalog.json` to have these
+  checked. Planner
   errors that describe the query
   (a column missing from `GROUP BY`, `UNION` branches with different column
   counts, a type mismatch) are warnings, as before, including a type error over
