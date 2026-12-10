@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { replayFindings } from "../../src/altimate/review/ai-replay"
+import { aiVerifierNote } from "../../src/altimate/review/format"
 import { runAiVerify, type AiVerifyEvidence, type VerifierLlm } from "../../src/altimate/review/ai-verify"
 import { runAiReview, type AiLaneStatus, type AiReviewFile } from "../../src/altimate/review/ai-review"
 import { makeFinding, ruleId, type Finding } from "../../src/altimate/review/finding"
@@ -234,6 +235,10 @@ describe("runAiReview with ALTIMATE_REVIEW_AI_REPLAY", () => {
     expect(res.status).toMatchObject({ state: "ok", replayed: true })
     expect(res.status.verifier).toMatchObject({ state: "skipped", reviewed: 0, kept: 0, summary: GENERATED.length })
     expect(res.status.verifier?.reason).toContain("no usable model")
+    // The comment names the reason with fixed text, and counts the findings once.
+    expect(aiVerifierNote({ ai: res.status as any })).toBe(
+      `Advisory AI verifier was skipped (no usable model): 0 AI finding(s) discarded, ${GENERATED.length} moved to the summary; none of these were reviewed.`,
+    )
   })
 
   test("verifier on but no usable model, closed fail mode: the replayed findings are discarded", async () => {
@@ -246,6 +251,9 @@ describe("runAiReview with ALTIMATE_REVIEW_AI_REPLAY", () => {
     const res = await runAiReview({ files: [FILE], grounding: [], evidence: evidence() })
     expect(res.findings).toEqual([])
     expect(res.status.verifier).toMatchObject({ state: "skipped", kept: 0, summary: 0, discarded: GENERATED.length })
+    expect(aiVerifierNote({ ai: res.status as any })).toBe(
+      `Advisory AI verifier was skipped (no usable model): ${GENERATED.length} AI finding(s) discarded, 0 moved to the summary; none of these were reviewed.`,
+    )
   })
 
   test("a replayed envelope is operator input: refused inside the checkout, foreign files left out", async () => {
