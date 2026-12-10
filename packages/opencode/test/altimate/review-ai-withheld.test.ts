@@ -207,7 +207,7 @@ async function review(root: string, opts: { head?: string; env?: Record<string, 
   spyOn(Provider, "defaultModel").mockResolvedValue({ providerID: "fake", modelID: "m" } as any)
   spyOn(Provider, "getModel").mockResolvedValue({ providerID: "fake", id: "m", api: { npm: "x" }, cost: {} } as any)
   spyOn(LLM, "stream").mockImplementation((async (input: any) => {
-    sent.push(JSON.stringify({ system: input.system, messages: input.messages }))
+    sent.push(JSON.stringify({ system: [input.agent?.prompt, ...(input.system ?? [])], messages: input.messages }))
     if (input.toolChoice === "auto" && input.messages?.length === 1) return stream("", scriptedCalls(++step))
     const first = String(input.messages?.[0]?.content ?? "")
     if (input.agent?.name?.includes("verifier")) {

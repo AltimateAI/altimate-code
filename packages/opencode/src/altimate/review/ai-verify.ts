@@ -859,7 +859,8 @@ export function harnessVerifierLlm(model: Provider.Model): VerifierLlm {
         LLM.stream({
           agent,
           user,
-          system: [req.system],
+          // The prompt travels once, as the agent's prompt; LLM.stream would append `system` to it.
+          system: [],
           small: false,
           // LLM.stream prunes its tool map in place; give it a copy.
           tools: { ...req.tools },
