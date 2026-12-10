@@ -859,7 +859,8 @@ export function harnessVerifierLlm(model: Provider.Model): VerifierLlm {
         LLM.stream({
           agent,
           user,
-          system: [req.system],
+          // The prompt travels once, as the agent's prompt; LLM.stream would append `system` to it.
+          system: [],
           small: false,
           // LLM.stream prunes its tool map in place; give it a copy.
           tools: { ...req.tools },
@@ -1418,6 +1419,14 @@ function requestChars(fixedChars: number, messages: ModelMessage[]): number {
   return fixedChars + JSON.stringify(messages).length
 }
 
+/** Reason for a run where a batch answered early to stay within its budget (fixed text). */
+export const ANSWERED_EARLY = "answered early to stay within the token or tool-output budget"
+/** Rule-verifier budget reason when a batch got no tool round, so no call was made for it (fixed text). */
+export const NO_TOOL_ROUND = "the budget left some batches no tool round; their findings are posted unverified"
+/** Rule-verifier budget reason when every batch was sent but an early answer left a finding
+ *  without a verdict (fixed text). */
+export const ANSWERED_EARLY_PARTIAL = "answered early without a verdict for every finding; findings without one are posted unverified"
+
 /** Which verifier a failure is reported for (failure.ts `AI_STAGE`). */
 type VerifierStage = "verifier" | "rule_verifier"
 
@@ -1786,16 +1795,19 @@ export async function runAiVerify(
 
     const usage = outcomes.flatMap((o) => (o.usage ? [o.usage] : []))
     const spent = usage.length ? usage.reduce(addUsage) : undefined
-    // A timeout wins; every batch failing is an error; an early forced answer is budget. A
-    // partial failure is reported, not hidden.
+    // A timeout wins; every batch failing is an error; an early forced answer while any finding
+    // has no verdict (whatever left it without one, e.g. another batch failing) is budget. An
+    // early answer with every finding answered is ok, with the reason saying it answered early.
+    // A partial failure is reported, not hidden.
     const errors = outcomes.filter((o) => o.state === "error")
     const timeout = outcomes.find((o) => o.state === "timeout")
+    const early = outcomes.some((o) => o.state === "budget")
     let state: VerifierStatus["state"] = "ok"
     let reason: string | undefined
     if (timeout) [state, reason] = ["timeout", timeout.reason]
     else if (errors.length === outcomes.length) [state, reason] = ["error", errors[0].reason]
-    else if (outcomes.some((o) => o.state === "budget"))
-      [state, reason] = ["budget", "answered early to stay within the token or tool-output budget"]
+    else if (early && model.some((m) => m === undefined)) [state, reason] = ["budget", ANSWERED_EARLY]
+    else if (early) reason = ANSWERED_EARLY
     if (errors.length && state !== "error")
       reason = [reason, `${errors.length} of ${outcomes.length} batches failed: ${errors[0].reason}`]
         .filter(Boolean)
@@ -1869,7 +1881,10 @@ export async function runAiVerify(
 }
 
 /** A `rulesOnly` run's result: findings unchanged, the verdict records, and the run's state over its
- *  batches (a timeout wins; every sent batch failing is an error; a batch not sent is budget). */
+ *  batches (a timeout wins; every sent batch failing is an error; a batch not sent, or an early
+ *  answer while any finding has no verdict, is budget). The budget reason is `NO_TOOL_ROUND`
+ *  whenever a batch was not sent, even if another batch answered early without every verdict (it
+ *  is true for the unsent batch); `ANSWERED_EARLY_PARTIAL` only when every batch was sent. */
 function ruleRun(
   findings: Finding[],
   batches: Array<{ idx: number[]; ids: string[] }>,
@@ -1884,19 +1899,26 @@ function ruleRun(
   const sent = outcomes.filter((o) => o.state !== "not_sent")
   const timeout = outcomes.find((o) => o.state === "timeout")
   const errors = sent.filter((o) => o.state === "error")
+  // Budget when a batch was not sent, or a batch answered early while any finding has no verdict
+  // (whatever left it without one, e.g. another batch failing); an early answer with every
+  // finding answered is ok, with the reason saying so.
+  const early = outcomes.some((o) => o.state === "budget")
+  const notSent = outcomes.some((o) => o.state === "not_sent")
+  const cutShort = notSent || (early && rules.verdicts.some((v) => v.verdict === null))
   const state: VerifierStatus["state"] = timeout
     ? "timeout"
     : sent.length && errors.length === sent.length
       ? "error"
-      : outcomes.some((o) => o.state === "budget" || o.state === "not_sent")
+      : cutShort
         ? "budget"
         : "ok"
   // Fixed text only: a batch's own reason is in the job log.
   const reason = {
-    ok: undefined,
+    ok: early ? ANSWERED_EARLY : undefined,
     timeout: VERIFIER_TIMEOUT,
     error: "every rule-verifier call failed; see the job log",
-    budget: "the budget left some batches no tool round; their findings are posted unverified",
+    // "No tool round" only when a batch truly got none; otherwise an early answer left a verdict out.
+    budget: notSent ? NO_TOOL_ROUND : ANSWERED_EARLY_PARTIAL,
     skipped: undefined,
   }[state]
   const reviewed = rules.verdicts.filter((v) => v.verdict !== null).length

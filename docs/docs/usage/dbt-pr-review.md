@@ -393,7 +393,43 @@ complete, copy-paste workflow lives at
 [`github/review/examples/dbt-pr-review.yml`](https://github.com/AltimateAI/altimate-code/blob/main/github/review/examples/dbt-pr-review.yml).
 
 Re-pushing commits updates the same summary comment in place; fixed findings are
-dropped on the next run. `--post` targets **GitHub** PRs (it reads `GITHUB_TOKEN` /
+dropped on the next run. Each dbt project keeps its own summary: when several
+workflows on one PR each review a different project (`--cwd` pointing at each),
+none overwrites another's. A project is the nearest directory at or above `--cwd`,
+inside the repository, that holds a `dbt_project.yml` or `dbt_project.yaml`; when there
+is none, it is the project that owns the `--manifest` file (the directory holding its
+`target/`, if that directory has a project file), so `--cwd .` with
+`--manifest dbt/target/manifest.json` keys on `dbt`. A summary
+for a project below the repository root carries the marker
+`<!-- altimate-code-review project=<path> -->`, where `<path>` is the project's
+directory relative to the repository root, with `/` between directories and every
+other character outside `A-Z a-z 0-9 . _` percent-encoded (`dbt/my-project` appears
+as `dbt/my%2Dproject`). The repository-root project and an `--all-projects` run share
+one summary marked `<!-- altimate-code-review project=/ -->`; a run that finds no
+project file uses it too.
+
+Upgrading from a version that wrote the bare `<!-- altimate-code-review -->` marker
+for every project: this version's dbt PR review never writes the bare marker on
+GitHub, so a summary that starts with it was posted by an older release.
+
+- A repository-root or `--all-projects` run updates its own `project=/` summary. If it
+  has none, it takes over one bare-marker summary from its own account, even if an
+  earlier release wrote it for a subproject, and rewrites it with the `project=/`
+  marker.
+- A subproject run never edits or deletes a bare-marker or `project=/` summary. Until
+  the project has a summary of its own, a run with something to post creates one; if a
+  bare-marker summary from this tool's account is on the PR, that first summary carries
+  the note "A summary above from a previous version of this tool may be outdated for this
+  project; it can be deleted once each project has posted its own summary." A clean run,
+  which posts nothing under `silentWhenClean`, still creates its first summary, with the
+  note and no review, when such a bare-marker summary is on the PR. Once the project has
+  its own summary, every run updates it in place, the note is dropped, and a clean run
+  posts nothing else.
+- Delete an older bare-marker summary by hand once each project has posted its own.
+- A run of an older release on the same PR does not recognise the new markers: it posts
+  (or updates) its own bare-marker summary.
+
+`--post` targets **GitHub** PRs (it reads `GITHUB_TOKEN` /
 `GITHUB_REPOSITORY` and posts via the GitHub API). On other platforms (e.g. GitLab),
 run with `--json`/`--output` and post the verdict using that platform's own API —
 native GitLab posting is not yet built in.
@@ -406,12 +442,14 @@ read `/user`, so set `ALTIMATE_REVIEW_BOT_LOGIN` to the app's bot login (for exa
 rather than risk editing another bot's comment. Inside Actions, an App token without
 the variable is first treated as `github-actions[bot]`, then as the author of the
 summary the run writes: it never finds the summary it posted earlier, so it adds a
-new one on every run (a clean run too, rather than leave an older summary standing),
-but it recognises its own inline comments and does not post them again. If the PR
-already has a `github-actions[bot]` summary it updates that one. A request for
-changes carrying this tool's marker from another account keeps a clean run from
-being silent, and the summary says it may still be in place. Set `ALTIMATE_REVIEW_BOT_LOGIN` whenever
-the review posts with an App token.
+new one on every run (a clean run too, rather than leave an older summary standing;
+for a subproject that includes another account's bare-marker summary, and the new
+summary then carries the older-summary note), but it recognises its own inline
+comments and does not post them again. If the PR already has a
+`github-actions[bot]` summary keyed to the same project, it updates that one. A
+request for changes carrying this tool's marker from another account keeps a clean
+run from being silent, and the summary says it may still be in place. Set
+`ALTIMATE_REVIEW_BOT_LOGIN` whenever the review posts with an App token.
 
 ### AI lane defaults, cost and opt-ins
 
@@ -1519,7 +1557,7 @@ verified on every run until the entry is fixed or removed.
 
 ### What the PR comment shows
 
-- **One summary comment**, updated in place on every push, capped at about
+- **One summary comment** per dbt project, updated in place on every push, capped at about
   5,000 characters. Critical findings come first; anything that does not fit is
   counted, and the full list is always in the job log and the verdict envelope
   (`altimate review --json --output <file>`). Local CLI output is never truncated.

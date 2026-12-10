@@ -7,11 +7,13 @@ import {
   inlineEligible,
   aiThreadTargets,
   commentRange,
+  LEGACY_SUMMARY,
+  markerProject,
   postedFindingIds,
   postingPolicy,
   renderSummary,
   replyBody,
-  REVIEW_MARKER,
+  summaryProject,
   type ThreadRange,
   verdictHeadline,
 } from "./format"
@@ -19,7 +21,7 @@ import { reportFailure } from "./failure"
 
 /**
  * Post a verdict envelope to a GitHub pull request: an upserted summary comment
- * (deduped by the review marker, so re-reviews update in place) plus a single
+ * (deduped by the review marker, one per dbt project, so re-reviews update in place) plus a single
  * batched review with inline comments. The review event is never a formal
  * GitHub APPROVE (a bot approval could satisfy branch protection): an APPROVE
  * verdict posts COMMENT. In `comment` mode REQUEST_CHANGES is softened to
@@ -80,6 +82,8 @@ export interface PostResult {
   summaryCommentId?: number
   /** True when a summary comment was created or updated by this run. */
   summaryWritten?: boolean
+  /** True when this run created the summary comment rather than updating an existing one. */
+  summaryCreated?: boolean
   reviewId?: number
   /** The review event posted. */
   event?: "COMMENT" | "REQUEST_CHANGES"
@@ -102,7 +106,8 @@ export interface PostResult {
    *  (the summary comment was updated). */
   reviewSkipped?: boolean
   /** True when a clean run under `silentWhenClean` posted no review (and no
-   *  summary, unless one from an earlier run needed replacing). Implies `reviewSkipped`. */
+   *  summary, unless one from an earlier run needed replacing, or the run created its project's
+   *  first summary next to an older release's bare-marker summary). Implies `reviewSkipped`. */
   silent?: boolean
   /** True when this tool's own latest decisive review on the PR requested
    *  changes, so that request still stands; the summary says so. */
@@ -287,6 +292,8 @@ const BLOCK_MAY_STAND =
   "A request for changes carrying this tool's marker, from an account this run cannot confirm as its own, is in place on this pull request; " +
   "if this tool posted it, it still stands. This tool never dismisses or replaces a review. " +
   "Set `ALTIMATE_REVIEW_BOT_LOGIN` to the account this tool posts as; a maintainer can dismiss the request once the findings are resolved."
+export const OLDER_SUMMARY_NOTE =
+  "A summary above from a previous version of this tool may be outdated for this project; it can be deleted once each project has posted its own summary."
 const REVIEWS_UNREAD =
   "Earlier reviews on this PR could not be read, so an earlier request for changes from this tool may still be in place. " +
   "A maintainer can dismiss it once the findings are resolved."
@@ -344,7 +351,14 @@ export async function postGitHubReview(
   // then names the account. With no marker comment at all there is no summary
   // to adopt, so `/user` is not read and the account is learned from the
   // summary this run writes.
-  const markers = existing.filter((c) => c.body?.includes(REVIEW_MARKER))
+  // Every summary of this tool counts toward learning the account; only one keyed on this
+  // run's project is adopted and updated, so each dbt project reviewed on its own keeps its own
+  // summary. A root or `--all-projects` run falls back to an older release's bare summary, which
+  // its first write rekeys; a subproject run never takes one over.
+  const project = summaryProject(env)
+  const markers = existing.filter((c) => markerProject(c.body) !== undefined)
+  const legacy = markers.filter((c) => markerProject(c.body) === LEGACY_SUMMARY)
+  const sameProject = [...markers.filter((c) => markerProject(c.body) === project), ...(project === "" ? legacy : [])]
   let selfLogin = target.botLogin
   // The Actions fallback is a guess: an app token in Actions posts as the app, not as
   // `github-actions[bot]`.
@@ -380,6 +394,8 @@ export async function postGitHubReview(
           : undefined
   // Lead findings this run posted as a reply in an earlier comment's thread, mapped to that thread's lines.
   const threadRange = new Map<string, ThreadRange>()
+  // Set below, once the run's own summaries are known; `render(true)` is "" either way.
+  let olderSummary = false
   const render = (
     allowSilent: boolean,
     extra: { commentable?: typeof commentable; inline?: boolean; onPr?: Set<string> } = {},
@@ -393,18 +409,33 @@ export async function postGitHubReview(
       allowSilent,
       priorBlockNote: priorBlockNote(),
       threadRange: new Map([...own.ranges, ...threadRange]),
+      olderSummaryNote: olderSummary ? OLDER_SUMMARY_NOTE : undefined,
     })
   // Silent only when nothing of ours can be standing: with an unknown account
   // and a marked review on the PR, the run posts so the account becomes known.
   const ownUnknown = !selfLogin && reviews.some((r) => BOT_REVIEW_RE.test(r.body ?? ""))
   // 3. Upsert the summary comment. A silent clean run still overwrites an
   //    earlier summary so it does not keep showing findings that are gone.
-  const candidates = selfLogin ? markers.filter((c) => c.user?.login === selfLogin) : []
+  const candidates = selfLogin ? sameProject.filter((c) => c.user?.login === selfLogin) : []
   // A guessed account that owns none of the marked summaries: one of them may be this tool's
   // under its real account, so a clean run writes a new summary instead of leaving it standing.
-  const guessMissed = loginGuessed && markers.length > 0 && candidates.length === 0
+  // For a subproject an older release's bare summary from another account counts too, though
+  // it is never adopted.
+  const mayBeOurs = project === "" ? sameProject : [...sameProject, ...legacy.filter((c) => c.user?.login !== selfLogin)]
+  const guessMissed = loginGuessed && mayBeOurs.length > 0 && candidates.length === 0
   const silent =
     render(true) === "" && !own.blockStands && !ownUnknown && !reviewsUnread && !blockMayStand && !guessMissed
+  // Earlier versions wrote every summary under the bare marker, which this one never writes: a
+  // bare summary is an older release's, maybe for this subproject, and is not adopted here. A
+  // subproject run that creates its first summary next to one says the older summary may be
+  // stale; a clean run writes that summary (no review) for the note alone. The older one is not
+  // touched: another project may own it. Under a guessed account any bare summary may be this
+  // tool's under its real account.
+  olderSummary =
+    project !== "" &&
+    candidates.length === 0 &&
+    !!selfLogin &&
+    legacy.some((c) => loginGuessed || c.user?.login === selfLogin)
   // Until this run's inline comments have landed, the summary carries their findings in full:
   // pointers only for comments already on the PR. Switched to pointers once the review lands.
   const firstPass = () => render(false, { onPr: new Set(own.posted) })
@@ -427,7 +458,10 @@ export async function postGitHubReview(
             if (status !== 403 && status !== 404) throw e
           }
         }
-        upserted ??= await octo.rest.issues.createComment({ owner, repo, issue_number: prNumber, body })
+        if (!upserted) {
+          upserted = await octo.rest.issues.createComment({ owner, repo, issue_number: prNumber, body })
+          result.summaryCreated = true
+        }
       }
     } catch (e) {
       throw new Error(postFailure("issues.upsertComment", e))
@@ -437,12 +471,15 @@ export async function postGitHubReview(
     // An unknown or guessed account is replaced by the author of the summary this run wrote.
     if (!selfLogin || loginGuessed) botLogin = upserted.data.user?.login ?? botLogin
   }
-  if (!silent || candidates.length) await writeSummary(summary)
+  if (!silent || candidates.length || olderSummary) await writeSummary(summary)
   if (botLogin && botLogin !== selfLogin) {
     // The account became known (or the guess was corrected) from the comment this run wrote:
     // read what it already has on the PR, and re-render the summary if that changes it. That
     // second write failing does not stop the review: the first summary stands.
     own = ownState(botLogin, reviewComments, reviews)
+    // An account unknown until now may own an older bare summary: the same rule as above.
+    if (!selfLogin)
+      olderSummary = project !== "" && candidates.length === 0 && legacy.some((c) => c.user?.login === botLogin)
     const again = firstPass()
     if (again !== summary) {
       try {

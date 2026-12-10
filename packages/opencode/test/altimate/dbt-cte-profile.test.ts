@@ -513,6 +513,54 @@ describe("dbt_cte_profile run", () => {
   })
 })
 
+/** dbt-integration's message for every dbt command of a Fusion adapter that found no dbt 2.x binary. */
+const FUSION_NOT_FOUND =
+  "dbt Fusion was not found. None of these report a dbt 2.x version: /venv/bin/dbt, /home/u/.local/bin/dbt, dbt. Install dbt Fusion (https://docs.getdbt.com/docs/fusion/install-fusion), or put its dbt on PATH, then reload the window."
+
+describe("dbt_cte_profile without dbt Fusion", () => {
+  /** An adapter in `dbtIntegration` mode whose Fusion integration found (`missing: false`) or didn't find a binary, and whose query fails with `error`. */
+  function useFailingAdapter(dbtIntegration: string, missing: boolean, error: string) {
+    dbtAdapterInternals.readConfig = async () => ({ projectRoot: project, pythonPath: "/venv/bin/python", dbtIntegration, queryLimit: 500 })
+    dbtAdapterInternals.create = async () => ({
+      isInitialized: () => true,
+      dispose: async () => {},
+      getTargetPath: () => undefined,
+      currentIntegration: { fusionBinaryMissing: () => missing },
+      immediatelyExecuteSQLWithLimit: async () => {
+        throw new Error(error)
+      },
+    })
+  }
+
+  test("in Fusion mode, a count that fails for want of dbt Fusion says what Fusion needs and to run altimate-dbt doctor", async () => {
+    useFailingAdapter("fusion", true, FUSION_NOT_FOUND)
+    const result = await (await initTool(DbtCteProfileTool)).execute({ model: "customers", cte: "orders" }, ctx)
+    const output =
+      "The count query for orders failed: dbt Fusion was not found. dbt runs as dbt Fusion, which needs no Python but a dbt whose `--version` reports 2.x next to /venv/bin/python, in ~/.local/bin or on PATH. Run `altimate-dbt doctor` to check for one, install dbt Fusion, or set dbtIntegration to core in ~/.altimate-code/dbt.json, then start a new session, or run `altimate-code tool daemon stop` for the `tool run` daemon"
+    expect(result).toMatchObject({ title: "dbt_cte_profile: query failed", output })
+    expect(result.metadata).toEqual({ success: false, error: output, model: "customers", cte: "orders", truncated: false })
+    expect(result.output).not.toContain("reload the window")
+  })
+
+  test("outside Fusion mode, a failed count keeps dbt's own message", async () => {
+    for (const dbtIntegration of ["core", "corecommand", "cloud"]) {
+      resetDbtAdapter()
+      // Even an integration that says a Fusion binary is missing: only Fusion mode's fix is the one given.
+      useFailingAdapter(dbtIntegration, true, "Object 'STG_ORDERS' does not exist")
+      const result = await (await initTool(DbtCteProfileTool)).execute({ model: "customers", cte: "orders" }, ctx)
+      expect(result.title).toBe("dbt_cte_profile: query failed")
+      expect(result.output).toBe("The count query for orders failed: Object 'STG_ORDERS' does not exist")
+    }
+  })
+
+  test("in Fusion mode with dbt Fusion found, a failed count keeps dbt's own message", async () => {
+    useFailingAdapter("fusion", false, "dbt1501: Failed to resolve ref('stg_orders')")
+    const result = await (await initTool(DbtCteProfileTool)).execute({ model: "customers", cte: "orders" }, ctx)
+    expect(result.output).toBe("The count query for orders failed: dbt1501: Failed to resolve ref('stg_orders')")
+    expect(result.output).not.toContain("altimate-dbt doctor")
+  })
+})
+
 /** What dbt writes for one `dbt show --inline`: its start, and the execute step's span. */
 function runResults(opts: { started: Date; executeMs: number; compiled: string; which?: string }) {
   const iso = (d: Date) => d.toISOString().replace("Z", "123Z")

@@ -148,7 +148,7 @@ function stubModel(opts: { finder?: FinderMode; verifier?: VerifierMode; noModel
   else spyOn(Provider, "defaultModel").mockResolvedValue({ providerID: "fake", modelID: "m" } as any)
   spyOn(Provider, "getModel").mockResolvedValue(FAKE_MODEL)
   spyOn(LLM, "stream").mockImplementation(async (input: any) => {
-    const text = JSON.stringify({ system: input.system, messages: input.messages })
+    const text = JSON.stringify({ system: [input.agent?.prompt, ...(input.system ?? [])], messages: input.messages })
     if (input.agent?.name === "dbt-ai-verifier") {
       cap.verifier.push(text)
       if (opts.verifier === "hang") return hung()

@@ -14,6 +14,8 @@ let openCalledWith: string | undefined
 let openDeferred: Deferred.Deferred<string> | undefined
 // altimate_change start — token exchanges the transport performed
 let tokenExchanges = 0
+// Exit code the launcher already has when open() resolves (Windows: open waits for PowerShell to close)
+let openExitCode: number | null = null
 // altimate_change end
 
 void mock.module("open", () => ({
@@ -23,6 +25,9 @@ void mock.module("open", () => ({
 
     // Return a mock subprocess that emits an error if openShouldFail is true
     const subprocess = new EventEmitter()
+    // altimate_change start — see openExitCode
+    Object.assign(subprocess, { exitCode: openExitCode })
+    // altimate_change end
     if (openShouldFail) {
       // Emit error asynchronously like a real subprocess would
       setTimeout(() => {
@@ -123,6 +128,7 @@ beforeEach(() => {
   transportCalls.length = 0
   // altimate_change start — see tokenExchanges
   tokenExchanges = 0
+  openExitCode = null
   // altimate_change end
 })
 
@@ -210,6 +216,29 @@ mcpTest.instance(
     }),
   { config: config("test-oauth-server") },
 )
+
+// altimate_change start — Windows: open() resolves after the launcher closed, so no "exit" event follows
+mcpTest.instance(
+  "BrowserOpenFailed event is published when the launcher already exited non-zero",
+  () =>
+    Effect.gen(function* () {
+      yield* withCallbackStop
+      openExitCode = 1
+
+      const event = yield* trackBrowserOpenFailed
+      yield* authenticateScoped("test-oauth-server-exited")
+
+      const failure = yield* awaitWithTimeout(
+        Deferred.await(event),
+        "Timed out waiting for BrowserOpenFailed event",
+        "5 seconds",
+      )
+
+      expect(failure.mcpName).toBe("test-oauth-server-exited")
+    }),
+  { config: config("test-oauth-server-exited") },
+)
+// altimate_change end
 
 mcpTest.instance(
   "BrowserOpenFailed event is NOT published when open() succeeds",

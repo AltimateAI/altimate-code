@@ -56,6 +56,13 @@ process.env["ALTIMATE_CODE_DISABLE_OS_CREDENTIAL_STORE"] = "1"
 // out. Tests that check the install itself clear this and inject an installer.
 process.env["ALTIMATE_DISABLE_DEPENDENCY_INSTALL"] = "1"
 // altimate_change end
+// altimate_change start — telemetry honours `DO_NOT_TRACK`, which some shells export everywhere, and
+// `OPENCODE_DISABLE_TELEMETRY`. Clear both so the tests that expect telemetry on still run there;
+// opt-out tests set them themselves.
+delete process.env["DO_NOT_TRACK"]
+delete process.env["OPENCODE_DISABLE_TELEMETRY"]
+delete process.env["ALTIMATE_CLI_DISABLE_TELEMETRY"]
+// altimate_change end
 
 // Set test home directory to isolate tests from user's actual home directory
 // This prevents tests from picking up real user configs/skills from ~/.claude/skills
