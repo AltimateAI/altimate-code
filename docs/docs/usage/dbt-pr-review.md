@@ -1145,11 +1145,16 @@ is shown. The default tiers are `DEFAULT_RULE_TIERS` in
 
 Notes on a few rules:
 
-- `altimate-core.check:validate`: with a schema built from the manifest (no
-  `catalog.json`), a missing column is reported when every relation the model
-  reads has columns documented in yml (as before). A relation with no documented
-  columns is not reported as missing; the model is listed as not fully verified
-  (*column references were not checked*). Planner errors that describe the query
+- `altimate-core.check:validate`: with `catalog.json`, its columns decide
+  whether a column exists. Without it (a schema built from the manifest), yml may
+  document only some of a relation's columns, so a missing column is judged
+  against each upstream model's output columns, read from its compiled SQL in the
+  manifest (else its raw SQL), and is reported when every relation the model
+  reads has such a list. A relation whose full column list is not known (a
+  source, seed or snapshot, a `select *` over a table, a model whose SELECT list
+  cannot be read, or no documented columns at all) is not reported as missing;
+  the model is listed as not fully verified (*column references were not
+  checked*). Planner errors that describe the query
   (a column missing from `GROUP BY`, `UNION` branches with different column
   counts, a type mismatch) are warnings, as before, including a type error over
   a yml column documented without `data_type` (the review types such a column

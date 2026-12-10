@@ -1,0 +1,227 @@
+import { afterEach, beforeAll, describe, expect, spyOn, test } from "bun:test"
+import { writeFileSync } from "node:fs"
+import path from "node:path"
+import { createDispatcherRunner } from "../../src/altimate/review/runner"
+import { registerAll } from "../../src/altimate/native/altimate-core"
+import { Dispatcher } from "../../src/altimate/native"
+import { runReview, UNRESOLVED_COLUMNS_REASON } from "../../src/altimate/review/orchestrate"
+import { DEFAULT_REVIEW_CONFIG } from "../../src/altimate/review/config"
+import { DEFAULT_RUBRIC } from "../../src/altimate/review/rubric"
+import { tmpdir } from "../fixture/fixture"
+
+// "Column not found" against an upstream model whose yml documents only some of
+// its columns, with the real engine. Without catalog.json the column lists come
+// from each upstream model's SQL; yml alone never counts as complete.
+
+const STG_SQL = "select id as order_id, user_id as customer_id, status from analytics.raw_shop.orders"
+const STG_RAW = "select id as order_id, user_id as customer_id, status from {{ source('shop', 'orders') }}"
+const STAR_SQL = "select * from analytics.raw_shop.orders"
+const ALL_DOCS = ["order_id", "customer_id", "status"]
+const CATALOG = {
+  tables: {
+    "analytics.dbt.stg_orders": {
+      columns: ["order_id", "customer_id", "status"].map((name) => ({ name, type: "integer" })),
+    },
+  },
+  version: "1",
+}
+
+interface Upstream {
+  /** yml-documented columns. */
+  docs: string[]
+  compiled?: string
+  raw?: string
+  /** Read through `source()` instead of `ref()`. */
+  source?: boolean
+}
+
+function writeManifest(dir: string, up: Upstream): string {
+  const columns = Object.fromEntries(up.docs.map((name) => [name, { name, data_type: "integer" }]))
+  const manifestPath = path.join(dir, "manifest.json")
+  const stg = up.source
+    ? {}
+    : {
+        "model.demo.stg_orders": {
+          resource_type: "model",
+          name: "stg_orders",
+          schema: "dbt",
+          database: "analytics",
+          language: "sql",
+          depends_on: { nodes: [] },
+          columns,
+          ...(up.raw ? { raw_code: up.raw } : {}),
+          ...(up.compiled ? { compiled_code: up.compiled } : {}),
+        },
+      }
+  const sources = up.source
+    ? {
+        "source.demo.shop.stg_orders": {
+          resource_type: "source",
+          name: "stg_orders",
+          source_name: "shop",
+          schema: "dbt",
+          database: "analytics",
+          columns,
+        },
+      }
+    : {}
+  writeFileSync(manifestPath, JSON.stringify({ metadata: { adapter_type: "duckdb" }, nodes: stg, sources }))
+  return manifestPath
+}
+
+const childSql = (col: string) => `select o.order_id, o.${col} from analytics.dbt.stg_orders as o`
+
+beforeAll(() => {
+  process.env.ALTIMATE_TELEMETRY_DISABLED = "true"
+  registerAll()
+})
+
+let spy: ReturnType<typeof spyOn> | undefined
+afterEach(() => {
+  spy?.mockRestore()
+  spy = undefined
+})
+
+describe("validate: missing columns against partially documented upstream models", () => {
+  const cases: Array<{
+    name: string
+    up: Upstream
+    catalog?: boolean
+    column: string
+    reported: boolean
+    unresolved?: boolean
+  }> = [
+    {
+      name: "complete docs, a column the upstream lacks: reported",
+      up: { docs: ALL_DOCS, compiled: STG_SQL },
+      column: "nope",
+      reported: true,
+    },
+    {
+      name: "partial docs, an undocumented column the upstream selects: not reported",
+      up: { docs: ["order_id"], compiled: STG_SQL },
+      column: "customer_id",
+      reported: false,
+    },
+    {
+      name: "partial docs, a column absent from the upstream SQL: reported",
+      up: { docs: ["order_id"], compiled: STG_SQL },
+      column: "nope",
+      reported: true,
+    },
+    {
+      name: "partial docs, read from the raw SQL when nothing is compiled: not reported",
+      up: { docs: ["order_id"], raw: STG_RAW },
+      column: "customer_id",
+      reported: false,
+    },
+    {
+      name: "partial docs, raw SQL, a column absent from it: reported",
+      up: { docs: ["order_id"], raw: STG_RAW },
+      column: "nope",
+      reported: true,
+    },
+    {
+      name: "catalog overrides partial docs: an undocumented column is not reported",
+      up: { docs: ["order_id"] },
+      catalog: true,
+      column: "customer_id",
+      reported: false,
+    },
+    {
+      name: "catalog: a column absent from it is reported",
+      up: { docs: ["order_id"] },
+      catalog: true,
+      column: "nope",
+      reported: true,
+    },
+    {
+      name: "upstream `select *` over a source: not reported, columns not checked",
+      up: { docs: ["order_id"], compiled: STAR_SQL },
+      column: "customer_id",
+      reported: false,
+      unresolved: true,
+    },
+    {
+      name: "upstream with no SQL in the manifest: not reported, columns not checked",
+      up: { docs: ["order_id"] },
+      column: "nope",
+      reported: false,
+      unresolved: true,
+    },
+    {
+      name: "a source documented in part: not reported, columns not checked",
+      up: { docs: ["order_id"], source: true },
+      column: "customer_id",
+      reported: false,
+      unresolved: true,
+    },
+  ]
+  for (const c of cases)
+    test(c.name, async () => {
+      await using tmp = await tmpdir()
+      const runner = createDispatcherRunner({
+        manifestPath: writeManifest(tmp.path, c.up),
+        ...(c.catalog ? { schemaContext: CATALOG } : {}),
+      })
+      const res = await runner.check(childSql(c.column), "duckdb")
+      const validate = (res.issues ?? []).filter((i) => i.rule === "validate").map((i) => i.message)
+      expect(validate).toEqual(c.reported ? [`Column '${c.column}' not found in table 'o'`] : [])
+      expect(!!res.unresolvedColumns).toBe(!!c.unresolved)
+      expect(res.faulted).toBeUndefined()
+      expect(runner.failures?.()).toEqual([])
+    })
+
+  test("a failed second check is an engine error and leaves the columns unchecked", async () => {
+    await using tmp = await tmpdir()
+    const real = Dispatcher.call
+    let calls = 0
+    spy = spyOn(Dispatcher, "call").mockImplementation((async (method: string, params: any, ctx: any) => {
+      if (method === "altimate_core.check" && ++calls === 2) throw new Error("engine exploded")
+      return real(method as any, params, ctx)
+    }) as any)
+    const runner = createDispatcherRunner({
+      manifestPath: writeManifest(tmp.path, { docs: ["order_id"], compiled: STG_SQL }),
+    })
+    const res = await runner.check(childSql("customer_id"), "duckdb")
+    expect(calls).toBe(2)
+    expect((res.issues ?? []).filter((i) => i.rule === "validate")).toEqual([])
+    expect(res.unresolvedColumns).toBe(true)
+    expect(res.faulted).toBe(true)
+    expect(runner.failures?.().map((f) => f.method)).toEqual(["check"])
+  })
+})
+
+describe("review of a model reading a partially documented upstream", () => {
+  const FCT = "select o.order_id, o.customer_id from analytics.dbt.stg_orders as o\n"
+  const review = async (up: Upstream) => {
+    await using tmp = await tmpdir()
+    return await runReview({
+      changedFiles: [{ path: "models/marts/fct_orders.sql", status: "added", diff: "@@ -0,0 +1 @@\n+" + FCT }],
+      config: { ...structuredClone(DEFAULT_REVIEW_CONFIG), dialect: "duckdb", ai: false },
+      rubric: DEFAULT_RUBRIC,
+      mode: "gate",
+      runner: createDispatcherRunner({ manifestPath: writeManifest(tmp.path, up) }),
+      getContent: async (_p: string, side: "old" | "new") => (side === "new" ? FCT : undefined),
+      getCompiled: async (_p: string, side: "old" | "new") => (side === "new" ? FCT : undefined),
+      isDisabledModel: () => false,
+      generatedAt: "2026-12-10T00:00:00Z",
+      dialectKnown: true,
+      aiDisabledReason: "disabled by --no-ai",
+    } as any)
+  }
+
+  test("an undocumented column the upstream selects is no finding", async () => {
+    const env = await review({ docs: ["order_id"], compiled: STG_SQL })
+    expect(env.findings.filter((f) => f.title === "fct_orders: validate")).toEqual([])
+    expect(env.scope?.unverified ?? []).toEqual([])
+  })
+
+  test("an upstream whose columns are not known lists the model as not fully verified", async () => {
+    const env = await review({ docs: ["order_id"], compiled: STAR_SQL })
+    expect(env.findings.filter((f) => f.title === "fct_orders: validate")).toEqual([])
+    expect(
+      (env.scope?.unverified ?? []).filter((u: any) => u.reason === UNRESOLVED_COLUMNS_REASON).map((u: any) => u.path),
+    ).toEqual(["models/marts/fct_orders.sql"])
+  })
+})

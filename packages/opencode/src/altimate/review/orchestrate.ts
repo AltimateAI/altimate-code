@@ -915,7 +915,7 @@ function maskedAiFinding(f: Finding): Finding {
 // `unbalanced_quote` is kept: an unterminated literal is certain, not a parser gap.
 const INJECTION_RULE = /injection/
 export const UNRESOLVED_COLUMNS_REASON =
-  "column references were not checked: a relation this model reads has no columns documented in yml"
+  "column references were not checked: a relation this model reads has no complete column list (no catalog.json, and its columns could not be read from its SQL)"
 const SYNTAX_MESSAGE = /^syntax error|\bsql parser error\b|\b(parse|syntax) error at line \d|\btokeni[sz]ation error\b|\bfailed to parse\b/i
 const ENGINE_GAP_MESSAGE = /^this feature is not implemented\b/i
 async function lexicalLane(file: ChangedFile & { kind: string }, runner: ReviewRunner): Promise<Finding[]> {
@@ -1062,7 +1062,7 @@ async function columnBreakageLane(
  * for names: the engine leaves out outputs with no source column (`count(*)`,
  * literals) and columns of tables it has no schema for.
  */
-function outputColumns(sql: string): Set<string> | undefined {
+export function outputColumns(sql: string): Set<string> | undefined {
   const columns = finalOutputs(sql).columns
   if (!columns?.length || columns.some((c) => !c)) return undefined
   return new Set(columns.map((c) => c!.toLowerCase()))
@@ -1120,7 +1120,7 @@ const GLUE = /[\w"`$]/
  * - anything `finalOutputs` cannot name completely, which includes two
  *   top-level SELECTs with no set operator joining them.
  */
-function rawOutputColumns(sql: string): Set<string> | undefined {
+export function rawOutputColumns(sql: string): Set<string> | undefined {
   const parts = sql
     .replace(/\{#[\s\S]*?#\}/g, (m) => m.replace(/[^\n]/g, " "))
     // An expression glued to a name stays part of that name, so the name
