@@ -164,6 +164,14 @@ export const GATE_PAIRS: GatePair[] = [
     main: "REQUEST_CHANGES",
     branch: "REQUEST_CHANGES",
   },
+  {
+    id: "column typo, upstream fully documented but `select *` over a source",
+    base: { ...common, "models/staging/stg_orders.sql": "select * from {{ source('shop', 'orders') }}\n", "models/marts/r0.sql": MART(0) },
+    head: { "models/marts/r0.sql": MART(0).replace("max(status)", "max(statsu)") },
+    main: "COMMENT",
+    branch: "APPROVE",
+    why: "without catalog.json, yml alone is not a complete column list and `select *` names none: column references are listed as not checked",
+  },
 ]
 
 /** dbt-like compile of the pairs' Jinja (refs and sources to Snowflake relations). */

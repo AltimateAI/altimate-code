@@ -494,7 +494,9 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
    * is known (`columnSchema`): the query is checked again with only those
    * relations. A query that reads any other relation (yml may document only
    * some of its columns) is not checked: `errors` is undefined and the check
-   * abstains. Otherwise that run's missing columns are the errors. A failed
+   * abstains, as it does when that run stops on any other error before
+   * reporting a missing column. Otherwise that run's missing columns are the
+   * errors. A failed
    * run is recorded like any engine failure and also leaves columns unchecked.
    */
   async function judgeColumns(sql: string, dialect?: string, baseSql?: string): Promise<{ errors?: any[]; faulted?: boolean }> {
@@ -508,7 +510,11 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
       })
       const errors = asArray((res.data as any)?.validation?.errors)
       if (errors.some((e: any) => existenceKind(e) === "table")) return {}
-      return { errors: errors.filter((e: any) => existenceKind(e) === "column") }
+      const columns = errors.filter((e: any) => existenceKind(e) === "column")
+      // Columns read from SQL carry no type, so a planner error (`sum` over
+      // text) can stop the run before it checks columns: undecided.
+      if (!columns.length && errors.length) return {}
+      return { errors: columns }
     } catch (err) {
       fail("check", err)
       return err instanceof CoreParseError ? {} : { faulted: true }

@@ -915,7 +915,7 @@ function maskedAiFinding(f: Finding): Finding {
 // `unbalanced_quote` is kept: an unterminated literal is certain, not a parser gap.
 const INJECTION_RULE = /injection/
 export const UNRESOLVED_COLUMNS_REASON =
-  "column references were not checked: a relation this model reads has no complete column list (no catalog.json, and its columns could not be read from its SQL)"
+  "column references were not checked: a relation this model reads has no complete column list without a catalog.json"
 const SYNTAX_MESSAGE = /^syntax error|\bsql parser error\b|\b(parse|syntax) error at line \d|\btokeni[sz]ation error\b|\bfailed to parse\b/i
 const ENGINE_GAP_MESSAGE = /^this feature is not implemented\b/i
 async function lexicalLane(file: ChangedFile & { kind: string }, runner: ReviewRunner): Promise<Finding[]> {

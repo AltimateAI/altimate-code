@@ -8,6 +8,9 @@ import { runReview, UNRESOLVED_COLUMNS_REASON } from "../../src/altimate/review/
 import { DEFAULT_REVIEW_CONFIG } from "../../src/altimate/review/config"
 import { DEFAULT_RUBRIC } from "../../src/altimate/review/rubric"
 import { tmpdir } from "../fixture/fixture"
+import { reviewPair } from "./fixtures/review-gate-pairs"
+
+const ROOT = path.resolve(import.meta.dir, "../..")
 
 // "Column not found" against an upstream model whose yml documents only some of
 // its columns, with the real engine. Without catalog.json the column lists come
@@ -190,6 +193,68 @@ describe("validate: missing columns against partially documented upstream models
     expect(res.faulted).toBe(true)
     expect(runner.failures?.().map((f) => f.method)).toEqual(["check"])
   })
+})
+
+describe("validate: a planner error over a column read from SQL", () => {
+  // `amount` is selected by the upstream but not documented, so the second check
+  // types it as text: `sum(amount)` can stop that run before it checks columns.
+  const STG_AMOUNT = "select id as order_id, user_id as customer_id, status, amount from analytics.raw_shop.orders"
+  const DOCS = ["order_id", "customer_id", "status"]
+  const check = async (sql: string) => {
+    await using tmp = await tmpdir()
+    const runner = createDispatcherRunner({
+      manifestPath: writeManifest(tmp.path, { docs: DOCS, compiled: STG_AMOUNT }),
+    })
+    const res = await runner.check(sql, "duckdb")
+    expect(res.faulted).toBeUndefined()
+    expect(runner.failures?.()).toEqual([])
+    return {
+      validate: (res.issues ?? []).filter((i) => i.rule === "validate").map((i) => i.message),
+      unresolved: !!res.unresolvedColumns,
+    }
+  }
+
+  test("a typo after a sum in a CTE is listed as not checked, never clean", async () => {
+    const res = await check(
+      "with a as (select customer_id, sum(amount) as rev from analytics.dbt.stg_orders group by 1) select a.customer_id, a.revv from a",
+    )
+    expect(res).toEqual({ validate: [], unresolved: true })
+  })
+
+  test("a typo with no planner error is still reported", async () => {
+    expect(await check("select o.customer_id, o.statsu from analytics.dbt.stg_orders o")).toEqual({
+      validate: ["Column 'statsu' not found in table 'o'"],
+      unresolved: false,
+    })
+  })
+
+  test("a typo next to arithmetic or a sum over the untyped column is reported or listed, never clean", async () => {
+    for (const sql of [
+      "select o.customer_id, sum(o.amount) as rev, max(o.statsu) as s from analytics.dbt.stg_orders o group by o.customer_id",
+      "select o.customer_id, max(o.statsu) as s, sum(o.amount) as rev from analytics.dbt.stg_orders o group by o.customer_id",
+      "select o.amount + 1 as a1, o.statsu from analytics.dbt.stg_orders o",
+    ]) {
+      const res = await check(sql)
+      expect([sql, res.validate.length > 0 || res.unresolved]).toEqual([sql, true])
+    }
+  })
+
+  test("end to end: the model is listed as not fully verified instead of passing clean", async () => {
+    const STG =
+      "select\n    id as order_id,\n    user_id as customer_id,\n    status,\n    amount\nfrom {{ source('shop', 'orders') }}\n"
+    const YML =
+      "version: 2\nmodels:\n  - name: stg_orders\n    columns:\n      - name: order_id\n        data_type: integer\n      - name: customer_id\n        data_type: integer\n      - name: status\n        data_type: varchar\n"
+    const MART = (c: string) =>
+      `{{ config(materialized='table') }}\n\nwith rev as (\n    select customer_id, sum(amount) as revenue\n    from {{ ref('stg_orders') }}\n    group by customer_id\n)\nselect\n    customer_id,\n    ${c}\nfrom rev\n`
+    const { env } = await reviewPair(ROOT, {
+      base: { "models/staging/stg_orders.sql": STG, "models/schema.yml": YML, "models/marts/r0.sql": MART("revenue") },
+      head: { "models/marts/r0.sql": MART("revenu") },
+    })
+    expect(
+      (env.scope?.unverified ?? []).filter((u: any) => u.reason === UNRESOLVED_COLUMNS_REASON).map((u: any) => u.path),
+    ).toEqual(["models/marts/r0.sql"])
+    expect(env.engineErrors ?? []).toEqual([])
+  }, 60_000)
 })
 
 describe("review of a model reading a partially documented upstream", () => {

@@ -1149,12 +1149,16 @@ Notes on a few rules:
   whether a column exists. Without it (a schema built from the manifest), yml may
   document only some of a relation's columns, so a missing column is judged
   against each upstream model's output columns, read from its compiled SQL in the
-  manifest (else its raw SQL), and is reported when every relation the model
-  reads has such a list. A relation whose full column list is not known (a
-  source, seed or snapshot, a `select *` over a table, a model whose SELECT list
-  cannot be read, or no documented columns at all) is not reported as missing;
-  the model is listed as not fully verified (*column references were not
-  checked*). Planner errors that describe the query
+  manifest (else its raw SQL), and is reported only when every relation the
+  model reads has such a list. When the query reads any relation whose columns
+  cannot be read from its SQL (a source, seed or snapshot, a `select *` over a
+  table or source, a star macro such as `dbt_utils.star`, a SELECT list the
+  parser cannot name), or a model with no documented columns, even a typo
+  against another, readable model is not reported: the model is listed as not
+  fully verified (*column references were not checked*), as it is when that
+  check stops on a planner error (columns read from SQL have no type) before it
+  reaches the columns. Generate `catalog.json` to have these checked. Planner
+  errors that describe the query
   (a column missing from `GROUP BY`, `UNION` branches with different column
   counts, a type mismatch) are warnings, as before, including a type error over
   a yml column documented without `data_type` (the review types such a column
