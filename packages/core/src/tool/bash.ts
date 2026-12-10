@@ -1,6 +1,7 @@
 export * as BashTool from "./bash"
 
 import path from "path"
+import { Hosted } from "../flag/hosted"
 import { ToolFailure } from "@opencode-ai/llm"
 import { Duration, Effect, Layer, Schema } from "effect"
 import { ChildProcess } from "effect/unstable/process"
@@ -159,6 +160,7 @@ export const layer = Layer.effectDiscard(
               const command = ChildProcess.make(input.command, [], {
                 cwd: target.canonical,
                 shell,
+                ...(Hosted.enabled() ? { env: Hosted.toolEnv(), extendEnv: false } : {}),
                 stdin: "ignore",
                 detached: process.platform !== "win32",
                 forceKillAfter: Duration.seconds(3),

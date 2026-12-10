@@ -59,6 +59,9 @@ Bun.$ = function mockedShell(strings: TemplateStringsArray, ...values: any[]) {
   const stderrBuf = Buffer.from("")
 
   const chainable = {
+    env() {
+      return chainable
+    },
     quiet() {
       return chainable
     },

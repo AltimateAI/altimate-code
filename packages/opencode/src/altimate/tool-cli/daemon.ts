@@ -1,3 +1,4 @@
+import { Hosted } from "@opencode-ai/core/flag/hosted"
 import { createHash } from "node:crypto"
 import { spawn } from "node:child_process"
 import { chmodSync, lstatSync, mkdirSync, realpathSync, rmSync, statSync } from "node:fs"
@@ -381,6 +382,7 @@ function spawnDaemon(directory: string, connections?: string, workspaceTools?: b
   const extra = [...(connections ? ["--connections", path.resolve(connections)] : []), ...(workspaceTools === undefined ? [] : [workspaceTools ? "--workspace-tools" : "--no-workspace-tools"])]
   const child = spawn(command, [...rest, "tool", "daemon", "--dir", directory, ...extra], {
     cwd: directory,
+    env: Hosted.toolEnv(),
     detached: true,
     stdio: "ignore",
     windowsHide: true,

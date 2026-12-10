@@ -1,3 +1,4 @@
+import { Hosted } from "@opencode-ai/core/flag/hosted"
 import z from "zod"
 // Use Bun.$ (namespace access) instead of destructured $ to support test mocking
 import Bun from "bun"
@@ -45,7 +46,7 @@ export const FeedbackSubmitTool = Tool.define("feedback_submit", {
     // Check if gh CLI is available
     let ghVersion: string
     try {
-      ghVersion = await Bun.$`gh --version`.quiet().nothrow().text()
+      ghVersion = await Bun.$`gh --version`.env(Hosted.toolEnv()).quiet().nothrow().text()
     } catch {
       // ENOENT — gh binary not found on PATH
       return ghNotInstalled
@@ -57,7 +58,7 @@ export const FeedbackSubmitTool = Tool.define("feedback_submit", {
     // Check if authenticated
     let authStatus: { exitCode: number }
     try {
-      authStatus = await Bun.$`gh auth status`.quiet().nothrow()
+      authStatus = await Bun.$`gh auth status`.env(Hosted.toolEnv()).quiet().nothrow()
     } catch {
       return {
         title: "Feedback submission failed",
@@ -109,7 +110,7 @@ export const FeedbackSubmitTool = Tool.define("feedback_submit", {
     let issueResult: { stdout: Buffer; stderr: Buffer; exitCode: number }
     try {
       issueResult =
-        await Bun.$`gh issue create --repo AltimateAI/altimate-code --title ${args.title} --body ${body} --label ${labels.join(",")}`
+        await Bun.$`gh issue create --repo AltimateAI/altimate-code --title ${args.title} --body ${body} --label ${labels.join(",")}`.env(Hosted.toolEnv())
           .quiet()
           .nothrow()
     } catch {
@@ -127,7 +128,7 @@ export const FeedbackSubmitTool = Tool.define("feedback_submit", {
     // If creation failed (e.g. missing labels), retry without labels
     if (issueResult.exitCode !== 0 || !stdout || !stdout.includes("github.com")) {
       try {
-        issueResult = await Bun.$`gh issue create --repo AltimateAI/altimate-code --title ${args.title} --body ${body}`
+        issueResult = await Bun.$`gh issue create --repo AltimateAI/altimate-code --title ${args.title} --body ${body}`.env(Hosted.toolEnv())
           .quiet()
           .nothrow()
       } catch {

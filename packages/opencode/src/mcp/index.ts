@@ -1,3 +1,4 @@
+import { Hosted } from "@opencode-ai/core/flag/hosted"
 import path from "node:path"
 import { pathToFileURL } from "node:url"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
@@ -606,7 +607,7 @@ export const layer = Layer.effect(
         args,
         cwd,
         env: {
-          ...process.env,
+          ...Hosted.toolEnv(),
           // altimate_change start — brand: BUN_BE_BUN for altimate/altimate-code self-spawn
           ...(cmd === "opencode" || cmd === "altimate" || cmd === "altimate-code" ? { BUN_BE_BUN: "1" } : {}),
           // altimate_change end

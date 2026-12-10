@@ -112,3 +112,19 @@ The following return **404**, before their handlers run, on both legacy and appl
 - The catch-all web UI/upstream web-app proxy; unknown routes no longer reach `app.altimate.ai`.
 
 The API remains available, including health checks, sessions, prompts, permissions, and explicitly configured MCP servers. Keep the listener on localhost when only the runner should reach it; the profile does not change authentication or tool permissions.
+
+### Tool subprocess environment
+
+Hosted agent subprocesses receive only `PATH`, `HOME`, `LANG`, `LC_*`, `TZ`, `TMPDIR`, `TERM`, and `USER` from the server. This applies to bash, persistent shells, session shell commands, command-template expansion, and subprocess helpers used by tools. Filtering happens after plugin environment overrides are merged, and does not modify the server's environment or provider configuration.
+
+To pass additional non-secret variables, set an exact, comma-separated list before starting the server:
+
+```bash
+ALTIMATE_CODE_HOSTED=1 ALTIMATE_CODE_HOSTED_TOOL_ENV=BUILD_REGION,ASSET_HOST altimate-code serve
+```
+
+`OPENCODE_*`, `ALTIMATE_CLI_*`, and names containing `KEY`, `TOKEN`, `SECRET`, `PASSWORD`, or `CREDENTIAL` (case-insensitive) are always excluded, even when listed. Unlisted variables, including config paths/content and provider credentials, are excluded. Config-supplied provider API keys remain in server-side provider state; they are not exported to tool processes. Shells may add their own variables such as `PWD` and `SHLVL`.
+
+MCP stdio servers receive the filtered inherited environment plus their explicitly configured `mcp.<name>.environment` entries, which may include credentials needed by that server. Without hosted mode, environment inheritance is unchanged.
+
+This is an environment boundary, not filesystem isolation. Keep server credential/config files outside agent-accessible storage and use container/user permissions to protect them; passing `HOME` does not hide files within it.

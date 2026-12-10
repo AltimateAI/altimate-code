@@ -36,3 +36,28 @@ export function blocks(method: string, pathname: string): boolean {
 }
 
 export * as Hosted from "./hosted"
+
+const toolNames = new Set(["PATH", "HOME", "LANG", "TZ", "TMPDIR", "TERM", "USER"])
+
+/** Filter after merging overrides. The opt-in list belongs to the host, not plugin/child env.
+ * Credential names and server configuration cannot be opted in. Never mutate the host env. */
+export function toolEnv(source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  if (!enabled()) return source
+  const extra = new Set(
+    (process.env.ALTIMATE_CODE_HOSTED_TOOL_ENV ?? "")
+      .split(",")
+      .map((name) => name.trim())
+      .filter(Boolean),
+  )
+  return Object.fromEntries(
+    Array.from(new Set([...Object.keys(source), ...toolNames]), (name) => [name, source[name]] as const).filter(
+      ([name, value]) => {
+        if (value === undefined) return false
+        const upper = name.toUpperCase()
+        if (upper.startsWith("OPENCODE_") || upper.startsWith("ALTIMATE_CLI_")) return false
+        if (/(?:KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL)/.test(upper)) return false
+        return toolNames.has(name) || name.startsWith("LC_") || extra.has(name)
+      },
+    ),
+  )
+}

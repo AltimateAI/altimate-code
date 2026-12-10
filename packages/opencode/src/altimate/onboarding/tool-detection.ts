@@ -1,3 +1,4 @@
+import { Hosted } from "@opencode-ai/core/flag/hosted"
 import { execFile } from "node:child_process"
 // Direct cross-workspace import — `@altimateai/dbt-tools`'s `src/index.ts` is
 // a CLI entry (runs on import), so we bypass the package entrypoint and
@@ -142,7 +143,7 @@ function runDbtVia(
   args: string[],
 ): Promise<DbtVersionResult> {
   return new Promise((resolve) => {
-    execFile(cmd, args, { timeout: 5_000, env: env as NodeJS.ProcessEnv }, (error, stdout, stderr) => {
+    execFile(cmd, args, { timeout: 5_000, env: Hosted.toolEnv(env as NodeJS.ProcessEnv) }, (error, stdout, stderr) => {
       resolve({ ok: !error, stdout: stdout || "", stderr: stderr || (error ? String(error) : "") })
     })
   })

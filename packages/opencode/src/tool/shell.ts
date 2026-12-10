@@ -1,3 +1,4 @@
+import { Hosted } from "@opencode-ai/core/flag/hosted"
 import { Effect, Stream } from "effect"
 // altimate_change start — shared child-env hygiene with the bash tool
 import { stripHostMarkers, stripRunModeMarkers } from "./bash"
@@ -9,7 +10,7 @@ export function shellChildEnv(
   extra: Record<string, string | undefined>,
   base: Record<string, string | undefined> = process.env,
 ): Record<string, string | undefined> {
-  return stripRunModeMarkers(stripHostMarkers({ ...base, ...extra }))
+  return Hosted.toolEnv(stripRunModeMarkers(stripHostMarkers({ ...Hosted.toolEnv(base), ...extra })))
 }
 // altimate_change end
 import os from "os"
@@ -152,9 +153,10 @@ function home(text: string) {
 }
 
 function envValue(key: string) {
-  if (process.platform !== "win32") return process.env[key]
-  const name = Object.keys(process.env).find((item) => item.toLowerCase() === key.toLowerCase())
-  return name ? process.env[name] : undefined
+  const env = Hosted.toolEnv()
+  if (process.platform !== "win32") return env[key]
+  const name = Object.keys(env).find((item) => item.toLowerCase() === key.toLowerCase())
+  return name ? env[name] : undefined
 }
 
 function auto(key: string, cwd: string, shell: string) {
@@ -314,6 +316,7 @@ function cmd(shell: string, command: string, cwd: string, env: NodeJS.ProcessEnv
     return ChildProcess.make(shell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command], {
       cwd,
       env,
+      extendEnv: !Hosted.enabled(),
       stdin: "ignore",
       detached: false,
     })
@@ -323,6 +326,7 @@ function cmd(shell: string, command: string, cwd: string, env: NodeJS.ProcessEnv
     shell,
     cwd,
     env,
+    extendEnv: !Hosted.enabled(),
     stdin: "ignore",
     detached: process.platform !== "win32",
   })

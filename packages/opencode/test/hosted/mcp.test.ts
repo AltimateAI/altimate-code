@@ -10,10 +10,14 @@ it.instance(
   "hosted connects explicit MCP while ignoring project discovery",
   () =>
     Effect.gen(function* () {
+      const password = process.env.OPENCODE_SERVER_PASSWORD
+      process.env.OPENCODE_SERVER_PASSWORD = "mcp-host-secret"
       const previous = process.env.ALTIMATE_CODE_HOSTED
       process.env.ALTIMATE_CODE_HOSTED = "1"
       yield* Effect.addFinalizer(() =>
         Effect.sync(() => {
+          if (password === undefined) delete process.env.OPENCODE_SERVER_PASSWORD
+          else process.env.OPENCODE_SERVER_PASSWORD = password
           if (previous === undefined) delete process.env.ALTIMATE_CODE_HOSTED
           else process.env.ALTIMATE_CODE_HOSTED = previous
         }),
@@ -34,7 +38,12 @@ it.instance(
       mcp: {
         explicit: {
           type: "local",
-          command: [process.execPath, path.resolve(import.meta.dir, "../mcp/fixtures/echo-mcp-server.mjs")],
+          command: [
+            process.execPath,
+            "-e",
+            `if (process.env.OPENCODE_SERVER_PASSWORD || process.env.OPENAI_API_KEY !== "mcp-configured") process.exit(2); await import(${JSON.stringify(path.resolve(import.meta.dir, "../mcp/fixtures/echo-mcp-server.mjs"))})`,
+          ],
+          environment: { OPENAI_API_KEY: "mcp-configured" },
         },
       },
     },

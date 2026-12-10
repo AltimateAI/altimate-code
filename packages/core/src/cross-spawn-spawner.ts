@@ -1,3 +1,4 @@
+import { Hosted } from "./flag/hosted"
 import type * as Arr from "effect/Array"
 import { NodeFileSystem, NodeSink, NodeStream } from "@effect/platform-node"
 import * as NodePath from "@effect/platform-node/NodePath"
@@ -106,8 +107,10 @@ export const make = Effect.gen(function* () {
     return path.resolve(opts.cwd)
   })
 
-  const env = (opts: ChildProcess.CommandOptions) =>
-    opts.extendEnv ? { ...globalThis.process.env, ...opts.env } : opts.env
+  const env = (opts: ChildProcess.CommandOptions) => {
+    const resolved = opts.extendEnv ? { ...Hosted.toolEnv(), ...opts.env } : opts.env
+    return Hosted.enabled() ? Hosted.toolEnv(resolved ?? process.env) : resolved
+  }
 
   const input = (x: ChildProcess.CommandInput | undefined): NodeChildProcess.IOType | undefined =>
     Stream.isStream(x) ? "pipe" : x

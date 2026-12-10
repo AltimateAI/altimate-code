@@ -1,3 +1,4 @@
+import { Hosted } from "@opencode-ai/core/flag/hosted"
 import { execFile, spawn } from "node:child_process"
 import { promisify } from "node:util"
 import { promises as fs } from "node:fs"
@@ -15,7 +16,7 @@ const exec = promisify(execFile)
 
 /** The environment git runs with here: its messages in English (`LC_ALL=C`), since some are
  *  matched (`showAtRef`), and the rest of the caller's environment as it is now. */
-export const gitEnv = (): NodeJS.ProcessEnv => ({ ...process.env, LC_ALL: "C" })
+export const gitEnv = (): NodeJS.ProcessEnv => Hosted.toolEnv({ ...process.env, LC_ALL: "C" })
 
 async function git(args: string[], cwd: string): Promise<string> {
   const { stdout } = await exec("git", args, { cwd, maxBuffer: 64 * 1024 * 1024, env: gitEnv() })
@@ -77,7 +78,7 @@ function gitFetch(args: string[], cwd: string, timeoutMs: number): Promise<void>
       detached: !WINDOWS,
       windowsHide: true,
       stdio: ["ignore", "ignore", "pipe"],
-      env: { ...gitEnv(), GIT_TERMINAL_PROMPT: "0" },
+      env: Hosted.toolEnv({ ...gitEnv(), GIT_TERMINAL_PROMPT: "0" }),
     })
     const killGroup = () => {
       try {
