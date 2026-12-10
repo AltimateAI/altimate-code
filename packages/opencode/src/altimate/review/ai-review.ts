@@ -138,7 +138,9 @@ export function aiDryRunEnabled(env: Record<string, string | undefined> = proces
   return envFlag("ALTIMATE_REVIEW_AI_DRYRUN", { fallback: false, unrecognised: true }, env)
 }
 
-/** Opt-in test-gap instruction (`ALTIMATE_REVIEW_AI_TEST_GAP=1`), appended to the core system prompt. */
+/** Opt-in test-gap instruction (`ALTIMATE_REVIEW_AI_TEST_GAP=1`), appended to the core system prompt.
+ *  It follows the core prompt's missing-test rule: a missing test is reported only with a specific
+ *  defect in this PR that the test would have caught. */
 export function aiTestGapEnabled(env: Record<string, string | undefined> = process.env): boolean {
   return envFlag("ALTIMATE_REVIEW_AI_TEST_GAP", { fallback: false }, env)
 }
@@ -146,7 +148,7 @@ export function aiTestGapEnabled(env: Record<string, string | undefined> = proce
 export const TEST_GAP_INSTRUCTION = `
 
 ## Tests for changed macros, materializations and tests
-For each changed macro, materialization or generic test whose runtime behaviour changes (control flow, the SQL statements it issues, defaults, or the relations it creates, renames or drops), check whether this PR also adds or changes a test that runs the new behaviour: a dbt unit test, a singular or generic test, an integration_tests model, or a test file in the PR's file list. When none does, report ONE test_coverage comment on the changed definition that names the behaviour left untested and the case a test should cover. Do not report this for comments, renames, formatting, or a change that only moves code.`
+For each changed macro, materialization or generic test whose runtime behaviour changes (control flow, the SQL statements it issues, defaults, or the relations it creates, renames or drops), check whether this PR also adds or changes a test that runs the new behaviour: a dbt unit test, a singular or generic test, an integration_tests model, or a test file in the PR's file list. When none does, report ONE test_coverage comment on the changed definition only if you can name a specific defect in this PR that such a test would have caught: an input, branch or default for which the changed code gives a wrong result, issues the wrong SQL, or creates the wrong relation. The comment names that defect and the case a test should cover. When you cannot name such a defect, report no comment for that definition: a missing test is not a defect on its own. Do not report this for comments, renames, formatting, or a change that only moves code.`
 
 /** Most PR paths listed for the test-gap instruction. */
 const TEST_GAP_FILES_MAX = 40

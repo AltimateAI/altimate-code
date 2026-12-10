@@ -35,10 +35,10 @@ it; lower layers fill gaps and add context but never override a proof.
 3. **LLM reviewer — advisory, grounded in layers 1–2.**
    Reasons over the diff + compiled SQL + PR description, told **not** to repeat
    the engine findings it is handed. Adds intent mismatch, misleading names,
-   business-logic risk, missing tests, cross-model inconsistency. Treats the
-   diff as untrusted input (prompt-injection hardened) and is force-clamped out
-   of `critical`, so it enriches the review but never blocks. Skipped (clean
-   degrade) when no model is configured.
+   business-logic risk, missing tests tied to a named defect, cross-model
+   inconsistency. Treats the diff as untrusted input (prompt-injection hardened)
+   and is force-clamped out of `critical`, so it enriches the review but never
+   blocks. Skipped (clean degrade) when no model is configured.
 
 ## Key invariants
 
