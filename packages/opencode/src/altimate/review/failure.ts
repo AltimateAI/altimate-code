@@ -61,6 +61,11 @@ function sentence(category: FailureCategory, f: FailureFacts): string {
   }
 }
 
+/** The public sentence `reportFailure("ai_error", { check })` returns, without logging anything. */
+export function aiFailureMessage(check: string): string {
+  return sentence("ai_error", { check })
+}
+
 /** What failed in the AI lane, by stage. */
 const AI_STAGE: Record<string, string> = {
   model: "no usable model",

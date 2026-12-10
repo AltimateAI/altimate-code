@@ -11,6 +11,20 @@ import { Telemetry } from "../telemetry"
 import { ReviewCategory, type Finding } from "./finding"
 import { reviewIncomplete, type VerdictEnvelope } from "./verdict"
 import type { PostResult } from "./post-github"
+import { aiFailureMessage } from "./failure"
+import {
+  ANSWERED_EARLY,
+  ANSWERED_EARLY_PARTIAL,
+  NO_FINDINGS_TO_VERIFY,
+  NO_TOOL_ROUND,
+  VERIFIER_TIMEOUT,
+} from "./ai-verify"
+import {
+  RULE_VERIFIER_DEADLINE,
+  RULE_VERIFIER_FAILED,
+  RULE_VERIFIER_SKIPPED,
+  RULE_VERIFIER_TIMED_OUT,
+} from "./orchestrate"
 
 export type ReviewInvocation = "cli" | "tool"
 
@@ -81,6 +95,54 @@ export function classifyPostOutcome(result: PostResult): "full" | "partial" {
   return "full"
 }
 
+type ReasonTable<C extends string> = ReadonlyArray<readonly [text: string, cls: C]>
+
+/** The dbt-grounded verifier's fixed reasons (ai-verify.ts; `no_model` is ai-replay.ts's skip). */
+const VERIFIER_REASONS = [
+  [NO_FINDINGS_TO_VERIFY, "no_findings"],
+  [aiFailureMessage("model"), "no_model"],
+  [VERIFIER_TIMEOUT, "deadline"],
+  [ANSWERED_EARLY, "answered_early"],
+  [aiFailureMessage("verifier"), "call_failed"],
+  [aiFailureMessage("verifier_answer"), "answer_unparsed"],
+] as const satisfies ReasonTable<string>
+
+/** The rule verifier's fixed reasons as the envelope keeps them (orchestrate.ts `publicRuleVerifier`). */
+const RULE_VERIFIER_REASONS = [
+  [NO_TOOL_ROUND, "budget_no_tool_round"],
+  [ANSWERED_EARLY_PARTIAL, "answered_early_partial"],
+  [RULE_VERIFIER_DEADLINE, "lane_deadline"],
+  [RULE_VERIFIER_TIMED_OUT, "deadline"],
+  [RULE_VERIFIER_FAILED, "call_failed"],
+  [RULE_VERIFIER_SKIPPED, "not_run"],
+] as const satisfies ReasonTable<string>
+
+/**
+ * Classify a verifier's reason against its fixed texts; absent for an `ok` or absent verifier.
+ *
+ * A reason can carry more fixed text after its own ("; 2 of 3 batches failed: …") and, on an
+ * `--all-projects` run, a project label before it ("`proj`: …"). So a text matches at the start
+ * or after one leading "label: " (no "; " before it, so a reason quoted in a batch-failure note
+ * never counts), ending the reason or followed by "; ". Anything else is `other`.
+ */
+export function classifyVerifyReason<C extends string>(
+  state: string | undefined,
+  reason: string | undefined,
+  table: ReasonTable<C>,
+): C | "other" | undefined {
+  if (state === undefined || state === "ok") return undefined
+  if (typeof reason !== "string") return "other"
+  for (const [text, cls] of table) {
+    const at = reason.indexOf(text)
+    if (at === -1) continue
+    const before = reason.slice(0, at)
+    if (before && (!before.endsWith(": ") || before.includes("; "))) continue
+    const rest = reason.slice(at + text.length)
+    if (rest === "" || rest.startsWith("; ")) return cls
+  }
+  return "other"
+}
+
 /** Emitted once per engine invocation, whichever caller reached it. */
 export function emitReviewRun(input: {
   invocation: ReviewInvocation
@@ -130,6 +192,9 @@ export function emitReviewRun(input: {
       ai_calls: env.ai?.calls,
       ai_calls_failed: env.ai?.failedCalls,
       ai_replayed: env.ai?.replayed,
+      // Optional in the schema and only ever `true`: false for any run with an AI lane, absent without
+      // one. A replayed lane does not carry the stored flag, so it reads false there.
+      ai_capped: env.ai ? env.ai.capped === true : undefined,
       ai_verify_state: env.ai?.verifier?.state,
       ai_verify_tokens_total: env.ai?.verifier?.tokens
         ? env.ai.verifier.tokens.inputTotal + env.ai.verifier.tokens.output
@@ -137,7 +202,16 @@ export function emitReviewRun(input: {
       ai_verify_tool_calls: env.ai?.verifier?.toolCalls,
       ai_verify_kept: env.ai?.verifier?.kept,
       ai_verify_discarded: env.ai?.verifier?.discarded,
+      ai_verify_summary: env.ai?.verifier?.summary,
+      ai_verify_reviewed: env.ai?.verifier?.reviewed,
+      ai_verify_unreviewed: env.ai?.verifier?.unreviewed,
+      ai_verify_reason: classifyVerifyReason(env.ai?.verifier?.state, env.ai?.verifier?.reason, VERIFIER_REASONS),
       ai_rule_verify_state: env.ai?.ruleVerifier?.state,
+      ai_rule_verify_reason: classifyVerifyReason(
+        env.ai?.ruleVerifier?.state,
+        env.ai?.ruleVerifier?.reason,
+        RULE_VERIFIER_REASONS,
+      ),
       ai_rule_verify_tokens_total: env.ai?.ruleVerifier?.tokens
         ? env.ai.ruleVerifier.tokens.inputTotal + env.ai.ruleVerifier.tokens.output
         : undefined,

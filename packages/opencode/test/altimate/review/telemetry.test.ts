@@ -16,6 +16,19 @@ import {
   emitReviewRun,
 } from "@/altimate/review/telemetry"
 import { ReviewCategory } from "@/altimate/review/finding"
+import {
+  ANSWERED_EARLY,
+  ANSWERED_EARLY_PARTIAL,
+  NO_FINDINGS_TO_VERIFY,
+  NO_TOOL_ROUND,
+  VERIFIER_TIMEOUT,
+} from "@/altimate/review/ai-verify"
+import {
+  RULE_VERIFIER_DEADLINE,
+  RULE_VERIFIER_FAILED,
+  RULE_VERIFIER_SKIPPED,
+  RULE_VERIFIER_TIMED_OUT,
+} from "@/altimate/review/orchestrate"
 
 function captureEvents() {
   const events: Telemetry.Event[] = []
@@ -229,6 +242,136 @@ describe("review_run", () => {
     // Review findings are about customer schema; the serialized event must contain none of it.
     const serialized = JSON.stringify(events[0])
     for (const leak of ["models/marts", "customers", "email", "PII exposed", "now selected"]) {
+      expect(serialized).not.toContain(leak)
+    }
+  })
+})
+
+describe("review_run: finder cap and verifier coverage", () => {
+  // The public sentence reportFailure gives for an AI stage (failure.ts), spelled out so a
+  // reworded sentence that the classifier silently stops recognising fails here.
+  const SEE_LOG = "See the job log for details."
+  const NO_MODEL = `no usable model. ${SEE_LOG}`
+  const VERIFIER_CALL = `the AI verifier's model call failed. ${SEE_LOG}`
+  const VERIFIER_ANSWER = `the AI verifier's answer could not be parsed. ${SEE_LOG}`
+
+  const run = (ai: Record<string, any> | undefined) => {
+    const events = captureEvents()
+    emitReviewRun({ invocation: "cli", durationMs: 1, sessionID: "", envelope: envelope(ai ? { ai } : {}) })
+    return events[0] as any
+  }
+
+  // One test per table, so a row that would pass without the change (an absent field) still sits in
+  // a test that fails without it; comparing whole tables names every row that is wrong.
+  const check = (rows: ReadonlyArray<readonly [string, unknown]>, actual: (i: number) => unknown) =>
+    expect(rows.map(([name], i) => [name, actual(i)])).toEqual(rows.map(([name, expected]) => [name, expected]))
+
+  test("ai_capped: true when capped, false when the lane ran without it, absent without a lane", () => {
+    const rows = [
+      ["capped", { state: "ok", capped: true }, true],
+      ["not capped", { state: "ok" }, false],
+      ["lane failed", { state: "error", reason: "x" }, false],
+      ["no AI lane", undefined, undefined],
+    ] as const
+    check(
+      rows.map(([name, , expected]) => [name, expected]),
+      (i) => run(rows[i][1] as any).ai_capped,
+    )
+  })
+
+  test("the verifier's summary, reviewed and unreviewed counts are carried", () => {
+    const e = run({
+      state: "ok",
+      verifier: {
+        state: "budget",
+        reason: ANSWERED_EARLY,
+        reviewed: 5,
+        kept: 2,
+        discarded: 1,
+        summary: 4,
+        unreviewed: 3,
+      },
+    })
+    expect([e.ai_verify_kept, e.ai_verify_discarded, e.ai_verify_summary]).toEqual([2, 1, 4])
+    expect([e.ai_verify_reviewed, e.ai_verify_unreviewed]).toEqual([5, 3])
+    expect(run({ state: "ok" }).ai_verify_unreviewed).toBeUndefined()
+  })
+
+  test("ai_verify_reason: each fixed reason maps to its class, anything else to other", () => {
+    const rows = [
+      ["skipped, nothing to verify", "skipped", NO_FINDINGS_TO_VERIFY, "no_findings"],
+      ["skipped, replay without a model", "skipped", NO_MODEL, "no_model"],
+      ["timeout", "timeout", VERIFIER_TIMEOUT, "deadline"],
+      [
+        "timeout with a batch-failure note",
+        "timeout",
+        `${VERIFIER_TIMEOUT}; 1 of 2 batches failed: ${VERIFIER_CALL}`,
+        "deadline",
+      ],
+      ["timeout on one of several projects", "timeout", `\`proj/a\`: ${VERIFIER_TIMEOUT}`, "deadline"],
+      ["budget", "budget", ANSWERED_EARLY, "answered_early"],
+      ["error, model call", "error", VERIFIER_CALL, "call_failed"],
+      ["error, unparsed answer", "error", VERIFIER_ANSWER, "answer_unparsed"],
+      ["error, unrecognised reason", "error", "something new went wrong", "other"],
+      ["error, a known text inside other text", "error", `before ${VERIFIER_CALL} after`, "other"],
+      [
+        "error, a known text only in a batch-failure note",
+        "error",
+        `new reason; 1 of 2 batches failed: ${VERIFIER_CALL}`,
+        "other",
+      ],
+      ["error without a reason", "error", undefined, "other"],
+      ["ok, early answer", "ok", ANSWERED_EARLY, undefined],
+    ] as const
+    check([...rows.map(([name, , , expected]) => [name, expected] as const), ["no verifier", undefined]], (i) => {
+      if (i === rows.length) return run({ state: "ok" }).ai_verify_reason
+      const [, state, reason] = rows[i]
+      return run({ state: "ok", verifier: { state, ...(reason === undefined ? {} : { reason }) } }).ai_verify_reason
+    })
+  })
+
+  test("ai_rule_verify_reason: each fixed reason maps to its class, anything else to other", () => {
+    const rows = [
+      ["budget, no tool round", "budget", NO_TOOL_ROUND, "budget_no_tool_round"],
+      ["budget, early answer", "budget", ANSWERED_EARLY_PARTIAL, "answered_early_partial"],
+      ["timeout at the lane deadline", "timeout", RULE_VERIFIER_DEADLINE, "lane_deadline"],
+      ["its own timeout", "timeout", RULE_VERIFIER_TIMED_OUT, "deadline"],
+      ["error", "error", RULE_VERIFIER_FAILED, "call_failed"],
+      ["skipped", "skipped", RULE_VERIFIER_SKIPPED, "not_run"],
+      // The main verifier's texts are not the rule verifier's.
+      ["a main-verifier text", "timeout", VERIFIER_TIMEOUT, "other"],
+      ["ok, early answer", "ok", ANSWERED_EARLY, undefined],
+    ] as const
+    check(
+      rows.map(([name, , , expected]) => [name, expected]),
+      (i) => {
+        const [, state, reason] = rows[i]
+        const ruleVerifier = { state, reason, turns: 0, toolCalls: 0, candidates: 1, sent: 1, reviewed: 0, withheld: 0 }
+        return run({ state: "ok", ruleVerifier }).ai_rule_verify_reason
+      },
+    )
+  })
+
+  test("no reason text reaches the event, recognised or not", () => {
+    const secret = "connection to warehouse.internal failed: password=hunter2 for model gpt-x"
+    const e = run({
+      state: "ok",
+      verifier: { state: "error", reason: `${VERIFIER_CALL}; ${secret}` },
+      ruleVerifier: {
+        state: "error",
+        reason: secret,
+        turns: 0,
+        toolCalls: 0,
+        candidates: 1,
+        sent: 1,
+        reviewed: 0,
+        withheld: 0,
+      },
+    })
+    expect(e.ai_verify_reason).toBe("call_failed")
+    expect(e.ai_rule_verify_reason).toBe("other")
+    const serialized = JSON.stringify(e)
+    for (const leak of ["warehouse.internal", "hunter2", "gpt-x", "model call failed", "job log"]) {
       expect(serialized).not.toContain(leak)
     }
   })
