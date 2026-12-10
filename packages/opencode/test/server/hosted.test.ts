@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test"
+import { afterEach, expect, spyOn, test } from "bun:test"
 import { Server } from "../../src/server/server"
 import { Hosted } from "@opencode-ai/core/flag/hosted"
 import { disposeAllInstances } from "../fixture/fixture"
@@ -55,4 +55,20 @@ test("ordinary server retains PTY list and upgrade routes", async () => {
     body: '{"version":5}',
   })
   expect(response.status).toBe(400)
+})
+
+test.each([false, true])("hosted=%s upstream web fallback", async (hosted) => {
+  process.env.ALTIMATE_CODE_HOSTED = hosted ? "1" : "0"
+  const fetch = spyOn(globalThis, "fetch").mockResolvedValue(new Response("upstream web app"))
+  try {
+    const response = await Server.Default().request("/hosted-proxy-probe")
+    expect(response.status).toBe(hosted ? 404 : 200)
+    const calls = fetch.mock.calls.filter(([input]) =>
+      String(input instanceof Request ? input.url : input).includes("app.altimate.ai/hosted-proxy-probe"),
+    )
+    expect(calls.length).toBe(hosted ? 0 : 1)
+    if (!hosted) expect(await response.text()).toBe("upstream web app")
+  } finally {
+    fetch.mockRestore()
+  }
 })
