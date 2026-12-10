@@ -1073,21 +1073,36 @@ export interface InlineComment {
 const NO_VERIFIER_MODEL = aiFailureMessage("model")
 const isNoModel = (reason: string | undefined) => reason === NO_VERIFIER_MODEL || !!reason?.endsWith(`: ${NO_VERIFIER_MODEL}`)
 
+/** Whether an AI finding went through the verifier: every finding `runAiVerify` returns, kept or
+ *  moved to the summary (also one left without a verdict), carries `evidence.result.verification`. */
+const verifierChecked = (f: Finding) =>
+  !!(f.evidence?.result as { verification?: unknown } | undefined)?.verification
+
 /**
  * What the AI verifier did, from `ai.verifier`: its state and counts, fixed wording only (never
- * the stored reason). Silent when it had nothing to verify. When the AI lane produced findings and
- * no verifier ran (the `verify` switch is off), it says so. A finding with no verdict is moved to
+ * the stored reason). Silent when it had nothing to verify. A finding with no verdict is moved to
  * the summary (fail-open) or discarded (fail-closed), so `unreviewed` is a part of `discarded` +
  * `summary` and is said as "of these", not as a third group. A fail-closed timeout that discards
  * findings is visible here.
+ *
+ * Whether AI findings were checked is decided per finding, not from the record: with
+ * `--all-projects` one project can have the verifier off while another's record is merged in.
+ * With no verifier line and every AI finding unchecked, the note says the verifier is off; when
+ * only some are unchecked, it counts them after the verifier line.
  */
 export function aiVerifierNote(env: Pick<VerdictEnvelope, "ai"> & Partial<Pick<VerdictEnvelope, "findings">>): string | undefined {
-  const v = env.ai?.verifier
-  if (!v) {
-    const unchecked = env.ai?.state === "ok" && (env.findings ?? []).some((f) => findingOrigin(f) === "ai")
-    return unchecked ? "Advisory AI findings were not checked by the verifier (it is off)." : undefined
-  }
-  if (v.state === "skipped" && !v.unreviewed) return undefined
+  const ai = (env.findings ?? []).filter((f) => findingOrigin(f) === "ai")
+  const unchecked = ai.filter((f) => !verifierChecked(f)).length
+  const line = verifierLine(env.ai?.verifier)
+  if (!unchecked) return line
+  if (!line && unchecked === ai.length) return "Advisory AI findings were not checked by the verifier (it is off)."
+  const some = `${unchecked} AI finding(s) ${unchecked === 1 ? "was" : "were"} not checked by the verifier (it is off for their project).`
+  return line ? `${line} ${some}` : some
+}
+
+/** The verifier record's line; undefined without a record or when it had nothing to verify. */
+function verifierLine(v: NonNullable<VerdictEnvelope["ai"]>["verifier"]): string | undefined {
+  if (!v || (v.state === "skipped" && !v.unreviewed)) return undefined
   const what = {
     ok: "checked the AI findings",
     budget: "stopped early at its budget",
@@ -1106,7 +1121,7 @@ export function aiVerifierNote(env: Pick<VerdictEnvelope, "ai"> & Partial<Pick<V
       ? `; ${unreviewed} not reviewed`
       : unreviewed === decided
         ? "; none of these were reviewed"
-        : `; ${unreviewed} of these ${decided} were not reviewed`
+        : `; ${unreviewed} of these ${decided} ${unreviewed === 1 ? "was" : "were"} not reviewed`
   return `Advisory AI verifier ${what}: ${discarded} AI finding(s) discarded, ${summary} moved to the summary${notReviewed}.`
 }
 

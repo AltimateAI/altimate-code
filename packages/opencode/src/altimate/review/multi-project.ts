@@ -776,15 +776,17 @@ function sumTokens(vals: Array<AiStatus["tokens"]>): AiStatus["tokens"] {
 }
 
 /** Every project's verifier: the worst state (with the reason of the first project at that state
- *  that has one, so an `ok` project's early-answer reason is kept whatever the project order),
- *  summed usage and counters, all decisions. */
+ *  that has one, so an `ok` project's early-answer reason is kept whatever the project order;
+ *  for `skipped`, a project that left findings unreviewed first, so the no-model skip is named
+ *  whatever the order), summed usage and counters, all decisions. */
 function mergeVerifier(runs: Array<{ root: string; v: AiStatus["verifier"] }>): AiStatus["verifier"] {
   const present = runs.filter((r): r is { root: string; v: VerifierStatus } => r.v !== undefined)
   if (!present.length) return undefined
   if (present.length === 1) return present[0].v
   const vs = present.map((r) => r.v)
   const worst = present.reduce((a, b) => (VERIFIER_STATE_RANK[b.v.state] > VERIFIER_STATE_RANK[a.v.state] ? b : a))
-  const worstRun = present.find((r) => r.v.state === worst.v.state && r.v.reason) ?? worst
+  const atWorst = present.filter((r) => r.v.state === worst.v.state && r.v.reason)
+  const worstRun = (worst.v.state === "skipped" ? atWorst.find((r) => (r.v.unreviewed ?? 0) > 0) : undefined) ?? atWorst[0] ?? worst
   const dropped = vs.flatMap((v) => v.dropped ?? [])
   const decisions = vs.flatMap((v) => v.decisions ?? [])
   return {

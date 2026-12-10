@@ -616,9 +616,14 @@ AI finding(s) discarded, 2 moved to the summary; none of these were reviewed.* (
 `ALTIMATE_REVIEW_AI_VERIFY_FAIL=closed`: *2 AI finding(s) discarded, 0 moved to the summary*).
 The findings without a verdict are a part of those two counts, not a third group.
 A replay (`ALTIMATE_REVIEW_AI_REPLAY`) that cannot resolve a verifier model says
-*was skipped (no usable model)*. When the AI lane produced findings and the verifier
-is off, the line is *Advisory AI findings were not checked by the verifier (it is off).*
-The line is fixed text; error details go to the job log only.
+*was skipped (no usable model)*. Whether an AI finding was checked is decided per
+finding: every finding the verifier returns carries its verification record, one
+without a verdict included. When the AI lane produced findings and none of them was
+checked (the verifier is off), the line is *Advisory AI findings were not checked by the
+verifier (it is off).* With `--all-projects`, where `verify` can be off in one project
+only, the findings that never reached a verifier are counted after the verifier's line
+when there is one: *2 AI finding(s) were not checked by the verifier (it is off for their
+project).* The line is fixed text; error details go to the job log only.
 
 ### Fewer low-value rule comments
 
