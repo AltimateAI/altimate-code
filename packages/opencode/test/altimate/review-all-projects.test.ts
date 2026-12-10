@@ -23,7 +23,7 @@ import {
 } from "../../src/altimate/review/multi-project"
 import { buildEnvelope, isOutsideProjectReason, reviewIncomplete, signEnvelope, verifyEnvelope, type VerdictEnvelope } from "../../src/altimate/review/verdict"
 import { makeFinding } from "../../src/altimate/review/finding"
-import { renderSummary, verdictHeadline } from "../../src/altimate/review/format"
+import { renderSummary, REVIEW_MARKER, ROOT_SUMMARY_MARKER, summaryMarker, verdictHeadline } from "../../src/altimate/review/format"
 import { postGitHubReview } from "../../src/altimate/review/post-github"
 import { ANSWERED_EARLY, ANSWERED_EARLY_PARTIAL, NO_TOOL_ROUND, verifierPaths } from "../../src/altimate/review/ai-verify"
 import { DEFAULT_REVIEW_CONFIG, resolveRubric } from "../../src/altimate/review/config"
@@ -760,6 +760,29 @@ describe("failures are listed with fixed text; the detail goes only to the job l
     expect(r!.telemetry).not.toContain(marker)
   }, 60_000)
 
+  test("project discovery failing from a project's directory keeps the combined summary marker", async () => {
+    const { root, base } = await fixture()
+    await write(root, "proj_a/models/orders.sql", "select id, amount, 1 as x from {{ ref('stg') }}\n")
+    await commitAll(root, "head")
+    const real = Git.listFilesAt
+    const spy = spyOn(Git, "listFilesAt").mockImplementation(async (cwd, ref, onError) => {
+      if (ref === base) {
+        onError?.(new Error("fatal: listing failed"))
+        return undefined
+      }
+      return real(cwd, ref, onError)
+    })
+    let r: Awaited<ReturnType<typeof capture>>
+    try {
+      r = await capture(() => reviewAllProjects({ cwd: path.join(root, "proj_a"), base, head: "HEAD", noAi: true }))
+    } finally {
+      spy.mockRestore()
+    }
+    expect(r!.env.engineErrors?.map((e) => e.method)).toContain("project discovery")
+    expect(r!.env.scope?.projects).toEqual([])
+    expect(renderSummary(r!.env, { allowSilent: false }).startsWith(`${ROOT_SUMMARY_MARKER}\n`)).toBe(true)
+  }, 60_000)
+
   test("a project's unreadable manifest: marker absent from the envelope, comment and telemetry", async () => {
     const { root, base } = await fixture()
     await write(root, "proj_a/models/orders.sql", "select id, amount, 1 as x from {{ ref('stg') }}\n")
@@ -850,14 +873,15 @@ describe("telemetry and posting", () => {
     expect(reviewExitCode(merged)).toBe(0)
   })
 
-  test("a merged run and a single-project run upsert the same summary comment (one per PR)", async () => {
+  test("a merged run shares its summary with the root project only; a subproject run keeps its own", async () => {
     const merged = mergedClean()
     const first = client([])
     await postGitHubReview(merged, target, first.octo)
     const body = first.calls.find((c) => c[0] === "createComment")![1].body as string
-    // The next run is a single-project one: it updates the merged run's comment, and vice versa.
+    expect(body.startsWith(`${ROOT_SUMMARY_MARKER}\n`)).toBe(true)
+    // A run for the repository-root project updates the merged run's comment, and vice versa.
     const second = client([], [{ id: 101, body, user: { login: BOT } }])
-    await postGitHubReview(clean("a"), target, second.octo)
+    await postGitHubReview(clean(""), target, second.octo)
     expect(second.calls.filter((c) => c[0] === "createComment")).toEqual([])
     const update = second.calls.find((c) => c[0] === "updateComment")!
     expect(update[1].comment_id).toBe(101)
@@ -865,6 +889,20 @@ describe("telemetry and posting", () => {
     await postGitHubReview(merged, target, third.octo)
     expect(third.calls.filter((c) => c[0] === "createComment")).toEqual([])
     expect(third.calls.find((c) => c[0] === "updateComment")?.[1].comment_id).toBe(101)
+    // A run for project `a` alone writes its own summary and leaves the combined one alone.
+    const fourth = client([], [{ id: 77, body, user: { login: BOT } }])
+    await postGitHubReview(clean("a"), target, fourth.octo)
+    expect(fourth.calls.filter((c) => c[0] === "updateComment").map((c) => c[1].comment_id)).not.toContain(77)
+    // `clean` turns `silentWhenClean` off, so the clean run for `a` posts a summary: its own, keyed on `a`.
+    const created = fourth.calls.filter((c) => c[0] === "createComment").map((c) => c[1].body as string)
+    expect(created.map((b) => b.split("\n")[0])).toEqual([summaryMarker("a")])
+    // A merged run takes over an older release's bare summary from its own account and rekeys it.
+    const fifth = client([], [{ id: 55, body: `${REVIEW_MARKER}\nold`, user: { login: BOT } }])
+    await postGitHubReview(merged, target, fifth.octo)
+    expect(fifth.calls.filter((c) => c[0] === "createComment")).toEqual([])
+    const rekeyed = fifth.calls.filter((c) => c[0] === "updateComment")
+    expect(rekeyed.map((c) => c[1].comment_id)).toContain(55)
+    expect((rekeyed[0][1].body as string).startsWith(`${ROOT_SUMMARY_MARKER}\n`)).toBe(true)
   })
 })
 

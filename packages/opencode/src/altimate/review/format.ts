@@ -14,7 +14,75 @@ import {
  * (GitHub/GitLab/TUI) share one renderer.
  */
 
+/** The bare summary marker. Releases before per-project summaries wrote it for every project;
+ *  this release's dbt PR review never writes it (the GitLab merge-request review still does, on
+ *  GitLab), so a GitHub summary that starts with it is an older release's. */
 export const REVIEW_MARKER = "<!-- altimate-code-review -->"
+
+/** Summary marker of the repository-root project, and of a multi-project run. `/` cannot be the
+ *  encoding of a subproject: every segment of one is non-empty. */
+export const ROOT_SUMMARY_MARKER = "<!-- altimate-code-review project=/ -->"
+
+/** What `markerProject` returns for the bare marker: an older release's summary, project unknown. */
+export const LEGACY_SUMMARY: unique symbol = Symbol("legacy summary")
+
+/** A summary marker at the very start of a comment, where `renderSummary` writes it: the bare one,
+ *  or one keyed on a project (`summaryMarker`). Group 1 is the encoded project. Anchored, so a
+ *  marker inside the body (a file path in a code span) never counts. The value charset leaves no
+ *  way to end the HTML comment early. */
+const SUMMARY_MARKER_RE = /^<!-- altimate-code-review(?: project=([A-Za-z0-9%._/]+))? -->/
+
+/** A project root relative to the repository root, with forward slashes and no leading `./`
+ *  or trailing slash; `""` for the repository root. A `\` counts as a separator, as everywhere
+ *  else in the review: roots come from `repoRelative` in run.ts, which already turns `\` into `/`. */
+export function normalizeProjectRoot(root: string | undefined): string {
+  return (root ?? "")
+    .replace(/\\/g, "/")
+    .split("/")
+    .filter((s) => s !== "" && s !== ".")
+    .join("/")
+}
+
+/** Percent-encode one path segment down to `[A-Za-z0-9._]`, so `-`, `>` and spaces cannot appear. */
+function encodeSegment(s: string): string {
+  let out = ""
+  for (const b of new TextEncoder().encode(s)) {
+    const c = String.fromCharCode(b)
+    out += /[A-Za-z0-9._]/.test(c) ? c : "%" + b.toString(16).toUpperCase().padStart(2, "0")
+  }
+  return out
+}
+
+/** The summary marker for a project: `ROOT_SUMMARY_MARKER` for the repository root, otherwise
+ *  `<!-- altimate-code-review project=<root> -->` with each segment percent-encoded. */
+export function summaryMarker(projectRoot: string | undefined): string {
+  const root = normalizeProjectRoot(projectRoot)
+  if (!root) return ROOT_SUMMARY_MARKER
+  return `<!-- altimate-code-review project=${root.split("/").map(encodeSegment).join("/")} -->`
+}
+
+/** The project a comment's leading summary marker names (`""` for the repository root),
+ *  `LEGACY_SUMMARY` for the bare marker, or `undefined` when the comment does not start with a
+ *  marker, its value does not decode, or it is not the exact marker `summaryMarker` writes for
+ *  that project (`project=.`, `project=a//b`). */
+export function markerProject(body: string | null | undefined): string | typeof LEGACY_SUMMARY | undefined {
+  const m = SUMMARY_MARKER_RE.exec(body ?? "")
+  if (!m) return undefined
+  if (m[1] === undefined) return LEGACY_SUMMARY
+  let project: string
+  try {
+    project = decodeURIComponent(m[1])
+  } catch {
+    return undefined
+  }
+  return summaryMarker(project) === m[0] ? normalizeProjectRoot(project) : undefined
+}
+
+/** The project a review's summary is keyed on: the reviewed project's root, or the repository
+ *  root for a multi-project run (`scope.projects` set), which keeps one combined summary. */
+export function summaryProject(env: Pick<VerdictEnvelope, "scope">): string {
+  return env.scope?.projects ? "" : normalizeProjectRoot(env.scope?.projectRoot)
+}
 
 const SEVERITY_EMOJI: Record<Severity, string> = {
   critical: "🛑",
@@ -122,6 +190,8 @@ export interface RenderOptions {
   /** A sentence about the earlier blocking review this run leaves standing
    *  (see post-github.ts), shown under the headline. */
   priorBlockNote?: string
+  /** A sentence about an older summary this run leaves standing (see post-github.ts), shown under the headline. */
+  olderSummaryNote?: string
 }
 
 /**
@@ -182,8 +252,9 @@ function findingText(f: Pick<Finding, "evidence" | "origin">, text: string, line
 function renderSummaryWith(env: VerdictEnvelope, opts: RenderOptions): string {
   const maxChars = opts.maxChars ?? SUMMARY_BUDGET_CHARS
   if (opts.allowSilent !== false && isSilentClean(env)) return ""
-  const lines: string[] = [REVIEW_MARKER, "", `## ${verdictHeadline(env)}`, ""]
+  const lines: string[] = [summaryMarker(summaryProject(env)), "", `## ${verdictHeadline(env)}`, ""]
   if (opts.priorBlockNote) lines.push(`> ℹ️ ${opts.priorBlockNote}`, "")
+  if (opts.olderSummaryNote) lines.push(`> ℹ️ ${opts.olderSummaryNote}`, "")
   const projects = env.scope?.projects ?? []
   lines.push(...projectLines(projects))
   // In a multi-project review the banner names the lint-only projects when not every project is.

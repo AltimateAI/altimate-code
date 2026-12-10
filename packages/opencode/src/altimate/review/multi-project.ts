@@ -321,6 +321,8 @@ export async function reviewAllProjects(
           ...(env.engineErrors ?? []),
           { method: "project discovery", reason: failure.message, count: 1, category: "internal_error" },
         ],
+        // Still an `--all-projects` run: it keeps the combined summary, not the cwd project's.
+        scope: { ...(env.scope ?? { notReviewed: [] }), projects: [] },
         signature: undefined,
       }),
     )
