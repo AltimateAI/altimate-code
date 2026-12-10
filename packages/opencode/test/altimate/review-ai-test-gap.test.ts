@@ -74,8 +74,11 @@ describe("test-gap instruction (ALTIMATE_REVIEW_AI_TEST_GAP=1)", () => {
     expect(instruction).toContain("only if you can name a specific defect in this PR that such a test would have caught")
     expect(instruction).toContain("The comment names that defect and the case a test should cover.")
     expect(instruction).toContain("When you cannot name such a defect, report no comment for that definition")
-    // Nothing in it asks for a missing test without a defect or sets the core rule aside.
+    // A defect already reported elsewhere is not reported a second time as test_coverage.
+    expect(instruction).toContain("put the test case in that comment instead of a separate test_coverage comment")
+    // The old wording, which asked for a test gap without a defect, is gone.
     expect(instruction).not.toContain("names the behaviour left untested")
+    // Guards future wording only (the old instruction had none of these phrases either).
     expect(instruction).not.toMatch(/even (if|when|without)|regardless|whether or not|override|instead of the (core|rule)|ignore/i)
   })
 })

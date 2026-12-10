@@ -35,9 +35,11 @@ it; lower layers fill gaps and add context but never override a proof.
 3. **LLM reviewer — advisory, grounded in layers 1–2.**
    Reasons over the diff + compiled SQL + PR description, told **not** to repeat
    the engine findings it is handed. Looks for real defects in the changed
-   code: correctness and join/grain/filter logic, dbt semantics, project, YAML
-   and test defects, build errors, and missing tests tied to a named defect. A
-   difference from the PR description counts only when it is itself a defect.
+   code: correctness and join/grain/filter logic, type and null handling, dbt
+   semantics, project, YAML and test defects, build errors, Python files, and
+   breaks of the team conventions it is given. A missing test counts only when
+   it names a defect, and a difference from the PR description only when it is
+   itself a defect.
    Treats the diff as untrusted input (prompt-injection hardened) and is
    force-clamped out of `critical`, so it enriches the review but never blocks.
    Skipped (clean degrade) when no model is configured.
