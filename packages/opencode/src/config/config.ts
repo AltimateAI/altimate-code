@@ -1,3 +1,4 @@
+import { Hosted } from "@opencode-ai/core/flag/hosted"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { httpClient } from "@opencode-ai/core/effect/layer-node-platform"
 import { serviceUse } from "@opencode-ai/core/effect/service-use"
@@ -561,7 +562,7 @@ export const layer = Layer.effect(
         }
 
         for (const [key, value] of Object.entries(auth)) {
-          if (value.type === "wellknown") {
+          if (!Hosted.enabled() && value.type === "wellknown") {
             const url = key.replace(/\/+$/, "")
             authEnv[value.key] = value.token
             const wellknownURL = `${url}/.well-known/opencode`
@@ -690,7 +691,7 @@ export const layer = Layer.effect(
         const activeAccount = Option.getOrUndefined(
           yield* accountSvc.active().pipe(Effect.catch(() => Effect.succeed(Option.none()))),
         )
-        if (activeAccount?.active_org_id) {
+        if (!Hosted.enabled() && activeAccount?.active_org_id) {
           const accountID = activeAccount.id
           const orgID = activeAccount.active_org_id
           const url = activeAccount.url
@@ -855,7 +856,7 @@ export const layer = Layer.effect(
         // may not yet be declared in the ConfigV1 experimental schema.
         const autoMcpDiscovery = (result.experimental as { auto_mcp_discovery?: boolean } | undefined)
           ?.auto_mcp_discovery
-        if (!Flag.OPENCODE_DISABLE_PROJECT_CONFIG && autoMcpDiscovery !== false) {
+        if (!Hosted.enabled() && !Flag.OPENCODE_DISABLE_PROJECT_CONFIG && autoMcpDiscovery !== false) {
           const { discoverExternalMcp, setDiscoveryResult, driftFields, setConfigDrift, discoveredSource } =
             yield* Effect.promise(
             () => import("../mcp/discover"),
@@ -889,7 +890,7 @@ export const layer = Layer.effect(
         // workspace's pinned local engine — derived here, after discovery, so it has
         // the last word over IDE-written, hosted and stale entries, and never written
         // to any file. See altimate/workspace/engine-overlay.ts.
-        if (!Flag.ALTIMATE_DISABLE_WORKSPACE) {
+        if (!Hosted.enabled() && !Flag.ALTIMATE_DISABLE_WORKSPACE) {
           const { overlay } = yield* Effect.promise(() => import("../altimate/workspace/engine-overlay"))
           yield* Effect.promise(() =>
             overlay(ctx.directory, result as { mcp?: Record<string, unknown> }, { managed: managedOwnsDatamate }),
@@ -898,7 +899,7 @@ export const layer = Layer.effect(
         // altimate_change end
 
         return {
-          config: result,
+          config: Hosted.config(result),
           directories,
           deps,
           consoleState: {

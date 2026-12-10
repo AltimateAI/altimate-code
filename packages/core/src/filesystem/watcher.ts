@@ -1,3 +1,4 @@
+import { Hosted } from "../flag/hosted"
 export * as Watcher from "./watcher"
 
 // @ts-ignore
@@ -63,7 +64,7 @@ export class Service extends Context.Service<Service, Interface>()("@opencode/v2
 export const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
-    if (yield* Flag.OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER) return Service.of({})
+    if (Hosted.enabled() || (yield* Flag.OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER)) return Service.of({})
 
     const backend = getBackend()
     const location = yield* Location.Service

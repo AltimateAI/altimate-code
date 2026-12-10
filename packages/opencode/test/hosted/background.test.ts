@@ -1,0 +1,137 @@
+import { afterEach, expect, spyOn, test } from "bun:test"
+import { Hosted } from "@opencode-ai/core/flag/hosted"
+import { runStartupUpgradeCheck } from "../../src/cli/cmd/serve-upgrade-check"
+import { syncDatamateUrlFromVscodeMcp } from "../../src/altimate/datamate-transport"
+import { FreeTier } from "../../src/altimate/free/client"
+import { Telemetry } from "../../src/altimate/telemetry"
+import { ModelsDev } from "../../src/provider/models"
+import { ShareNext } from "../../src/share/share-next"
+import { MDNS } from "../../src/server/mdns"
+import { Bonjour } from "bonjour-service"
+import { isEnabled } from "../../src/altimate/workspace/engine-seams"
+import { ConfigPlugin } from "../../src/config/plugin"
+import { tmpdir } from "../fixture/fixture"
+
+const previous = process.env.ALTIMATE_CODE_HOSTED
+afterEach(async () => {
+  await Telemetry.shutdown()
+  if (previous === undefined) delete process.env.ALTIMATE_CODE_HOSTED
+  else process.env.ALTIMATE_CODE_HOSTED = previous
+})
+
+test.each([undefined, "0", "false", "", "1", "true", "TRUE"])("hosted switch %s", (value) => {
+  if (value === undefined) delete process.env.ALTIMATE_CODE_HOSTED
+  else process.env.ALTIMATE_CODE_HOSTED = value
+  expect(Hosted.enabled()).toBe(["1", "true", "TRUE"].includes(value ?? ""))
+})
+
+test.each([false, true])("hosted=%s skips startup upgrade before instance creation", async (hosted) => {
+  process.env.ALTIMATE_CODE_HOSTED = hosted ? "1" : "0"
+  const calls: string[] = []
+  await runStartupUpgradeCheck({
+    provide: async (_, fn) => {
+      calls.push("instance")
+      return fn()
+    },
+    run: async () => {
+      calls.push("upgrade")
+    },
+  })
+  expect(calls).toEqual(hosted ? [] : ["instance", "upgrade"])
+})
+
+test("hosted background services make no network requests", async () => {
+  process.env.ALTIMATE_CODE_HOSTED = "1"
+  const fetch = spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected network"))
+  try {
+    expect(await FreeTier.autoRegister()).toEqual({ status: "skipped", reason: "env" })
+    await Telemetry.init()
+    await Telemetry.flush()
+    expect(Telemetry.isEnabled()).toBe(false)
+    await ModelsDev.refresh(true)
+    await ShareNext.init()
+    expect(await ShareNext.create("unused" as Parameters<typeof ShareNext.create>[0])).toEqual({
+      id: "",
+      url: "",
+      secret: "",
+    })
+    expect(fetch).not.toHaveBeenCalled()
+  } finally {
+    fetch.mockRestore()
+  }
+})
+
+test("hosted does not advertise mDNS", () => {
+  process.env.ALTIMATE_CODE_HOSTED = "1"
+  const publish = spyOn(Bonjour.prototype, "publish")
+  try {
+    MDNS.publish(47111)
+    expect(publish).not.toHaveBeenCalled()
+  } finally {
+    MDNS.unpublish()
+    publish.mockRestore()
+  }
+})
+
+test("hosted skips IDE config syncing and workspace engine registration", async () => {
+  process.env.ALTIMATE_CODE_HOSTED = "1"
+  expect(await syncDatamateUrlFromVscodeMcp("/nonexistent-hosted-project")).toEqual([])
+  const previous = process.env.ALTIMATE_DISABLE_WORKSPACE
+  delete process.env.ALTIMATE_DISABLE_WORKSPACE
+  try {
+    expect(isEnabled()).toBe(false)
+    process.env.ALTIMATE_CODE_HOSTED = "0"
+    expect(isEnabled()).toBe(true)
+  } finally {
+    if (previous === undefined) delete process.env.ALTIMATE_DISABLE_WORKSPACE
+    else process.env.ALTIMATE_DISABLE_WORKSPACE = previous
+  }
+})
+
+test.each([false, true])("hosted=%s automatic plugin dependency installation", async (hosted) => {
+  await using tmp = await tmpdir()
+  await Bun.write(`${tmp.path}/tool/custom.ts`, "export default {}")
+  process.env.ALTIMATE_CODE_HOSTED = hosted ? "1" : "0"
+  const disabled = process.env.ALTIMATE_DISABLE_DEPENDENCY_INSTALL
+  delete process.env.ALTIMATE_DISABLE_DEPENDENCY_INSTALL
+  try {
+    expect(ConfigPlugin.shouldInstallDependencies(tmp.path, [])).toBe(!hosted)
+  } finally {
+    if (disabled === undefined) delete process.env.ALTIMATE_DISABLE_DEPENDENCY_INSTALL
+    else process.env.ALTIMATE_DISABLE_DEPENDENCY_INSTALL = disabled
+  }
+})
+
+test.each([false, true])("hosted=%s model-catalog refresh", async (hosted) => {
+  process.env.ALTIMATE_CODE_HOSTED = hosted ? "1" : "0"
+  const fetch = spyOn(globalThis, "fetch").mockResolvedValue(new Response("{}", { status: 503 }))
+  try {
+    await ModelsDev.refresh(true)
+    expect(fetch.mock.calls.length).toBe(hosted ? 0 : 1)
+  } finally {
+    fetch.mockRestore()
+  }
+})
+
+test.each([false, true])("hosted=%s OpenTelemetry exporter", async (hosted) => {
+  const child = Bun.spawn(
+    [
+      process.execPath,
+      "-e",
+      'import { loggers } from "@opencode-ai/core/observability/otlp"; console.log(loggers().length)',
+    ],
+    {
+      cwd: import.meta.dir,
+      env: {
+        ...process.env,
+        ALTIMATE_CODE_HOSTED: hosted ? "1" : "0",
+        OTEL_EXPORTER_OTLP_ENDPOINT: "http://127.0.0.1:1",
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    },
+  )
+  const text = await new Response(child.stdout).text()
+  expect(await child.exited).toBe(0)
+  expect(text.trim()).toBe(hosted ? "0" : "1")
+})
