@@ -709,6 +709,7 @@ describe("the comment says what the verifier did", () => {
     | "skipped_no_model_project"
     | "skipped_other"
     | "ok"
+    | "ok_partial"
     | "budget"
     | "timeout"
     | "error"
@@ -720,6 +721,8 @@ describe("the comment says what the verifier did", () => {
     skipped_no_model_project: { state: "skipped", reason: `\`dbt_a\`: ${NO_MODEL}`, discarded: 0, summary: 0, kept: 0, unreviewed: AI_FINDINGS },
     skipped_other: { state: "skipped", reason: MODEL_TEXT, discarded: 0, summary: 0, kept: 0, unreviewed: AI_FINDINGS },
     ok: { state: "ok", reason: MODEL_TEXT, discarded: 1, summary: 1, kept: 1, unreviewed: 0 },
+    // One batch answered, another failed: the state stays `ok` and its findings have no verdict.
+    ok_partial: { state: "ok", reason: MODEL_TEXT, discarded: 0, summary: 0, kept: 1, unreviewed: 2 },
     budget: { state: "budget", reason: MODEL_TEXT, discarded: 1, summary: 0, kept: 0, unreviewed: 2 },
     timeout: { state: "timeout", reason: MODEL_TEXT, discarded: 0, summary: 0, kept: 0, unreviewed: AI_FINDINGS },
     error: { state: "error", reason: MODEL_TEXT, discarded: 0, summary: 0, kept: 0, unreviewed: AI_FINDINGS },
@@ -758,6 +761,7 @@ describe("the comment says what the verifier did", () => {
       skipped_no_model_project: `${NOTE} was skipped (no usable model): ${nr("0 AI finding(s) discarded, 3 moved", "3 AI finding(s) discarded, 0 moved")} to the summary; none of these were reviewed.`,
       skipped_other: `${NOTE} was skipped: ${nr("0 AI finding(s) discarded, 3 moved", "3 AI finding(s) discarded, 0 moved")} to the summary; none of these were reviewed.`,
       ok: `${NOTE} checked the AI findings: 1 AI finding(s) discarded, 1 moved to the summary.`,
+      ok_partial: `${NOTE} checked part of the AI findings: ${nr("0 AI finding(s) discarded, 2 moved", "2 AI finding(s) discarded, 0 moved")} to the summary; none of these were reviewed.`,
       budget: `${NOTE} stopped early at its budget: ${nr("1 AI finding(s) discarded, 2 moved", "3 AI finding(s) discarded, 0 moved")} to the summary; 2 of these 3 were not reviewed.`,
       timeout: `${NOTE} timed out: ${nr("0 AI finding(s) discarded, 3 moved", "3 AI finding(s) discarded, 0 moved")} to the summary; none of these were reviewed.`,
       error: `${NOTE} failed: ${nr("0 AI finding(s) discarded, 3 moved", "3 AI finding(s) discarded, 0 moved")} to the summary; none of these were reviewed.`,

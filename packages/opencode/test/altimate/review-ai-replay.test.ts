@@ -236,7 +236,7 @@ describe("runAiReview with ALTIMATE_REVIEW_AI_REPLAY", () => {
     expect(res.status.verifier).toMatchObject({ state: "skipped", reviewed: 0, kept: 0, summary: GENERATED.length })
     expect(res.status.verifier?.reason).toContain("no usable model")
     // The comment names the reason with fixed text, and counts the findings once.
-    expect(aiVerifierNote({ ai: res.status as any })).toBe(
+    expect(aiVerifierNote({ ai: res.status as any, findings: res.findings })).toBe(
       `Advisory AI verifier was skipped (no usable model): 0 AI finding(s) discarded, ${GENERATED.length} moved to the summary; none of these were reviewed.`,
     )
   })
@@ -251,7 +251,7 @@ describe("runAiReview with ALTIMATE_REVIEW_AI_REPLAY", () => {
     const res = await runAiReview({ files: [FILE], grounding: [], evidence: evidence() })
     expect(res.findings).toEqual([])
     expect(res.status.verifier).toMatchObject({ state: "skipped", kept: 0, summary: 0, discarded: GENERATED.length })
-    expect(aiVerifierNote({ ai: res.status as any })).toBe(
+    expect(aiVerifierNote({ ai: res.status as any, findings: res.findings })).toBe(
       `Advisory AI verifier was skipped (no usable model): ${GENERATED.length} AI finding(s) discarded, 0 moved to the summary; none of these were reviewed.`,
     )
   })

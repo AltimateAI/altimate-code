@@ -1104,7 +1104,8 @@ export function aiVerifierNote(env: Pick<VerdictEnvelope, "ai"> & Partial<Pick<V
 function verifierLine(v: NonNullable<VerdictEnvelope["ai"]>["verifier"]): string | undefined {
   if (!v || (v.state === "skipped" && !v.unreviewed)) return undefined
   const what = {
-    ok: "checked the AI findings",
+    // `ok` with findings left without a verdict: some batches failed (a partial failure).
+    ok: v.unreviewed ? "checked part of the AI findings" : "checked the AI findings",
     budget: "stopped early at its budget",
     timeout: "timed out",
     error: "failed",

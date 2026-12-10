@@ -613,8 +613,10 @@ never a clean result. The whole AI lane (finder and verifier) has one deadline,
 AI did not review are named in the comment's AI line and the review continues. The PR comment carries
 one line on what the verifier did, for example *Advisory AI verifier timed out: 0
 AI finding(s) discarded, 2 moved to the summary; none of these were reviewed.* (with
-`ALTIMATE_REVIEW_AI_VERIFY_FAIL=closed`: *2 AI finding(s) discarded, 0 moved to the summary*).
-The findings without a verdict are a part of those two counts, not a third group.
+`ALTIMATE_REVIEW_AI_VERIFY_FAIL=closed`: *2 AI finding(s) discarded, 0 moved to the summary;
+none of these were reviewed.*). The findings without a verdict are a part of those two
+counts, not a third group. When only some verifier batches failed, the line says
+*checked part of the AI findings* instead of *checked the AI findings*.
 A replay (`ALTIMATE_REVIEW_AI_REPLAY`) that cannot resolve a verifier model says
 *was skipped (no usable model)*. Whether an AI finding was checked is decided per
 finding: every finding the verifier returns carries its verification record, one
