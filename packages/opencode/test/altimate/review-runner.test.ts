@@ -326,16 +326,22 @@ describe("validation against a partial schema", () => {
             name: "fct",
             depends_on: { nodes: [] },
             columns: { id: { name: "id", data_type: "int" } },
-            compiled_code: "select id from raw",
+            compiled_code: "select id, extra from raw",
           },
         },
         sources: {},
       }),
     )
     const colNotFound = { data: { validation: { errors: [{ message: "Column 'name' not found in table 'fct'" }] } } }
-    dispatcherSpy = spyOn(Dispatcher, "call").mockImplementation((async () => colNotFound) as any)
+    const schemas: any[] = []
+    dispatcherSpy = spyOn(Dispatcher, "call").mockImplementation((async (_m: string, params: any) => {
+      schemas.push(params.schema_context)
+      return colNotFound
+    }) as any)
     const runner = createDispatcherRunner({ manifestPath })
     const res = await runner.check("select id, name from fct", "duckdb")
+    // The first check reads the yml columns, the second the columns its SQL selects.
+    expect(schemas.map((s) => s.tables.fct.columns.map((c: any) => c.name))).toEqual([["id"], ["id", "extra"]])
     expect(res.issues?.filter((i) => i.rule === "validate").map((i) => [i.message, i.severity])).toEqual([
       ["Column 'name' not found in table 'fct'", "error"],
     ])

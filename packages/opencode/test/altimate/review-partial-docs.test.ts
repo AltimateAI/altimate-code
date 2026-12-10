@@ -1,4 +1,4 @@
-import { afterEach, beforeAll, describe, expect, spyOn, test } from "bun:test"
+import { afterAll, afterEach, beforeAll, describe, expect, spyOn, test } from "bun:test"
 import { writeFileSync } from "node:fs"
 import path from "node:path"
 import { createDispatcherRunner } from "../../src/altimate/review/runner"
@@ -77,6 +77,9 @@ const childSql = (col: string) => `select o.order_id, o.${col} from analytics.db
 beforeAll(() => {
   process.env.ALTIMATE_TELEMETRY_DISABLED = "true"
   registerAll()
+})
+afterAll(() => {
+  delete process.env.ALTIMATE_TELEMETRY_DISABLED
 })
 
 let spy: ReturnType<typeof spyOn> | undefined
@@ -228,14 +231,13 @@ describe("validate: a planner error over a column read from SQL", () => {
     })
   })
 
-  test("a typo next to arithmetic or a sum over the untyped column is reported or listed, never clean", async () => {
+  test("a typo next to arithmetic or a sum over the untyped column is still reported", async () => {
     for (const sql of [
       "select o.customer_id, sum(o.amount) as rev, max(o.statsu) as s from analytics.dbt.stg_orders o group by o.customer_id",
       "select o.customer_id, max(o.statsu) as s, sum(o.amount) as rev from analytics.dbt.stg_orders o group by o.customer_id",
       "select o.amount + 1 as a1, o.statsu from analytics.dbt.stg_orders o",
     ]) {
-      const res = await check(sql)
-      expect([sql, res.validate.length > 0 || res.unresolved]).toEqual([sql, true])
+      expect([sql, await check(sql)]).toEqual([sql, { validate: ["Column 'statsu' not found in table 'o'"], unresolved: false }])
     }
   })
 

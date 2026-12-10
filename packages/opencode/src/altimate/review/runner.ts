@@ -602,15 +602,11 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
       const columnMissing = validationErrors.some((e: any) => existenceKind(e) === "column")
       const judged = manifestSchema && !tableMissing && columnMissing ? await judgeColumns(sql, dialect, baseSql) : undefined
       const unresolvedColumns = manifestSchema && (tableMissing || !!judged?.unchecked)
-      const firstMessages = new Set(
-        validationErrors.filter((e: any) => existenceKind(e) === undefined).map((e: any) => String(e?.message ?? "")),
-      )
       const rawIssues = asArray(data.lint?.findings)
         .concat(
           validationErrors
             .filter((e: any) => !manifestSchema || existenceKind(e) === undefined)
-            // An error both checks gave (other than a missing relation part) is listed once.
-            .concat((judged?.errors ?? []).filter((e: any) => !firstMessages.has(String(e?.message ?? ""))))
+            .concat(judged?.errors ?? [])
             .map((e: any) => ({ ...e, rule: "validate", severity: "error" })),
         )
         .concat(
