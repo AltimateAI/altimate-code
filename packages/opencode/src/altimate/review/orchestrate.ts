@@ -1113,10 +1113,12 @@ const GLUE = /[\w"`$]/
  * template could change the list:
  * - a column name holding a Jinja expression (`{{ var('c') }}_amount`, an
  *   alias `"amount_{{ … }}"`) or a Jinja expression standing as an item;
- * - a tag inside a SELECT list;
- * - a `select` inside an `{% if %}` / `{% for %}` / `{% set %}` block, other
- *   than a subquery whose parentheses open and close within the block (the
- *   `{% if is_incremental() %} where ts > (select max(ts) …)` filter);
+ * - a tag inside a SELECT list at any depth (a CTE, a subquery, a set
+ *   operation's branch);
+ * - a `select` or `join` inside an `{% if %}` / `{% for %}` / `{% set %}`
+ *   block, other than a subquery whose parentheses open and close within the
+ *   block (the `{% if is_incremental() %} where ts > (select max(ts) …)`
+ *   filter), and a CTE defined inside such a block;
  * - anything `finalOutputs` cannot name completely, which includes two
  *   top-level SELECTs with no set operator joining them.
  */
@@ -1145,7 +1147,7 @@ export function rawOutputColumns(sql: string): Set<string> | undefined {
       continue
     }
     const stripped = part.replace(/'(?:[^']|'')*'|--[^\n]*|\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, " "))
-    if (blocks > 0 && selectOutsideOwnParens(stripped)) return undefined
+    if (blocks > 0 && (relationOutsideOwnParens(stripped) || /\bas\s*\(/i.test(stripped))) return undefined
     plain += part
     flat += stripped
   }
@@ -1163,10 +1165,9 @@ export function rawOutputColumns(sql: string): Set<string> | undefined {
   }
   const selects = top.filter((t) => t.word === "select")
   if (!selects.length) return undefined
-  // A tag inside any top-level SELECT list makes its columns conditional.
-  for (const s of selects) {
-    const listEnd = top.find((t) => t.at > s.at && t.word !== "with")?.at ?? flat.length
-    if (flat.slice(s.at, listEnd).includes(TAG_MARK)) return undefined
+  // A tag inside any SELECT list, at any depth, makes its columns conditional.
+  for (const s of flat.matchAll(/\bselect\b/gi)) {
+    if (flat.slice(s.index, selectListEnd(flat, s.index + s[0].length)).includes(TAG_MARK)) return undefined
   }
   // Text before the statement (`{{ config(…) }}`) is not SQL.
   const begin = top.find((t) => t.word === "with" || t.word === "select")!.at
@@ -1175,11 +1176,25 @@ export function rawOutputColumns(sql: string): Set<string> | undefined {
   return new Set(columns.map((c) => c!.toLowerCase()))
 }
 
-/** True when `text` (one stretch of SQL inside a Jinja block) has a `select`
- *  that is not inside parentheses opened within the stretch. */
-function selectOutsideOwnParens(text: string): boolean {
+/** Where the SELECT list starting at `from` ends: the next clause keyword at
+ *  its own depth, or the parenthesis that closes it. */
+function selectListEnd(flat: string, from: number): number {
   let depth = 0
-  for (const m of text.matchAll(/[()]|\bselect\b/gi)) {
+  for (const m of flat.slice(from).matchAll(/[()]|\b(from|union|intersect|except|minus|where|group|order|limit|having|qualify|window)\b/gi)) {
+    if (m[0] === "(") depth++
+    else if (m[0] === ")") {
+      if (depth === 0) return from + m.index
+      depth--
+    } else if (depth === 0) return from + m.index
+  }
+  return flat.length
+}
+
+/** True when `text` (one stretch of SQL inside a Jinja block) has a `select`
+ *  or `join` that is not inside parentheses opened within the stretch. */
+function relationOutsideOwnParens(text: string): boolean {
+  let depth = 0
+  for (const m of text.matchAll(/[()]|\b(select|join)\b/gi)) {
     if (m[0] === "(") depth++
     else if (m[0] === ")") depth--
     else if (depth <= 0) return true

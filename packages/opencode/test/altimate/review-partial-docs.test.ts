@@ -373,6 +373,71 @@ describe("validate: other errors from the check against SQL-read columns", () =>
   })
 })
 
+describe("validate: an upstream with only raw SQL whose columns depend on Jinja", () => {
+  // A `dbt parse` manifest has no compiled SQL; the raw template is read
+  // without rendering, so a list that a tag can change at any depth is unknown.
+  const RAW = "analytics.raw_shop.orders"
+  const conditional: Record<string, string> = {
+    "an `if` inside a CTE's SELECT list": `with c as (\n  select order_id {% if false %}, extra{% endif %} from ${RAW}\n)\nselect * from c`,
+    "a `for` loop inside a CTE's SELECT list": `with c as (\n  select order_id {% for x in ['extra'] %}, {{ x }}{% endfor %} from ${RAW}\n)\nselect * from c`,
+    "a macro call inside a CTE's SELECT list": `with c as (\n  select order_id, {{ extra_columns() }} from ${RAW}\n)\nselect * from c`,
+    "an `if` around a whole CTE": `with c as (select order_id from ${RAW})\n{% if var('x') %}, d as (select order_id, extra from ${RAW}){% endif %}\nselect * from c`,
+    "an `if` around a join": `with c as (select order_id from ${RAW}), d as (select order_id, extra from ${RAW})\nselect * from c {% if var('x') %} join d using (order_id) {% endif %}`,
+    "an `if` inside a subquery's SELECT list": `select s.order_id, s.extra from (select order_id {% if false %}, extra{% endif %} from ${RAW}) s`,
+    "an `if` inside a set operation's branch": `with c as (select order_id, extra from ${RAW} union all select order_id {% if x %}, extra{% endif %} from ${RAW}) select * from c`,
+  }
+
+  for (const [name, raw] of Object.entries(conditional))
+    test(`${name}: listed as not checked, never clean`, async () => {
+      await using tmp = await tmpdir()
+      const runner = createDispatcherRunner({ manifestPath: writeManifest(tmp.path, { docs: ["order_id"], raw }) })
+      const res = await runner.check(childSql("extra"), "duckdb")
+      expect((res.issues ?? []).filter((i) => i.rule === "validate")).toEqual([])
+      expect(res.unresolvedColumns).toBe(true)
+    })
+
+  const CHAIN = `{{ config(materialized='table') }}\nwith src as (select id, user_id from {{ source('shop', 'orders') }}),\nrenamed as (select id as order_id, user_id as customer_id from src)\nselect * from renamed\n{% if is_incremental() %} where order_id > (select max(order_id) from {{ this }}) {% endif %}`
+
+  test("an unconditional raw CTE chain still gives a complete list", async () => {
+    for (const [column, reported] of [
+      ["customer_id", false],
+      ["nope", true],
+    ] as const) {
+      await using tmp = await tmpdir()
+      const runner = createDispatcherRunner({ manifestPath: writeManifest(tmp.path, { docs: ["order_id"], raw: CHAIN }) })
+      const res = await runner.check(childSql(column), "duckdb")
+      expect((res.issues ?? []).filter((i) => i.rule === "validate").map((i) => i.message)).toEqual(
+        reported ? [`Column '${column}' not found in table 'o'`] : [],
+      )
+      expect(!!res.unresolvedColumns).toBe(false)
+    }
+  })
+
+  test("end to end: a conditional column in a raw CTE lists the model as not fully verified", async () => {
+    await using tmp = await tmpdir()
+    const FCT = childSql("extra") + "\n"
+    const env = await runReview({
+      changedFiles: [{ path: "models/marts/fct_orders.sql", status: "added", diff: "@@ -0,0 +1 @@\n+" + FCT }],
+      config: { ...structuredClone(DEFAULT_REVIEW_CONFIG), dialect: "duckdb", ai: false },
+      rubric: DEFAULT_RUBRIC,
+      mode: "gate",
+      runner: createDispatcherRunner({
+        manifestPath: writeManifest(tmp.path, { docs: ["order_id"], raw: conditional["an `if` inside a CTE's SELECT list"] }),
+      }),
+      getContent: async (_p: string, side: "old" | "new") => (side === "new" ? FCT : undefined),
+      getCompiled: async (_p: string, side: "old" | "new") => (side === "new" ? FCT : undefined),
+      isDisabledModel: () => false,
+      generatedAt: "2026-12-10T00:00:00Z",
+      dialectKnown: true,
+      aiDisabledReason: "disabled by --no-ai",
+    } as any)
+    expect(env.findings.filter((f) => f.title === "fct_orders: validate")).toEqual([])
+    expect(
+      (env.scope?.unverified ?? []).filter((u: any) => u.reason === UNRESOLVED_COLUMNS_REASON).map((u: any) => u.path),
+    ).toEqual(["models/marts/fct_orders.sql"])
+  })
+})
+
 describe("review of a model reading a partially documented upstream", () => {
   const FCT = "select o.order_id, o.customer_id from analytics.dbt.stg_orders as o\n"
   const review = async (up: Upstream) => {

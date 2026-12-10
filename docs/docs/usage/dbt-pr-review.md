@@ -1153,7 +1153,8 @@ Notes on a few rules:
   model reads has such a list. When the query reads any relation whose columns
   cannot be read from its SQL (a source, seed or snapshot, a `select *` over a
   table or source, a star macro such as `dbt_utils.star`, a SELECT list the
-  parser cannot name), or a model with no documented columns, even a typo
+  parser cannot name, raw SQL where a Jinja tag sits in any SELECT list or
+  wraps a CTE or join), or a model with no documented columns, even a typo
   against another, readable model is not reported: the model is listed as not
   fully verified (*column references were not checked*), as it is when that
   check stops on a type error over a column read from SQL (such columns have no
