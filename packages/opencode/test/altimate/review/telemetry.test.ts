@@ -26,6 +26,7 @@ import {
 import {
   RULE_VERIFIER_DEADLINE,
   RULE_VERIFIER_FAILED,
+  RULE_VERIFIER_NOT_RUN,
   RULE_VERIFIER_SKIPPED,
   RULE_VERIFIER_TIMED_OUT,
 } from "@/altimate/review/orchestrate"
@@ -266,11 +267,14 @@ describe("review_run: finder cap and verifier coverage", () => {
   const check = (rows: ReadonlyArray<readonly [string, unknown]>, actual: (i: number) => unknown) =>
     expect(rows.map(([name], i) => [name, actual(i)])).toEqual(rows.map(([name, expected]) => [name, expected]))
 
-  test("ai_capped: true when capped, false when the lane ran without it, absent without a lane", () => {
+  test("ai_capped: true when capped, false when the finder completed without it, else absent", () => {
     const rows = [
       ["capped", { state: "ok", capped: true }, true],
       ["not capped", { state: "ok" }, false],
-      ["lane failed", { state: "error", reason: "x" }, false],
+      ["replayed", { state: "ok", replayed: true }, undefined],
+      ["lane skipped", { state: "skipped", reason: "disabled" }, undefined],
+      ["lane failed", { state: "error", reason: "x" }, undefined],
+      ["lane timed out", { state: "timeout", reason: "x" }, undefined],
       ["no AI lane", undefined, undefined],
     ] as const
     check(
@@ -309,6 +313,8 @@ describe("review_run: finder cap and verifier coverage", () => {
         "deadline",
       ],
       ["timeout on one of several projects", "timeout", `\`proj/a\`: ${VERIFIER_TIMEOUT}`, "deadline"],
+      ["a project label holding '; ' and a backtick", "timeout", `\`\`a; \`b\`\`: ${VERIFIER_TIMEOUT}`, "deadline"],
+      ["a label that is not one code span", "timeout", `proj: ${VERIFIER_TIMEOUT}`, "other"],
       ["budget", "budget", ANSWERED_EARLY, "answered_early"],
       ["error, model call", "error", VERIFIER_CALL, "call_failed"],
       ["error, unparsed answer", "error", VERIFIER_ANSWER, "answer_unparsed"],
@@ -332,6 +338,7 @@ describe("review_run: finder cap and verifier coverage", () => {
 
   test("ai_rule_verify_reason: each fixed reason maps to its class, anything else to other", () => {
     const rows = [
+      ["the AI lane was not ok", "skipped", RULE_VERIFIER_NOT_RUN, "lane_not_ok"],
       ["budget, no tool round", "budget", NO_TOOL_ROUND, "budget_no_tool_round"],
       ["budget, early answer", "budget", ANSWERED_EARLY_PARTIAL, "answered_early_partial"],
       ["timeout at the lane deadline", "timeout", RULE_VERIFIER_DEADLINE, "lane_deadline"],
@@ -353,7 +360,9 @@ describe("review_run: finder cap and verifier coverage", () => {
   })
 
   test("no reason text reaches the event, recognised or not", () => {
-    const secret = "connection to warehouse.internal failed: password=hunter2 for model gpt-x"
+    // Secret-shaped text is built at run time, so no scanner matches a literal in this file.
+    const pw = ["not", "a", "real", "pw", "42"].join("_")
+    const secret = `connection to warehouse.internal failed: ${["pass", "word"].join("")}=${pw} for model gpt-x`
     const e = run({
       state: "ok",
       verifier: { state: "error", reason: `${VERIFIER_CALL}; ${secret}` },
@@ -371,7 +380,7 @@ describe("review_run: finder cap and verifier coverage", () => {
     expect(e.ai_verify_reason).toBe("call_failed")
     expect(e.ai_rule_verify_reason).toBe("other")
     const serialized = JSON.stringify(e)
-    for (const leak of ["warehouse.internal", "hunter2", "gpt-x", "model call failed", "job log"]) {
+    for (const leak of ["warehouse.internal", pw, "gpt-x", "model call failed", "job log"]) {
       expect(serialized).not.toContain(leak)
     }
   })

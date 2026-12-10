@@ -763,6 +763,18 @@ describe("--all-projects and telemetry", () => {
     expect(m.ai?.ruleVerifier).toMatchObject({ candidates: 6, withheld: 3 })
   })
 
+  test("telemetry of a run whose AI lane failed: the rule verifier's skip is lane_not_ok, the cap flag absent", async () => {
+    const track = spyOn(Telemetry, "track").mockImplementation(() => {})
+    const env = await review(MIX, {
+      verifier: realVerifier(withTool("refuted").llm),
+      lane: async () => ({ findings: [], status: { state: "error", reason: "the model request failed. See the job log." } }),
+    })
+    emitReviewRun({ invocation: "cli", durationMs: 1, sessionID: "", envelope: env })
+    const ev = track.mock.calls.map((c) => c[0] as any).find((e) => e.type === "review_run")
+    expect(ev).toMatchObject({ ai_state: "error", ai_rule_verify_state: "skipped", ai_rule_verify_reason: "lane_not_ok" })
+    expect(ev.ai_capped).toBeUndefined()
+  })
+
   test("telemetry carries the rule verifier's state and spend and the hidden counts, no rule ids", async () => {
     const track = spyOn(Telemetry, "track").mockImplementation(() => {})
     const env = await review(MIX, { verifier: VERIFIERS[1][1]() })

@@ -22,6 +22,7 @@ import {
 import {
   RULE_VERIFIER_DEADLINE,
   RULE_VERIFIER_FAILED,
+  RULE_VERIFIER_NOT_RUN,
   RULE_VERIFIER_SKIPPED,
   RULE_VERIFIER_TIMED_OUT,
 } from "./orchestrate"
@@ -97,6 +98,10 @@ export function classifyPostOutcome(result: PostResult): "full" | "partial" {
 
 type ReasonTable<C extends string> = ReadonlyArray<readonly [text: string, cls: C]>
 
+/** A leading `--all-projects` project label: one code span (format.ts `codeSpan`, any backtick
+ *  run as its fence) and ": ". */
+const PROJECT_LABEL = /^(`+)(?:(?!\1)[^\n])*?\1: /
+
 /** The dbt-grounded verifier's fixed reasons (ai-verify.ts; `no_model` is ai-replay.ts's skip). */
 const VERIFIER_REASONS = [
   [NO_FINDINGS_TO_VERIFY, "no_findings"],
@@ -107,8 +112,10 @@ const VERIFIER_REASONS = [
   [aiFailureMessage("verifier_answer"), "answer_unparsed"],
 ] as const satisfies ReasonTable<string>
 
-/** The rule verifier's fixed reasons as the envelope keeps them (orchestrate.ts `publicRuleVerifier`). */
+/** The rule verifier's fixed reasons as the envelope keeps them: `publicRuleVerifier`'s, and the
+ *  skip orchestrate.ts records without it when the AI lane's state is not `ok`. */
 const RULE_VERIFIER_REASONS = [
+  [RULE_VERIFIER_NOT_RUN, "lane_not_ok"],
   [NO_TOOL_ROUND, "budget_no_tool_round"],
   [ANSWERED_EARLY_PARTIAL, "answered_early_partial"],
   [RULE_VERIFIER_DEADLINE, "lane_deadline"],
@@ -121,9 +128,9 @@ const RULE_VERIFIER_REASONS = [
  * Classify a verifier's reason against its fixed texts; absent for an `ok` or absent verifier.
  *
  * A reason can carry more fixed text after its own ("; 2 of 3 batches failed: …") and, on an
- * `--all-projects` run, a project label before it ("`proj`: …"). So a text matches at the start
- * or after one leading "label: " (no "; " before it, so a reason quoted in a batch-failure note
- * never counts), ending the reason or followed by "; ". Anything else is `other`.
+ * `--all-projects` run, a project label before it ("`proj`: …", one code span). So the label is
+ * stripped, and a text matches only at the start of what is left, ending it or followed by "; "
+ * (a reason quoted in a batch-failure note never counts). Anything else is `other`.
  */
 export function classifyVerifyReason<C extends string>(
   state: string | undefined,
@@ -132,12 +139,10 @@ export function classifyVerifyReason<C extends string>(
 ): C | "other" | undefined {
   if (state === undefined || state === "ok") return undefined
   if (typeof reason !== "string") return "other"
+  const own = reason.replace(PROJECT_LABEL, "")
   for (const [text, cls] of table) {
-    const at = reason.indexOf(text)
-    if (at === -1) continue
-    const before = reason.slice(0, at)
-    if (before && (!before.endsWith(": ") || before.includes("; "))) continue
-    const rest = reason.slice(at + text.length)
+    if (!own.startsWith(text)) continue
+    const rest = own.slice(text.length)
     if (rest === "" || rest.startsWith("; ")) return cls
   }
   return "other"
@@ -192,9 +197,9 @@ export function emitReviewRun(input: {
       ai_calls: env.ai?.calls,
       ai_calls_failed: env.ai?.failedCalls,
       ai_replayed: env.ai?.replayed,
-      // Optional in the schema and only ever `true`: false for any run with an AI lane, absent without
-      // one. A replayed lane does not carry the stored flag, so it reads false there.
-      ai_capped: env.ai ? env.ai.capped === true : undefined,
+      // The cap-rate denominator is runs whose finder completed: false only for a finished, live
+      // finder (a replayed lane does not carry the flag), absent for one that never ran or finished.
+      ai_capped: env.ai?.capped === true ? true : env.ai?.state === "ok" && !env.ai.replayed ? false : undefined,
       ai_verify_state: env.ai?.verifier?.state,
       ai_verify_tokens_total: env.ai?.verifier?.tokens
         ? env.ai.verifier.tokens.inputTotal + env.ai.verifier.tokens.output
