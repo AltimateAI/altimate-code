@@ -1685,19 +1685,22 @@ export namespace Telemetry {
         /** The AI lane replayed stored generator findings: its tokens, cost and calls are from that earlier run. */
         ai_replayed?: boolean
         /** A finder call's answer held more findings than the parser keeps per call; the rest were
-         *  dropped. False only when the finder completed (lane `ok`, not replayed) without hitting
-         *  it; absent unless the finder completed. */
+         *  dropped. Set only when the finder completed (lane `ok`, every call answered, not
+         *  replayed); absent otherwise, capped or not. */
         ai_capped?: boolean
         /** Opt-in AI verifier outcome: ok | skipped | timeout | error | budget. */
         ai_verify_state?: string
         /** Verifier tokens: input (including cached) plus output, across batches and tool rounds. */
         ai_verify_tokens_total?: number
         ai_verify_tool_calls?: number
-        /** AI findings the verifier kept inline, discarded, and moved to the summary (three disjoint counts). */
+        /** The verifier's decisions on AI findings: kept, discarded, and moved to the summary (three
+         *  disjoint counts). A kept finding may still be placed in the summary by posting policy. */
         ai_verify_kept?: number
         ai_verify_discarded?: number
         ai_verify_summary?: number
-        /** AI findings the verifier gave a verdict and left without one; their sum is the findings it received. */
+        /** AI findings the verifier gave a verdict and left without one, as far as it recorded them: a
+         *  verifier that failed before triage records neither, so on a merged run the sum can be
+         *  below the findings sent. */
         ai_verify_reviewed?: number
         ai_verify_unreviewed?: number
         /** Why the verifier's state is not `ok`, as a fixed class (never the reason text):

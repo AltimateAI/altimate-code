@@ -197,9 +197,11 @@ export function emitReviewRun(input: {
       ai_calls: env.ai?.calls,
       ai_calls_failed: env.ai?.failedCalls,
       ai_replayed: env.ai?.replayed,
-      // The cap-rate denominator is runs whose finder completed: false only for a finished, live
-      // finder (a replayed lane does not carry the flag), absent for one that never ran or finished.
-      ai_capped: env.ai?.capped === true ? true : env.ai?.state === "ok" && !env.ai.replayed ? false : undefined,
+      // The cap rate counts only runs whose finder completed: every call answered (a partial failure
+      // keeps the lane `ok`; a merged run is `ok` only when every project's lane is) and the lane
+      // is live (a replayed lane does not carry the flag). Absent otherwise, capped or not.
+      ai_capped:
+        env.ai?.state === "ok" && !env.ai.replayed && !env.ai.failedCalls ? env.ai.capped === true : undefined,
       ai_verify_state: env.ai?.verifier?.state,
       ai_verify_tokens_total: env.ai?.verifier?.tokens
         ? env.ai.verifier.tokens.inputTotal + env.ai.verifier.tokens.output
