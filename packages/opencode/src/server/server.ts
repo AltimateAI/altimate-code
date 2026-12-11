@@ -1891,7 +1891,9 @@ export namespace Server {
     if (shouldPublishMDNS) {
       MDNS.publish(server.port!, opts.mdnsDomain)
     } else if (opts.mdns) {
-      log.warn("mDNS enabled but hostname is loopback; skipping mDNS publish")
+      log.warn(Hosted.enabled()
+        ? "hosted mode disables mDNS; skipping mDNS publish"
+        : "mDNS enabled but hostname is loopback; skipping mDNS publish")
     }
 
     const originalStop = server.stop.bind(server)

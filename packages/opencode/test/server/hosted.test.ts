@@ -91,3 +91,27 @@ test.each([false, true])("hosted=%s upstream web fallback", async (hosted) => {
     fetch.mockRestore()
   }
 })
+
+test("hosted mDNS warning identifies the profile on a non-loopback listener", async () => {
+  const print = process.env.ALTIMATE_PRINT_LOGS
+  process.env.ALTIMATE_PRINT_LOGS = "1"
+  process.env.ALTIMATE_CODE_HOSTED = "1"
+  const output: string[] = []
+  const stderr = spyOn(process.stderr, "write").mockImplementation((chunk: any) => {
+    output.push(String(chunk))
+    return true
+  })
+  try {
+    const listener = await Server.listen({ hostname: "0.0.0.0", port: 0, mdns: true })
+    try {
+      expect(output.join("\n")).toContain("hosted mode disables mDNS")
+      expect(output.join("\n")).not.toContain("hostname is loopback")
+    } finally {
+      await listener.stop(true)
+    }
+  } finally {
+    stderr.mockRestore()
+    if (print === undefined) delete process.env.ALTIMATE_PRINT_LOGS
+    else process.env.ALTIMATE_PRINT_LOGS = print
+  }
+})
