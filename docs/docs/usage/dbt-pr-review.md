@@ -1935,7 +1935,14 @@ The deterministic rules group into four families:
   functions in a filter (non-idempotent), cast in a join key, `FULL OUTER`/
   cartesian (`JOIN` without a condition), `NOT IN (… NULL)`, sum-of-a-ratio,
   non-portable dialect functions, integer-multiplication overflow, PK-aware
-  join fan-out, timezone-in-hash-key.
+  join fan-out, timezone-in-hash-key. Fan-out takes a model's key from its
+  contract primary key, else from its `unique` /
+  `unique_combination_of_columns` tests when they declare a single key. The
+  key is used only when every entry is a column name, bare or quoted, that the
+  schema sent to the engine lists: catalog.json's columns when there is one
+  (so a key on a column only the catalog lists is kept), else the columns the
+  yml documents. A key with an expression entry
+  (`date_trunc('day', started_at)`) is not used.
 - **Engine-dependent rules read an adapter table.** Where behavior differs by
   engine, a rule checks the project's adapter (from the manifest or `dialect`)
   instead of assuming one. Example: `int / int` (and `count(…) / count(…)`)

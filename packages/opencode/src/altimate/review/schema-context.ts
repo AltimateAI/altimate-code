@@ -10,6 +10,8 @@
  * Format matches core.Schema.fromJson(): { tables: { <name>: { columns } }, version }.
  */
 
+import { plainColumnName } from "../native/dbt/manifest"
+
 export interface SchemaContext {
   tables: Record<string, { columns: Array<{ name: string; type: string }>; primary_key?: string[] }>
   version: string
@@ -30,6 +32,35 @@ export interface SchemaNode {
   }>
   /** Explicit primary key columns (model-level contract constraint). */
   primary_key?: string[]
+}
+
+/**
+ * `key` spelled as the table's own column names, or undefined unless every entry
+ * is a column name the table lists, bare or quoted. The engine rejects the whole schema
+ * when a primary key names anything else ("Primary key column … not found") and
+ * matches names exactly, so `"id"` or `ID` becomes the listed `id`.
+ */
+export function resolvePrimaryKey(
+  key: readonly string[] | undefined,
+  columns: ReadonlyArray<{ name: string }>,
+): string[] | undefined {
+  if (!key?.length) return undefined
+  const listed = (name: string) => {
+    const exact = columns.find((c) => c.name === name)
+    if (exact) return exact.name
+    const folded = columns.filter((c) => typeof c.name === "string" && c.name.toLowerCase() === name.toLowerCase())
+    return folded.length === 1 ? folded[0].name : undefined
+  }
+  // An entry is usually already a bare name (the manifest unquotes `"order id"`);
+  // quote syntax is parsed only when the entry as written is not a listed column.
+  const resolved = key.map((entry) => {
+    const written = String(entry)
+    const direct = listed(written)
+    if (direct) return direct
+    const name = plainColumnName(written)
+    return name && name !== written ? listed(name) : undefined
+  })
+  return resolved.every((c): c is string => c !== undefined) ? resolved : undefined
 }
 
 /**
@@ -105,6 +136,8 @@ export function buildReviewSchemaContext(...nodeGroups: Array<SchemaNode[] | und
         .filter((c) => c.name)
         .map((c) => ({ name: c.name, type: c.data_type ?? c.type ?? "" }))
       if (!columns.length) continue
+      // Declared, not yet resolved: the runner resolves it against the columns
+      // the engine is actually sent (these, or the catalog's).
       const primary_key = nodePrimaryKey(node)
       const record = primary_key ? { columns, primary_key } : { columns }
       const identity = `${node.database ?? ""}.${node.schema_name ?? ""}.${node.name ?? node.alias ?? ""}`

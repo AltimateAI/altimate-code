@@ -120,14 +120,22 @@ export function foldSchemaCase(def: { tables: Record<string, any> }): { tables: 
     const present = new Set<string>(
       Array.isArray(table?.columns) ? table.columns.map((c: any) => c?.name).filter((n: unknown) => typeof n === "string") : [],
     )
+    const renamed = new Map<string, string>()
     const columns = Array.isArray(table?.columns)
       ? table.columns.map((c: any) => {
           if (typeof c?.name !== "string") return c
           const folded = foldIdentifierCase(c.name)
-          return { ...c, name: folded !== c.name && present.has(folded) ? c.name : folded }
+          const name = folded !== c.name && present.has(folded) ? c.name : folded
+          if (!renamed.has(c.name)) renamed.set(c.name, name)
+          return { ...c, name }
         })
       : table?.columns
-    tables[target(tableName)] = { ...table, columns }
+    // The engine requires each primary-key entry to be a column name as stored, so the
+    // key follows its columns through the fold.
+    const primary_key = Array.isArray(table?.primary_key)
+      ? table.primary_key.map((k: unknown) => (typeof k === "string" ? (renamed.get(k) ?? k) : k))
+      : table?.primary_key
+    tables[target(tableName)] = { ...table, columns, ...(primary_key !== undefined ? { primary_key } : {}) }
   }
   return { ...def, tables }
 }

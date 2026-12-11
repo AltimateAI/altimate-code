@@ -7,7 +7,7 @@ import { columnReach } from "../native/dbt/column-reach"
 import { isRootPackage } from "../native/dbt/graph"
 import { isExistenceError } from "../native/existence-error"
 import type { CheckResult, EquivalenceResult, GradeResult, ImpactResult, ReviewRunner } from "./orchestrate"
-import { buildReviewSchemaContext, type SchemaContext } from "./schema-context"
+import { buildReviewSchemaContext, resolvePrimaryKey, type SchemaContext } from "./schema-context"
 import { logDetail, reportFailure, type FailureFacts } from "./failure"
 import type { MacroCard, ModelCard } from "./ai-context-card"
 import { maskForAi } from "./ai-review"
@@ -197,21 +197,26 @@ function cardConfigText(v: unknown): string | undefined {
 }
 
 /**
- * Copy `primary_key` from `source` (manifest, which has dbt contract PKs) onto
- * matching tables in `target` (catalog, which has complete columns but no PK).
- * Non-destructive: only fills a PK where `target` lacks one. Enables fan-out
- * detection (L037) on the catalog-preferred path.
+ * `target` with each table's primary key resolved against that table's own
+ * columns: its own key if it has one, else the manifest's (`source`) for the same
+ * relation. A key is kept only when every entry names a listed column (spelled as
+ * listed) — the engine rejects the whole schema otherwise. On the catalog path
+ * this copies manifest keys onto catalog tables, which have complete columns but
+ * no PK, so fan-out detection (L037) can fire there too.
  */
 function mergePrimaryKeys(
   target: Record<string, any> | undefined,
   source: Record<string, any> | undefined,
 ): Record<string, any> | undefined {
-  if (!target?.tables || !source?.tables) return target
+  if (!target?.tables) return target
   const out = { ...target, tables: { ...target.tables } }
   for (const [key, t] of Object.entries<any>(out.tables)) {
-    if (t?.primary_key?.length) continue
-    const pk = source.tables[key]?.primary_key
-    if (Array.isArray(pk) && pk.length) out.tables[key] = { ...t, primary_key: pk }
+    if (!t || typeof t !== "object") continue
+    const own = t.primary_key
+    const declared = Array.isArray(own) && own.length ? own : source?.tables?.[key]?.primary_key
+    const pk = Array.isArray(declared) ? resolvePrimaryKey(declared, asArray<{ name: string }>(t.columns)) : undefined
+    const { primary_key: _, ...rest } = t
+    out.tables[key] = pk ? { ...rest, primary_key: pk } : rest
   }
   return out
 }
@@ -420,12 +425,15 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
   let mergedSchema: Record<string, any> | undefined
   let mergedSchemaDone = false
   async function resolveSchema(): Promise<Record<string, any> | undefined> {
-    if (!opts.schemaContext) return (await loadManifest()).schemaContext
-    // The catalog schema has complete warehouse columns but no PRIMARY KEY concept;
-    // enrich it with PKs from the manifest (dbt contract constraints) so fan-out
-    // detection (L037) can fire. Memoized so the merge happens at most once.
+    // Manifest keys are resolved against the columns the schema actually sends:
+    // the documented yml columns here, the catalog's columns in `mergePrimaryKeys`.
+    // The engine rejects a schema whose key names any other column. Memoized so
+    // the resolve / merge happens at most once.
     if (!mergedSchemaDone) {
-      mergedSchema = mergePrimaryKeys(opts.schemaContext, (await loadManifest()).schemaContext)
+      const manifestSchema = (await loadManifest()).schemaContext
+      // The catalog schema has complete warehouse columns but no PRIMARY KEY concept;
+      // enrich it with the manifest's keys so fan-out detection (L037) can fire.
+      mergedSchema = mergePrimaryKeys(opts.schemaContext ?? manifestSchema, manifestSchema)
       mergedSchemaDone = true
     }
     return mergedSchema
@@ -807,7 +815,10 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
           if (n?.resource_type !== "test" || n.attached_node !== uid) continue
           const name = String(n.test_metadata?.name ?? "")
           const kw = n.test_metadata?.kwargs ?? {}
-          if (name === "unique" && n.column_name) keys.push([String(n.column_name)])
+          // A model-level `unique` keeps its column (or expression) only in the kwargs;
+          // dbt 1.10 nests test arguments under `arguments`.
+          const column = n.column_name || kw.column_name || kw.arguments?.column_name
+          if (name === "unique" && column) keys.push([String(column)])
           const combo = kw.combination_of_columns ?? kw.arguments?.combination_of_columns
           if (name === "unique_combination_of_columns" && Array.isArray(combo)) keys.push(combo.map(String))
         }

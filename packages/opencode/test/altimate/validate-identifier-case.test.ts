@@ -91,6 +91,20 @@ describeIf("foldIdentifierCase", () => {
     expect(cols).toEqual(["FOO", "foo", "bar"])
   })
 
+  test("a primary key follows its columns through the fold, so the engine still finds them", () => {
+    const def = {
+      tables: {
+        EVENTS: {
+          columns: [{ name: "EVENT_ID", type: "INT" }, { name: "FOO", type: "INT" }, { name: "foo", type: "INT" }, { name: "Mixed", type: "INT" }],
+          primary_key: ["EVENT_ID", "FOO", "Mixed"],
+        },
+      },
+    }
+    const folded = JSON.parse(normalizeSchemaContext(def, { fold: true })).tables.events
+    expect(folded.primary_key).toEqual(["event_id", "FOO", "Mixed"])
+    expect(() => prepareSql("select event_id from events", undefined, def)).not.toThrow()
+  })
+
   test("a table named __PROTO__ is an entry in the folded schema, not a prototype write", () => {
     const def = JSON.parse(normalizeSchemaContext({ __PROTO__: { ID: "INT" } }, { fold: true }))
     expect(Object.keys(def.tables)).toEqual(["__proto__"])
