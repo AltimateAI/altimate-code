@@ -250,7 +250,8 @@ export namespace ShareNext {
   }
 
   export async function remove(sessionID: SessionID) {
-    if (Hosted.enabled() || disabled) return
+    // altimate_change — explicit revocation must still remove pre-existing public shares
+    if (disabled) return
     log.info("removing share", { sessionID })
     const share = get(sessionID)
     if (!share) return
