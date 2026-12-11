@@ -38,16 +38,35 @@ function contractPrimaryKey(node: any): string[] | undefined {
   return names.length ? names : undefined
 }
 
-/** The columns a `unique` / `unique_combination_of_columns` test asserts, if any. */
+const PLAIN_COLUMN = /^\s*(?:"([A-Za-z_][\w$]*)"|`([A-Za-z_][\w$]*)`|\[([A-Za-z_][\w$]*)\]|([A-Za-z_][\w$]*))\s*$/
+
+/**
+ * The column a dbt key entry names, unquoted, when the entry is a plain
+ * identifier (`id`, `"id"`, `` `id` ``, `[id]`). Undefined for an expression,
+ * which dbt allows in uniqueness tests (`date_trunc('day', ts)`, `a || b`, `ts::date`).
+ */
+export function plainColumnName(entry: string): string | undefined {
+  const m = PLAIN_COLUMN.exec(entry)
+  return m ? (m[1] ?? m[2] ?? m[3] ?? m[4]) : undefined
+}
+
+/**
+ * The columns a `unique` / `unique_combination_of_columns` test asserts, if any.
+ * A key with an expression entry is not a column set, so it yields none: dropping
+ * only that entry would leave a wider key that is not unique.
+ */
 function uniqueTestColumns(node: any): string[] | undefined {
   const tm = node.test_metadata ?? {}
   const name = String(tm.name ?? "")
   const kwargs = tm.kwargs ?? {}
-  if (name === "unique" && kwargs.column_name) return [String(kwargs.column_name)]
-  if (name === "unique_combination_of_columns" && Array.isArray(kwargs.combination_of_columns)) {
-    return kwargs.combination_of_columns.map(String)
+  let entries: unknown[] | undefined
+  if (name === "unique" && kwargs.column_name) entries = [kwargs.column_name]
+  else if (name === "unique_combination_of_columns" && Array.isArray(kwargs.combination_of_columns)) {
+    entries = kwargs.combination_of_columns
   }
-  return undefined
+  if (!entries?.length) return undefined
+  const columns = entries.map((e) => plainColumnName(String(e)))
+  return columns.every((c): c is string => c !== undefined) ? columns : undefined
 }
 
 /**

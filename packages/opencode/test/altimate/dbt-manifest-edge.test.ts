@@ -154,6 +154,51 @@ describe("dbt manifest parser: edge cases", () => {
     expect(r.models[0].primary_key).toBeUndefined()
   })
 
+  // dbt allows SQL expressions as uniqueness-test keys; they are not columns.
+  const keyedBy = (...tests: Array<{ name: string; kwargs: Record<string, unknown> }>) => ({
+    nodes: {
+      "model.p.mrt_queries": {
+        resource_type: "model",
+        name: "mrt_queries",
+        columns: { query_id: { name: "query_id" }, end_time: { name: "end_time" } },
+      },
+      ...Object.fromEntries(
+        tests.map((t, i) => [
+          `test.p.t${i}`,
+          { resource_type: "test", name: `t${i}`, attached_node: "model.p.mrt_queries", depends_on: { nodes: ["model.p.mrt_queries"] }, test_metadata: t },
+        ]),
+      ),
+    },
+    sources: {},
+  })
+  const pkOf = async (manifest: unknown) =>
+    (await parseManifest({ path: writeTmpManifest(JSON.stringify(manifest)) })).models[0].primary_key
+
+  test("a unique_combination_of_columns key with an expression entry is not a primary key", async () => {
+    const combo = { combination_of_columns: ["query_id", "date_trunc('day', end_time)"] }
+    expect(await pkOf(keyedBy({ name: "unique_combination_of_columns", kwargs: combo }))).toBeUndefined()
+  })
+
+  test("a unique test on an expression column_name is not a primary key", async () => {
+    for (const column_name of ["query_id || '-' || end_time", "end_time::date", "coalesce(query_id, 0)", "query_id, end_time"]) {
+      expect(await pkOf(keyedBy({ name: "unique", kwargs: { column_name } }))).toBeUndefined()
+    }
+  })
+
+  test("an expression key does not make a plain uniqueness key ambiguous", async () => {
+    const manifest = keyedBy(
+      { name: "unique_combination_of_columns", kwargs: { combination_of_columns: ["query_id", "date_trunc('day', end_time)"] } },
+      { name: "unique", kwargs: { column_name: "query_id" } },
+    )
+    expect(await pkOf(manifest)).toEqual(["query_id"])
+  })
+
+  test("a quoted identifier key is the column it names, unquoted", async () => {
+    expect(await pkOf(keyedBy({ name: "unique", kwargs: { column_name: '"query_id"' } }))).toEqual(["query_id"])
+    const combo = { combination_of_columns: ["`query_id`", "[end_time]"] }
+    expect(await pkOf(keyedBy({ name: "unique_combination_of_columns", kwargs: combo }))).toEqual(["query_id", "end_time"])
+  })
+
   test("extracts source columns with type fallback", async () => {
     const manifest = {
       nodes: {},

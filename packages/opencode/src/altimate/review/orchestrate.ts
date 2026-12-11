@@ -1750,6 +1750,9 @@ async function missingGrainTestLane(ctx: ModelContext, runner: ReviewRunner): Pr
   if (!grainBearing) return []
   const pk = await runner.declaredPrimaryKey(model)
   if (pk && pk.length) return [] // grain is asserted — good
+  // A uniqueness test the schema carries no key for (an expression entry, a column
+  // the yml doesn't document) still asserts the grain.
+  if ((await runner.declaredUniqueKeys?.(model))?.some((k) => k.length)) return []
   return [
     makeFinding({
       severity: clampSeverity("test_coverage", "suggestion", "medium"),

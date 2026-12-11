@@ -7,7 +7,7 @@ import { columnReach } from "../native/dbt/column-reach"
 import { isRootPackage } from "../native/dbt/graph"
 import { isExistenceError } from "../native/existence-error"
 import type { CheckResult, EquivalenceResult, GradeResult, ImpactResult, ReviewRunner } from "./orchestrate"
-import { buildReviewSchemaContext, type SchemaContext } from "./schema-context"
+import { buildReviewSchemaContext, resolvePrimaryKey, type SchemaContext } from "./schema-context"
 import { logDetail, reportFailure, type FailureFacts } from "./failure"
 import type { MacroCard, ModelCard } from "./ai-context-card"
 import { maskForAi } from "./ai-review"
@@ -199,7 +199,8 @@ function cardConfigText(v: unknown): string | undefined {
 /**
  * Copy `primary_key` from `source` (manifest, which has dbt contract PKs) onto
  * matching tables in `target` (catalog, which has complete columns but no PK).
- * Non-destructive: only fills a PK where `target` lacks one. Enables fan-out
+ * Non-destructive: only fills a PK where `target` lacks one, and only one whose
+ * columns the target table lists (spelled as it lists them). Enables fan-out
  * detection (L037) on the catalog-preferred path.
  */
 function mergePrimaryKeys(
@@ -210,8 +211,9 @@ function mergePrimaryKeys(
   const out = { ...target, tables: { ...target.tables } }
   for (const [key, t] of Object.entries<any>(out.tables)) {
     if (t?.primary_key?.length) continue
-    const pk = source.tables[key]?.primary_key
-    if (Array.isArray(pk) && pk.length) out.tables[key] = { ...t, primary_key: pk }
+    const sourcePk = source.tables[key]?.primary_key
+    const pk = Array.isArray(sourcePk) ? resolvePrimaryKey(sourcePk, asArray<{ name: string }>(t?.columns)) : undefined
+    if (pk) out.tables[key] = { ...t, primary_key: pk }
   }
   return out
 }
