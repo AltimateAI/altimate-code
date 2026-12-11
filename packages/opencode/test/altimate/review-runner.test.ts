@@ -560,10 +560,10 @@ describe("uniqueness-test keys that reach the engine as primary keys (real engin
   // The reported shape: a model the PR does not touch carries the expression key.
   const reported = (dir: string) =>
     write(dir, {
-      "model.d.mrt_queries": model("mrt_queries", ["query_id", "end_time", "user_name"]),
-      "test.d.uc": uniqueTest("mrt_queries", {
+      "model.d.fct_sessions": model("fct_sessions", ["session_id", "started_at", "user_id"]),
+      "test.d.uc": uniqueTest("fct_sessions", {
         name: "unique_combination_of_columns",
-        kwargs: { combination_of_columns: ["query_id", "date_trunc('day', end_time)"] },
+        kwargs: { combination_of_columns: ["session_id", "date_trunc('day', started_at)"] },
       }),
       "model.d.stg_orders": model("stg_orders", ["id", "amount"]),
     })
@@ -583,7 +583,7 @@ describe("uniqueness-test keys that reach the engine as primary keys (real engin
     expect(res.ran).toBe(true)
     expect(res.faulted).toBeUndefined()
     expect(await runner.columnLineage!("select id, amount from analytics.marts.stg_orders", "snowflake")).not.toEqual([])
-    expect(await runner.declaredPrimaryKey!("mrt_queries")).toBeUndefined()
+    expect(await runner.declaredPrimaryKey!("fct_sessions")).toBeUndefined()
     expect(runner.failures!()).toEqual([])
   })
 
@@ -608,11 +608,11 @@ describe("uniqueness-test keys that reach the engine as primary keys (real engin
     const { runReview } = await import("../../src/altimate/review/orchestrate")
     const { DEFAULT_REVIEW_CONFIG } = await import("../../src/altimate/review/config")
     const { DEFAULT_RUBRIC } = await import("../../src/altimate/review/rubric")
-    const sql = "select query_id, end_time from analytics.marts.raw_queries"
+    const sql = "select session_id, started_at from analytics.marts.raw_sessions"
     const titles = async (uniqueKeys: string[][]) =>
       (
         await runReview({
-          changedFiles: [{ path: "models/marts/mrt_queries.sql", status: "added", diff: "@@ -0,0 +1 @@\n+" + sql }],
+          changedFiles: [{ path: "models/marts/fct_sessions.sql", status: "added", diff: "@@ -0,0 +1 @@\n+" + sql }],
           config: { ...DEFAULT_REVIEW_CONFIG, dialect: "snowflake" },
           rubric: DEFAULT_RUBRIC,
           mode: "gate",
@@ -628,8 +628,8 @@ describe("uniqueness-test keys that reach the engine as primary keys (real engin
           getContent: async (_f: string, side: "old" | "new") => (side === "old" ? undefined : sql),
         } as any)
       ).findings.map((f) => f.title)
-    const untested = "mrt_queries: new model has no uniqueness/grain test"
-    expect(await titles([["query_id", "date_trunc('day', end_time)"]])).not.toContain(untested)
+    const untested = "fct_sessions: new model has no uniqueness/grain test"
+    expect(await titles([["session_id", "date_trunc('day', started_at)"]])).not.toContain(untested)
     expect(await titles([])).toContain(untested)
   })
 
@@ -639,7 +639,7 @@ describe("uniqueness-test keys that reach the engine as primary keys (real engin
       manifestPath: reported(tmp.path),
       schemaContext: {
         tables: {
-          mrt_queries: { columns: ["QUERY_ID", "END_TIME"].map((name) => ({ name, type: "varchar" })) },
+          fct_sessions: { columns: ["QUERY_ID", "END_TIME"].map((name) => ({ name, type: "varchar" })) },
           stg_orders: { columns: ["ID", "AMOUNT"].map((name) => ({ name, type: "varchar" })) },
         },
         version: "1",
@@ -653,8 +653,8 @@ describe("uniqueness-test keys that reach the engine as primary keys (real engin
   test("a unique test on an expression column_name never reaches the engine", async () => {
     await using tmp = await tmpdir()
     const manifestPath = write(tmp.path, {
-      "model.d.mrt_queries": model("mrt_queries", ["query_id", "end_time"]),
-      "test.d.u": uniqueTest("mrt_queries", { name: "unique", kwargs: { column_name: "query_id || '-' || end_time" } }),
+      "model.d.fct_sessions": model("fct_sessions", ["session_id", "started_at"]),
+      "test.d.u": uniqueTest("fct_sessions", { name: "unique", kwargs: { column_name: "session_id || '-' || started_at" } }),
       "model.d.stg_orders": model("stg_orders", ["id", "amount"]),
     })
     const runner = createDispatcherRunner({ manifestPath })
@@ -691,8 +691,28 @@ describe("uniqueness-test keys that reach the engine as primary keys (real engin
       },
     })
     expect(await runner.declaredPrimaryKey!("events")).toEqual(["EVENT_ID"])
-    expect((await runner.check(FAN_OUT_SQL, "snowflake")).ran).toBe(true)
+    expect(lintCodes(await runner.check(FAN_OUT_SQL, "snowflake"))).toContain("join_fan_out")
     expect(runner.failures!()).toEqual([])
+  })
+
+  test("a key on a column only the catalog lists is kept on the catalog path, and the fan-out lint fires", async () => {
+    await using tmp = await tmpdir()
+    // The yml documents only `user_id`; the `unique` test is on `event_id`.
+    const manifestPath = write(tmp.path, {
+      "model.d.fact": model("fact", ["k", "amt", "uid"]),
+      "model.d.events": model("events", ["user_id"]),
+      "test.d.u": uniqueTest("events", { name: "unique", kwargs: { column_name: "event_id" } }),
+    })
+    for (const upper of [false, true]) {
+      const cols = (names: string[]) => names.map((name) => ({ name: upper ? name.toUpperCase() : name, type: "int" }))
+      const runner = createDispatcherRunner({
+        manifestPath,
+        schemaContext: { tables: { fact: { columns: cols(["k", "amt", "uid"]) }, events: { columns: cols(["event_id", "user_id"]) } }, version: "1" },
+      })
+      expect(await runner.declaredPrimaryKey!("events")).toEqual([upper ? "EVENT_ID" : "event_id"])
+      expect(lintCodes(await runner.check(FAN_OUT_SQL, "snowflake"))).toContain("join_fan_out")
+      expect(runner.failures!()).toEqual([])
+    }
   })
 
   test("a plain key on a column the model does not document is not passed to the engine", async () => {

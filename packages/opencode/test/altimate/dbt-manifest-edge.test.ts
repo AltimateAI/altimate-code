@@ -157,15 +157,15 @@ describe("dbt manifest parser: edge cases", () => {
   // dbt allows SQL expressions as uniqueness-test keys; they are not columns.
   const keyedBy = (...tests: Array<{ name: string; kwargs: Record<string, unknown> }>) => ({
     nodes: {
-      "model.p.mrt_queries": {
+      "model.p.fct_sessions": {
         resource_type: "model",
-        name: "mrt_queries",
-        columns: { query_id: { name: "query_id" }, end_time: { name: "end_time" } },
+        name: "fct_sessions",
+        columns: { session_id: { name: "session_id" }, started_at: { name: "started_at" } },
       },
       ...Object.fromEntries(
         tests.map((t, i) => [
           `test.p.t${i}`,
-          { resource_type: "test", name: `t${i}`, attached_node: "model.p.mrt_queries", depends_on: { nodes: ["model.p.mrt_queries"] }, test_metadata: t },
+          { resource_type: "test", name: `t${i}`, attached_node: "model.p.fct_sessions", depends_on: { nodes: ["model.p.fct_sessions"] }, test_metadata: t },
         ]),
       ),
     },
@@ -175,28 +175,37 @@ describe("dbt manifest parser: edge cases", () => {
     (await parseManifest({ path: writeTmpManifest(JSON.stringify(manifest)) })).models[0].primary_key
 
   test("a unique_combination_of_columns key with an expression entry is not a primary key", async () => {
-    const combo = { combination_of_columns: ["query_id", "date_trunc('day', end_time)"] }
+    const combo = { combination_of_columns: ["session_id", "date_trunc('day', started_at)"] }
     expect(await pkOf(keyedBy({ name: "unique_combination_of_columns", kwargs: combo }))).toBeUndefined()
   })
 
   test("a unique test on an expression column_name is not a primary key", async () => {
-    for (const column_name of ["query_id || '-' || end_time", "end_time::date", "coalesce(query_id, 0)", "query_id, end_time"]) {
+    for (const column_name of ["session_id || '-' || started_at", "started_at::date", "coalesce(session_id, 0)", "session_id, started_at"]) {
       expect(await pkOf(keyedBy({ name: "unique", kwargs: { column_name } }))).toBeUndefined()
     }
   })
 
   test("an expression key does not make a plain uniqueness key ambiguous", async () => {
     const manifest = keyedBy(
-      { name: "unique_combination_of_columns", kwargs: { combination_of_columns: ["query_id", "date_trunc('day', end_time)"] } },
-      { name: "unique", kwargs: { column_name: "query_id" } },
+      { name: "unique_combination_of_columns", kwargs: { combination_of_columns: ["session_id", "date_trunc('day', started_at)"] } },
+      { name: "unique", kwargs: { column_name: "session_id" } },
     )
-    expect(await pkOf(manifest)).toEqual(["query_id"])
+    expect(await pkOf(manifest)).toEqual(["session_id"])
   })
 
   test("a quoted identifier key is the column it names, unquoted", async () => {
-    expect(await pkOf(keyedBy({ name: "unique", kwargs: { column_name: '"query_id"' } }))).toEqual(["query_id"])
-    const combo = { combination_of_columns: ["`query_id`", "[end_time]"] }
-    expect(await pkOf(keyedBy({ name: "unique_combination_of_columns", kwargs: combo }))).toEqual(["query_id", "end_time"])
+    expect(await pkOf(keyedBy({ name: "unique", kwargs: { column_name: '"session_id"' } }))).toEqual(["session_id"])
+    const combo = { combination_of_columns: ["`session_id`", "[started_at]"] }
+    expect(await pkOf(keyedBy({ name: "unique_combination_of_columns", kwargs: combo }))).toEqual(["session_id", "started_at"])
+  })
+
+  test("a non-ASCII plain name and quoted names with spaces are columns; quoted pieces of an expression are not", async () => {
+    const pk = (column_name: string) => pkOf(keyedBy({ name: "unique", kwargs: { column_name } }))
+    expect(await pk("Zählung")).toEqual(["Zählung"])
+    expect(await pk('"order id"')).toEqual(["order id"])
+    expect(await pk("`order id`")).toEqual(["order id"])
+    expect(await pk("[order id]")).toEqual(["order id"])
+    for (const expr of ['"a" || "b"', "`a` + `b`", "[a] + [b]", '"s"."session_id"']) expect(await pk(expr)).toBeUndefined()
   })
 
   test("extracts source columns with type fallback", async () => {

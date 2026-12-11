@@ -38,12 +38,13 @@ function contractPrimaryKey(node: any): string[] | undefined {
   return names.length ? names : undefined
 }
 
-const PLAIN_COLUMN = /^\s*(?:"([A-Za-z_][\w$]*)"|`([A-Za-z_][\w$]*)`|\[([A-Za-z_][\w$]*)\]|([A-Za-z_][\w$]*))\s*$/
+const PLAIN_COLUMN = /^\s*(?:"([^"]+)"|`([^`]+)`|\[([^\]]+)\]|([\p{L}_][\p{L}\p{N}_$]*))\s*$/u
 
 /**
  * The column a dbt key entry names, unquoted, when the entry is a plain
- * identifier (`id`, `"id"`, `` `id` ``, `[id]`). Undefined for an expression,
- * which dbt allows in uniqueness tests (`date_trunc('day', ts)`, `a || b`, `ts::date`).
+ * identifier (`id`, `Zählung`) or a quoted name (`"id"`, `` `order id` ``, `[id]`).
+ * Undefined for an expression, which dbt allows in uniqueness tests
+ * (`date_trunc('day', ts)`, `a || b`, `ts::date`).
  */
 export function plainColumnName(entry: string): string | undefined {
   const m = PLAIN_COLUMN.exec(entry)

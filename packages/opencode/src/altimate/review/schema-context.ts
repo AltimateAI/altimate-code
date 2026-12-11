@@ -129,7 +129,9 @@ export function buildReviewSchemaContext(...nodeGroups: Array<SchemaNode[] | und
         .filter((c) => c.name)
         .map((c) => ({ name: c.name, type: c.data_type ?? c.type ?? "" }))
       if (!columns.length) continue
-      const primary_key = resolvePrimaryKey(nodePrimaryKey(node), columns)
+      // Declared, not yet resolved: the runner resolves it against the columns
+      // the engine is actually sent (these, or the catalog's).
+      const primary_key = nodePrimaryKey(node)
       const record = primary_key ? { columns, primary_key } : { columns }
       const identity = `${node.database ?? ""}.${node.schema_name ?? ""}.${node.name ?? node.alias ?? ""}`
 
