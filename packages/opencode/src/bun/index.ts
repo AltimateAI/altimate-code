@@ -1,3 +1,5 @@
+// altimate_change — filter inherited and caller env before trusted Bun dispatch
+import { Hosted } from "@opencode-ai/core/flag/hosted"
 import z from "zod"
 import { Global } from "../global"
 import { Log } from "../util/log"
@@ -25,8 +27,8 @@ export namespace BunProc {
       timeout: options?.timeout,
       nothrow: options?.nothrow,
       env: {
-        ...process.env,
-        ...options?.env,
+        // altimate_change — self-spawn must not restore parent secrets
+        ...Hosted.toolEnv({ ...process.env, ...options?.env }),
         BUN_BE_BUN: "1",
       },
     })
