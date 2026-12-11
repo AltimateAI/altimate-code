@@ -1,3 +1,4 @@
+import { Hosted } from "@opencode-ai/core/flag/hosted"
 // altimate_change - new file
 //
 // Workspace rules sync for a linked project:
@@ -54,7 +55,7 @@ const principals = new Map<string, string>()
 
 /** Rules need learning on and workspaces on. */
 export function rulesEnabled(learn: LearnConfig, env: NodeJS.ProcessEnv = process.env): boolean {
-  return learnEnabled(learn, env) && workspacesOn(env)
+  return !Hosted.enabled() && learnEnabled(learn, env) && workspacesOn(env)
 }
 
 /** Resolve the gate and scope. Binding resolution may ask the server; never call this under the learn lock. */
