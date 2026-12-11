@@ -1686,7 +1686,8 @@ export namespace Telemetry {
         ai_replayed?: boolean
         /** A finder call's answer held more findings than the parser keeps per call; the rest were
          *  dropped. Set only when the finder completed (lane `ok`, every call answered, every
-         *  project's lane `ok` on an `--all-projects` run, not replayed); absent otherwise. */
+         *  project the PR touches has an `ok` lane on an `--all-projects` run, not replayed);
+         *  absent otherwise. */
         ai_capped?: boolean
         /** Opt-in AI verifier outcome: ok | skipped | timeout | error | budget. */
         ai_verify_state?: string

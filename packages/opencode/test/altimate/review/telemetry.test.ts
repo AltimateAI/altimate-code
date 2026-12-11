@@ -267,6 +267,28 @@ describe("review_run: finder cap and verifier coverage", () => {
   const check = (rows: ReadonlyArray<readonly [string, unknown]>, actual: (i: number) => unknown) =>
     expect(rows.map(([name], i) => [name, actual(i)])).toEqual(rows.map(([name, expected]) => [name, expected]))
 
+  test("ai_capped on --all-projects: every project the PR touches needs an ok lane, including one the time budget never reached", () => {
+    const projects = (...roots: string[]) => ({
+      notReviewed: [],
+      projects: roots.map((root) => ({ root, files: 1, verdict: "APPROVE" })),
+    })
+    const capped = { state: "ok", capped: true }
+    const rows = [
+      ["both projects reviewed, both lanes ok", projects("a", "b"), [{ root: "a", state: "ok" }, { root: "b", state: "ok" }], true],
+      ["project b has no lane (the time budget never reached it)", projects("a", "b"), [{ root: "a", state: "ok" }], undefined],
+      ["project b's lane skipped", projects("a", "b"), [{ root: "a", state: "ok" }, { root: "b", state: "skipped" }], undefined],
+    ] as const
+    const emit = (scope: object, lanes: object[]) => {
+      const events = captureEvents()
+      emitReviewRun({ invocation: "cli", durationMs: 1, sessionID: "", envelope: envelope({ scope, ai: { ...capped, projects: lanes } }) })
+      return (events[0] as any).ai_capped
+    }
+    check(
+      rows.map(([name, , , expected]) => [name, expected]),
+      (i) => emit(rows[i][1], rows[i][2] as unknown as object[]),
+    )
+  })
+
   test("ai_capped: true when capped, false when the finder completed without it, else absent", () => {
     const rows = [
       ["capped", { state: "ok", capped: true }, true],
