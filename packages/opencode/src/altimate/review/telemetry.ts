@@ -174,16 +174,19 @@ export function emitReviewRun(input: {
     const env = input.envelope
     // The cap rate counts only runs whose finder completed: the lane is `ok`, every call answered
     // (a partial failure keeps the lane `ok`), and the lane is live (a replayed lane does not carry
-    // the flag). On an `--all-projects` run every project the PR touches must also have an `ok`
-    // lane: a skipped lane ranks below `ok` in the merge, and a project the time budget never
-    // reached has no lane at all. `ai_capped` is absent otherwise, capped or not.
-    const laneByRoot = new Map((env.ai?.projects ?? []).map((p) => [p.root, p.state]))
+    // the flag). On a merged `--all-projects` run (one that records `ai.projects`) every project
+    // the PR touches must also have an `ok` lane: a skipped lane ranks below `ok` in the merge,
+    // and a project the time budget never reached has no lane at all. A run touching one project
+    // is not merged and keeps that project's own lane. `ai_capped` is absent otherwise.
+    const lanes = env.ai?.projects
+    const laneByRoot = new Map((lanes ?? []).map((p) => [p.root, p.state]))
     const finderCompleted =
       env.ai?.state === "ok" &&
       !env.ai.replayed &&
       !env.ai.failedCalls &&
-      [...laneByRoot.values()].every((state) => state === "ok") &&
-      (env.scope?.projects ?? []).every((p) => laneByRoot.get(p.root) === "ok")
+      (!lanes ||
+        ([...laneByRoot.values()].every((state) => state === "ok") &&
+          (env.scope?.projects ?? []).every((p) => laneByRoot.get(p.root) === "ok")))
     Telemetry.track({
       ...base,
       status: "completed",

@@ -278,14 +278,15 @@ describe("review_run: finder cap and verifier coverage", () => {
       ["project b has no lane (the time budget never reached it)", projects("a", "b"), [{ root: "a", state: "ok" }], undefined],
       ["project b's lane skipped", projects("a", "b"), [{ root: "a", state: "ok" }, { root: "b", state: "skipped" }], undefined],
     ] as const
-    const emit = (scope: object, lanes: object[]) => {
+    const emit = (scope: object, lanes: object[] | undefined) => {
       const events = captureEvents()
-      emitReviewRun({ invocation: "cli", durationMs: 1, sessionID: "", envelope: envelope({ scope, ai: { ...capped, projects: lanes } }) })
+      const ai = lanes ? { ...capped, projects: lanes } : capped
+      emitReviewRun({ invocation: "cli", durationMs: 1, sessionID: "", envelope: envelope({ scope, ai }) })
       return (events[0] as any).ai_capped
     }
     check(
-      rows.map(([name, , , expected]) => [name, expected]),
-      (i) => emit(rows[i][1], rows[i][2] as unknown as object[]),
+      [...rows.map(([name, , , expected]) => [name, expected] as const), ["one touched project, not merged (no ai.projects)", true] as const],
+      (i) => (i < rows.length ? emit(rows[i][1], rows[i][2] as unknown as object[]) : emit(projects("a"), undefined)),
     )
   })
 
