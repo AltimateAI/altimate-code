@@ -1074,6 +1074,20 @@ describe("mergeProjectEnvelopes: combining rules", () => {
     }
   })
 
+  test("capped is set when any project's finder hit its per-call cap, whichever project is the base lane", () => {
+    const mk = (root: string, capped: boolean) => env(root, { ai: { state: "ok", calls: 1, ...(capped ? { capped: true } : {}) } })
+    for (const runs of [
+      [{ root: "a", paths: [], env: mk("a", false) }, { root: "b", paths: [], env: mk("b", true) }],
+      [{ root: "b", paths: [], env: mk("b", true) }, { root: "a", paths: [], env: mk("a", false) }],
+    ])
+      expect(mergeProjectEnvelopes(runs).ai?.capped).toBe(true)
+    const none = mergeProjectEnvelopes([
+      { root: "a", paths: [], env: mk("a", false) },
+      { root: "b", paths: [], env: mk("b", false) },
+    ])
+    expect(none.ai?.capped).toBeUndefined()
+  })
+
   test("assignment: the deepest base project, a base resource path, a new project, and both sides of a cross-project move", () => {
     const roots = ["", "pkg", "pkg/integration_tests"]
     expect(owningProject("pkg/macros/a.sql", roots)).toBe("pkg")

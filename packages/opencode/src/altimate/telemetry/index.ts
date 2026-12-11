@@ -1684,16 +1684,43 @@ export namespace Telemetry {
         ai_calls_failed?: number
         /** The AI lane replayed stored generator findings: its tokens, cost and calls are from that earlier run. */
         ai_replayed?: boolean
+        /** A finder call's answer held more findings than the parser keeps per call; the rest were
+         *  dropped. Set only when the finder completed (lane `ok`, every call answered, every
+         *  project the PR touches has an `ok` lane on an `--all-projects` run, not replayed);
+         *  absent otherwise. */
+        ai_capped?: boolean
         /** Opt-in AI verifier outcome: ok | skipped | timeout | error | budget. */
         ai_verify_state?: string
         /** Verifier tokens: input (including cached) plus output, across batches and tool rounds. */
         ai_verify_tokens_total?: number
         ai_verify_tool_calls?: number
-        /** AI findings the verifier kept and discarded; `kept` includes those moved to the summary (summary and unreviewed counts are not emitted). */
+        /** The verifier's decisions on AI findings: kept, discarded, and moved to the summary (three
+         *  disjoint counts). A kept finding may still be placed in the summary by posting policy. */
         ai_verify_kept?: number
         ai_verify_discarded?: number
+        ai_verify_summary?: number
+        /** AI findings the verifier gave a verdict and left without one; their sum is the findings
+         *  it received (a verifier that failed counts every finding as unreviewed). */
+        ai_verify_reviewed?: number
+        ai_verify_unreviewed?: number
+        /** Why the verifier's state is not `ok`, as a fixed class (never the reason text):
+         *  no_findings | no_model | deadline | answered_early | call_failed | answer_unparsed | other.
+         *  Absent when the state is `ok` or there is no verifier. */
+        ai_verify_reason?: "no_findings" | "no_model" | "deadline" | "answered_early" | "call_failed" | "answer_unparsed" | "other"
         /** The rule verifier's run (`verifyRules`): state, tokens (input incl. cached plus output), cost, findings sent. */
         ai_rule_verify_state?: string
+        /** Why the rule verifier's state is not `ok`, as a fixed class: lane_not_ok (the AI lane was
+         *  skipped, failed or timed out, so it did not run) | budget_no_tool_round | answered_early_partial |
+         *  lane_deadline | deadline | call_failed | not_run | other. */
+        ai_rule_verify_reason?:
+          | "lane_not_ok"
+          | "budget_no_tool_round"
+          | "answered_early_partial"
+          | "lane_deadline"
+          | "deadline"
+          | "call_failed"
+          | "not_run"
+          | "other"
         ai_rule_verify_tokens_total?: number
         ai_rule_verify_cost?: number
         ai_rule_verify_sent?: number

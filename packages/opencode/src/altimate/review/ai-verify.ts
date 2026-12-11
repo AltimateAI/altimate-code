@@ -1622,7 +1622,9 @@ function concernsFinding(c: { tool: string; input: unknown; result: string }, f:
 }
 
 /** Why a verifier batch got no verdicts in time (fixed text). */
-const VERIFIER_TIMEOUT = "no answer before the verifier timeout"
+export const VERIFIER_TIMEOUT = "no answer before the verifier timeout"
+/** Why the verifier did not run: the AI lane produced no finding (fixed text). */
+export const NO_FINDINGS_TO_VERIFY = "no AI findings to verify"
 
 /** Split findings into batches of at most 8, keeping one file's findings
  *  together where they fit. Packing follows file, line and id, not the
@@ -1711,7 +1713,7 @@ export async function runAiVerify(
     durationMs: Date.now() - startedAt,
   })
   if (!input.findings.length)
-    return { findings: input.findings, status: status({ state: "skipped", reason: "no AI findings to verify" }) }
+    return { findings: input.findings, status: status({ state: "skipped", reason: NO_FINDINGS_TO_VERIFY }) }
   let timer: ReturnType<typeof setTimeout> | undefined
   const controller = new AbortController()
   const onLaneAbort = () => controller.abort()
