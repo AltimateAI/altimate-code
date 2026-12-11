@@ -78,7 +78,7 @@ function gitFetch(args: string[], cwd: string, timeoutMs: number): Promise<void>
       detached: !WINDOWS,
       windowsHide: true,
       stdio: ["ignore", "ignore", "pipe"],
-      env: Hosted.toolEnv({ ...gitEnv(), GIT_TERMINAL_PROMPT: "0" }),
+      env: { ...gitEnv(), GIT_TERMINAL_PROMPT: "0" },
     })
     const killGroup = () => {
       try {

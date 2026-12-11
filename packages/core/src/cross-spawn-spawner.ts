@@ -109,7 +109,7 @@ export const make = Effect.gen(function* () {
 
   const env = (opts: ChildProcess.CommandOptions) => {
     const resolved = opts.extendEnv ? { ...Hosted.toolEnv(), ...opts.env } : opts.env
-    return Hosted.enabled() ? Hosted.toolEnv(resolved ?? process.env) : resolved
+    return Hosted.enabled() ? (resolved ?? Hosted.toolEnv()) : resolved
   }
 
   const input = (x: ChildProcess.CommandInput | undefined): NodeChildProcess.IOType | undefined =>

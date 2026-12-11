@@ -51,10 +51,28 @@ export function blocks(method: string, pathname: string): boolean {
 
 export * as Hosted from "./hosted"
 
-const toolNames = new Set(["PATH", "HOME", "LANG", "TZ", "TMPDIR", "TERM", "USER"])
+const toolNames = new Set([
+  "PATH",
+  "HOME",
+  "LANG",
+  "TZ",
+  "TMPDIR",
+  "TERM",
+  "USER",
+  "HTTPS_PROXY",
+  "HTTP_PROXY",
+  "NO_PROXY",
+  "https_proxy",
+  "http_proxy",
+  "no_proxy",
+  "SSL_CERT_FILE",
+  "NODE_EXTRA_CA_CERTS",
+  "REQUESTS_CA_BUNDLE",
+])
 
-/** Filter after merging overrides. The opt-in list belongs to the host, not plugin/child env.
- * Credential names and server configuration cannot be opted in. Never mutate the host env. */
+/** Filter inherited env (and untrusted shell/plugin overrides). Trusted internal settings
+ * and operator-configured connection credentials are added afterwards by their callers.
+ * The opt-in list belongs to the host; credential names cannot be opted in. */
 export function toolEnv(source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   if (!enabled()) return source
   const extra = new Set(
@@ -63,7 +81,7 @@ export function toolEnv(source: NodeJS.ProcessEnv = process.env): NodeJS.Process
       .map((name) => name.trim())
       .filter(Boolean),
   )
-  return Object.fromEntries(
+  const filtered = Object.fromEntries(
     Array.from(new Set([...Object.keys(source), ...toolNames]), (name) => [name, source[name]] as const).filter(
       ([name, value]) => {
         if (value === undefined) return false
@@ -74,6 +92,7 @@ export function toolEnv(source: NodeJS.ProcessEnv = process.env): NodeJS.Process
       },
     ),
   )
+  return { ...filtered, ALTIMATE_CODE_HOSTED: "1" }
 }
 
 /** Do not persist process-wide policy overrides from a GET /config round trip. */

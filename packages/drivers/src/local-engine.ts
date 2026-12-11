@@ -1,3 +1,4 @@
+import { Hosted } from "@opencode-ai/core/flag/hosted"
 /**
  * Supervised helper process that owns one local database handle, so a runaway
  * query can be stopped for certain.
@@ -188,7 +189,11 @@ function ensureChildScript(source: string): { dir: string; file: string } {
  * `BUN_BE_BUN` makes a compiled executable act as plain bun.
  */
 export function buildHelperEnv(dir: string, parent: Record<string, string | undefined> = process.env, scratch = false): Record<string, string> {
+  parent = Hosted.toolEnv(parent)
   const env: Record<string, string> = {
+    ...Object.fromEntries(
+      Object.entries(Hosted.enabled() ? parent : {}).filter((entry): entry is [string, string] => entry[1] !== undefined),
+    ),
     PATH: parent["PATH"] ?? "",
     TMPDIR: dir,
     TMP: dir,

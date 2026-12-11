@@ -70,7 +70,9 @@ for (const hosted of [true, false]) {
       fn: (instance) =>
         Instance.restore(instance, async () => {
           // Load both config and providers: config credentials stay in server-side provider state.
-          expect((await Config.get()).provider?.mock?.options?.apiKey).toBe(hosted ? undefined : "config-only-secret-sentinel")
+          expect((await Config.get()).provider?.mock?.options?.apiKey).toBe(
+            hosted ? undefined : "config-only-secret-sentinel",
+          )
           await Provider.list()
           const bash = await initTool(BashTool)
           const result = await bash.execute({ command: "env", description: "Check child environment" }, context)
@@ -118,25 +120,58 @@ test("persistent shell filters plugin overrides and cannot override host opt-in 
       OPENCODE_CONFIG_CONTENT: "config-only-secret-sentinel",
       ALTIMATE_CLI_CONFIG: "/private/server.json",
     }),
-  ).toEqual({})
+  ).toEqual({ ALTIMATE_CODE_HOSTED: "1" })
 })
 
 const it = testEffect(AppProcess.defaultLayer)
 for (const hosted of [true, false]) {
-  it.live(`hosted=${hosted}: process spawner filters after extendEnv merge`, () =>
+  it.live(`hosted=${hosted}: process spawner filters inheritance and preserves trusted overrides`, () =>
     Effect.gen(function* () {
       Object.assign(process.env, injected, { ALTIMATE_CODE_HOSTED: hosted ? "1" : "0" })
       const processService = yield* AppProcess.Service
       const result = yield* processService.run(
         ChildProcess.make("/usr/bin/env", [], {
           extendEnv: true,
-          env: { OPENAI_API_KEY: "override-secret", BUILD_REGION: "override-region" },
+          env: {
+            OPENAI_API_KEY: "override-secret",
+            BUILD_REGION: "override-region",
+            BUN_BE_BUN: "1",
+            GIT_TERMINAL_PROMPT: "0",
+            GIT_DIR: "/tmp/repo.git",
+            GIT_WORK_TREE: "/tmp/repo",
+          },
         }),
       )
       const output = result.stdout.toString()
-      expect(output.includes("OPENAI_API_KEY=override-secret")).toBe(!hosted)
+      expect(output.includes("OPENAI_API_KEY=override-secret")).toBe(true)
       expect(output.includes("OPENCODE_SERVER_PASSWORD=")).toBe(!hosted)
       expect(output.includes("BUILD_REGION=override-region")).toBe(true)
+      for (const item of ["BUN_BE_BUN=1", "GIT_TERMINAL_PROMPT=0", "GIT_DIR=/tmp/repo.git", "GIT_WORK_TREE=/tmp/repo"])
+        expect(output).toContain(item)
     }),
   )
 }
+
+test("hosted child flag survives even with an empty or hostile source", () => {
+  process.env.ALTIMATE_CODE_HOSTED = "true"
+  expect(Hosted.toolEnv({})).toEqual({ ALTIMATE_CODE_HOSTED: "1" })
+  expect(Hosted.toolEnv({ ALTIMATE_CODE_HOSTED: "0" }).ALTIMATE_CODE_HOSTED).toBe("1")
+})
+
+test("hosted inherited environment preserves proxy and CA configuration", () => {
+  process.env.ALTIMATE_CODE_HOSTED = "1"
+  const names = [
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "NO_PROXY",
+    "https_proxy",
+    "http_proxy",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "NODE_EXTRA_CA_CERTS",
+    "REQUESTS_CA_BUNDLE",
+  ]
+  const source = Object.fromEntries(names.map((name) => [name, "sentinel"]))
+  const filtered = Hosted.toolEnv(source)
+  for (const name of names) expect(filtered[name]).toBe("sentinel")
+})
