@@ -782,7 +782,16 @@ cut, whether it had a card, and how many seed rows were left out.
 | `ALTIMATE_REVIEW_AI_FOCUS_MIN_FILES` | `7` | Focused: split only when at least this many files are sent |
 | `ALTIMATE_REVIEW_AI_FOCUS_BATCH_FILES` | `5` | Focused: files per call |
 | `ALTIMATE_REVIEW_AI_FOCUS_MAX_BATCHES` | `4` | Focused: most calls |
-| `ALTIMATE_REVIEW_AI_TEST_GAP=1` | off | Asks the model to flag a changed macro, materialization or generic test whose new behaviour no test in the PR runs, and appends the PR's other changed paths to each call |
+| `ALTIMATE_REVIEW_AI_TEST_GAP=1` | off | Asks the model to check each changed macro, materialization or generic test for a test in the PR that runs its new behaviour, and appends the PR's other changed paths to each call |
+
+The test-gap instruction follows the core prompt's missing-test rule; it does not
+override it. When no test in the PR runs a changed definition's new behaviour, the
+model reports a `test_coverage` comment only if it can name a specific defect in
+the PR that such a test would have caught, and the comment names that defect and
+the case to test. An untested change with no named defect gets no comment. The
+instruction carries this condition itself, so it also holds when
+`ALTIMATE_REVIEW_AI_SYSTEM_PROMPT_FILE` replaces the core prompt and the
+instruction is appended to that file's prompt.
 
 Focused mode groups the files that are sent (the 20-file cap, or the quotas under
 coverage) by what links them: a macro with its adapter variants and the files
