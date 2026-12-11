@@ -80,6 +80,12 @@ const AI_STAGE: Record<string, string> = {
   system_prompt: "the system-prompt file named by ALTIMATE_REVIEW_AI_SYSTEM_PROMPT_FILE could not be used",
 }
 
+/** The fixed public text of an AI-lane failure at `check` (what `reportFailure` returns for
+ *  `ai_error`), without logging: lets a renderer recognise a stored reason. */
+export function aiFailureMessage(check: string): string {
+  return sentence("ai_error", { check })
+}
+
 /** A Node-style error code, when the error carries a known constant. */
 function knownCode(err: unknown): string | undefined {
   const code = (err as { code?: unknown } | null | undefined)?.code
