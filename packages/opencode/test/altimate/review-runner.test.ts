@@ -758,6 +758,73 @@ describe("uniqueness-test keys that reach the engine as primary keys (real engin
     }
   })
 
+  // The incremental unique_key lane and the LEFT JOIN key lane compare column sets.
+  const rulesOf = async (manifestPath: string, path: string, sql: string) => {
+    const { runReview } = await import("../../src/altimate/review/orchestrate")
+    const { DEFAULT_REVIEW_CONFIG } = await import("../../src/altimate/review/config")
+    const { DEFAULT_RUBRIC } = await import("../../src/altimate/review/rubric")
+    const env = await runReview({
+      changedFiles: [{ path, status: "added", diff: "@@ -0,0 +1 @@\n" + sql.split("\n").map((l) => "+" + l).join("\n") }],
+      config: { ...DEFAULT_REVIEW_CONFIG, dialect: "snowflake", reviewers: ["dbt_patterns"] },
+      rubric: DEFAULT_RUBRIC,
+      mode: "comment",
+      runner: createDispatcherRunner({ manifestPath }),
+      getContent: async (_f: string, side: "old" | "new") => (side === "old" ? undefined : sql),
+    } as any)
+    return env.findings.map((f) => f.rule)
+  }
+  const MISMATCH = "dbt.manifest:unique-key-differs-from-test"
+  const JOIN_KEY = "dbt.manifest:left-join-key-not-unique"
+  // A model-level `unique` test: dbt keeps its column (or expression) only in the kwargs.
+  const modelLevelUnique = (owner: string, column_name: string) => ({
+    ...uniqueTest(owner, { name: "unique", kwargs: { column_name } }),
+    column_name: null,
+  })
+  const incremental = (dir: string, uniqueKey: string[], test: Record<string, unknown>) =>
+    write(dir, {
+      "model.d.fct_sessions": model("fct_sessions", ["session_id", "started_at", "user_id"], {
+        config: { materialized: "incremental", unique_key: uniqueKey, incremental_strategy: "merge" },
+      }),
+      "test.d.u": test,
+    })
+  const INCREMENTAL_SQL = "{{ config(materialized='incremental', unique_key=['session_id', 'user_id'], incremental_strategy='merge') }}\nselect session_id, started_at, user_id from raw_sessions"
+
+  test("an expression uniqueness key is not compared with an incremental merge key", async () => {
+    await using tmp = await tmpdir()
+    const manifestPath = incremental(tmp.path, ["session_id", "user_id"], modelLevelUnique("fct_sessions", "session_id || '-' || user_id"))
+    expect(await rulesOf(manifestPath, "models/fct_sessions.sql", INCREMENTAL_SQL)).not.toContain(MISMATCH)
+  })
+
+  test("a plain uniqueness key still drives the incremental merge-key comparison", async () => {
+    await using tmp = await tmpdir()
+    const differs = incremental(tmp.path, ["session_id", "user_id"], modelLevelUnique("fct_sessions", "session_id"))
+    expect(await rulesOf(differs, "models/fct_sessions.sql", INCREMENTAL_SQL)).toContain(MISMATCH)
+    const same = incremental(tmp.path, ["session_id", "user_id"], uniqueTest("fct_sessions", {
+      name: "unique_combination_of_columns",
+      kwargs: { combination_of_columns: ['"session_id"', "user_id"] },
+    }))
+    expect(await rulesOf(same, "models/fct_sessions.sql", INCREMENTAL_SQL)).not.toContain(MISMATCH)
+  })
+
+  const joined = (dir: string, column_name: string) =>
+    write(dir, {
+      "model.d.events": model("events", ["id", "name"]),
+      "model.d.dim": model("dim", ["id", "name"]),
+      "test.d.u": modelLevelUnique("dim", column_name),
+    })
+  const joinSql = (key: string) => `select f.id, d.name\nfrom {{ ref('events') }} as f\nleft join {{ ref('dim') }} as d on d.${key} = f.${key}`
+
+  test("a quoted uniqueness key is the column it names when compared with a LEFT JOIN key", async () => {
+    await using tmp = await tmpdir()
+    expect(await rulesOf(joined(tmp.path, '"id"'), "models/fct.sql", joinSql("id"))).not.toContain(JOIN_KEY)
+  })
+
+  test("a plain uniqueness key still drives the LEFT JOIN key check", async () => {
+    await using tmp = await tmpdir()
+    expect(await rulesOf(joined(tmp.path, "id"), "models/fct.sql", joinSql("name"))).toContain(JOIN_KEY)
+    expect(await rulesOf(joined(tmp.path, "id"), "models/fct.sql", joinSql("id"))).not.toContain(JOIN_KEY)
+  })
+
   test("a plain key on a column the model does not document is not passed to the engine", async () => {
     await using tmp = await tmpdir()
     const runner = createDispatcherRunner({ manifestPath: fanOut(tmp.path, ["event_id", "session_id"]) })

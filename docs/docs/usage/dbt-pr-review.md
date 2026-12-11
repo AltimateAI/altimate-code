@@ -1941,7 +1941,8 @@ The deterministic rules group into four families:
   key is used only when every entry is a column name, bare or quoted, that the
   schema sent to the engine lists: catalog.json's columns when there is one
   (so a key on a column only the catalog lists is kept), else the columns the
-  yml documents. A key with an expression entry
+  yml documents. The match ignores case and the key takes the listed spelling
+  (`ID` resolves to `id`). A key with an expression entry
   (`date_trunc('day', started_at)`) is not used.
 - **Engine-dependent rules read an adapter table.** Where behavior differs by
   engine, a rule checks the project's adapter (from the manifest or `dialect`)

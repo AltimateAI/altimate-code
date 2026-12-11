@@ -713,7 +713,8 @@ describe("every value this PR's rules print stays inside a code span", () => {
         return model === "fct" ? { materialized: "incremental", unique_key: [line("uk"), "id"], incremental_strategy: "merge" } : { materialized: "table" }
       },
       async declaredUniqueKeys(model: string) {
-        return model === "fct" ? [[line("declared")]] : [[line("dimkey")]]
+        // Quoted, as a column name holding these characters must be; the lanes compare column sets only.
+        return model === "fct" ? [[`"${line("declared")}"`]] : [[`"${line("dimkey")}"`]]
       },
     } as unknown as ReviewRunner
     const env = await runReview({

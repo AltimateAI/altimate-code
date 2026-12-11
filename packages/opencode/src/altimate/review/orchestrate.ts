@@ -129,6 +129,7 @@ import { isAiOtherFile, isCiOrEnvFile } from "./ai-other-files"
 import { AI_PYTHON_KIND, isAiPythonFile } from "./ai-python-files"
 import { type Convention, type ConventionRecord, conventionTexts, isConventionFile } from "./conventions"
 import type { ColumnReach } from "../native/dbt/column-reach"
+import { plainColumnName } from "../native/dbt/manifest"
 
 const AI_SUPPORTING_KINDS = new Set(["macro", "test", "snapshot", "schema_yml", "source_yml", "seed", "project_config"])
 
@@ -307,7 +308,8 @@ export interface ReviewRunner {
   /** A macro's callers and adapter variants: a macro defined in `path` in this project
    *  (the one named `name` first), else by name (this project first). Never throws. */
   macroCard?(name: string, opts?: { path?: string; changedModels?: string[] }): Promise<MacroCard | undefined>
-  /** Column sets the model's `unique` / `unique_combination_of_columns` tests declare unique. */
+  /** Keys the model's `unique` / `unique_combination_of_columns` tests declare unique, as
+   *  written: entries can be quoted names or SQL expressions (see `columnKeySets`). */
   declaredUniqueKeys?(model: string): Promise<string[][]>
   /** Column-lineage edges for a query: source `"table"."col"` → target output column. */
   columnLineage?(sql: string, dialect: string): Promise<Array<{ source: string; target: string }>>
@@ -2141,7 +2143,7 @@ async function joinKeyUniquenessLane(ctx: ModelContext, runner: ReviewRunner): P
     if (!t.left || !(await runner.modelConfig(t.model))) continue
     // Joined rows aggregated back to the left side's grain: the fan-out is the intent.
     if (t.aggregated || before.some((b) => sameJoin(b, t))) continue
-    const declared = (await runner.declaredUniqueKeys(t.model)).filter((k) => k.length)
+    const declared = columnKeySets(await runner.declaredUniqueKeys(t.model))
     if (!declared.length || declared.some((k) => k.every((c) => t.keys.includes(c.toLowerCase())))) continue
     out.push(
       makeFinding({
@@ -2162,6 +2164,15 @@ async function joinKeyUniquenessLane(ctx: ModelContext, runner: ReviewRunner): P
     )
   }
   return out
+}
+
+/** Declared unique keys that are column sets, entries unquoted. A key with an expression
+ *  entry (`session_id || '-' || started_at`) is dropped: it is not a set of columns, so
+ *  comparing it with a join or merge key could only mismatch. */
+function columnKeySets(keys: string[][]): string[][] {
+  return keys
+    .map((k) => k.map((c) => plainColumnName(c)))
+    .filter((k): k is string[] => k.length > 0 && k.every((c) => c !== undefined))
 }
 
 const TIME_PARTITION_COLUMN = /(^|_)(date|day|week|month|quarter|year|period|hour|ts|time|timestamp)(_|$)|_at$/i
@@ -2238,7 +2249,7 @@ async function uniqueKeyMismatchLane(
     .filter(Boolean)
   const strategy = String(cfg.incremental_strategy ?? "").toLowerCase() || (uk.length ? capabilityFor(dialect)?.keyedDefaultStrategy : undefined)
   if (strategy !== "merge" && strategy !== "delete+insert") return []
-  const declared = await runner.declaredUniqueKeys(model)
+  const declared = columnKeySets(await runner.declaredUniqueKeys(model))
   if (!uk.length || !declared.length) return []
   const same = (k: string[]) => k.length === uk.length && k.every((c) => uk.includes(c.toLowerCase()))
   if (declared.some(same)) return []
