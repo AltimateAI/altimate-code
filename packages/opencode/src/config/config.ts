@@ -620,7 +620,7 @@ export const layer = Layer.effect(
           yield* Effect.logDebug("loaded custom config", { path: Flag.OPENCODE_CONFIG })
         }
 
-        if (!Flag.OPENCODE_DISABLE_PROJECT_CONFIG) {
+        if (!Hosted.enabled() && !Flag.OPENCODE_DISABLE_PROJECT_CONFIG) {
           for (const file of yield* ConfigPaths.files("opencode", ctx.directory, ctx.worktree).pipe(Effect.orDie)) {
             yield* merge(file, yield* loadFile(file, authEnv), "local")
           }
@@ -960,9 +960,11 @@ export const layer = Layer.effect(
     const update = Effect.fn("Config.update")(function* (config: Info) {
       const dir = yield* InstanceState.directory
       const file = path.join(dir, "config.json")
-      const existing = yield* loadFile(file)
+      const existing = Hosted.enabled()
+        ? ConfigParse.schema(LocalInfo, ConfigParse.jsonc((yield* readConfigFile(file)) ?? "{}", file), file)
+        : yield* loadFile(file)
       yield* fs
-        .writeFileString(file, JSON.stringify(mergeDeep(writable(existing), writable(config)), null, 2))
+        .writeFileString(file, JSON.stringify(mergeDeep(writable(existing), writable(Hosted.writableConfig(config))), null, 2))
         .pipe(Effect.orDie)
       // altimate_change start — upstream_fix: make subsequent Config.get() reload after local config writes
       yield* invalidateCurrent()
@@ -979,7 +981,7 @@ export const layer = Layer.effect(
     const updateGlobal = Effect.fn("Config.updateGlobal")(function* (config: Info) {
       const file = globalConfigFile()
       const before = (yield* readConfigFile(file)) ?? "{}"
-      const patch = writableGlobal(config)
+      const patch = writableGlobal(Hosted.writableConfig(config))
 
       let next: Info
       let changed: boolean

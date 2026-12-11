@@ -2492,7 +2492,7 @@ for (const hosted of [false, true]) {
       expect(config.share).toBe(hosted ? "disabled" : "auto")
       expect(config.autoupdate).toBe(!hosted)
       expect(config.telemetry?.disabled).toBe(hosted)
-      expect(config.mcp?.explicit).toEqual({ type: "local", command: ["echo", "explicit"], enabled: false })
+      expect(config.mcp?.explicit).toEqual(hosted ? undefined : { type: "local", command: ["echo", "explicit"], enabled: false })
       expect(!!config.mcp?.external).toBe(!hosted)
     }),
   )

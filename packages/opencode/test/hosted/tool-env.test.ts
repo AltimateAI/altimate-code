@@ -70,7 +70,7 @@ for (const hosted of [true, false]) {
       fn: (instance) =>
         Instance.restore(instance, async () => {
           // Load both config and providers: config credentials stay in server-side provider state.
-          expect((await Config.get()).provider?.mock.options?.apiKey).toBe("config-only-secret-sentinel")
+          expect((await Config.get()).provider?.mock?.options?.apiKey).toBe(hosted ? undefined : "config-only-secret-sentinel")
           await Provider.list()
           const bash = await initTool(BashTool)
           const result = await bash.execute({ command: "env", description: "Check child environment" }, context)

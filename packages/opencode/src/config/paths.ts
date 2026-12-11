@@ -1,3 +1,4 @@
+import { Hosted } from "@opencode-ai/core/flag/hosted"
 export * as ConfigPaths from "./paths"
 
 import path from "path"
@@ -28,6 +29,7 @@ export const files = Effect.fn("ConfigPaths.projectFiles")(function* (
 })
 
 export const directories = Effect.fn("ConfigPaths.directories")(function* (directory: string, worktree?: string) {
+  if (Hosted.enabled()) return [Global.Path.config]
   const afs = yield* FSUtil.Service
   // altimate_change start - dual config dir support: .altimate-code (primary) + .opencode (fallback)
   const configTargets = [".altimate-code", ".opencode"]

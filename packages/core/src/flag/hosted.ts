@@ -75,3 +75,12 @@ export function toolEnv(source: NodeJS.ProcessEnv = process.env): NodeJS.Process
     ),
   )
 }
+
+/** Do not persist process-wide policy overrides from a GET /config round trip. */
+export function writableConfig<T extends ConfigV1.Info>(value: T): T {
+  if (!enabled()) return value
+  const result = { ...value }
+  for (const key of ["lsp", "snapshot", "formatter", "autoupdate", "autoshare", "share", "telemetry"] as const)
+    delete result[key]
+  return result
+}

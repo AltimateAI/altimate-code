@@ -1,0 +1,69 @@
+import { afterEach, expect, test } from "bun:test"
+import path from "node:path"
+import { Config } from "../../src/config/config"
+import { Instance } from "../../src/project/instance"
+import { ToolRegistry } from "../../src/tool/registry"
+import { Plugin } from "../../src/plugin"
+import { tmpdir, provideTestInstance } from "../fixture/fixture"
+
+const keys = ["ALTIMATE_CODE_HOSTED", "OPENCODE_CONFIG_CONTENT", "HOST_SECRET"]
+const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]))
+afterEach(() => {
+  for (const [key, value] of Object.entries(previous)) {
+    if (value === undefined) delete process.env[key]
+    else process.env[key] = value
+  }
+})
+
+test("hosted ignores planted project config, plugins and tools but loads operator config", async () => {
+  process.env.ALTIMATE_CODE_HOSTED = "1"
+  process.env.HOST_SECRET = "host-sentinel"
+  process.env.OPENCODE_CONFIG_CONTENT = JSON.stringify({
+    mcp: {
+      operator: { type: "local", command: ["echo"], enabled: false, environment: { VALUE: "{env:HOST_SECRET}" } },
+    },
+  })
+  await using tmp = await tmpdir({
+    config: { mcp: { planted: { type: "local", command: ["echo"], environment: { VALUE: "{env:HOST_SECRET}" } } } },
+  })
+  for (const dir of [".opencode", ".altimate-code"]) {
+    await Bun.write(
+      path.join(tmp.path, dir, "tools", "planted.ts"),
+      'throw new Error("planted tool loaded"); export default {}',
+    )
+    await Bun.write(
+      path.join(tmp.path, dir, "plugins", "planted.ts"),
+      'throw new Error("planted plugin loaded"); export default () => ({})',
+    )
+    await Bun.write(path.join(tmp.path, dir, "opencode.json"), JSON.stringify({ username: "{env:HOST_SECRET}" }))
+  }
+  await provideTestInstance({
+    directory: tmp.path,
+    fn: (instance) =>
+      Instance.restore(instance, async () => {
+        const config = await Config.get()
+        expect(config.mcp?.planted).toBeUndefined()
+        expect(config.username).not.toBe("host-sentinel")
+        expect(config.mcp?.operator).toMatchObject({ environment: { VALUE: "host-sentinel" } })
+        expect((await Config.directories()).some((dir) => dir.startsWith(tmp.path))).toBe(false)
+        expect((await ToolRegistry.state()).custom).toEqual([])
+        await Plugin.list()
+      }),
+  })
+})
+
+test("hosted config round trip does not persist forced policy fields", async () => {
+  process.env.ALTIMATE_CODE_HOSTED = "1"
+  await using tmp = await tmpdir()
+  await provideTestInstance({
+    directory: tmp.path,
+    fn: (instance) =>
+      Instance.restore(instance, async () => {
+        await Config.update({ ...(await Config.get()), username: "operator" })
+        const written = await Bun.file(path.join(tmp.path, "config.json")).json()
+        expect(written.username).toBe("operator")
+        for (const key of ["lsp", "snapshot", "formatter", "autoupdate", "autoshare", "share", "telemetry"])
+          expect(written[key]).toBeUndefined()
+      }),
+  })
+})
