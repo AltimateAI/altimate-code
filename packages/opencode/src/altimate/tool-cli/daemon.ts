@@ -50,6 +50,16 @@ const CONN_ENV_PREFIX = "ALTIMATE_CODE_CONN_"
 // virtualenv would otherwise go on answering that dbt didn't load after the caller activated it.
 const BEHAVIOUR_ENV = ["ALTIMATE_DISABLE_SCHEMA_VALUES", "ALTIMATE_INTEGRATIONS", "ALTIMATE_DISABLE_WORKSPACE", "VIRTUAL_ENV", "CONDA_PREFIX"]
 
+/** Internal daemon settings are trusted inputs, distinct from tool inheritance. */
+export function daemonEnv(source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  return {
+    ...Hosted.toolEnv(source),
+    ...Object.fromEntries(Object.entries(source).filter(([key]) =>
+      key.startsWith(CONN_ENV_PREFIX) || BEHAVIOUR_ENV.includes(key),
+    )),
+  }
+}
+
 /** A short digest of the caller's `ALTIMATE_CODE_CONN_*` variables and the behaviour variables above, empty when
  * none are set. A daemon reads them once at spawn, so callers with different values must not share one. */
 export function connectionEnvKey(env: NodeJS.ProcessEnv = process.env): string {
@@ -382,7 +392,7 @@ function spawnDaemon(directory: string, connections?: string, workspaceTools?: b
   const extra = [...(connections ? ["--connections", path.resolve(connections)] : []), ...(workspaceTools === undefined ? [] : [workspaceTools ? "--workspace-tools" : "--no-workspace-tools"])]
   const child = spawn(command, [...rest, "tool", "daemon", "--dir", directory, ...extra], {
     cwd: directory,
-    env: Hosted.toolEnv(),
+    env: daemonEnv(),
     detached: true,
     stdio: "ignore",
     windowsHide: true,

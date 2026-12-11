@@ -6,6 +6,7 @@ import { tmpdir } from "node:os"
 import path from "node:path"
 import {
   socketName,
+  daemonEnv,
   socketPath,
   runViaDaemon,
   selfCommand,
@@ -565,4 +566,31 @@ describe("runViaDaemon", () => {
     cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())))
     await expect(runViaDaemon(dir, "1", { id: "1", name: "t" }, { file, spawn: () => {} })).rejects.toThrow()
   })
+})
+
+test("hosted daemon preserves socket identity and explicit connection settings", () => {
+  const previous = process.env.ALTIMATE_CODE_HOSTED
+  process.env.ALTIMATE_CODE_HOSTED = "1"
+  try {
+    const source = {
+      VIRTUAL_ENV: "/tmp/project-venv",
+      CONDA_PREFIX: "/tmp/conda",
+      ALTIMATE_CODE_CONN_TEST: "configured-connection",
+      ALTIMATE_DISABLE_SCHEMA_VALUES: "1",
+      ALTIMATE_INTEGRATIONS: "test",
+      ALTIMATE_DISABLE_WORKSPACE: "1",
+      OPENCODE_SERVER_PASSWORD: "server-secret",
+      OPENAI_API_KEY: "provider-secret",
+    }
+    const env = daemonEnv(source)
+    expect(socketName("/tmp/project", "1", undefined, undefined, env))
+      .toBe(socketName("/tmp/project", "1", undefined, undefined, source))
+    expect(env.ALTIMATE_CODE_CONN_TEST).toBe(source.ALTIMATE_CODE_CONN_TEST)
+    expect(env.ALTIMATE_CODE_HOSTED).toBe("1")
+    expect(env.OPENCODE_SERVER_PASSWORD).toBeUndefined()
+    expect(env.OPENAI_API_KEY).toBeUndefined()
+  } finally {
+    if (previous === undefined) delete process.env.ALTIMATE_CODE_HOSTED
+    else process.env.ALTIMATE_CODE_HOSTED = previous
+  }
 })
