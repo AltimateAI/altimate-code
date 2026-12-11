@@ -11,7 +11,8 @@ import { makeRuntime } from "@/effect/run-service"
 import { Client, type ClientOptions } from "@modelcontextprotocol/sdk/client/index.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
 import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js"
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
+// altimate_change — mask SDK default inheritance before applying hosted policy
+import { getDefaultEnvironment, StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { UnauthorizedError } from "@modelcontextprotocol/sdk/client/auth.js"
 import {
   ListRootsRequestSchema,
@@ -607,7 +608,12 @@ export const layer = Layer.effect(
         args,
         cwd,
         env: {
+          // altimate_change start — undefined overrides prevent SDK defaults restoring excluded values
+          ...(Hosted.enabled()
+            ? Object.fromEntries(Object.keys(getDefaultEnvironment()).map((key) => [key, undefined]))
+            : {}),
           ...Hosted.toolEnv(),
+          // altimate_change end
           // altimate_change start — brand: BUN_BE_BUN for altimate/altimate-code self-spawn
           ...(cmd === "opencode" || cmd === "altimate" || cmd === "altimate-code" ? { BUN_BE_BUN: "1" } : {}),
           // altimate_change end
