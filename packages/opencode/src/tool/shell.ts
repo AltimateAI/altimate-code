@@ -316,7 +316,8 @@ function cmd(shell: string, command: string, cwd: string, env: NodeJS.ProcessEnv
     return ChildProcess.make(shell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command], {
       cwd,
       env,
-      extendEnv: !Hosted.enabled(),
+      // altimate_change — env is complete; do not restore stripped host markers
+      extendEnv: false,
       stdin: "ignore",
       detached: false,
     })
@@ -326,7 +327,8 @@ function cmd(shell: string, command: string, cwd: string, env: NodeJS.ProcessEnv
     shell,
     cwd,
     env,
-    extendEnv: !Hosted.enabled(),
+    // altimate_change — env is complete; do not restore stripped host markers
+    extendEnv: false,
     stdin: "ignore",
     detached: process.platform !== "win32",
   })

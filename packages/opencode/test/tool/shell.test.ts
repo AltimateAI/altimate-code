@@ -1236,3 +1236,24 @@ describe("tool.shell truncation", () => {
     ),
   )
 })
+
+it.live("ordinary shell does not restore stripped host markers", () =>
+  runIn(projectRoot, Effect.gen(function* () {
+    const keys = ["ALTIMATE_CODE_HOSTED", "ALTIMATE_NON_INTERACTIVE"]
+    const previous = keys.map((key) => process.env[key])
+    process.env.ALTIMATE_CODE_HOSTED = "0"
+    process.env.ALTIMATE_NON_INTERACTIVE = "parent-marker"
+    yield* Effect.addFinalizer(() => Effect.sync(() => {
+      keys.forEach((key, index) => {
+        if (previous[index] === undefined) delete process.env[key]
+        else process.env[key] = previous[index]
+      })
+    }))
+    const result = yield* run({
+      command: `${bin} -e ${evalarg('console.log(process.env.ALTIMATE_NON_INTERACTIVE ?? "absent")')}`,
+      description: "Check child environment",
+    })
+    expect(result.metadata.exit).toBe(0)
+    expect(result.output.trim()).toBe("absent")
+  })),
+)
