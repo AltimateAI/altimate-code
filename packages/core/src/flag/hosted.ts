@@ -59,6 +59,13 @@ const toolNames = new Set([
   "TMPDIR",
   "TERM",
   "USER",
+  "SYSTEMROOT",
+  "WINDIR",
+  "COMSPEC",
+  "PATHEXT",
+  "USERPROFILE",
+  "TEMP",
+  "TMP",
   "HTTPS_PROXY",
   "HTTP_PROXY",
   "NO_PROXY",
@@ -88,7 +95,7 @@ export function toolEnv(source: NodeJS.ProcessEnv = process.env): NodeJS.Process
         const upper = name.toUpperCase()
         if (upper.startsWith("OPENCODE_") || upper.startsWith("ALTIMATE_CLI_")) return false
         if (/(?:KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL)/.test(upper)) return false
-        return toolNames.has(name) || name.startsWith("LC_") || extra.has(name)
+        return toolNames.has(upper) || upper.startsWith("LC_") || extra.has(name)
       },
     ),
   )

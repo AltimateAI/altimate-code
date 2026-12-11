@@ -175,3 +175,21 @@ test("hosted inherited environment preserves proxy and CA configuration", () => 
   const filtered = Hosted.toolEnv(source)
   for (const name of names) expect(filtered[name]).toBe("sentinel")
 })
+
+test("hosted preserves Windows process startup and cleanup variables case-insensitively", () => {
+  process.env.ALTIMATE_CODE_HOSTED = "1"
+  const source = {
+    Path: "C:\\Windows\\System32",
+    SystemRoot: "C:\\Windows",
+    windir: "C:\\Windows",
+    ComSpec: "C:\\Windows\\System32\\cmd.exe",
+    PATHEXT: ".EXE;.CMD",
+    USERPROFILE: "C:\\Users\\runner",
+    TEMP: "C:\\Temp",
+    TMP: "C:\\Temp",
+    OPENAI_API_KEY: "secret",
+  }
+  const { OPENAI_API_KEY, ...expected } = source
+  expect(Hosted.toolEnv(source)).toMatchObject(expected)
+  expect(Hosted.toolEnv(source)).not.toHaveProperty("OPENAI_API_KEY")
+})
