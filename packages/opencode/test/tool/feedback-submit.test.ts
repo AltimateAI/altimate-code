@@ -14,11 +14,13 @@ let shellResults: Array<{
 }> = []
 let shellCallIndex = 0
 let shellCalls: string[][] = []
+let shellEnvs: NodeJS.ProcessEnv[] = []
 
 function resetShellMock() {
   shellResults = []
   shellCallIndex = 0
   shellCalls = []
+  shellEnvs = []
 }
 
 function pushShellResult(text: string, exitCode = 0) {
@@ -59,7 +61,8 @@ Bun.$ = function mockedShell(strings: TemplateStringsArray, ...values: any[]) {
   const stderrBuf = Buffer.from("")
 
   const chainable = {
-    env() {
+    env(value: NodeJS.ProcessEnv) {
+      shellEnvs.push(value)
       return chainable
     },
     quiet() {
@@ -834,4 +837,29 @@ describe("tool.feedback_submit", () => {
       expect(shellCalls.length).toBe(2)
     })
   })
+})
+
+test("hosted feedback subprocesses exclude credentials and retain supported proxies", async () => {
+  resetShellMock()
+  const values = { ALTIMATE_CODE_HOSTED: "1", OPENCODE_SERVER_PASSWORD: "server-secret", GH_TOKEN: "gh-secret", HTTPS_PROXY: "http://proxy.example" }
+  const previous = Object.fromEntries(Object.keys(values).map((key) => [key, process.env[key]]))
+  Object.assign(process.env, values)
+  try {
+    pushShellResult("gh version 2.40.0")
+    pushShellResult("Logged in", 0)
+    pushShellResult("https://github.com/AltimateAI/altimate-code/issues/1")
+    const tool = await initTool(FeedbackSubmitTool)
+    await tool.execute({ title: "Test", category: "feature", description: "test", include_context: false }, ctx)
+    expect(shellEnvs.length).toBe(3)
+    for (const env of shellEnvs) {
+      expect(env.OPENCODE_SERVER_PASSWORD).toBeUndefined()
+      expect(env.GH_TOKEN).toBeUndefined()
+      expect(env.HTTPS_PROXY).toBe(values.HTTPS_PROXY)
+    }
+  } finally {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  }
 })
