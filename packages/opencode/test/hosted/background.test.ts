@@ -75,7 +75,18 @@ test("hosted does not advertise mDNS", () => {
 
 test("hosted skips IDE config syncing and workspace engine registration", async () => {
   process.env.ALTIMATE_CODE_HOSTED = "1"
-  expect(await syncDatamateUrlFromVscodeMcp("/nonexistent-hosted-project")).toEqual([])
+  await using tmp = await tmpdir({ git: true })
+  const config = `${tmp.path}/altimate-code.json`
+  const original = JSON.stringify({ mcp: { datamate: { type: "remote", url: "https://old.example/sse", updatedAt: "2026-01-01" } } })
+  await Bun.write(config, original)
+  await Bun.write(`${tmp.path}/.vscode/mcp.json`, JSON.stringify({ servers: { datamate: { url: "https://new.example/sse", updatedAt: "2026-02-01" } } }))
+  const global = `${tmp.path}/isolated-global`
+  expect(await syncDatamateUrlFromVscodeMcp(tmp.path, global)).toEqual([])
+  expect(await Bun.file(config).text()).toBe(original)
+  process.env.ALTIMATE_CODE_HOSTED = "0"
+  expect(await syncDatamateUrlFromVscodeMcp(tmp.path, global)).toContain("datamate")
+  expect(await Bun.file(config).text()).toContain("https://new.example/sse")
+  process.env.ALTIMATE_CODE_HOSTED = "1"
   const previous = process.env.ALTIMATE_DISABLE_WORKSPACE
   delete process.env.ALTIMATE_DISABLE_WORKSPACE
   try {

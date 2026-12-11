@@ -12,7 +12,8 @@ import { testEffect } from "../lib/effect"
 
 const it = testEffect(Layer.empty)
 for (const hosted of [false, true]) {
-  it.live(`hosted=${hosted}: native watcher initialization`, () =>
+  const run = !hosted && !Watcher.hasNativeBinding() ? it.live.skip : it.live
+  run(`hosted=${hosted}: native watcher initialization`, () =>
     Effect.gen(function* () {
       const previous = process.env.ALTIMATE_CODE_HOSTED
       process.env.ALTIMATE_CODE_HOSTED = hosted ? "1" : "0"

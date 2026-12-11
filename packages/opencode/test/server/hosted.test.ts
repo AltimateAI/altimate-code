@@ -1,14 +1,14 @@
 import { afterEach, expect, spyOn, test } from "bun:test"
 import { Server } from "../../src/server/server"
 import { Hosted } from "@opencode-ai/core/flag/hosted"
-import { disposeAllInstances } from "../fixture/fixture"
+import { Instance } from "../../src/project/instance"
 import { resetDatabase } from "./db"
 
 const previous = process.env.ALTIMATE_CODE_HOSTED
 afterEach(async () => {
   if (previous === undefined) delete process.env.ALTIMATE_CODE_HOSTED
   else process.env.ALTIMATE_CODE_HOSTED = previous
-  await disposeAllInstances()
+  await Instance.disposeAll()
   await resetDatabase()
 })
 
@@ -27,6 +27,9 @@ for (const prefix of ["", "/api"]) {
     ["POST", "/altimate/rules/sync"],
     ["POST", "/altimate/skill/publish"],
     ["POST", "/global/upgrade"],
+    ["POST", "/global/upgrade/latest"],
+    ["POST", "/altimate/base/connect"],
+    ["POST", "/altimate/workspace/connect"],
   ]) {
     for (const variant of [
       path,

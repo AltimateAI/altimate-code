@@ -28,6 +28,12 @@ for (const hosted of [false, true]) {
         "/pty/id/connect",
         "/api/pty",
         "/global/upgrade",
+        "/global/upgrade/latest",
+        "/api/global/upgrade/latest",
+        "/altimate/base/connect",
+        "/api/altimate/base/connect",
+        "/altimate/workspace/connect",
+        "/api/altimate/workspace/connect",
         "/api/global/upgrade",
         "/auth/test",
         "/api/auth/test",
@@ -35,8 +41,10 @@ for (const hosted of [false, true]) {
         const response = yield* HttpClientRequest.put(path).pipe(HttpClient.execute)
         expect(response.status).toBe(hosted ? 404 : 200)
       }
-      const response = yield* HttpClientRequest.get("/global/health").pipe(HttpClient.execute)
-      expect(response.status).toBe(200)
+      for (const path of ["/global/health", "/auth/test", "/api/auth/test"]) {
+        const response = yield* HttpClientRequest.get(path).pipe(HttpClient.execute)
+        expect(response.status).toBe(200)
+      }
     }),
   )
 }
