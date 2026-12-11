@@ -6,7 +6,9 @@ import { readFile } from "fs/promises"
 import { statSync } from "fs"
 import { setTimeout as sleep } from "node:timers/promises"
 import { Flag } from "./flag/flag"
+// altimate_change start — hosted process policy
 import { Hosted } from "./flag/hosted"
+// altimate_change end
 import { FSUtil } from "./fs-util"
 import { which } from "./util/which"
 
@@ -36,7 +38,9 @@ export async function killTree(proc: ChildProcess, opts?: { exited?: () => boole
   if (process.platform === "win32") {
     await new Promise<void>((resolve) => {
       const killer = spawn("taskkill", ["/pid", String(pid), "/f", "/t"], {
+        // altimate_change start — hosted process policy
         env: Hosted.toolEnv(),
+        // altimate_change end
         stdio: "ignore",
         windowsHide: true,
       })

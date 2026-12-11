@@ -1,4 +1,6 @@
+// altimate_change start — hosted process policy
 import { Hosted } from "../flag/hosted"
+// altimate_change end
 export * as Watcher from "./watcher"
 
 // @ts-ignore
@@ -64,7 +66,9 @@ export class Service extends Context.Service<Service, Interface>()("@opencode/v2
 export const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
+    // altimate_change start — hosted process policy
     if (Hosted.enabled() || (yield* Flag.OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER)) return Service.of({})
+    // altimate_change end
 
     const backend = getBackend()
     const location = yield* Location.Service
