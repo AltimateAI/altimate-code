@@ -311,24 +311,37 @@ describe("validation against a partial schema", () => {
     expect(res.unresolvedColumns).toBe(true)
   })
 
-  // The engine reports a missing column only once every relation resolved, i.e.
-  // against a relation whose columns are documented: the error is real (as on main).
-  test("manifest-only schema: a column missing from a documented relation is still reported", async () => {
+  // The engine reports a missing column only once every relation resolved; the
+  // error stands when it holds against the relation's complete column list (read
+  // from its SQL; `review-partial-docs.test.ts` covers partial yml).
+  test("manifest-only schema: a column missing from a relation whose columns are known is still reported", async () => {
     await using tmp = await tmpdir()
     const manifestPath = path.join(tmp.path, "manifest.json")
     writeFileSync(
       manifestPath,
       JSON.stringify({
         nodes: {
-          "model.d.fct": { resource_type: "model", name: "fct", depends_on: { nodes: [] }, columns: { id: { name: "id", data_type: "int" } } },
+          "model.d.fct": {
+            resource_type: "model",
+            name: "fct",
+            depends_on: { nodes: [] },
+            columns: { id: { name: "id", data_type: "int" } },
+            compiled_code: "select id, extra from raw",
+          },
         },
         sources: {},
       }),
     )
     const colNotFound = { data: { validation: { errors: [{ message: "Column 'name' not found in table 'fct'" }] } } }
-    dispatcherSpy = spyOn(Dispatcher, "call").mockImplementation((async () => colNotFound) as any)
+    const schemas: any[] = []
+    dispatcherSpy = spyOn(Dispatcher, "call").mockImplementation((async (_m: string, params: any) => {
+      schemas.push(params.schema_context)
+      return colNotFound
+    }) as any)
     const runner = createDispatcherRunner({ manifestPath })
     const res = await runner.check("select id, name from fct", "duckdb")
+    // The first check reads the yml columns, the second the columns its SQL selects.
+    expect(schemas.map((s) => s.tables.fct.columns.map((c: any) => c.name))).toEqual([["id"], ["id", "extra"]])
     expect(res.issues?.filter((i) => i.rule === "validate").map((i) => [i.message, i.severity])).toEqual([
       ["Column 'name' not found in table 'fct'", "error"],
     ])

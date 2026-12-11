@@ -6,8 +6,18 @@ import { findModel, loadRawManifest } from "../native/dbt/helpers"
 import { columnReach } from "../native/dbt/column-reach"
 import { isRootPackage } from "../native/dbt/graph"
 import { isExistenceError } from "../native/existence-error"
-import type { CheckResult, EquivalenceResult, GradeResult, ImpactResult, ReviewRunner } from "./orchestrate"
-import { buildReviewSchemaContext, type SchemaContext } from "./schema-context"
+import {
+  ENGINE_GAP_MESSAGE,
+  outputColumns,
+  rawOutputColumns,
+  type CheckResult,
+  type EquivalenceResult,
+  type GradeResult,
+  type ImpactResult,
+  type ReviewRunner,
+} from "./orchestrate"
+import { buildReviewSchemaContext, type SchemaContext, type SchemaNode } from "./schema-context"
+import type { DbtModelInfo } from "../native/types"
 import { logDetail, reportFailure, type FailureFacts } from "./failure"
 import type { MacroCard, ModelCard } from "./ai-context-card"
 import { maskForAi } from "./ai-review"
@@ -37,7 +47,72 @@ interface CachedManifest {
   children: Map<string, string[]> // unique_id -> direct child unique_ids
   testDeps: Map<string, Set<string>> // model unique_id -> set of test unique_ids depending on it
   schemaContext?: SchemaContext // model/source columns for equivalence resolution
+  /** Relations whose complete column list is known without a catalog (`modelsWithKnownColumns`); built on first use. */
+  columnSchema?: () => SchemaContext | undefined
   ok: boolean
+}
+
+/**
+ * The models whose complete output column list is known without catalog.json:
+ * read from the model's compiled SQL in the manifest (`compiled_code`), else
+ * from its raw SQL, with each column's yml `data_type` when it is documented.
+ * yml alone never makes a list complete (it may document some columns only),
+ * so sources, seeds, snapshots, Python models and a model whose list the
+ * select-list parser cannot name completely (`select *` over a table, an
+ * unnamed expression) are left out.
+ */
+function modelsWithKnownColumns(models: DbtModelInfo[], nodes: Record<string, any>): SchemaNode[] {
+  const out: SchemaNode[] = []
+  for (const model of models) {
+    const node = nodes[model.unique_id]
+    if (!node || (node.language && node.language !== "sql")) continue
+    const compiled = node.compiled_code ?? node.compiled_sql
+    const raw = node.raw_code ?? node.raw_sql
+    let names: Set<string> | undefined
+    try {
+      names =
+        typeof compiled === "string" && compiled
+          ? outputColumns(compiled)
+          : typeof raw === "string" && raw
+            ? rawOutputColumns(raw)
+            : undefined
+    } catch {
+      // SQL the select-list parser cannot read leaves the list unknown.
+      continue
+    }
+    if (!names?.size) continue
+    const documented = new Map(model.columns.map((c) => [c.name.toLowerCase(), c]))
+    const columns = [...names].map((name) => {
+      const doc = documented.get(name)
+      return { name: doc?.name ?? name, data_type: doc?.data_type ?? "" }
+    })
+    out.push({ name: model.name, schema_name: model.schema_name, database: model.database, columns })
+  }
+  return out
+}
+
+/** A planner message about types: it may come from a column typed only because it had to be. */
+const TYPE_MESSAGE = /coerc|\bcast\b|argument types?|not supported for|common (argument )?type|type mismatch/i
+
+/** `schema` with every untyped column typed as a number instead of as text. */
+function numericUntyped(schema: SchemaContext): SchemaContext {
+  const tables: SchemaContext["tables"] = {}
+  for (const [key, table] of Object.entries(schema.tables))
+    tables[key] = { ...table, columns: table.columns.map((c) => (c.type ? c : { ...c, type: "double" })) }
+  return { ...schema, tables }
+}
+
+/**
+ * The errors that do not depend on how untyped columns are typed: a message
+ * that is not about types (`TYPE_MESSAGE`) and comes back unchanged with those
+ * columns typed as numbers instead of text (`rerun`). Anything else may
+ * describe the missing types rather than the query, so it is dropped.
+ */
+async function typeIndependent(errors: any[], rerun: () => Promise<any[]>): Promise<any[]> {
+  const candidates = errors.filter((e: any) => !TYPE_MESSAGE.test(String(e?.message ?? "")))
+  if (!candidates.length) return []
+  const again = new Set((await rerun()).map((e: any) => String(e?.message ?? "")))
+  return candidates.filter((e: any) => again.has(String(e?.message ?? "")))
 }
 
 const NOT_FOUND_MESSAGE = /^(table|column) .+ not found/i
@@ -400,7 +475,15 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
             asArray(res.seeds),
             asArray((res as any).snapshots),
           )
-          return { models, byName, children, testDeps, schemaContext, ok: models.size > 0 }
+          // Parsing every model's SQL is only needed once a missing column is reported.
+          let known: { schema?: SchemaContext } | undefined
+          const columnSchema = () =>
+            (known ??= {
+              schema: buildReviewSchemaContext(
+                modelsWithKnownColumns(asArray(res.models), loadRawManifest(opts.manifestPath)?.nodes ?? {}),
+              ),
+            }).schema
+          return { models, byName, children, testDeps, schemaContext, columnSchema, ok: models.size > 0 }
         } catch {
           return {
             models: new Map(),
@@ -429,6 +512,47 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
       mergedSchemaDone = true
     }
     return mergedSchema
+  }
+
+  /**
+   * Judge "column not found" against the relations whose complete column list
+   * is known (`columnSchema`): the query is checked again with only those
+   * relations. A query that reads any other relation (yml may document only
+   * some of its columns) is not checked (`unchecked`). Otherwise that run's
+   * missing columns are reported, and so is an engine gap (the review turns it
+   * into an engine error). Columns read from SQL have no type, so any other
+   * error is reported only when it is not about types (`typeIndependent`); an
+   * error about types, with no missing column, leaves the columns unchecked.
+   * A failed run is recorded like any engine failure and leaves them unchecked.
+   */
+  async function judgeColumns(
+    sql: string,
+    dialect?: string,
+    baseSql?: string,
+  ): Promise<{ errors: any[]; unchecked?: boolean; faulted?: boolean }> {
+    try {
+      const schema = (await loadManifest()).columnSchema?.()
+      if (!schema) return { errors: [], unchecked: true }
+      const run = async (context: SchemaContext) => {
+        const res = await callCore("altimate_core.check", {
+          sql,
+          schema_context: dialect ? { ...context, dialect } : context,
+          base_sql: baseSql,
+        })
+        return asArray((res.data as any)?.validation?.errors)
+      }
+      const errors = await run(schema)
+      if (errors.some((e: any) => existenceKind(e) === "table")) return { errors: [], unchecked: true }
+      const columns = errors.filter((e: any) => existenceKind(e) === "column")
+      const gaps = errors.filter((e: any) => !existenceKind(e) && ENGINE_GAP_MESSAGE.test(String(e?.message ?? "")))
+      const others = errors.filter((e: any) => !existenceKind(e) && !gaps.includes(e))
+      const kept = others.length ? await typeIndependent(others, () => run(numericUntyped(schema))) : []
+      const unchecked = !columns.length && kept.length < others.length
+      return { errors: [...columns, ...gaps, ...kept], ...(unchecked ? { unchecked } : {}) }
+    } catch (err) {
+      fail("check", err)
+      return err instanceof CoreParseError ? { errors: [], unchecked: true } : { errors: [], unchecked: true, faulted: true }
+    }
   }
 
   async function runCheck(sql: string, dialect?: string, baseSql?: string): Promise<CheckResult> {
@@ -467,20 +591,22 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
       // A manifest-derived schema lists only the relations whose columns are
       // documented in yml, so "table not found" there means "undocumented", not
       // "missing": it is dropped. The engine reports a missing column only once
-      // every relation resolved, i.e. against documented columns: that error is
-      // kept. With an unresolved relation the column references were not
-      // checked at all: the check abstains on them (`unresolvedColumns`).
+      // every relation resolved, but yml may document only some of a
+      // relation's columns, so those errors are judged again against the
+      // complete column lists (`judgeColumns`). With an unresolved relation the
+      // column references were not checked at all: the check abstains on them
+      // (`unresolvedColumns`).
       const validationErrors = hasTables ? asArray(data.validation?.errors) : []
       const manifestSchema = !opts.schemaContext
       const tableMissing = validationErrors.some((e: any) => existenceKind(e) === "table")
-      const unresolvedColumns = manifestSchema && tableMissing
+      const columnMissing = validationErrors.some((e: any) => existenceKind(e) === "column")
+      const judged = manifestSchema && !tableMissing && columnMissing ? await judgeColumns(sql, dialect, baseSql) : undefined
+      const unresolvedColumns = manifestSchema && (tableMissing || !!judged?.unchecked)
       const rawIssues = asArray(data.lint?.findings)
         .concat(
           validationErrors
-            .filter((e: any) => {
-              const kind = existenceKind(e)
-              return !manifestSchema || kind === undefined || (kind === "column" && !tableMissing)
-            })
+            .filter((e: any) => !manifestSchema || existenceKind(e) === undefined)
+            .concat(judged?.errors ?? [])
             .map((e: any) => ({ ...e, rule: "validate", severity: "error" })),
         )
         .concat(
@@ -536,7 +662,7 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
         piiColumns: [...new Set(piiColumns)],
         ran: true,
         piiAbstained,
-        ...(piiFaulted ? { faulted: true } : {}),
+        ...(piiFaulted || judged?.faulted ? { faulted: true } : {}),
         ...(unresolvedColumns ? { unresolvedColumns } : {}),
       }
     } catch (err) {

@@ -1145,11 +1145,24 @@ is shown. The default tiers are `DEFAULT_RULE_TIERS` in
 
 Notes on a few rules:
 
-- `altimate-core.check:validate`: with a schema built from the manifest (no
-  `catalog.json`), a missing column is reported when every relation the model
-  reads has columns documented in yml (as before). A relation with no documented
-  columns is not reported as missing; the model is listed as not fully verified
-  (*column references were not checked*). Planner errors that describe the query
+- `altimate-core.check:validate`: with `catalog.json`, its columns decide
+  whether a column exists. Without it (a schema built from the manifest), yml may
+  document only some of a relation's columns, so a missing column is judged
+  against each upstream model's output columns, read from its compiled SQL in the
+  manifest (else its raw SQL), and is reported only when every relation the
+  model reads has such a list. When the query reads any relation whose columns
+  cannot be read from its SQL (a source, seed or snapshot, a `select *` over a
+  table or source, a star macro such as `dbt_utils.star`, a SELECT list the
+  parser cannot name, raw SQL where a Jinja tag sits in any SELECT list or
+  wraps a CTE or join), or a model with no documented columns, even a typo
+  against another, readable model is not reported: the model is listed as not
+  fully verified (*column references were not checked*), as it is when that
+  check stops on a type error over a column read from SQL (such columns have no
+  type) before it reaches the columns. Its other errors (a column missing from
+  `GROUP BY`, an ambiguous column, `UNION` arity, an unimplemented feature) are
+  handled as from the first check. Generate `catalog.json` to have these
+  checked. Planner
+  errors that describe the query
   (a column missing from `GROUP BY`, `UNION` branches with different column
   counts, a type mismatch) are warnings, as before, including a type error over
   a yml column documented without `data_type` (the review types such a column
