@@ -393,43 +393,7 @@ complete, copy-paste workflow lives at
 [`github/review/examples/dbt-pr-review.yml`](https://github.com/AltimateAI/altimate-code/blob/main/github/review/examples/dbt-pr-review.yml).
 
 Re-pushing commits updates the same summary comment in place; fixed findings are
-dropped on the next run. Each dbt project keeps its own summary: when several
-workflows on one PR each review a different project (`--cwd` pointing at each),
-none overwrites another's. A project is the nearest directory at or above `--cwd`,
-inside the repository, that holds a `dbt_project.yml` or `dbt_project.yaml`; when there
-is none, it is the project that owns the `--manifest` file (the directory holding its
-`target/`, if that directory has a project file), so `--cwd .` with
-`--manifest dbt/target/manifest.json` keys on `dbt`. A summary
-for a project below the repository root carries the marker
-`<!-- altimate-code-review project=<path> -->`, where `<path>` is the project's
-directory relative to the repository root, with `/` between directories and every
-other character outside `A-Z a-z 0-9 . _` percent-encoded (`dbt/my-project` appears
-as `dbt/my%2Dproject`). The repository-root project and an `--all-projects` run share
-one summary marked `<!-- altimate-code-review project=/ -->`; a run that finds no
-project file uses it too.
-
-Upgrading from a version that wrote the bare `<!-- altimate-code-review -->` marker
-for every project: this version's dbt PR review never writes the bare marker on
-GitHub, so a summary that starts with it was posted by an older release.
-
-- A repository-root or `--all-projects` run updates its own `project=/` summary. If it
-  has none, it takes over one bare-marker summary from its own account, even if an
-  earlier release wrote it for a subproject, and rewrites it with the `project=/`
-  marker.
-- A subproject run never edits or deletes a bare-marker or `project=/` summary. Until
-  the project has a summary of its own, a run with something to post creates one; if a
-  bare-marker summary from this tool's account is on the PR, that first summary carries
-  the note "A summary above from a previous version of this tool may be outdated for this
-  project; it can be deleted once each project has posted its own summary." A clean run,
-  which posts nothing under `silentWhenClean`, still creates its first summary, with the
-  note and no review, when such a bare-marker summary is on the PR. Once the project has
-  its own summary, every run updates it in place, the note is dropped, and a clean run
-  posts nothing else.
-- Delete an older bare-marker summary by hand once each project has posted its own.
-- A run of an older release on the same PR does not recognise the new markers: it posts
-  (or updates) its own bare-marker summary.
-
-`--post` targets **GitHub** PRs (it reads `GITHUB_TOKEN` /
+dropped on the next run. `--post` targets **GitHub** PRs (it reads `GITHUB_TOKEN` /
 `GITHUB_REPOSITORY` and posts via the GitHub API). On other platforms (e.g. GitLab),
 run with `--json`/`--output` and post the verdict using that platform's own API —
 native GitLab posting is not yet built in.
@@ -442,14 +406,12 @@ read `/user`, so set `ALTIMATE_REVIEW_BOT_LOGIN` to the app's bot login (for exa
 rather than risk editing another bot's comment. Inside Actions, an App token without
 the variable is first treated as `github-actions[bot]`, then as the author of the
 summary the run writes: it never finds the summary it posted earlier, so it adds a
-new one on every run (a clean run too, rather than leave an older summary standing;
-for a subproject that includes another account's bare-marker summary, and the new
-summary then carries the older-summary note), but it recognises its own inline
-comments and does not post them again. If the PR already has a
-`github-actions[bot]` summary keyed to the same project, it updates that one. A
-request for changes carrying this tool's marker from another account keeps a clean
-run from being silent, and the summary says it may still be in place. Set
-`ALTIMATE_REVIEW_BOT_LOGIN` whenever the review posts with an App token.
+new one on every run (a clean run too, rather than leave an older summary standing),
+but it recognises its own inline comments and does not post them again. If the PR
+already has a `github-actions[bot]` summary it updates that one. A request for
+changes carrying this tool's marker from another account keeps a clean run from
+being silent, and the summary says it may still be in place. Set `ALTIMATE_REVIEW_BOT_LOGIN` whenever
+the review posts with an App token.
 
 ### AI lane defaults, cost and opt-ins
 
@@ -612,20 +574,9 @@ never a clean result. The whole AI lane (finder and verifier) has one deadline,
 `ALTIMATE_REVIEW_AI_LANE_TIMEOUT_MS` (default 15 minutes). Past it the files the
 AI did not review are named in the comment's AI line and the review continues. The PR comment carries
 one line on what the verifier did, for example *Advisory AI verifier timed out: 0
-AI finding(s) discarded, 2 moved to the summary; none of these were reviewed.* (with
-`ALTIMATE_REVIEW_AI_VERIFY_FAIL=closed`: *2 AI finding(s) discarded, 0 moved to the summary;
-none of these were reviewed.*). The findings without a verdict are a part of those two
-counts, not a third group. When only some verifier batches failed, the line says
-*checked part of the AI findings* instead of *checked the AI findings*.
-A replay (`ALTIMATE_REVIEW_AI_REPLAY`) that cannot resolve a verifier model says
-*was skipped (no usable model)*. Whether an AI finding was checked is decided per
-finding: every finding the verifier returns carries its verification record, one
-without a verdict included. When the AI lane produced findings and none of them was
-checked (the verifier is off), the line is *Advisory AI findings were not checked by the
-verifier (it is off).* With `--all-projects`, where `verify` can be off in one project
-only, the findings that never reached a verifier are counted after the verifier's line
-when there is one: *2 AI finding(s) were not checked by the verifier (it is off for their
-project).* The line is fixed text; error details go to the job log only.
+AI finding(s) discarded, 2 moved to the summary, 2 not reviewed.* (with
+`ALTIMATE_REVIEW_AI_VERIFY_FAIL=closed`: *2 discarded, 0 moved to the summary*).
+Error details go to the job log only.
 
 ### Fewer low-value rule comments
 
@@ -782,16 +733,7 @@ cut, whether it had a card, and how many seed rows were left out.
 | `ALTIMATE_REVIEW_AI_FOCUS_MIN_FILES` | `7` | Focused: split only when at least this many files are sent |
 | `ALTIMATE_REVIEW_AI_FOCUS_BATCH_FILES` | `5` | Focused: files per call |
 | `ALTIMATE_REVIEW_AI_FOCUS_MAX_BATCHES` | `4` | Focused: most calls |
-| `ALTIMATE_REVIEW_AI_TEST_GAP=1` | off | Asks the model to check each changed macro, materialization or generic test for a test in the PR that runs its new behaviour, and appends the PR's other changed paths to each call |
-
-The test-gap instruction follows the core prompt's missing-test rule; it does not
-override it. When no test in the PR runs a changed definition's new behaviour, the
-model reports a `test_coverage` comment only if it can name a specific defect in
-the PR that such a test would have caught, and the comment names that defect and
-the case to test. An untested change with no named defect gets no comment. The
-instruction carries this condition itself, so it also holds when
-`ALTIMATE_REVIEW_AI_SYSTEM_PROMPT_FILE` replaces the core prompt and the
-instruction is appended to that file's prompt.
+| `ALTIMATE_REVIEW_AI_TEST_GAP=1` | off | Asks the model to flag a changed macro, materialization or generic test whose new behaviour no test in the PR runs, and appends the PR's other changed paths to each call |
 
 Focused mode groups the files that are sent (the 20-file cap, or the quotas under
 coverage) by what links them: a macro with its adapter variants and the files
@@ -1133,9 +1075,7 @@ Both are read from the base branch, like the rest of the policy.
   the inline review has landed; until then, and if it fails, they are listed in
   full. A failed summary update is reported. An inline comment GitHub marks
   outdated (a later commit moved its line) is posted again on the current line
-  while the budget allows; the outdated comment still counts toward it. An AI
-  finding posted as a reply in an earlier AI comment's thread counts toward the
-  budget like a new comment.
+  while the budget allows; the outdated comment still counts toward it.
   The "Not reviewed" list comes after the findings and gets the room they leave
   in the comment; the most severe finding is always shown. The summary never
   passes 60,000 characters: past that it is cut at a line and says how much was
@@ -1577,7 +1517,7 @@ verified on every run until the entry is fixed or removed.
 
 ### What the PR comment shows
 
-- **One summary comment** per dbt project, updated in place on every push, capped at about
+- **One summary comment**, updated in place on every push, capped at about
   5,000 characters. Critical findings come first; anything that does not fit is
   counted, and the full list is always in the job log and the verdict envelope
   (`altimate review --json --output <file>`). Local CLI output is never truncated.
@@ -1622,17 +1562,7 @@ verified on every run until the entry is fixed or removed.
 - **No re-posting on reruns:** each inline comment carries the finding's
   fingerprint, so a push does not repeat findings already on the PR, and a
   non-blocking rerun with nothing new and the same headline as the bot's last
-  review only updates the summary. An AI finding within 3 lines of an earlier AI
-  comment of the same category on the same file (reworded, moved, or a related
-  problem) is posted as a reply in that comment's thread, not as a new thread.
-  It is posted as a new inline comment instead when the earlier comment is
-  outdated (a later commit moved its line, so GitHub no longer shows it on the
-  diff), when the earlier comment's own finding is still reported in this run,
-  when the earlier comment has no AI category marker (rule findings, and AI
-  comments from releases before this behavior), when a maintainer resolved the
-  earlier comment's thread, or when the thread state cannot be read or the reply
-  fails. The summary points only at comments and replies that were posted, or,
-  for a finding folded into one, at its own location.
+  review only updates the summary.
 - **PII:** flagged only for PII columns the change newly exposes, not for
   columns the base already surfaced. PII findings are always shown: no PII rule
   is on the not-posted list. A table read under another schema is the

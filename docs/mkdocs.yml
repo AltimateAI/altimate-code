@@ -160,6 +160,7 @@ nav:
 - Claude Plugin:
   - Overview: claude-plugin/index.md
   - Install and setup: claude-plugin/setup.md
+  - Plugin demos: claude-plugin/demos.md
   - Claude mods:
     - Overview: claude-plugin/mods.md
     - Lineage: claude-plugin/lineage.md
