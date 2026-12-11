@@ -135,3 +135,20 @@ test.each([false, true])("hosted=%s OpenTelemetry exporter", async (hosted) => {
   expect(await child.exited).toBe(0)
   expect(text.trim()).toBe(hosted ? "0" : "1")
 })
+
+test("hosted disables skill and memory workspace synchronization", async () => {
+  const skills = await import("../../src/altimate/workspace/skill-sync")
+  const memory = await import("../../src/altimate/workspace/memory-sync")
+  const disabled = process.env.ALTIMATE_DISABLE_WORKSPACE
+  delete process.env.ALTIMATE_DISABLE_WORKSPACE
+  try {
+    process.env.ALTIMATE_CODE_HOSTED = "0"
+    expect(skills.isEnabled()).toBe(true)
+    process.env.ALTIMATE_CODE_HOSTED = "1"
+    expect(skills.isEnabled()).toBe(false)
+    expect(memory.isEnabled()).toBe(false)
+  } finally {
+    if (disabled === undefined) delete process.env.ALTIMATE_DISABLE_WORKSPACE
+    else process.env.ALTIMATE_DISABLE_WORKSPACE = disabled
+  }
+})
