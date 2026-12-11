@@ -275,6 +275,16 @@ describe("review_run: finder cap and verifier coverage", () => {
       ["some finder calls failed", { state: "ok", failedCalls: 1 }, undefined],
       ["capped, but some finder calls failed", { state: "ok", capped: true, failedCalls: 1 }, undefined],
       ["capped in one project, another project's lane failed (merged)", { state: "error", capped: true }, undefined],
+      [
+        "capped in one project, another project's lane skipped (merged)",
+        { state: "ok", capped: true, projects: [{ root: "a", state: "ok" }, { root: "b", state: "skipped", reason: "x" }] },
+        undefined,
+      ],
+      [
+        "every project's lane completed (merged)",
+        { state: "ok", capped: true, projects: [{ root: "a", state: "ok" }, { root: "b", state: "ok" }] },
+        true,
+      ],
       ["lane skipped", { state: "skipped", reason: "disabled" }, undefined],
       ["lane failed", { state: "error", reason: "x" }, undefined],
       ["lane timed out", { state: "timeout", reason: "x" }, undefined],
