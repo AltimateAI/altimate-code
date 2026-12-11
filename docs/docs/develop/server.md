@@ -101,21 +101,23 @@ Restart the server to change profiles.
 | Remote account and well-known configuration fetching | `config/config.ts` |
 | Automatic config-directory plugin/tool dependency installation | `config/plugin.ts`; provision dependencies in the image |
 
-Explicit `mcp` entries in the supplied Altimate Code configuration still work, including local processes and remote servers. Model requests, agent tools, explicitly configured plugins, and local session/trace persistence remain available. This profile controls automatic services; it is not a sandbox for tools or configured extensions.
+Hosted mode reads only operator-supplied configuration (`OPENCODE_CONFIG`, `OPENCODE_CONFIG_CONTENT`, image global configuration and administrator-managed configuration). Project configuration, project plugins/tools, home dot-directory discovery, and `OPENCODE_CONFIG_DIR` discovery are skipped, including project `{env:}` substitution. Keep operator configuration and its referenced extensions outside agent-writable storage. Explicit `mcp` entries in the supplied Altimate Code configuration still work, including local processes and remote servers. Model requests, agent tools, explicitly configured plugins, and local session/trace persistence remain available. This profile controls automatic services; it is not a sandbox for tools or configured extensions.
 
 The following return **404**, before their handlers run, on both legacy and applicable `/api` routes:
 
 - `/pty*`, including terminal creation and WebSocket connections.
-- `PUT /auth*` credential writes.
+- Every non-GET `/auth*` request, provider OAuth authorize/callback routes, and all MCP auth routes (no OAuth exception).
 - `/global/upgrade`.
-- `/altimate/base/*` and `/altimate/workspace/*` desktop integration actions.
+- `/altimate/base/*` and `/altimate/workspace/*` desktop integration actions, and non-GET `/altimate/rules/*` and `/altimate/skill/*` actions.
 - The catch-all web UI/upstream web-app proxy; unknown routes no longer reach `app.altimate.ai`.
 
 The API remains available, including health checks, sessions, prompts, permissions, and explicitly configured MCP servers. Keep the listener on localhost when only the runner should reach it; the profile does not change authentication or tool permissions.
 
+Hosted overrides are omitted from config writes, so reading `/config` and PATCHing it back does not persist them. Disabling snapshots means revert/undo has no snapshots to restore; disabling LSP removes post-edit diagnostics. Well-known provider tokens are not exported.
+
 ### Tool subprocess environment
 
-Hosted agent subprocesses receive only `PATH`, `HOME`, `LANG`, `LC_*`, `TZ`, `TMPDIR`, `TERM`, and `USER` from the server. This applies to bash, persistent shells, session shell commands, command-template expansion, and subprocess helpers used by tools. Filtering happens after plugin environment overrides are merged, and does not modify the server's environment or provider configuration.
+Hosted agent subprocesses receive only `PATH`, `HOME`, `LANG`, `LC_*`, `TZ`, `TMPDIR`, `TERM`, and `USER` plus `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` (and their lowercase forms), `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, and `REQUESTS_CA_BUNDLE` from the server. Children always receive `ALTIMATE_CODE_HOSTED=1`. This applies to bash, persistent shells, session shell commands, command-template expansion, and subprocess helpers used by tools. Shell filtering happens after plugin environment overrides are merged. Internal subprocess helpers filter the inherited base before adding trusted caller-supplied settings such as `BUN_BE_BUN` and git control variables. Claude connection credentials are added explicitly after filtering. Filtering does not modify the server's environment or provider configuration.
 
 To pass additional non-secret variables, set an exact, comma-separated list before starting the server:
 
@@ -123,8 +125,10 @@ To pass additional non-secret variables, set an exact, comma-separated list befo
 ALTIMATE_CODE_HOSTED=1 ALTIMATE_CODE_HOSTED_TOOL_ENV=BUILD_REGION,ASSET_HOST altimate-code serve
 ```
 
-`OPENCODE_*`, `ALTIMATE_CLI_*`, and names containing `KEY`, `TOKEN`, `SECRET`, `PASSWORD`, or `CREDENTIAL` (case-insensitive) are always excluded, even when listed. Unlisted variables, including config paths/content and provider credentials, are excluded. Config-supplied provider API keys remain in server-side provider state; they are not exported to tool processes. Shells may add their own variables such as `PWD` and `SHLVL`.
+`OPENCODE_*`, `ALTIMATE_CLI_*`, and names containing `KEY`, `TOKEN`, `SECRET`, `PASSWORD`, or `CREDENTIAL` (case-insensitive) are always excluded, even when listed. This substring rule also excludes names such as `KEYCLOAK_URL`, `DBT_ENV_SECRET_*`, and `SNOWFLAKE_PASSWORD`. Unlisted variables, including config paths/content and provider credentials, are excluded. Config-supplied provider API keys remain in server-side provider state; they are not exported to tool processes. Shells may add their own variables such as `PWD` and `SHLVL`.
 
-MCP stdio servers receive the filtered inherited environment plus their explicitly configured `mcp.<name>.environment` entries, which may include credentials needed by that server. Without hosted mode, environment inheritance is unchanged.
+For tool credentials, use operator-configured MCP `environment` entries rather than the inherited-variable opt-in list. MCP stdio servers receive the filtered inherited environment plus their explicitly configured `mcp.<name>.environment` entries, which may include credentials needed by that server. Without hosted mode, environment inheritance is unchanged.
 
 This is an environment boundary, not filesystem isolation. Keep server credential/config files outside agent-accessible storage and use container/user permissions to protect them; passing `HOME` does not hide files within it.
+
+On Linux, children running under the server UID may read the server environment through `/proc/$PPID/environ` or `/proc/*/environ`. Filtering child environments does not prevent this. Keep secrets out of the server environment (for example, inject model credentials in a separate proxy). Consider setting `prctl(PR_SET_DUMPABLE, 0)` on the server and mounting `/proc` with `hidepid=2`; `hidepid=2` alone does not isolate processes sharing a UID. Files readable by the server UID are also readable by tools sharing that UID, so use a separate identity or service for secrets that tools must not access.
