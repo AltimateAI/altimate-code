@@ -24,10 +24,24 @@ export function config(value: ConfigV1.Info): ConfigV1.Info {
 /** Both the legacy API and its /api alias must enforce the same host boundary. */
 export function blocks(method: string, pathname: string): boolean {
   if (!enabled()) return false
-  const path = pathname.replace(/^\/api(?=\/)/, "")
+  let decoded: string
+  try {
+    decoded = decodeURIComponent(pathname)
+  } catch {
+    return true // Malformed paths must not reach a more permissive router.
+  }
+  const path = decoded
+    .replace(/\/+/g, "/")
+    .toLowerCase()
+    .replace(/\/+$/, "")
+    .replace(/^\/api(?=\/)/, "")
+  const write = method.toUpperCase() !== "GET"
   return (
     path.startsWith("/pty") ||
-    (method === "PUT" && path.startsWith("/auth")) ||
+    (write && /^\/auth(?:\/|$)/.test(path)) ||
+    /^\/provider\/[^/]+\/oauth(?:\/|$)/.test(path) ||
+    /^\/mcp\/[^/]+\/auth(?:\/|$)/.test(path) ||
+    (write && /^\/altimate\/(?:rules|skill)(?:\/|$)/.test(path)) ||
     path === "/global/upgrade" ||
     path.startsWith("/global/upgrade/") ||
     path.startsWith("/altimate/base/") ||

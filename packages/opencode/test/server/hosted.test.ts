@@ -18,15 +18,31 @@ for (const prefix of ["", "/api"]) {
     ["POST", "/pty"],
     ["GET", "/pty/test/connect"],
     ["PUT", "/auth/test"],
+    ["DELETE", "/auth/test"],
+    ["POST", "/provider/test/oauth/authorize"],
+    ["POST", "/provider/test/oauth/callback"],
+    ["POST", "/mcp/test/auth"],
+    ["GET", "/mcp/test/auth/callback"],
+    ["DELETE", "/mcp/test/auth"],
+    ["POST", "/altimate/rules/sync"],
+    ["POST", "/altimate/skill/publish"],
     ["POST", "/global/upgrade"],
   ]) {
-    test(`hosted rejects ${method} ${prefix}${path} before handlers`, async () => {
-      process.env.ALTIMATE_CODE_HOSTED = "1"
-      const response = await Server.Default().request(prefix + path, { method })
-      expect(response.status).toBe(404)
-      process.env.ALTIMATE_CODE_HOSTED = "0"
-      expect(Hosted.blocks(method, prefix + path)).toBe(false)
-    })
+    for (const variant of [
+      path,
+      path.toUpperCase(),
+      path.replaceAll("/", "//"),
+      path + "/",
+      path.replace(/([a-z])/, (char) => "%" + char.charCodeAt(0).toString(16)),
+    ]) {
+      test(`hosted rejects ${method} ${prefix}${variant} before handlers`, async () => {
+        process.env.ALTIMATE_CODE_HOSTED = "1"
+        const response = await Server.Default().request(prefix + variant, { method })
+        expect(response.status).toBe(404)
+        process.env.ALTIMATE_CODE_HOSTED = "0"
+        expect(Hosted.blocks(method, prefix + path)).toBe(false)
+      })
+    }
   }
 }
 
