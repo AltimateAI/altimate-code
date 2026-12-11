@@ -639,7 +639,7 @@ describe("uniqueness-test keys that reach the engine as primary keys (real engin
       manifestPath: reported(tmp.path),
       schemaContext: {
         tables: {
-          fct_sessions: { columns: ["QUERY_ID", "END_TIME"].map((name) => ({ name, type: "varchar" })) },
+          fct_sessions: { columns: ["SESSION_ID", "STARTED_AT", "USER_ID"].map((name) => ({ name, type: "varchar" })) },
           stg_orders: { columns: ["ID", "AMOUNT"].map((name) => ({ name, type: "varchar" })) },
         },
         version: "1",
@@ -647,6 +647,7 @@ describe("uniqueness-test keys that reach the engine as primary keys (real engin
     })
     expect((await runner.check("select id, amount from stg_orders", "snowflake")).ran).toBe(true)
     expect(await runner.columnLineage!("select id, amount from stg_orders", "snowflake")).not.toEqual([])
+    expect(await runner.declaredPrimaryKey!("fct_sessions")).toBeUndefined()
     expect(runner.failures!()).toEqual([])
   })
 
@@ -712,6 +713,48 @@ describe("uniqueness-test keys that reach the engine as primary keys (real engin
       expect(await runner.declaredPrimaryKey!("events")).toEqual([upper ? "EVENT_ID" : "event_id"])
       expect(lintCodes(await runner.check(FAN_OUT_SQL, "snowflake"))).toContain("join_fan_out")
       expect(runner.failures!()).toEqual([])
+    }
+  })
+
+  test("a quoted column name with a space becomes the key end to end, and the fan-out lint fires", async () => {
+    await using tmp = await tmpdir()
+    const runner = createDispatcherRunner({
+      manifestPath: write(tmp.path, {
+        "model.d.fact": model("fact", ["k", "amt", "uid"]),
+        "model.d.events": model("events", ["order id", "user_id"]),
+        "test.d.u": uniqueTest("events", { name: "unique", kwargs: { column_name: '"order id"' } }),
+      }),
+    })
+    expect(await runner.declaredPrimaryKey!("events")).toEqual(["order id"])
+    expect(lintCodes(await runner.check(FAN_OUT_SQL, "snowflake"))).toContain("join_fan_out")
+    expect(runner.failures!()).toEqual([])
+  })
+
+  test("a new model whose only uniqueness test is a model-level expression `unique` is not reported as untested", async () => {
+    const { runReview } = await import("../../src/altimate/review/orchestrate")
+    const { DEFAULT_REVIEW_CONFIG } = await import("../../src/altimate/review/config")
+    const { DEFAULT_RUBRIC } = await import("../../src/altimate/review/rubric")
+    const sql = "select session_id, started_at from analytics.marts.raw_sessions"
+    const expr = "session_id || '-' || started_at"
+    // dbt stores a model-level test's column only in the kwargs (1.10: under `arguments`).
+    for (const kwargs of [{ column_name: expr }, { arguments: { column_name: expr } }]) {
+      await using tmp = await tmpdir()
+      const runner = createDispatcherRunner({
+        manifestPath: write(tmp.path, {
+          "model.d.fct_sessions": model("fct_sessions", ["session_id", "started_at"]),
+          "test.d.u": { ...uniqueTest("fct_sessions", { name: "unique", kwargs }), column_name: null },
+        }),
+      })
+      expect(await runner.declaredUniqueKeys!("fct_sessions")).toEqual([[expr]])
+      const result = await runReview({
+        changedFiles: [{ path: "models/marts/fct_sessions.sql", status: "added", diff: "@@ -0,0 +1 @@\n+" + sql }],
+        config: { ...DEFAULT_REVIEW_CONFIG, dialect: "snowflake" },
+        rubric: DEFAULT_RUBRIC,
+        mode: "gate",
+        runner,
+        getContent: async (_f: string, side: "old" | "new") => (side === "old" ? undefined : sql),
+      } as any)
+      expect(result.findings.map((f) => f.title)).not.toContain("fct_sessions: new model has no uniqueness/grain test")
     }
   })
 

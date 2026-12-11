@@ -199,6 +199,12 @@ describe("dbt manifest parser: edge cases", () => {
     expect(await pkOf(keyedBy({ name: "unique_combination_of_columns", kwargs: combo }))).toEqual(["session_id", "started_at"])
   })
 
+  test("dbt 1.10 test arguments nested under `arguments` are read", async () => {
+    const combo = { arguments: { combination_of_columns: ["session_id", "started_at"] } }
+    expect(await pkOf(keyedBy({ name: "unique_combination_of_columns", kwargs: combo }))).toEqual(["session_id", "started_at"])
+    expect(await pkOf(keyedBy({ name: "unique", kwargs: { arguments: { column_name: "session_id" } } }))).toEqual(["session_id"])
+  })
+
   test("a non-ASCII plain name and quoted names with spaces are columns; quoted pieces of an expression are not", async () => {
     const pk = (column_name: string) => pkOf(keyedBy({ name: "unique", kwargs: { column_name } }))
     expect(await pk("Zählung")).toEqual(["Zählung"])

@@ -173,6 +173,8 @@ describe("buildReviewSchemaContext", () => {
     const cols = ["Zählung", "order id", "EVENT_ID"].map((name) => ({ name }))
     expect(resolvePrimaryKey(["Zählung"], cols)).toEqual(["Zählung"])
     expect(resolvePrimaryKey(['"order id"'], cols)).toEqual(["order id"])
+    // The manifest hands over quoted names already unquoted.
+    expect(resolvePrimaryKey(["order id"], cols)).toEqual(["order id"])
     expect(resolvePrimaryKey(["`order id`"], cols)).toEqual(["order id"])
     expect(resolvePrimaryKey(["[order id]"], cols)).toEqual(["order id"])
     expect(resolvePrimaryKey(["event_id"], cols)).toEqual(["EVENT_ID"])

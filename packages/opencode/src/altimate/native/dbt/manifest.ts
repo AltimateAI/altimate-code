@@ -60,11 +60,12 @@ function uniqueTestColumns(node: any): string[] | undefined {
   const tm = node.test_metadata ?? {}
   const name = String(tm.name ?? "")
   const kwargs = tm.kwargs ?? {}
+  // dbt 1.10 nests test arguments under `arguments`.
+  const column = kwargs.column_name ?? kwargs.arguments?.column_name
+  const combo = kwargs.combination_of_columns ?? kwargs.arguments?.combination_of_columns
   let entries: unknown[] | undefined
-  if (name === "unique" && kwargs.column_name) entries = [kwargs.column_name]
-  else if (name === "unique_combination_of_columns" && Array.isArray(kwargs.combination_of_columns)) {
-    entries = kwargs.combination_of_columns
-  }
+  if (name === "unique" && column) entries = [column]
+  else if (name === "unique_combination_of_columns" && Array.isArray(combo)) entries = combo
   if (!entries?.length) return undefined
   const columns = entries.map((e) => plainColumnName(String(e)))
   return columns.every((c): c is string => c !== undefined) ? columns : undefined

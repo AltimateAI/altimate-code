@@ -36,7 +36,7 @@ export interface SchemaNode {
 
 /**
  * `key` spelled as the table's own column names, or undefined unless every entry
- * is a plain column name the table lists. The engine rejects the whole schema
+ * is a column name the table lists, bare or quoted. The engine rejects the whole schema
  * when a primary key names anything else ("Primary key column … not found") and
  * matches names exactly, so `"id"` or `ID` becomes the listed `id`.
  */
@@ -45,13 +45,20 @@ export function resolvePrimaryKey(
   columns: ReadonlyArray<{ name: string }>,
 ): string[] | undefined {
   if (!key?.length) return undefined
-  const resolved = key.map((entry) => {
-    const name = plainColumnName(String(entry))
-    if (!name) return undefined
+  const listed = (name: string) => {
     const exact = columns.find((c) => c.name === name)
     if (exact) return exact.name
     const folded = columns.filter((c) => typeof c.name === "string" && c.name.toLowerCase() === name.toLowerCase())
     return folded.length === 1 ? folded[0].name : undefined
+  }
+  // An entry is usually already a bare name (the manifest unquotes `"order id"`);
+  // quote syntax is parsed only when the entry as written is not a listed column.
+  const resolved = key.map((entry) => {
+    const written = String(entry)
+    const direct = listed(written)
+    if (direct) return direct
+    const name = plainColumnName(written)
+    return name && name !== written ? listed(name) : undefined
   })
   return resolved.every((c): c is string => c !== undefined) ? resolved : undefined
 }

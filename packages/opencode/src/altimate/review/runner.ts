@@ -815,7 +815,10 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
           if (n?.resource_type !== "test" || n.attached_node !== uid) continue
           const name = String(n.test_metadata?.name ?? "")
           const kw = n.test_metadata?.kwargs ?? {}
-          if (name === "unique" && n.column_name) keys.push([String(n.column_name)])
+          // A model-level `unique` keeps its column (or expression) only in the kwargs;
+          // dbt 1.10 nests test arguments under `arguments`.
+          const column = n.column_name || kw.column_name || kw.arguments?.column_name
+          if (name === "unique" && column) keys.push([String(column)])
           const combo = kw.combination_of_columns ?? kw.arguments?.combination_of_columns
           if (name === "unique_combination_of_columns" && Array.isArray(combo)) keys.push(combo.map(String))
         }
