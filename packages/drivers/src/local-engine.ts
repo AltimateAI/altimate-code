@@ -237,6 +237,11 @@ export function buildHelperEnv(dir: string, parent: Record<string, string | unde
   }
   // altimate_change end
   if (scratch) {
+    for (const name of Object.keys(env)) {
+      if (name.startsWith("AWS_")) delete env[name]
+    }
+    env["AWS_SHARED_CREDENTIALS_FILE"] = path.join(dir, ".aws", "credentials")
+    env["AWS_CONFIG_FILE"] = path.join(dir, ".aws", "config")
     delete env["AZURE_CONFIG_DIR"]
     delete env["CLOUDSDK_CONFIG"]
   }

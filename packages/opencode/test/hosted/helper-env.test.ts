@@ -64,3 +64,27 @@ test("hosted scratch helpers keep cloud CLI directories private even when opted 
     else process.env.ALTIMATE_CODE_HOSTED_TOOL_ENV = previous
   }
 })
+
+for (const hosted of [false, true]) {
+  test(`hosted=${hosted}: scratch helpers isolate AWS files and inherited settings`, () => {
+    process.env.ALTIMATE_CODE_HOSTED = hosted ? "1" : "0"
+    const previous = process.env.ALTIMATE_CODE_HOSTED_TOOL_ENV
+    process.env.ALTIMATE_CODE_HOSTED_TOOL_ENV = "AWS_CONFIG_FILE,AWS_PROFILE"
+    try {
+      for (const overrides of [{}, { AWS_CONFIG_FILE: "/operator/aws-config", AWS_SHARED_CREDENTIALS_FILE: "/operator/credentials" }]) {
+        const parent = { HOME: "/operator", AWS_PROFILE: "operator-profile", AWS_ACCESS_KEY_ID: "secret", ...overrides }
+        const scratch = buildHelperEnv("/tmp/helper", parent, true)
+        expect(scratch.AWS_CONFIG_FILE).toBe("/tmp/helper/.aws/config")
+        expect(scratch.AWS_SHARED_CREDENTIALS_FILE).toBe("/tmp/helper/.aws/credentials")
+        expect(scratch.AWS_PROFILE).toBeUndefined()
+        expect(scratch.AWS_ACCESS_KEY_ID).toBeUndefined()
+        const ordinary = buildHelperEnv("/tmp/helper", parent)
+        expect(ordinary.AWS_CONFIG_FILE).toBe(overrides.AWS_CONFIG_FILE ?? "/operator/.aws/config")
+        expect(ordinary.AWS_PROFILE).toBe("operator-profile")
+      }
+    } finally {
+      if (previous === undefined) delete process.env.ALTIMATE_CODE_HOSTED_TOOL_ENV
+      else process.env.ALTIMATE_CODE_HOSTED_TOOL_ENV = previous
+    }
+  })
+}
