@@ -20,6 +20,9 @@ export const files = Effect.fn("ConfigPaths.projectFiles")(function* (
   directory: string,
   worktree?: string,
 ) {
+  // altimate_change start — project content is not an operator config source
+  if (Hosted.enabled()) return []
+  // altimate_change end
   const afs = yield* FSUtil.Service
   return (yield* afs.up({
     targets: [`${name}.jsonc`, `${name}.json`],

@@ -218,6 +218,7 @@ async function findAllMcpJsonFiles(projectRootDir: string): Promise<string[]> {
 export async function readDatamateTransportFromIde(
   projectRootDir: string,
 ): Promise<DatamateTransport | null> {
+  if (Hosted.enabled()) return null
   for (const mcpJsonPath of await findAllMcpJsonFiles(projectRootDir)) {
     const relPath = path.relative(projectRootDir, mcpJsonPath)
     try {
