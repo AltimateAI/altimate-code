@@ -5,7 +5,7 @@ import { join } from "node:path"
 import { ENGINE, MAX_ANSWER_COLUMNS, columnAnswer, describeAnswer, type ColumnAnswer } from "../../src/altimate/native/dbt/column-answer"
 import { columnReach, namesColumn } from "../../src/altimate/native/dbt/column-reach"
 import { dbtLineage } from "../../src/altimate/native/dbt/lineage"
-import { castColumn, clearLineageCaches, hasNestedWith, howOf, itemName, quotingIsClear, relationUse, shapeFlags, stripAggFilter, stripSql } from "../../src/altimate/native/dbt/project-lineage"
+import { castColumn, clearLineageCaches, engineMade, everySelectItems, hasNestedWith, howOf, itemName, quotingIsClear, relationUse, selectItems, shapeFlags, starQualifier, stripAggFilter, stripSql } from "../../src/altimate/native/dbt/project-lineage"
 
 const dirs: string[] = []
 afterEach(() => {
@@ -1227,10 +1227,17 @@ describe("both tools: names at the edges", () => {
   })
 
   test("an alias without AS is read, and the end of an expression isn't taken for one", () => {
-    const named = { "val id": "id", "count(*) n": "n", "t.col c2": "c2", "'' label": "label", '"My Col"': "my col", "a.b as c": "c", "f.*": "*" }
+    const named = { "val id": "id", "count(*) n": "n", "t.col c2": "c2", "'' label": "label", '"My Col"': "my col", "a.b as c": "c", "f.*": "*",
+      // An operator word after a dot is a column name; a complete interval literal can carry an alias.
+      "t.mod id": "id", "t.div total": "total", "interval '' id": "id", "interval 1 day total": "total",
+      // A quoted name drops its own doubled quote; Unicode names are names.
+      '"a""b"': 'a"b', 'x as "a""b"': 'a"b', "`a``b`": "a`b", '"a``b"': "a``b", "allé": "allé", "x allé": "allé", "t.日本": "日本",
+      // `isnull` and `notnull` end an expression, and `filter` takes `(`: the next word is an alias.
+      "x isnull flag": "flag", "x notnull flag": "flag", "filter _1": "_1", "count(*) filter (where x) n": "n" }
     for (const [item, name] of Object.entries(named)) expect(itemName(item)).toBe(name)
     for (const item of ["x is null", "x is not true", "case when a > 0 then 1 else 0 end", "sum(x) over w", "a and b", "a + b",
-      "a div b", "a mod b", "a xor b", "x between a and b", "interval '' day", "interval 1 day", "interval 1.5 hour", `x collate "C"`, "amount::numeric"])
+      "a div b", "a mod b", "a xor b", "x between a and b", "interval '' day", "interval 1 day", "interval 1.5 hour", "interval '' days",
+      "interval '' minute", `x collate "C"`, "amount::numeric"])
       expect(itemName(item)).toBeNull()
   })
 
@@ -1378,13 +1385,91 @@ describe("both tools: names at the edges", () => {
     ["-(amount)::numeric", null], ["(amount)::numeric * 2", null], ["(amount + 1)::int", null], ["amount::numeric + 1", null],
     ["cast(amount as int) * 2", null], ["amount::text || ''", null], ["cast(amount as int) between 1 and 2", null],
     ["amount::numeric is not null", null], ["amount::int in (1, 2)", null], ["amount::numeric as _col_1", null],
-    ["amount::timestamp at time zone ''", null], ["amount::text collate \"C\"", null], ["arr[1]::int", null], ["cast(amount)", null],
+    ["amount::timestamp at time zone ''", null], ["amount::text collate \"C\"", "amount"], ['amount collate "C"', "amount"], ["(amount)::text collate pg_catalog.default", "amount"],
+    ["amount::text collate", null], ["1::text collate \"C\"", null], ["arr[1]::int", null], ["cast(amount)", null],
     ["cast(amount as)", null], ["amount::", null], ["(amount", null],
   ]
 
   test("castColumn reads every cast form found so far", () => {
     const wrong = CAST_FORMS.filter(([item, name]) => castColumn(item) !== name).map(([item, name]) => `${item} → ${castColumn(item)} (want ${name})`)
     expect(wrong).toEqual([])
+  })
+
+  test("castColumn gives nothing, rather than overflowing, for deeply nested parentheses", () => {
+    expect(castColumn(`${"(".repeat(50_000)}amount${")".repeat(50_000)}::int`)).toBeNull()
+    expect(castColumn(`${"(".repeat(20)}amount${")".repeat(20)}::int`)).toBe("amount")
+  })
+
+  test("a Postgres E'' string with an escaped quote doesn't shift the SELECT items", () => {
+    const path = write(nodes("postgres", [
+      model("f", [], "select 1 as id, 2 as b, 3 as c", ["id", "b", "c"]),
+      model("r", ["f"], `select id, E'it\\'s, (b)::int, example', c::int, b as b from ${T("f")}`),
+      model("child", ["r"], `select * from ${T("r")}`),
+    ]))
+    expect(carried(columnAnswer(path, "f", "c"))).toEqual(expect.arrayContaining(["r.c", "child.c"]))
+    expect(carried(columnAnswer(path, "f", "c"))).not.toEqual(expect.arrayContaining(["r.b"]))
+  })
+
+  test("a keyword ends a SELECT list only as a whole name, in any script", () => {
+    expect(selectItems("select éfrom, id from t")).toEqual(["éfrom", "id"])
+    expect(selectItems("select fromage, prix_é from t where x")).toEqual(["fromage", "prix_é"])
+    expect(selectItems("select 日本, id from t")).toEqual(["日本", "id"])
+    // A name outside the BMP is two UTF-16 units; the keyword check reads the whole code point before `from`.
+    expect(selectItems("select 𐐨from, id from t")).toEqual(["𐐨from", "id"])
+  })
+
+  test("every SELECT list is found and split at whole-name keywords only, in any script", () => {
+    // `éselect` and `selecté` are names, so the outer list is the last SELECT.
+    expect(selectItems("with éselect as (select 1 as x), selecté as (select 2 as y) select a from éselect, selecté")).toEqual(["a"])
+    // `fromé` is a name, so it ends no list.
+    expect(selectItems("select fromé, id from t")).toEqual(["fromé", "id"])
+    // `réunion` is a function's name, not a set operator: the SELECT inside it names its own outputs.
+    expect(everySelectItems("select réunion((select max(x) as top from t)) as n from u")).toEqual([
+      ["réunion((select max(x) as top from t)) as n"],
+      ["max(x) as top"],
+    ])
+  })
+
+  test("brackets that close two arrays or subscripts (`]]`) end there, so no SELECT item or list is hidden", () => {
+    expect(selectItems(stripSql("select a[b[1]] as x, c[2] as y from t"))).toEqual(["a[b[1]] as x", "c[2] as y"])
+    const nested = stripSql("select array[[1]], (select 42 as _1), array[2]")
+    expect(everySelectItems(nested)).toEqual([["array[[1]]", "(select 42 as _1)", "array[2]"], ["42 as _1"]])
+    // The subquery writes `_1`, so it isn't the engine's.
+    expect(engineMade("_1", nested)).toBe(false)
+  })
+
+  test("a column named filter, given an engine-style alias without AS, writes that alias", () => {
+    expect(engineMade("_1", stripSql("select filter _1 from f"))).toBe(false)
+  })
+
+  test("a star's qualifier may be a name in any script", () => {
+    expect(starQualifier("é.*")).toBe("é")
+    expect(starQualifier("s.𐐨.*")).toBe("𐐨")
+    expect(itemName("é.*")).toBe("*")
+  })
+
+  test("an engine-style name inside a Unicode name (é_1) writes no _1, so the engine's twin still goes", () => {
+    const path = write(nodes("duckdb", [
+      model("f", [], `select 1 as "é_1", 2.5 as amount`, ["é_1", "amount"]),
+      model("r", ["f"], `select é_1, amount * 2 from ${T("f")}`),
+      model("child", ["r"], `select * from ${T("r")}`),
+    ]))
+    const raw = dbtLineage({ manifest_path: path, model: "child" }).raw_lineage as any
+    expect(raw.error).toBeUndefined()
+    const listed = Object.keys(raw.column_dict ?? {})
+    expect(listed).toContain("é_1")
+    expect(listed).not.toContain("_1")
+  })
+
+  test("a Unicode name right after SELECT isn't read as a modifier", () => {
+    const path = write(nodes("postgres", [
+      model("f", [], `select 2.5 as "allé"`, ["allé"]),
+      model("r", ["f"], `with q as (select * from ${T("f")}) select allé::numeric from q`),
+      model("child", ["r"], `select * from ${T("r")}`),
+    ]))
+    expect(() => columnReach(path, "r", "allé")).not.toThrow()
+    const lineage = dbtLineage({ manifest_path: path, model: "child" })
+    expect(Object.keys((lineage.raw_lineage as any).column_dict ?? {})).toContain("allé")
   })
 
   test("mixed and nested cast chains of a column are named after it", () => {
