@@ -38,9 +38,10 @@ export function blocks(method: string, pathname: string): boolean {
   const write = method.toUpperCase() !== "GET"
   return (
     path.startsWith("/pty") ||
-    (write && (path === "/config" || path === "/global/config")) ||
+    (write && method.toUpperCase() !== "OPTIONS" && (path === "/config" || path === "/global/config")) ||
     (write && /^\/auth(?:\/|$)/.test(path)) ||
     /^\/provider\/[^/]+\/oauth(?:\/|$)/.test(path) ||
+    (write && /^\/mcp\/[^/]+\/(?:connect|disconnect)$/.test(path)) ||
     /^\/mcp\/[^/]+\/auth(?:\/|$)/.test(path) ||
     (write && /^\/altimate\/(?:rules|skill)(?:\/|$)/.test(path)) ||
     path === "/global/upgrade" ||

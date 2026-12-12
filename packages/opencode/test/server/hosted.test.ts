@@ -23,6 +23,8 @@ for (const prefix of ["", "/api"]) {
     ["DELETE", "/auth/test"],
     ["POST", "/provider/test/oauth/authorize"],
     ["POST", "/provider/test/oauth/callback"],
+    ["POST", "/mcp/test/connect"],
+    ["POST", "/mcp/test/disconnect"],
     ["POST", "/mcp/test/auth"],
     ["GET", "/mcp/test/auth/callback"],
     ["DELETE", "/mcp/test/auth"],
@@ -118,3 +120,15 @@ test("hosted mDNS warning identifies the profile on a non-loopback listener", as
     else process.env.ALTIMATE_PRINT_LOGS = print
   }
 })
+
+for (const path of ["/config", "/global/config", "/api/config", "/api/global/config"]) {
+  test(`hosted config preflight reaches CORS: ${path}`, async () => {
+    process.env.ALTIMATE_CODE_HOSTED = "1"
+    const response = await Server.Default().request(path, {
+      method: "OPTIONS",
+      headers: { origin: "http://localhost:3000", "access-control-request-method": "GET", "access-control-request-headers": "Authorization" },
+    })
+    expect(response.status).toBe(204)
+    expect(response.headers.get("access-control-allow-headers")).toContain("Authorization")
+  })
+}
