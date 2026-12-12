@@ -9,7 +9,7 @@ import { InstanceRef } from "../../src/effect/instance-ref"
 import { testEffect } from "../lib/effect"
 
 for (const hosted of [false, true]) {
-  testEffect(Layer.empty).instance(`hosted=${hosted}: catalog matches Claude subprocess endpoint`, () => Effect.gen(function* () {
+  testEffect(Layer.empty).instance(`hosted=${hosted}: catalog uses the configured endpoint and filters ambient fallback`, () => Effect.gen(function* () {
     const previous = process.env.ALTIMATE_CODE_HOSTED
     const env = spyOn(ClaudeIO.real, "env").mockReturnValue({ ANTHROPIC_BASE_URL: "https://ambient.example" })
     const which = spyOn(ClaudeIO.real, "which").mockReturnValue("/fake/claude")
