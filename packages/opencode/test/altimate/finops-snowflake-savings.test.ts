@@ -19,6 +19,7 @@ import {
   creditPrice,
   rulesEngine,
   snowflakeSavings,
+  ACCOUNT_USAGE_GRANT,
 } from "../../src/altimate/native/finops/snowflake-savings"
 import { FinopsSnowflakeSavingsTool, formatSavings } from "../../src/altimate/tools/finops-snowflake-savings"
 import type { SnowflakeSavingsResult } from "../../src/altimate/native/types"
@@ -1199,6 +1200,18 @@ describe("snowflake savings handler over a stubbed connection", () => {
     expect(sent.price_per_credit).toBe(LIST_PRICE_PER_CREDIT)
     expect(result.price).toEqual({ per_credit: LIST_PRICE_PER_CREDIT, source: "list_price" })
     expect(result.skipped).toEqual([])
+  })
+
+  test("a role that cannot read ACCOUNT_USAGE is told which grant it needs", async () => {
+    connect((sql) => {
+      if (sql === SNOWFLAKE_METERING_FACTS_SQL) throw new Error("Object 'SNOWFLAKE.ACCOUNT_USAGE.WAREHOUSE_METERING_HISTORY' does not exist or not authorized.\nstack")
+      return answers(sql)
+    })
+    const result = await snowflakeSavings({ warehouse: "sf", now_ms: NOW }, rules)
+    expect(result).toMatchObject({
+      success: false,
+      error: `Object 'SNOWFLAKE.ACCOUNT_USAGE.WAREHOUSE_METERING_HISTORY' does not exist or not authorized. ${ACCOUNT_USAGE_GRANT}`,
+    })
   })
 
   test("a view the role cannot read skips only the checks that need it", async () => {

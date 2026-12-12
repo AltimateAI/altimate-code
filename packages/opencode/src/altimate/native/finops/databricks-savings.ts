@@ -253,11 +253,13 @@ run_on_cluster AS (
 
 /**
  * Each cluster's all-purpose billing in the window (each billed period once, however many SKUs bill
- * it) and each workspace's jobs-compute rate. Shared by the job and submitted-run queries: core
- * refuses rows that disagree on them.
+ * it) and each workspace's classic jobs-compute rate. Shared by the job and submitted-run queries:
+ * core refuses rows that disagree on them. Serverless jobs bill well above classic jobs compute, so
+ * they stay out of the rate a job moved off an all-purpose cluster would pay.
  */
 const CLUSTER_BILL_CTES = `bill AS (
   SELECT u.workspace_id, u.usage_metadata.cluster_id AS cluster_id, u.billing_origin_product AS product,
+         COALESCE(u.product_features.is_serverless, false) AS serverless,
          u.usage_start_time, u.usage_end_time, u.usage_quantity AS dbus, u.usage_quantity * lp.pricing.default AS cost
   FROM system.billing.usage u CROSS JOIN p
   ${LIST_PRICE_JOIN}
@@ -277,7 +279,7 @@ cluster_bill AS (
 ),
 jobs_rate AS (
   SELECT workspace_id, CASE WHEN SUM(dbus) > 0 THEN SUM(COALESCE(cost, 0)) / SUM(dbus) END AS rate
-  FROM bill WHERE product = 'JOBS' GROUP BY workspace_id
+  FROM bill WHERE product = 'JOBS' AND NOT serverless GROUP BY workspace_id
 )`
 
 /**

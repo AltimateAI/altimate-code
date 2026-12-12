@@ -185,7 +185,7 @@ Check a Databricks workspace for savings with Altimate's rules, on a Databricks 
 - **Migrate Classic/Pro to Serverless:** a Classic or Pro warehouse that bills for time it sits idle.
 - **Over-Sized Warehouse:** a warehouse whose queries never use the cores it pays for.
 - **Idle Cluster Detection:** an all-purpose cluster with idle workers and auto-termination off or an hour or more.
-- **Job Running on All-Purpose Compute:** a job with at least one scheduled run in the seven days, or at least 24 hours of continuous running in one task, on an all-purpose cluster. Its DBUs would bill at the jobs-compute rate on a job cluster.
+- **Job Running on All-Purpose Compute:** a job with at least one scheduled run in the seven days, or at least 24 hours of continuous running in one task, on an all-purpose cluster. Its DBUs would bill at the workspace's classic (not serverless) jobs-compute rate on a job cluster.
 - **Repeated Submitted Runs on All-Purpose Compute:** a workload submitted again and again as one-time runs (by Azure Data Factory, the Jobs API, MLflow or AutoML) onto an all-purpose cluster. Its DBUs would bill at the jobs-compute rate on job compute.
 
 The tool measures each resource's usage; altimate-core decides what qualifies and what it saves. Prices are list prices. Each resource is counted once in the total, and each flagged warehouse also gets what it would cost at every smaller size and as serverless. If the connection cannot read the cluster or job tables, that check is named as not checked and the warehouse checks still report; the warehouse tables themselves are required.

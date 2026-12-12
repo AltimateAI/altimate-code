@@ -512,6 +512,11 @@ describe("cluster and job findings", () => {
     expect(DATABRICKS_JOB_FACTS_SQL).toContain("rt.workspace_id = tr.workspace_id AND rt.run_id = tr.job_run_id")
     expect(DATABRICKS_JOB_FACTS_SQL).toContain("LEFT JOIN cluster_bill cb ON cb.workspace_id = t.workspace_id AND cb.cluster_id = t.cluster_id")
     expect(DATABRICKS_JOB_FACTS_SQL).toContain("LEFT JOIN jobs_rate jr ON jr.workspace_id = t.workspace_id")
+    // Serverless jobs bill above classic jobs compute: the rate a moved job would pay is the classic one.
+    for (const sql of [DATABRICKS_JOB_FACTS_SQL, DATABRICKS_SUBMIT_RUN_FACTS_SQL]) {
+      expect(sql).toContain("COALESCE(u.product_features.is_serverless, false) AS serverless")
+      expect(sql).toContain("FROM bill WHERE product = 'JOBS' AND NOT serverless GROUP BY workspace_id")
+    }
   })
 
   test("the job query finds runs through the compute they used, on live all-purpose clusters, for jobs not deleted", () => {
@@ -532,7 +537,7 @@ describe("cluster and job findings", () => {
     expect(DATABRICKS_JOB_FACTS_SQL.match(/ORDER BY change_time DESC\) = 1/g)).toHaveLength(2)
     expect(DATABRICKS_JOB_FACTS_SQL.match(/period_start_time >= CAST\(DATE_SUB\(p\.we_date, 7\) AS TIMESTAMP\) AND \w+\.period_start_time < CAST\(p\.we_date AS TIMESTAMP\)/g)).toHaveLength(2)
     expect(DATABRICKS_JOB_FACTS_SQL).toContain("GROUP BY workspace_id, cluster_id, usage_start_time, usage_end_time")
-    expect(DATABRICKS_JOB_FACTS_SQL).toContain("FROM bill WHERE product = 'JOBS' GROUP BY workspace_id")
+    expect(DATABRICKS_JOB_FACTS_SQL).toContain("FROM bill WHERE product = 'JOBS' AND NOT serverless GROUP BY workspace_id")
     expect(DATABRICKS_JOB_FACTS_SQL).toContain("ORDER BY t.task_hours DESC")
     // A timeline row with no job is left out, and a task with no key still gets one: core refuses
     // an empty id, and would take every cluster and job fact of the run with it.
@@ -900,7 +905,7 @@ describe("submitted-run workloads", () => {
       "explode(t.compute_ids) AS compute_id",
       "GROUP BY workspace_id, job_id, task_key, job_run_id, cluster_id",
       "SUM(cost) AS cost, SUM(dbus) AS dbus, SUM(seconds) / 3600.0 AS billed_hours",
-      "FROM bill WHERE product = 'JOBS' GROUP BY workspace_id",
+      "FROM bill WHERE product = 'JOBS' AND NOT serverless GROUP BY workspace_id",
     ]) {
       expect(sql).toContain(part)
       expect(DATABRICKS_JOB_FACTS_SQL).toContain(part)

@@ -279,6 +279,13 @@ export type RulesEngine = (input: string) => SnowflakeSavingsReport
 
 type CoreModule = { snowflakeSavings?: unknown } & CoreTelemetrySwitch
 
+/** Snowflake's answer when a role cannot see a view, whether it is missing or only not granted. */
+const NOT_AUTHORIZED = /does not exist or not authorized/i
+
+export const ACCOUNT_USAGE_GRANT =
+  "Every check reads SNOWFLAKE.ACCOUNT_USAGE, which this role cannot read: grant it IMPORTED PRIVILEGES " +
+  "on database SNOWFLAKE, or the SNOWFLAKE.USAGE_VIEWER and SNOWFLAKE.GOVERNANCE_VIEWER database roles."
+
 /** The installed core's rules, or null when its binary predates them. See `databricks-savings.ts` for assessment mode. */
 export function rulesEngine(lib: CoreModule = core as unknown as CoreModule): RulesEngine | null {
   const found = lib.snowflakeSavings
@@ -647,7 +654,10 @@ export async function snowflakeSavings(
       }
     }
     // Every check prices from metering, so a cut metering read leaves nothing to check.
-    const metering = await read("metering", SNOWFLAKE_METERING_FACTS_SQL)
+    const metering = await read("metering", SNOWFLAKE_METERING_FACTS_SQL).catch((e) => {
+      if (signal?.aborted || !NOT_AUTHORIZED.test(reasonOf(e))) throw e
+      throw new Error(`${reasonOf(e).replace(/\.$/, "")}. ${ACCOUNT_USAGE_GRANT}`)
+    })
     if (metering.cut) {
       const reason = cutReason("metering")
       return failed(`No check could run: ${reason}.`)
