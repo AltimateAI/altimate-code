@@ -1,10 +1,19 @@
 import type { ConfigV1 } from "../v1/config/config"
 
+let warnedInvalidValue = false
+
 /** Process-wide headless hosting policy. Set before starting the server. */
 export function enabled(): boolean {
   const value = process.env.ALTIMATE_CODE_HOSTED?.trim().toLowerCase()
+  if (value && !["1", "true", "0", "false"].includes(value) && !warnedInvalidValue) {
+    warnedInvalidValue = true
+    console.warn("Unrecognized ALTIMATE_CODE_HOSTED value; hosted protections are disabled. Use 1/true to enable or 0/false to disable.")
+  }
   return value === "1" || value === "true"
 }
+
+// Validate the security switch as soon as the startup policy module loads.
+enabled()
 
 /** Applied after all config layers so project config cannot re-enable background services. */
 export function config(value: ConfigV1.Info): ConfigV1.Info {
