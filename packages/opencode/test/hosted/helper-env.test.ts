@@ -48,3 +48,19 @@ test("hosted Claude options filter inheritance before adding explicit connection
   expect(JSON.stringify(options.env)).not.toContain("sentinel")
   expect(options.env).toMatchObject({ ANTHROPIC_API_KEY: "explicit-credential", ALTIMATE_CODE_HOSTED: "1" })
 })
+
+test("hosted scratch helpers keep cloud CLI directories private even when opted in", () => {
+  process.env.ALTIMATE_CODE_HOSTED = "1"
+  const previous = process.env.ALTIMATE_CODE_HOSTED_TOOL_ENV
+  process.env.ALTIMATE_CODE_HOSTED_TOOL_ENV = "AZURE_CONFIG_DIR,CLOUDSDK_CONFIG"
+  try {
+    const source = { AZURE_CONFIG_DIR: "/operator/azure", CLOUDSDK_CONFIG: "/operator/gcloud" }
+    const scratch = buildHelperEnv("/tmp/helper", source, true)
+    expect(scratch.AZURE_CONFIG_DIR).toBeUndefined()
+    expect(scratch.CLOUDSDK_CONFIG).toBeUndefined()
+    expect(buildHelperEnv("/tmp/helper", source)).toMatchObject(source)
+  } finally {
+    if (previous === undefined) delete process.env.ALTIMATE_CODE_HOSTED_TOOL_ENV
+    else process.env.ALTIMATE_CODE_HOSTED_TOOL_ENV = previous
+  }
+})

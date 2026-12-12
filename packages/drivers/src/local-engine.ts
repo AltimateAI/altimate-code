@@ -236,6 +236,10 @@ export function buildHelperEnv(dir: string, parent: Record<string, string | unde
     )
   }
   // altimate_change end
+  if (scratch) {
+    delete env["AZURE_CONFIG_DIR"]
+    delete env["CLOUDSDK_CONFIG"]
+  }
   return env
 }
 
