@@ -4,6 +4,7 @@ import { rm, stat } from "node:fs/promises"
 import { Global } from "../../global"
 import { Filesystem } from "../../util/filesystem"
 import { currentCredentials } from "./credentials-context"
+import { SIGN_IN_COMMAND } from "./sign-in"
 import {
   findGlobalConfigPaths,
   findProjectConfigPaths,
@@ -111,7 +112,9 @@ export namespace AltimateApi {
   /** The credentials file is there but a required field is blank: signed out, not unreadable. */
   export class IncompleteCredentials extends Error {
     constructor(readonly fields: string[]) {
-      super(`Altimate sign-in is incomplete (${fields.join(", ")} must not be blank); sign in again`)
+      super(
+        `Altimate sign-in is incomplete (${fields.join(", ")} must not be blank); sign in again with \`${SIGN_IN_COMMAND}\``,
+      )
       this.name = "IncompleteCredentials"
     }
   }
