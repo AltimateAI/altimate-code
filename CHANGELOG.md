@@ -5,6 +5,39 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.15] - 2026-12-12
+
+**`altimate-code apps` connects your own apps through your Dippr workspace, `altimate-code serve` has a hosted profile for running as a server-side agent, and `altimate review` keeps one summary comment per dbt project.** altimate-code also starts and answers when models.dev cannot be reached, and `DO_NOT_TRACK=1` turns telemetry off.
+
+**Heads-up for support:**
+- **`altimate review` keeps one summary comment per dbt project.** Each summary now starts with a marker naming its project. On the first run after upgrading, a run for the repository root or with `--all-projects` takes over the older summary. A run for one subproject posts its own summary instead, with a note that the older one may be outdated; that one can be deleted by hand once each project has posted. An older release reviewing the same PR does not recognise the new markers and posts another summary. (#1938)
+- **A reworded or moved AI finding now replies in the earlier comment's thread** instead of opening a new inline comment. (#1940)
+- **`ALTIMATE_CODE_HOSTED` turns the hosted profile on only for `1` or `true`.** Any other value, such as `yes`, `on`, or a quoted `"1"` set in Windows `cmd`, starts an ordinary server with no hosted protections and one warning line on startup. The profile does not add authentication; set a server password if anything other than the runner can reach the listener. (#1955)
+
+### Added
+
+- **`altimate-code apps list | connect | disconnect`** — Connects the apps your Dippr workspace offers, such as Linear, GitHub or Jira. Dippr runs the sign-in in your browser and keeps the login, so no app token is stored on this machine. `connect` prints Dippr's one-use sign-in link and opens it; with no app named it offers a picker. Set `DIPPR_MCP_URL`, or `mcpUrl` in `~/.altimate/dippr.json`, and sign in as yourself with `altimate-code mcp auth`: a Dippr API key (`alt_...`) acts as a service user, so it can list apps but not connect them. See "Apps through Dippr" on the CLI page. (#1893)
+- **A hosted profile for `altimate-code serve`** — `ALTIMATE_CODE_HOSTED=1` is for one server per chat inside a locked-down container. It turns off background services (MCP auto-discovery, LSP, the file watcher, snapshots, telemetry, upgrade checks, sharing, mDNS and model-catalog fetches) and reads configuration only from the operator. Terminal, sign-in, configuration-write and upgrade routes return 404. Tool processes get only a short list of variables plus the ones named in `ALTIMATE_CODE_HOSTED_TOOL_ENV`; names containing `KEY`, `TOKEN`, `SECRET`, `PASSWORD` or `CREDENTIAL` are never passed. It is not a sandbox; see "Hosted profile" on the server page. (#1955)
+- **`DO_NOT_TRACK=1` turns telemetry off**, as `ALTIMATE_TELEMETRY_DISABLED` does, with one final opt-out event. (#1917)
+
+### Fixed
+
+- **altimate-code starts and answers when models.dev cannot be reached** — With no cached catalogue and no route to models.dev, every request failed. The model catalogue bundled with the build is now used until a refresh succeeds, and a proxy's error page saved as the catalogue is discarded. (#1864)
+- **`dbt_cte_profile`, `dbt_health` and `dbt_sql_graph` say what to do when dbt Fusion is not found** — In Fusion mode without a dbt 2.x binary they gave the editor's "reload the window" text; they now say to run `altimate-dbt doctor`, install dbt Fusion, or switch to dbt-core. (#1910)
+- **A blank field in `altimate.json` reads as signed out**, not as an unreadable workspace link. The message names the command that signs in again. (#1911)
+- **Windows: links opened in the browser are escaped for PowerShell** — Some opened links come from others, such as an MCP server's sign-in URL. `open` 11.0.4 passes each one to PowerShell as a literal string, so characters in it are no longer interpreted. This also applies in WSL outside a container. (#1920)
+- **`altimate review`:**
+  - The comment says when the advisory AI findings were not checked by the verifier. (#1948)
+  - The footer's token count includes the verifier, and it reports the verifier's budget only when a finding got no verdict. (#1939)
+  - Each AI finder and verifier request carried its system prompt twice; it now carries it once. (#1937)
+  - The test-gap opt-in comments on a missing test only when it can name the defect the test would catch. (#1949)
+- **`apps` reads a `~/.altimate/dippr.json` saved with a byte-order mark**, as Notepad and PowerShell 5.1 write it, and an unreachable Dippr is reported with its URL and what to check instead of "fetch failed".
+- **Telemetry:** a symlinked project finds its repository's opt-out, an unreadable legacy TOML opt-out file is skipped, and the opt-out event no longer carries the last session's id. (#1917)
+
+### Changed
+
+- **Docs:** a section of pages on the Claude Code plugin, one per feature, and a shorter "Using with Claude Code" guide. (#1942)
+
 ## [0.12.14] - 2026-12-07
 
 **`altimate review`'s AI reviewer now looks for concrete defects in the changed dbt files, and an AI finding a running verifier did not check is never posted inline.** The advisory AI lane runs the defect-focused finder prompt from altimate-core 0.10.0. It still never changes the verdict.
