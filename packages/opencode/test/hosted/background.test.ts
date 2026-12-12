@@ -189,3 +189,11 @@ test.each([false, true])("hosted=%s telemetry gate with an explicit test sink", 
     }
   }
 })
+
+test("hosted rules diagnostic identifies the process policy", async () => {
+  process.env.ALTIMATE_CODE_HOSTED = "1"
+  const { RulesSync } = await import("../../src/altimate/rules/sync")
+  expect(await RulesSync.context("/unused", { enabled: true })).toMatchObject({
+    status: "off", reason: "hosted profile disables workspace rules sync",
+  })
+})

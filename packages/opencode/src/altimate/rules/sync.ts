@@ -60,6 +60,7 @@ export function rulesEnabled(learn: LearnConfig, env: NodeJS.ProcessEnv = proces
 
 /** Resolve the gate and scope. Binding resolution may ask the server; never call this under the learn lock. */
 export async function context(directory: string, learn: LearnConfig): Promise<Context> {
+  if (Hosted.enabled()) return { status: "off", code: "learning_off", reason: "hosted profile disables workspace rules sync" }
   if (!rulesEnabled(learn)) return { status: "off", code: "learning_off", reason: "learning or workspaces are turned off" }
   const [{ WorkspaceApi }, { resolveBindingOutcome, credentialDigest, accountDigest }] = await Promise.all([
     import("../workspace/api-client"),
