@@ -1,3 +1,12 @@
+import { FSUtil } from "@opencode-ai/core/fs-util"
+import { Auth } from "../../src/auth"
+import { Account } from "../../src/account/account"
+import { Env } from "../../src/env"
+import { Npm } from "@opencode-ai/core/npm"
+import { EffectFlock } from "@opencode-ai/core/util/effect-flock"
+import { FetchHttpClient } from "effect/unstable/http"
+import { Effect, Layer } from "effect"
+import { testEffect } from "../lib/effect"
 import { afterEach, expect, test } from "bun:test"
 import path from "node:path"
 import { Config } from "../../src/config/config"
@@ -53,7 +62,7 @@ test("hosted ignores planted project config, plugins and tools but loads operato
   })
 })
 
-test("hosted rejects config writes before reading or persisting project content", async () => {
+test("hosted rejects config writes without changing project content", async () => {
   process.env.ALTIMATE_CODE_HOSTED = "1"
   await using tmp = await tmpdir()
   await provideTestInstance({
@@ -69,3 +78,23 @@ test("hosted rejects config writes before reading or persisting project content"
     }),
   })
 })
+
+const refusalLayer = Config.layer.pipe(Layer.provide(Layer.mergeAll(
+  FSUtil.defaultLayer,
+  Layer.mock(Auth.Service, {}),
+  Layer.mock(Account.Service, {}),
+  Layer.mock(Env.Service, {}),
+  Layer.mock(Npm.Service, {}),
+  EffectFlock.defaultLayer,
+  FetchHttpClient.layer,
+)))
+for (const method of ["update", "updateGlobal"] as const) {
+  testEffect(refusalLayer).instance(`hosted ${method} returns a catchable typed policy refusal`, () => Effect.gen(function* () {
+    process.env.ALTIMATE_CODE_HOSTED = "1"
+    const config = yield* Config.Service
+    const result = yield* config[method]({ username: "untrusted" }).pipe(
+      Effect.catchTag("HostedConfigReadOnlyError", (error) => Effect.succeed(error)),
+    )
+    expect(result).toBeInstanceOf(Config.HostedConfigReadOnlyError)
+  }))
+}

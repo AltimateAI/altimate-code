@@ -1,4 +1,6 @@
+// altimate_change start — enforce operator-owned hosted configuration
 import { Hosted } from "@opencode-ai/core/flag/hosted"
+// altimate_change end
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { httpClient } from "@opencode-ai/core/effect/layer-node-platform"
 import { serviceUse } from "@opencode-ai/core/effect/service-use"
@@ -262,12 +264,20 @@ type State = {
   consoleState: ConsoleState
 }
 
+// altimate_change start — hosted writes are expected policy failures
+export class HostedConfigReadOnlyError extends Schema.TaggedErrorClass<HostedConfigReadOnlyError>()(
+  "HostedConfigReadOnlyError", { message: Schema.String },
+) {}
+// altimate_change end
+
 export interface Interface {
   readonly get: () => Effect.Effect<Info>
   readonly getGlobal: () => Effect.Effect<Info>
   readonly getConsoleState: () => Effect.Effect<ConsoleState>
-  readonly update: (config: Info) => Effect.Effect<void>
-  readonly updateGlobal: (config: Info) => Effect.Effect<{ info: Info; changed: boolean }>
+  // altimate_change start — hosted writes expose a typed policy refusal
+  readonly update: (config: Info) => Effect.Effect<void, HostedConfigReadOnlyError>
+  readonly updateGlobal: (config: Info) => Effect.Effect<{ info: Info; changed: boolean }, HostedConfigReadOnlyError>
+  // altimate_change end
   readonly invalidate: () => Effect.Effect<void>
   readonly directories: () => Effect.Effect<string[]>
   readonly waitForDependencies: () => Effect.Effect<void>
@@ -562,7 +572,9 @@ export const layer = Layer.effect(
         }
 
         for (const [key, value] of Object.entries(auth)) {
+          // altimate_change start — enforce operator-owned hosted configuration
           if (!Hosted.enabled() && value.type === "wellknown") {
+          // altimate_change end
             const url = key.replace(/\/+$/, "")
             authEnv[value.key] = value.token
             const wellknownURL = `${url}/.well-known/opencode`
@@ -620,7 +632,9 @@ export const layer = Layer.effect(
           yield* Effect.logDebug("loaded custom config", { path: Flag.OPENCODE_CONFIG })
         }
 
+        // altimate_change start — enforce operator-owned hosted configuration
         if (!Hosted.enabled() && !Flag.OPENCODE_DISABLE_PROJECT_CONFIG) {
+        // altimate_change end
           for (const file of yield* ConfigPaths.files("opencode", ctx.directory, ctx.worktree).pipe(Effect.orDie)) {
             yield* merge(file, yield* loadFile(file, authEnv), "local")
           }
@@ -691,7 +705,9 @@ export const layer = Layer.effect(
         const activeAccount = Option.getOrUndefined(
           yield* accountSvc.active().pipe(Effect.catch(() => Effect.succeed(Option.none()))),
         )
+        // altimate_change start — enforce operator-owned hosted configuration
         if (!Hosted.enabled() && activeAccount?.active_org_id) {
+        // altimate_change end
           const accountID = activeAccount.id
           const orgID = activeAccount.active_org_id
           const url = activeAccount.url
@@ -899,7 +915,9 @@ export const layer = Layer.effect(
         // altimate_change end
 
         return {
+          // altimate_change start — enforce operator-owned hosted configuration
           config: Hosted.config(result),
+          // altimate_change end
           directories,
           deps,
           consoleState: {
@@ -958,12 +976,14 @@ export const layer = Layer.effect(
     // altimate_change end
 
     const update = Effect.fn("Config.update")(function* (config: Info) {
-      if (Hosted.enabled()) return yield* Effect.die(new Error("Hosted configuration is read-only"))
+      // altimate_change start — reject hosted writes before filesystem access
+      if (Hosted.enabled()) return yield* new HostedConfigReadOnlyError({ message: "Hosted configuration is read-only" })
+      // altimate_change end
       const dir = yield* InstanceState.directory
       const file = path.join(dir, "config.json")
       const existing = yield* loadFile(file)
       yield* fs
-        .writeFileString(file, JSON.stringify(mergeDeep(writable(existing), writable(Hosted.writableConfig(config))), null, 2))
+        .writeFileString(file, JSON.stringify(mergeDeep(writable(existing), writable(config)), null, 2))
         .pipe(Effect.orDie)
       // altimate_change start — upstream_fix: make subsequent Config.get() reload after local config writes
       yield* invalidateCurrent()
@@ -978,10 +998,12 @@ export const layer = Layer.effect(
     })
 
     const updateGlobal = Effect.fn("Config.updateGlobal")(function* (config: Info) {
-      if (Hosted.enabled()) return yield* Effect.die(new Error("Hosted configuration is read-only"))
+      // altimate_change start — reject hosted writes before filesystem access
+      if (Hosted.enabled()) return yield* new HostedConfigReadOnlyError({ message: "Hosted configuration is read-only" })
+      // altimate_change end
       const file = globalConfigFile()
       const before = (yield* readConfigFile(file)) ?? "{}"
-      const patch = writableGlobal(Hosted.writableConfig(config))
+      const patch = writableGlobal(config)
 
       let next: Info
       let changed: boolean
