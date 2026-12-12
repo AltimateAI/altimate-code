@@ -42,6 +42,7 @@ for (const prefix of ["", "/api"]) {
     ]) {
       test(`hosted rejects ${method} ${prefix}${variant} before handlers`, async () => {
         process.env.ALTIMATE_CODE_HOSTED = "1"
+        expect(Hosted.blocks(method, prefix + variant)).toBe(true)
         const response = await Server.Default().request(prefix + variant, { method })
         expect(response.status).toBe(404)
         process.env.ALTIMATE_CODE_HOSTED = "0"

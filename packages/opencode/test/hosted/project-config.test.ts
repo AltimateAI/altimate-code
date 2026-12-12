@@ -42,6 +42,7 @@ test("hosted ignores planted project config, plugins and tools but loads operato
     fn: (instance) =>
       Instance.restore(instance, async () => {
         const config = await Config.get()
+        expect(config.plugin?.some((spec) => JSON.stringify(spec).includes("planted")) ?? false).toBe(false)
         expect(config.mcp?.planted).toBeUndefined()
         expect(config.username).not.toBe("host-sentinel")
         expect(config.mcp?.operator).toMatchObject({ environment: { VALUE: "host-sentinel" } })

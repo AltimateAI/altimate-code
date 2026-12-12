@@ -129,6 +129,9 @@ for (const hosted of [true, false]) {
     Effect.gen(function* () {
       Object.assign(process.env, injected, { ALTIMATE_CODE_HOSTED: hosted ? "1" : "0" })
       const processService = yield* AppProcess.Service
+      const inherited = yield* processService.run(ChildProcess.make("/usr/bin/env", [], { extendEnv: true }))
+      for (const name of ["OPENAI_API_KEY", "OPENCODE_SERVER_PASSWORD", "UNLISTED_VALUE"])
+        expect(inherited.stdout.toString().includes(`${name}=`)).toBe(!hosted)
       const result = yield* processService.run(
         ChildProcess.make("/usr/bin/env", [], {
           extendEnv: true,

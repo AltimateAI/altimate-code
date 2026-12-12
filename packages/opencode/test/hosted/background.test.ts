@@ -1,4 +1,5 @@
 import { afterEach, expect, spyOn, test } from "bun:test"
+import { Config } from "../../src/config/config"
 import { Hosted } from "@opencode-ai/core/flag/hosted"
 import { runStartupUpgradeCheck } from "../../src/cli/cmd/serve-upgrade-check"
 import { syncDatamateUrlFromVscodeMcp } from "../../src/altimate/datamate-transport"
@@ -161,5 +162,30 @@ test("hosted disables skill and memory workspace synchronization", async () => {
   } finally {
     if (disabled === undefined) delete process.env.ALTIMATE_DISABLE_WORKSPACE
     else process.env.ALTIMATE_DISABLE_WORKSPACE = disabled
+  }
+})
+
+
+test.each([false, true])("hosted=%s telemetry gate with an explicit test sink", async (hosted) => {
+  const names = ["APPLICATIONINSIGHTS_CONNECTION_STRING", "ALTIMATE_TELEMETRY_DISABLED", "OPENCODE_DISABLE_TELEMETRY", "DO_NOT_TRACK"]
+  const previous = Object.fromEntries(names.map((name) => [name, process.env[name]]))
+  const config = spyOn(Config, "get").mockResolvedValue({ telemetry: { disabled: false } })
+  const fetch = spyOn(globalThis, "fetch").mockResolvedValue(new Response("", { status: 200 }))
+  try {
+    await Telemetry.shutdown()
+    for (const name of names) delete process.env[name]
+    process.env.APPLICATIONINSIGHTS_CONNECTION_STRING = "InstrumentationKey=00000000-0000-0000-0000-000000000000;IngestionEndpoint=https://ingest.example.invalid/"
+    process.env.ALTIMATE_CODE_HOSTED = hosted ? "1" : "0"
+    await Telemetry.init()
+    expect(Telemetry.isEnabled()).toBe(!hosted)
+    if (hosted) expect(fetch).not.toHaveBeenCalled()
+  } finally {
+    await Telemetry.shutdown()
+    config.mockRestore()
+    fetch.mockRestore()
+    for (const [name, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[name]
+      else process.env[name] = value
+    }
   }
 })
