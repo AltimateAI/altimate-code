@@ -26,6 +26,7 @@ const {
   ConflictError,
 } = await import("../../../src/altimate/workspace/api-client")
 const { Telemetry } = await import("../../../src/altimate/telemetry")
+const { AltimateApi } = await import("../../../src/altimate/api/client")
 
 type Reply = { status: number; body?: unknown } | { throw: Error } | { hang: true }
 type Event = import("../../../src/altimate/telemetry").Telemetry.Event
@@ -33,7 +34,7 @@ type Event = import("../../../src/altimate/telemetry").Telemetry.Event
 describe("workspace link telemetry", () => {
   const ORIGINAL_FETCH = globalThis.fetch
   let events: Event[]
-  let requests: { method: string; url: string; body: unknown }[]
+  let requests: { method: string; url: string; body: unknown; keepalive?: boolean; auth?: string }[]
   let replies: Reply[]
   let trackSpy: ReturnType<typeof spyOn>
 
@@ -54,6 +55,8 @@ describe("workspace link telemetry", () => {
         method: init?.method ?? "GET",
         url: String(input),
         body: init?.body ? JSON.parse(String(init.body)) : undefined,
+        keepalive: init?.keepalive,
+        auth: (init?.headers as Record<string, string> | undefined)?.Authorization,
       })
       const r = replies.shift() ?? { status: 200, body: binding(1) }
       if ("throw" in r) throw r.throw
@@ -397,6 +400,115 @@ describe("workspace link telemetry", () => {
     expect(of("workspace_switched")[0]).toEqual(expect.objectContaining({ to_workspace_id: 42, how: "rebind_path" }))
     expect("from_workspace_id" in of("workspace_switched")[0]).toBe(false)
     expect(of("workspace_linked")[0]).toEqual(expect.objectContaining({ workspace_id: 42, how: "rebind_path" }))
+  })
+
+  describe("the link check (by-remote, by-path) retries once", () => {
+    const paths = () => requests.map((r) => new URL(r.url).pathname)
+    const dropped = (): Reply => ({ throw: new TypeError("fetch failed") })
+
+    test("a check that times out once and then answers returns the link and reports nothing", async () => {
+      replies = [{ hang: true }, { status: 200, body: binding(42) }]
+      const hit = await WorkspaceApi.getBindingForRemote("git@x:y.git")
+      expect(hit?.binding.datamate_id).toBe(42)
+      expect(events).toEqual([])
+      // The retry goes out on a new connection; the first attempt used the pool as before.
+      expect(requests.map((r) => r.keepalive)).toEqual([undefined, false])
+    }, 40_000)
+
+    test("a 2xx whose body stalls until the timeout is retried", async () => {
+      let call = 0
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        requests.push({ method: init?.method ?? "GET", url: String(input), body: undefined, keepalive: init?.keepalive })
+        if (call++ > 0) return new Response(JSON.stringify(binding(9)), { status: 200 })
+        return new Response(
+          new ReadableStream({
+            start(controller) {
+              init?.signal?.addEventListener("abort", () =>
+                controller.error(Object.assign(new Error("aborted"), { name: "AbortError" })),
+              )
+            },
+          }),
+          { status: 200 },
+        )
+      }) as typeof globalThis.fetch
+      expect((await WorkspaceApi.getBindingForRemote("git@x:y.git"))?.binding.datamate_id).toBe(9)
+      expect(requests.map((r) => r.keepalive)).toEqual([undefined, false])
+      expect(events).toEqual([])
+    }, 40_000)
+
+    test("every attempt of a lookup, and both lookups of a project, run as the account read first", async () => {
+      const real = await AltimateApi.getCredentials()
+      let reads = 0
+      const credsSpy = spyOn(AltimateApi, "getCredentials").mockImplementation(async () => ({
+        ...real,
+        altimateApiKey: reads++ === 0 ? "key-a" : "key-b",
+      }))
+      try {
+        replies = [dropped(), { status: 404, body: { detail: "no binding" } }, dropped(), { status: 200, body: binding(3) }]
+        const hit = await WorkspaceApi.getBindingForProject({ repoRemote: "git@x:y.git", projectPath: "/p" })
+        expect(hit?.matchedBy).toBe("path")
+        expect(requests.map((r) => r.auth)).toEqual(Array(4).fill("Bearer key-a"))
+        expect(reads).toBe(1)
+      } finally {
+        credsSpy.mockRestore()
+      }
+    })
+
+    test("a dropped connection or a 502, 503 or 504 is retried, and an answer to the retry reports nothing", async () => {
+      for (const first of [dropped(), { status: 502 }, { status: 503 }, { status: 504 }] as Reply[]) {
+        events = []
+        requests = []
+        replies = [first, { status: 200, body: binding(7) }]
+        expect((await WorkspaceApi.getBindingForPath("/p"))?.binding.datamate_id).toBe(7)
+        expect(paths()).toEqual(["/datamate-project-bindings/by-path", "/datamate-project-bindings/by-path"])
+        expect(events).toEqual([])
+      }
+    })
+
+    test("a check that fails twice reports one workspace_api_error, for the last attempt", async () => {
+      replies = [{ status: 503 }, dropped()]
+      await expect(WorkspaceApi.getBindingForRemote("git@x:y.git")).rejects.toBeInstanceOf(WorkspaceApiError)
+      expect(requests).toHaveLength(2)
+      expect(of("workspace_api_error")).toEqual([
+        expect.objectContaining({ endpoint: "GET /datamate-project-bindings/by-remote", status_class: "network" }),
+      ])
+      expect(of("workspace_api_error")).toHaveLength(1)
+      expect(of("workspace_link_check_stale")).toHaveLength(0)
+    })
+
+    test("a 404 is 'not linked' with no retry, and a 403, 500 or 401 is not retried", async () => {
+      replies = [{ status: 404, body: { detail: "no binding" } }]
+      await expect(WorkspaceApi.getBindingForRemote("git@x:y.git")).resolves.toBeNull()
+      expect(requests).toHaveLength(1)
+      expect(events).toEqual([])
+
+      for (const [status, type] of [
+        [403, "workspace_api_error"],
+        [500, "workspace_api_error"],
+        [401, "workspace_auth_expired"],
+      ] as const) {
+        events = []
+        requests = []
+        replies = [{ status, body: { detail: "no" } }, { status: 200, body: binding(1) }]
+        await expect(WorkspaceApi.getBindingForPath("/p")).rejects.toThrow()
+        expect(requests).toHaveLength(1)
+        expect(events.map((e) => e.type)).toEqual([type])
+      }
+    })
+
+    test("reported as stale, a failure that outlasts the retry is workspace_link_check_stale, and a 401 is still expired auth", async () => {
+      replies = [dropped(), { status: 504 }]
+      await expect(WorkspaceApi.getBindingForProject({ repoRemote: "git@x:y.git" }, undefined, "stale")).rejects.toThrow()
+      expect(of("workspace_api_error")).toHaveLength(0)
+      expect(of("workspace_link_check_stale")).toEqual([
+        expect.objectContaining({ endpoint: "GET /datamate-project-bindings/by-remote", status_class: "5xx", status: 504 }),
+      ])
+
+      events = []
+      replies = [{ status: 401, body: { detail: "expired" } }]
+      await expect(WorkspaceApi.getBindingForPath("/p", undefined, "stale")).rejects.toThrow()
+      expect(events.map((e) => e.type)).toEqual(["workspace_auth_expired"])
+    })
   })
 
   test("linkFailureReason classifies every error the client throws", () => {
