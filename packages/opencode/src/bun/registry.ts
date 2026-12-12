@@ -1,3 +1,6 @@
+// altimate_change start — filter inherited credentials before Bun dispatch
+import { Hosted } from "@opencode-ai/core/flag/hosted"
+// altimate_change end
 import semver from "semver"
 import { Log } from "../util/log"
 import { Process } from "../util/process"
@@ -13,7 +16,9 @@ export namespace PackageRegistry {
     const { code, stdout, stderr } = await Process.run([which(), "info", pkg, field], {
       cwd,
       env: {
-        ...process.env,
+        // altimate_change start — trusted Bun marker is added after filtering
+        ...Hosted.toolEnv(),
+        // altimate_change end
         BUN_BE_BUN: "1",
       },
       nothrow: true,
