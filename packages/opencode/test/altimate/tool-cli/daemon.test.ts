@@ -604,8 +604,7 @@ test("hosted daemon forwards the operator tool opt-in policy to grandchildren", 
     const child = Bun.spawn([process.execPath, "-e", 'import { Hosted } from "@opencode-ai/core/flag/hosted"; console.log(JSON.stringify(Hosted.toolEnv()))'], {
       cwd: import.meta.dir, env, stdout: "pipe", stderr: "pipe",
     })
-    const result = JSON.parse(await new Response(child.stdout).text())
-    expect(await child.exited).toBe(0)
+    const result = await childJson(child)
     expect(result.BUILD_REGION).toBe("test-region")
     expect(result.OPENAI_API_KEY).toBeUndefined()
   } finally {
@@ -614,4 +613,21 @@ test("hosted daemon forwards the operator tool opt-in policy to grandchildren", 
       else process.env[key!] = value
     }
   }
+})
+
+async function childJson(child: { exited: Promise<number>; stdout: ReadableStream; stderr: ReadableStream }) {
+  const [code, stdout, stderr] = await Promise.all([
+    child.exited,
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+  ])
+  expect(code, stderr).toBe(0)
+  return JSON.parse(stdout)
+}
+
+test("daemon child failure reports stderr before parsing invalid JSON", async () => {
+  const child = Bun.spawn([process.execPath, "-e", 'console.error("child diagnostic sentinel"); process.exit(7)'], {
+    stdout: "pipe", stderr: "pipe",
+  })
+  await expect(childJson(child)).rejects.toThrow("child diagnostic sentinel")
 })
