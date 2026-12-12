@@ -131,6 +131,8 @@ beforeAll(async () => {
     if (!req.url?.startsWith("/mcp")) return void res.writeHead(404).end()
     if (req.headers.authorization === "Bearer expired-token")
       return void res.writeHead(401, { "www-authenticate": "Bearer" }).end()
+    if (req.headers.authorization === "Bearer forbidden-token") return void res.writeHead(403).end()
+    if (req.headers.authorization === "Bearer unavailable-token") return void res.writeHead(503).end()
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined })
     await fakeDippr().connect(transport)
     await transport.handleRequest(req, res)
@@ -248,6 +250,14 @@ describe("Dippr credentials", () => {
     await expect(Dippr.AppsClient.open(cfg!)).rejects.toThrow(
       "Your Dippr sign-in has expired. Run `altimate-code mcp auth dippr` to sign in again.",
     )
+  })
+
+  test("a sign-in Dippr refuses says to sign in again to that server, not to check an API key", async () => {
+    const s = store({ dippr: { serverUrl: url, tokens: { accessToken: "forbidden-token", refreshToken: "r" } } })
+    const cfg = await Dippr.config({ DIPPR_MCP_URL: url }, s.open, async () => ({ clientId: "pre-registered" }))
+    const err = await Dippr.AppsClient.open(cfg!).catch((e) => e)
+    expect(err.message).toContain("refused the connection (HTTP 403). Sign in again with `altimate-code mcp auth dippr`.")
+    expect(err.message).not.toContain("DIPPR_API_KEY")
   })
 
   test("a key with a control character is refused without echoing it", async () => {
@@ -513,6 +523,15 @@ describe("Dippr apps client", () => {
     expect(err.message).toContain("DIPPR_API_KEY")
     expect(err.message).not.toContain("NODE_EXTRA_CA_CERTS")
     expect(err.message).not.toContain("expired-token")
+  })
+
+  test("a server-side error from Dippr says to try again later, not to check the key or URL", async () => {
+    const err = await Dippr.AppsClient.open({ mcpUrl: url, source: "DIPPR_MCP_URL", apiKey: "unavailable-token" }).catch(
+      (e) => e,
+    )
+    expect(err.message).toBe(
+      `Dippr at ${new URL(url).origin} (DIPPR_MCP_URL) answered with an error (HTTP 503). Try again later.`,
+    )
   })
 
   test("lists apps with the configured bearer", async () => {
