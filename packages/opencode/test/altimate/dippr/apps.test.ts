@@ -493,6 +493,26 @@ describe("Dippr apps client", () => {
     // The runtime reason keeps its own sentence end; no "?." or ".." where the hint is appended.
     expect(err.message).not.toMatch(/[.?!]\. Check your network/)
     expect(err.message).not.toContain(KEY)
+    // The token in the URL's query is not echoed, and the network error stays as the cause.
+    const withQuery = await Dippr.AppsClient.open({
+      mcpUrl: `http://127.0.0.1:${port}/mcp?token=query-secret`,
+      source: "DIPPR_MCP_URL",
+      apiKey: KEY,
+    }).catch((e) => e)
+    expect(withQuery.message).toStartWith(`Could not connect to Dippr at http://127.0.0.1:${port} (DIPPR_MCP_URL): `)
+    expect(withQuery.message).not.toContain("query-secret")
+    expect(withQuery.cause).toBeInstanceOf(Error)
+  })
+
+  test("a key Dippr refuses is reported as a refusal with its HTTP status, not as a network problem", async () => {
+    const err = await Dippr.AppsClient.open({ mcpUrl: url, source: "DIPPR_MCP_URL", apiKey: "expired-token" }).catch(
+      (e) => e,
+    )
+    expect(err).toBeInstanceOf(Error)
+    expect(err.message).toContain(`Dippr at ${new URL(url).origin} (DIPPR_MCP_URL) refused the connection (HTTP 401)`)
+    expect(err.message).toContain("DIPPR_API_KEY")
+    expect(err.message).not.toContain("NODE_EXTRA_CA_CERTS")
+    expect(err.message).not.toContain("expired-token")
   })
 
   test("lists apps with the configured bearer", async () => {

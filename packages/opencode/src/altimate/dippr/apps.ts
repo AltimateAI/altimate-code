@@ -5,7 +5,7 @@
 // link the person opens in their browser) and `disconnect_connector`. This client never sees a
 // vendor token; it only relays the link and the refusals Dippr returns.
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
+import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
 import { UnauthorizedError } from "@modelcontextprotocol/sdk/client/auth.js"
 import { Effect } from "effect"
 import path from "path"
@@ -373,6 +373,16 @@ export class AppsClient {
         throw new Error(
           `Your Dippr sign-in has expired. Run \`altimate-code mcp auth ${cfg.signIn.server}\` to sign in again.`,
         )
+      // Dippr answered with an HTTP error: the network is fine, so point at the key or the URL instead.
+      if (e instanceof StreamableHTTPError && typeof e.code === "number" && e.code >= 400) {
+        const check =
+          e.code === 401 || e.code === 403
+            ? "Check DIPPR_API_KEY or the key in ~/.altimate/dippr.json, or sign in with `altimate-code mcp auth`."
+            : "Check the MCP URL."
+        throw new Error(`Dippr at ${url.origin} (${cfg.source}) refused the connection (HTTP ${e.code}). ${check}`, {
+          cause: e,
+        })
+      }
       // A bare "fetch failed" names neither Dippr nor the URL; say where the connection went and what to check.
       const reason = (e instanceof Error ? e.message : String(e)).trim()
       // Runtime messages may already end a sentence ("…access the url?"); add a full stop only when they don't.

@@ -141,7 +141,7 @@ Hosted agent subprocesses receive only `PATH`, `HOME`, `LANG`, `LC_*`, `TZ`, `TM
 
 A proxy URL is passed on as it is, so credentials embedded in it (`https://user:pass@proxy:3128`) reach every tool process. Use a proxy that authenticates by network or client certificate, or one on localhost.
 
-On Windows, other standard variables such as `APPDATA`, `LOCALAPPDATA`, `SystemDrive`, `ProgramFiles`, `ProgramData` and `USERNAME` are not passed, and neither are CA and proxy settings other than those listed, such as `GIT_SSL_CAINFO`, `SSL_CERT_DIR`, `CURL_CA_BUNDLE` and `ALL_PROXY`. A tool or MCP server that needs one of them must be given it through `ALTIMATE_CODE_HOSTED_TOOL_ENV` below.
+Other standard variables, such as Windows' `APPDATA`, `LOCALAPPDATA`, `SystemDrive`, `ProgramFiles`, `ProgramData` and `USERNAME`, are not passed on any platform, and neither are CA and proxy settings other than those listed, such as `GIT_SSL_CAINFO`, `SSL_CERT_DIR`, `CURL_CA_BUNDLE` and `ALL_PROXY`. A tool or MCP server that needs one of them must be given it through `ALTIMATE_CODE_HOSTED_TOOL_ENV` below.
 
 To pass additional non-secret variables, set an exact, comma-separated list before starting the server:
 

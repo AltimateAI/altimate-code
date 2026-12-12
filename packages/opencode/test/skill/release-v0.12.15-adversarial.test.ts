@@ -11,7 +11,7 @@ import { markerProject, summaryMarker } from "../../src/altimate/review/format"
 /**
  * v0.12.15 release: the hosted profile for `serve` (#1955), `apps` through Dippr (#1893), the
  * per-project review summary marker (#1938), the telemetry `endpointOf` guard (#1914), and the
- * release review's fixes (a BOM in `dippr.json`, an unreachable Dippr, the incomplete sign-in
+ * release review's fixes (a BOM in `dippr.json`, the incomplete sign-in
  * message). Adversarial inputs for each.
  */
 
@@ -125,12 +125,13 @@ describe("hosted tool environment", () => {
     })
   })
 
-  test("prototype-shaped names neither pass nor pollute", async () => {
+  test("prototype-shaped opt-in names do not pollute Object.prototype", async () => {
     await withHosted("1", () => {
       process.env.ALTIMATE_CODE_HOSTED_TOOL_ENV = "__proto__,constructor"
       const source = JSON.parse('{"__proto__":{"polluted":"yes"},"constructor":"c","PATH":"/bin"}')
       const env = Hosted.toolEnv(source)
       expect(({} as Record<string, unknown>).polluted).toBeUndefined()
+      expect(Object.getPrototypeOf(env)).toBe(Object.prototype)
       expect(env.PATH).toBe("/bin")
       expect(env.ALTIMATE_CODE_HOSTED).toBe("1")
     })
@@ -227,21 +228,7 @@ describe("Dippr config file", () => {
   })
 })
 
-describe("an unreachable Dippr", () => {
-  test("names the origin, never the key, and keeps the cause", async () => {
-    const key = "person-secret-token"
-    const err = await Dippr.AppsClient.open({
-      mcpUrl: "http://127.0.0.1:1/mcp?token=should-not-matter",
-      source: "DIPPR_MCP_URL",
-      apiKey: key,
-    }).catch((e) => e)
-    expect(err).toBeInstanceOf(Error)
-    expect(err.message).toStartWith("Could not connect to Dippr at http://127.0.0.1:1 (DIPPR_MCP_URL):")
-    expect(err.message).not.toContain(key)
-    expect(err.message).not.toContain("should-not-matter")
-    expect(err.cause).toBeDefined()
-  })
-
+describe("the Dippr MCP URL", () => {
   test("a non-https, non-loopback MCP URL is refused before any connection", async () => {
     await expect(
       Dippr.AppsClient.open({ mcpUrl: "http://dippr.example/mcp", source: "DIPPR_MCP_URL", apiKey: "k" }),
