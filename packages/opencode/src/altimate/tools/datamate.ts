@@ -1,3 +1,4 @@
+import { Hosted } from "@opencode-ai/core/flag/hosted"
 import path from "path"
 import z from "zod"
 import { Tool } from "../../tool/tool"
@@ -85,6 +86,11 @@ export const DatamateManagerTool = Tool.define("datamate_manager", {
     // there (datamate-manager-gate.ts); this covers callers that run it
     // directly. Every operation is refused before anything is looked up or
     // written, so the refusal does not depend on the API being reachable.
+    if (Hosted.enabled() && args.operation === "add") return {
+      title: "Datamate: hosted configuration is read-only",
+      metadata: {},
+      output: "Adding Datamate servers is disabled in hosted mode. Ask the operator to configure the server.",
+    }
     const workspace = await disablingWorkspace()
     if (workspace) return refusal(args.operation, workspace, ctx.sessionID)
     // altimate_change end
