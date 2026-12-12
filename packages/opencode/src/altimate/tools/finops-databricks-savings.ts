@@ -77,12 +77,12 @@ export function evidenceLines(finding: DatabricksSavingsFinding): string[] {
     case "job_on_all_purpose":
       return [
         `${Number(e.task_runs).toLocaleString("en-US")} task ${Number(e.task_runs) === 1 ? "run" : "runs"} (${String(e.trigger_type).toLowerCase()}), ${tenths(e.task_hours)} hours on all-purpose compute, ${aboutTenths(e.estimated_dbus)} DBUs, most on cluster ${JSON.stringify(oneLine(e.host_cluster_name) || oneLine(e.host_cluster_id))}`,
-        `$${Number(e.all_purpose_rate_per_dbu).toFixed(3)} a DBU now; a job cluster would be about $${Number(e.jobs_rate_per_dbu).toFixed(3)}${e.jobs_rate_estimated ? " (estimated: the workspace billed no jobs compute)" : ""}`,
+        `$${Number(e.all_purpose_rate_per_dbu).toFixed(3)} a DBU now; a job cluster would be about $${Number(e.jobs_rate_per_dbu).toFixed(3)}${e.jobs_rate_estimated ? " (estimated: the workspace billed no classic jobs compute)" : ""}`,
       ]
     case "submit_run_on_all_purpose":
       return [
         `${Number(e.submit_runs).toLocaleString("en-US")} one-time ${Number(e.submit_runs) === 1 ? "run" : "runs"} submitted by ${ORCHESTRATORS[e.orchestrator] ?? oneLine(e.orchestrator)}, ${tenths(e.run_hours)} hours on all-purpose compute, ${aboutTenths(e.estimated_dbus)} DBUs, most on cluster ${JSON.stringify(oneLine(e.host_cluster_name) || oneLine(e.host_cluster_id))}`,
-        `$${Number(e.all_purpose_rate_per_dbu).toFixed(3)} a DBU now; submitted to job compute it would be about $${Number(e.jobs_rate_per_dbu).toFixed(3)}${e.jobs_rate_estimated ? " (estimated: the workspace billed no jobs compute)" : ""}`,
+        `$${Number(e.all_purpose_rate_per_dbu).toFixed(3)} a DBU now; submitted to job compute it would be about $${Number(e.jobs_rate_per_dbu).toFixed(3)}${e.jobs_rate_estimated ? " (estimated: the workspace billed no classic jobs compute)" : ""}`,
       ]
     default:
       return []

@@ -462,7 +462,7 @@ describe("cluster and job findings", () => {
     expect(result.output).toContain("Auto-termination off; $700.00 billed on all-purpose compute over the window")
     expect(result.output).toContain("nightly (job) · Job Running on All-Purpose Compute · $720–$1,080 a month (medium)")
     expect(result.output).toContain('1,234 task runs (cron), 70.0 hours on all-purpose compute, about 1,700.0 DBUs, most on cluster "shared analytics"')
-    expect(result.output).toContain("$0.550 a DBU now; a job cluster would be about $0.330 (estimated: the workspace billed no jobs compute)")
+    expect(result.output).toContain("$0.550 a DBU now; a job cluster would be about $0.330 (estimated: the workspace billed no classic jobs compute)")
   })
 
   test("a job's evidence reads right for one short run, and workspace names stay on one line", async () => {
