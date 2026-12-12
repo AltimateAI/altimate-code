@@ -28,6 +28,7 @@ import {
   modelNameFromPath,
   extractLastJsonObject,
   runWithConcurrencyLimit,
+  retryErroredSerially,
 } from "./validator-utils"
 
 export interface TestSummary {
@@ -48,6 +49,17 @@ interface TestRunOutput {
   summary?: TestSummary
   /** Top-level error from altimate-dbt (manifest missing, compile error, etc.). */
   error?: string
+  /**
+   * dbt ran and selected no tests for this model (it printed "Nothing to do"
+   * and no summary). That is "nothing to check", not a failed check.
+   */
+  noTests?: boolean
+  /** Subset of `noTests`: dbt said the selector matched no enabled node at all. */
+  unmatchedSelector?: boolean
+  /** dbt reported a failing test but printed no summary: a result, not a run error to retry. */
+  testsFailed?: boolean
+  /** Names of the failing tests dbt reported, when `testsFailed`. */
+  failingTests?: string[]
 }
 
 /**
@@ -98,23 +110,51 @@ export function parseDbtTestOutput(stdout: string): TestSummary | null {
   const pass = safeParse(lastMatch.groups?.pass ?? "0")
   const error = safeParse(lastMatch.groups?.err ?? "0")
   const total = safeParse(lastMatch.groups?.total ?? "0")
+  return { total, pass, error, failingTests: failingTestNames(cleaned) }
+}
+
+/** Names of failing or erroring tests in an ANSI-stripped dbt log. */
+function failingTestNames(cleaned: string): string[] {
   // Pull individual FAIL/ERROR test names. Uses a character class for the
   // captured name so the match terminates at the first non-identifier
   // character (`[`, `(`, etc.) — avoids over-capturing trailing log noise.
   const failingTests: string[] = []
-  // Pattern: `\b<count> of <total> (FAIL|ERROR) [count?] <name>`. The leading
-  // `\b` blocks mid-word matches. The character class bounds the test name.
-  const lineRe = /\b\d+\s+of\s+\d+\s+(?:FAIL|ERROR)\b(?:\s+\d+)?[ \t]+([A-Za-z0-9_./:-]+)/g
+  // Pattern: `\b<count> of <total> (FAIL|ERROR) [count?] <name>`, or dbt's
+  // `Failure in test <name>`. The leading `\b` blocks mid-word matches. The
+  // character class bounds the test name.
+  const lineRe = /\b\d+\s+of\s+\d+\s+(?:FAIL|ERROR)\b(?:\s+\d+)?[ \t]+([A-Za-z0-9_./:-]+)|\bFailure in (?:unit_)?test[ \t]+([A-Za-z0-9_./:-]+)/g
   let lm: RegExpExecArray | null
   while ((lm = lineRe.exec(cleaned)) !== null) {
-    const name = lm[1]
+    const name = lm[1] ?? lm[2]
     if (!name) continue
     // Reject names that look like URLs (e.g. error URLs in failure messages).
     if (name.includes("://")) continue
     if (!VALID_TEST_NAME_RE.test(name)) continue
     if (!failingTests.includes(name)) failingTests.push(name)
   }
-  return { total, pass, error, failingTests }
+  return failingTests
+}
+
+// dbt prints these instead of a `Done. PASS=...` summary when the selection has
+// no tests (every dbt 1.x we have seen; a selector that matches no node adds
+// "does not match any enabled nodes" before it).
+const NOTHING_TO_DO_RE = /\bNothing to do\b|\bNo nodes selected\b|\bModel has no tests\b/i
+const UNMATCHED_SELECTOR_RE = /does not match any (?:enabled )?nodes?/i
+// Markers of a run that failed before or while selecting. If any is present
+// "Nothing to do" is not trustworthy, so the run stays an error.
+const DBT_ABORT_RE = /Encountered an error|Compilation Error|Parsing Error|Runtime Error|Database Error|Could not set lock/i
+// dbt's report that a test ran and failed. A log level above info drops the `Done.`
+// summary but keeps these lines; warehouse contention produces an error, not these.
+const TEST_FAILURE_RE = /\bFailure in (?:unit_)?test\b|\b\d+\s+of\s+\d+\s+FAIL\b/i
+
+/**
+ * Did dbt run and find no tests for the selection? Only true when dbt printed
+ * its "Nothing to do" notice, no run summary, and no sign of an abort.
+ */
+export function isNothingToTest(dbtLog: string): { noTests: boolean; unmatchedSelector: boolean } {
+  const cleaned = stripAnsi(dbtLog ?? "")
+  const noTests = NOTHING_TO_DO_RE.test(cleaned) && !DBT_ABORT_RE.test(cleaned) && parseDbtTestOutput(cleaned) === null
+  return { noTests, unmatchedSelector: noTests && UNMATCHED_SELECTOR_RE.test(cleaned) }
 }
 
 /** Strip ANSI CSI/colour escape sequences from a string. */
@@ -167,14 +207,39 @@ async function runDbtTest(model: string, cwd: string): Promise<TestRunOutput | n
         else resolve(null)
         return
       }
-      if (typeof envelope.error === "string") {
-        resolve({ model, error: envelope.error.slice(0, 500) })
-        return
-      }
       const dbtLog = typeof envelope.stdout === "string" ? envelope.stdout : ""
       const summary = parseDbtTestOutput(dbtLog)
+      const fullLog = stripAnsi(`${dbtLog}\n${typeof envelope.error === "string" ? envelope.error : ""}`)
+      const testsFailed = !summary && TEST_FAILURE_RE.test(fullLog)
+      const failed = testsFailed ? { testsFailed, failingTests: failingTestNames(fullLog) } : {}
+      // The producer's dbt exit status is authoritative even if its log contains
+      // empty-selection or success text. Keep individual failing tests when available.
+      const dbtExitCode = envelope.dbt_exit_code
+      if (typeof dbtExitCode === "number" && dbtExitCode !== 0 && (!summary || summary.error === 0)) {
+        const error = typeof envelope.error === "string" ? envelope.error : `dbt exited with code ${dbtExitCode}`
+        resolve({ model, error: error.slice(0, 500), ...failed })
+        return
+      }
+      // Older producers reported stderr as an error even on success. Their
+      // passing summary or empty-selection message still outranks benign logs.
       if (!summary) {
-        resolve({ model, error: `no PASS/ERROR summary in dbt output: ${dbtLog.slice(-300)}` })
+        // stderr text is checked for abort markers too: an error that only reached stderr must
+        // not be hidden behind a "Nothing to do" in stdout.
+        const nothing = isNothingToTest(`${dbtLog}\n${typeof envelope.error === "string" ? envelope.error : ""}`)
+        if (nothing.noTests) {
+          resolve({ model, noTests: true, unmatchedSelector: nothing.unmatchedSelector })
+          return
+        }
+        if (typeof envelope.error === "string") {
+          resolve({ model, error: envelope.error.slice(0, 500), ...failed })
+          return
+        }
+        resolve({ model, error: `no PASS/ERROR summary in dbt output: ${dbtLog.slice(-300)}`, ...failed })
+        return
+      }
+      // A passing summary next to dbt's own abort text is not a pass.
+      if (summary.error === 0 && typeof envelope.error === "string" && DBT_ABORT_RE.test(stripAnsi(envelope.error))) {
+        resolve({ model, error: envelope.error.slice(0, 500) })
         return
       }
       resolve({ model, summary })
@@ -198,6 +263,12 @@ function formatFixHint(failures: TestRunOutput[]): string {
           lines.push(`  • …and ${f.summary.failingTests.length - 10} more`)
         }
       }
+    } else if (f.testsFailed) {
+      const names = f.failingTests ?? []
+      lines.push(`Model \`${f.model}\` — dbt reported failing tests (no run summary):`)
+      for (const name of names.slice(0, 10)) lines.push(`  • ${name}`)
+      if (names.length > 10) lines.push(`  • …and ${names.length - 10} more`)
+      if (names.length === 0 && f.error) lines.push(`  ${f.error.slice(0, 200)}`)
     } else if (f.error) {
       lines.push(`Model \`${f.model}\` — could not run tests: ${f.error.slice(0, 200)}`)
     }
@@ -244,10 +315,18 @@ export const DbtTestsPassValidator: Validator = {
     // Run model tests with a bounded concurrency limit to prevent resource
     // contention from spawning too many simultaneous dbt processes (flaky failures).
     let spawnFailures = 0
-    const outputs = await runWithConcurrencyLimit(
+    const parallel = await runWithConcurrencyLimit(
       touched,
       (path) => runDbtTest(modelNameFromPath(path), dbtRoot),
       VALIDATOR_CONCURRENCY,
+    )
+    // An error from a parallel run may be the processes contending for the warehouse
+    // (single-writer DuckDB), not a fact about the tests: retry those one at a time.
+    const { outputs, retried } = await retryErroredSerially(
+      touched,
+      parallel,
+      (path) => runDbtTest(modelNameFromPath(path), dbtRoot),
+      (o) => (o.summary || o.noTests || o.testsFailed ? undefined : o.error),
     )
     const results: TestRunOutput[] = []
     for (const out of outputs) {
@@ -255,11 +334,16 @@ export const DbtTestsPassValidator: Validator = {
       else spawnFailures++
     }
 
-    const failures = results.filter((r) => r.summary && r.summary.error > 0)
-    const errored = results.filter((r) => r.error && !r.summary)
-    const passed = results.filter((r) => r.summary && r.summary.error === 0)
-    // A model with no tests at all isn't a failure — it's just nothing to verify.
-    const noTests = results.filter((r) => r.summary && r.summary.total === 0)
+    // A failing test reported without dbt's summary is a test result too.
+    const failures = results.filter((r) => (r.summary && r.summary.error > 0) || r.testsFailed)
+    const errored = results.filter((r) => r.error && !r.summary && !r.testsFailed)
+    const passed = results.filter((r) => r.summary && r.summary.error === 0 && r.summary.total > 0)
+    // A model with no tests at all isn't a failure — it's just nothing to verify. dbt
+    // reports it as "Nothing to do" with no summary (`noTests`); a zero-total summary is
+    // the same situation in case a dbt version prints one.
+    const noTests = results.filter((r) => r.noTests || (r.summary && r.summary.total === 0))
+    const noTestNames = noTests.map((r) => r.model)
+    const unmatched = results.filter((r) => r.unmatchedSelector).map((r) => r.model)
 
     const baseDetails = {
       models_touched: touched.length,
@@ -267,6 +351,7 @@ export const DbtTestsPassValidator: Validator = {
       dbt_root: dbtRoot,
       session_id: ctx.sessionID,
       concurrency_limit: VALIDATOR_CONCURRENCY,
+      retried_serially: retried,
       elapsed_ms: Date.now() - startedAt,
     }
 
@@ -277,6 +362,8 @@ export const DbtTestsPassValidator: Validator = {
           ...baseDetails,
           passed: passed.length,
           no_tests: noTests.length,
+          no_tests_models: noTestNames,
+          unmatched_selector_models: unmatched,
           spawn_failures: spawnFailures,
         },
       }
@@ -288,16 +375,21 @@ export const DbtTestsPassValidator: Validator = {
     const reason =
       failures.length > 0
         ? `${failures.length} of ${results.length} models you edited have failing dbt tests${failingNames.length ? `: ${failingNames.join(", ")}` : ""}.`
-        : `${errored.length} of ${results.length} models could not be tested${erroredNames.length ? `: ${erroredNames.join(", ")}` : ""}. Investigate before declaring done.`
+        : `${errored.length} of ${results.length} models could not be tested because the dbt test run itself failed${erroredNames.length ? `: ${erroredNames.join(", ")}` : ""}. Investigate before declaring done.`
     return {
       ok: false,
       reason,
       fixHint:
         formatFixHint(hintBlocks) +
-        `\n\nFix the model SQL (not the tests). Common causes: wrong JOIN type (LEFT vs INNER changing row counts), missing GROUP BY columns, dropped/added rows from filters, type coercion mismatch on join keys. Rebuild and the harness will re-check before declaring done.`,
+        (failures.length > 0
+          ? `\n\nFix the model SQL (not the tests). Common causes: wrong JOIN type (LEFT vs INNER changing row counts), missing GROUP BY columns, dropped/added rows from filters, type coercion mismatch on join keys. Rebuild and the harness will re-check before declaring done.`
+          : `\n\nRun \`altimate-dbt test --model <name>\` yourself to see the full error. The dbt test run itself failed (build, connection or compile problem); that is not a test result.`),
       details: {
         ...baseDetails,
         passed: passed.length,
+        no_tests: noTests.length,
+        no_tests_models: noTestNames,
+        unmatched_selector_models: unmatched,
         failed: failures.length,
         errored: errored.length,
         spawn_failures: spawnFailures,

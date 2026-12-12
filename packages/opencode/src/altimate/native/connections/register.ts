@@ -697,7 +697,16 @@ register("sql.execute", async (params: SqlExecuteParams, context): Promise<SqlEx
         duration_ms: Date.now() - startTime,
       })
     } catch {}
-    return { columns: [], rows: [], row_count: 0, truncated: false, error: errorMsg } as SqlExecuteResult & { error: string }
+    // altimate_change start — guide dbt projects when no native connection is configured.
+    // Not for read-only requests: dbt cannot enforce read-only.
+    const noConnection =
+      /Connection ".+" not found\. Available: \(none\)$/.test(errorMsg) ||
+      errorMsg.includes("No warehouse configured. Use warehouse.add")
+    const error = noConnection && !params.read_only && !context?.forceReadOnly
+      ? errorMsg + " For a dbt project, run `altimate-dbt execute --query <sql>` or check the project's dbt profile."
+      : errorMsg
+    return { columns: [], rows: [], row_count: 0, truncated: false, error } as SqlExecuteResult & { error: string }
+    // altimate_change end
   }
 })
 
