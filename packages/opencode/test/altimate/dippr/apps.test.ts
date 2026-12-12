@@ -306,6 +306,15 @@ describe("Dippr config file", () => {
     await expect(Dippr.config({}, noSignIn().open)).rejects.toThrow("DIPPR_UNSET_VAR")
   })
 
+  test("a file saved with a UTF-8 byte-order mark is read", async () => {
+    await write("\uFEFF" + JSON.stringify({ mcpUrl: "https://acme.dippr.ai/mcp", apiKey: "person-token" }))
+    expect(await Dippr.config({}, noSignIn().open)).toEqual({
+      mcpUrl: "https://acme.dippr.ai/mcp",
+      source: '"mcpUrl" in ~/.altimate/dippr.json',
+      apiKey: "person-token",
+    })
+  })
+
   test("a malformed file is reported, not read as unconfigured", async () => {
     await write("{ not json")
     await expect(Dippr.config({}, noSignIn().open)).rejects.toThrow("not valid JSON")
@@ -468,6 +477,22 @@ describe("connected predicate", () => {
 })
 
 describe("Dippr apps client", () => {
+  test("an unreachable Dippr is named with its URL and source, not a bare fetch error", async () => {
+    const closed = http.createServer()
+    await new Promise<void>((r) => closed.listen(0, "127.0.0.1", r))
+    const port = (closed.address() as AddressInfo).port
+    await new Promise<void>((r) => closed.close(() => r()))
+    const err = await Dippr.AppsClient.open({
+      mcpUrl: `http://127.0.0.1:${port}/mcp`,
+      source: "DIPPR_MCP_URL",
+      apiKey: KEY,
+    }).catch((e) => e)
+    expect(err).toBeInstanceOf(Error)
+    expect(err.message).toContain(`Could not connect to Dippr at http://127.0.0.1:${port} (DIPPR_MCP_URL)`)
+    expect(err.message).toContain("NODE_EXTRA_CA_CERTS")
+    expect(err.message).not.toContain(KEY)
+  })
+
   test("lists apps with the configured bearer", async () => {
     await withClient(async (c) => {
       const apps = await c.list()

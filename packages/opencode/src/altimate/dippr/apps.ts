@@ -273,7 +273,8 @@ async function fromFile(): Promise<{ url?: string; key?: string }> {
   }
   let raw: unknown
   try {
-    raw = AltimateApi.resolveEnvVars(JSON.parse(text))
+    // Windows editors and PowerShell 5.1 often save UTF-8 with a byte-order mark, which JSON.parse refuses.
+    raw = AltimateApi.resolveEnvVars(JSON.parse(text.replace(/^\uFEFF/, "")))
   } catch (e) {
     if (e instanceof AltimateApi.MissingEnvVar) throw new Error(`${FILE_LABEL}: ${e.message}`)
     throw new Error(`${FILE_LABEL} is not valid JSON.`)
@@ -372,7 +373,13 @@ export class AppsClient {
         throw new Error(
           `Your Dippr sign-in has expired. Run \`altimate-code mcp auth ${cfg.signIn.server}\` to sign in again.`,
         )
-      throw e
+      // A bare "fetch failed" names neither Dippr nor the URL; say where the connection went and what to check.
+      const reason = e instanceof Error ? e.message : String(e)
+      throw new Error(
+        `Could not connect to Dippr at ${url.origin} (${cfg.source}): ${reason}. ` +
+          "Check your network and the MCP URL; behind a proxy that inspects HTTPS, set NODE_EXTRA_CA_CERTS to its CA certificate.",
+        { cause: e },
+      )
     }
     return new AppsClient(client, url)
   }
