@@ -594,3 +594,24 @@ test("hosted daemon preserves socket identity and explicit connection settings",
     else process.env.ALTIMATE_CODE_HOSTED = previous
   }
 })
+
+test("hosted daemon forwards the operator tool opt-in policy to grandchildren", async () => {
+  const previous = { hosted: process.env.ALTIMATE_CODE_HOSTED, policy: process.env.ALTIMATE_CODE_HOSTED_TOOL_ENV }
+  process.env.ALTIMATE_CODE_HOSTED = "1"
+  process.env.ALTIMATE_CODE_HOSTED_TOOL_ENV = "BUILD_REGION,OPENAI_API_KEY"
+  try {
+    const env = daemonEnv({ ...process.env, BUILD_REGION: "test-region", OPENAI_API_KEY: "secret" })
+    const child = Bun.spawn([process.execPath, "-e", 'import { Hosted } from "@opencode-ai/core/flag/hosted"; console.log(JSON.stringify(Hosted.toolEnv()))'], {
+      cwd: import.meta.dir, env, stdout: "pipe", stderr: "pipe",
+    })
+    const result = JSON.parse(await new Response(child.stdout).text())
+    expect(await child.exited).toBe(0)
+    expect(result.BUILD_REGION).toBe("test-region")
+    expect(result.OPENAI_API_KEY).toBeUndefined()
+  } finally {
+    for (const [key, value] of [["ALTIMATE_CODE_HOSTED", previous.hosted], ["ALTIMATE_CODE_HOSTED_TOOL_ENV", previous.policy]]) {
+      if (value === undefined) delete process.env[key!]
+      else process.env[key!] = value
+    }
+  }
+})
