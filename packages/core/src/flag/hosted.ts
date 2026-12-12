@@ -38,6 +38,7 @@ export function blocks(method: string, pathname: string): boolean {
   const write = method.toUpperCase() !== "GET"
   return (
     path.startsWith("/pty") ||
+    (write && (path === "/config" || path === "/global/config")) ||
     (write && /^\/auth(?:\/|$)/.test(path)) ||
     /^\/provider\/[^/]+\/oauth(?:\/|$)/.test(path) ||
     /^\/mcp\/[^/]+\/auth(?:\/|$)/.test(path) ||

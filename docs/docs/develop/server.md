@@ -107,13 +107,13 @@ The following return **404**, before their handlers run, on both legacy and appl
 
 - `/pty*`, including terminal creation and WebSocket connections.
 - Every non-GET `/auth*` request, provider OAuth authorize/callback routes, and all MCP auth routes (no OAuth exception).
-- `/global/upgrade`.
+- `/global/upgrade` and non-GET `/config` and `/global/config` requests.
 - `/altimate/base/*` and `/altimate/workspace/*` desktop integration actions, and non-GET `/altimate/rules/*` and `/altimate/skill/*` actions.
 - The catch-all web UI/upstream web-app proxy; unknown routes no longer reach `app.altimate.ai`.
 
 The API remains available, including health checks, sessions, prompts, permissions, and explicitly configured MCP servers. Keep the listener on localhost when only the runner should reach it; the profile does not change authentication or tool permissions.
 
-Hosted overrides are omitted from config writes, so reading `/config` and PATCHing it back does not persist them. Disabling snapshots means revert/undo has no snapshots to restore; disabling LSP removes post-edit diagnostics. Well-known provider tokens are not exported.
+Hosted configuration is read-only through the API and configuration services; supply changes through operator-owned files or environment and restart the server. This prevents config round trips from copying operator credentials into the agent workspace. Disabling snapshots means revert/undo has no snapshots to restore; disabling LSP removes post-edit diagnostics. Well-known provider tokens are not exported.
 
 ### Tool subprocess environment
 

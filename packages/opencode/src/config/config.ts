@@ -958,11 +958,10 @@ export const layer = Layer.effect(
     // altimate_change end
 
     const update = Effect.fn("Config.update")(function* (config: Info) {
+      if (Hosted.enabled()) return yield* Effect.die(new Error("Hosted configuration is read-only"))
       const dir = yield* InstanceState.directory
       const file = path.join(dir, "config.json")
-      const existing = Hosted.enabled()
-        ? ConfigParse.schema(LocalInfo, ConfigParse.jsonc((yield* readConfigFile(file)) ?? "{}", file), file)
-        : yield* loadFile(file)
+      const existing = yield* loadFile(file)
       yield* fs
         .writeFileString(file, JSON.stringify(mergeDeep(writable(existing), writable(Hosted.writableConfig(config))), null, 2))
         .pipe(Effect.orDie)
@@ -979,6 +978,7 @@ export const layer = Layer.effect(
     })
 
     const updateGlobal = Effect.fn("Config.updateGlobal")(function* (config: Info) {
+      if (Hosted.enabled()) return yield* Effect.die(new Error("Hosted configuration is read-only"))
       const file = globalConfigFile()
       const before = (yield* readConfigFile(file)) ?? "{}"
       const patch = writableGlobal(Hosted.writableConfig(config))

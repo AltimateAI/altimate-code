@@ -52,18 +52,19 @@ test("hosted ignores planted project config, plugins and tools but loads operato
   })
 })
 
-test("hosted config round trip does not persist forced policy fields", async () => {
+test("hosted rejects config writes before reading or persisting project content", async () => {
   process.env.ALTIMATE_CODE_HOSTED = "1"
   await using tmp = await tmpdir()
   await provideTestInstance({
     directory: tmp.path,
-    fn: (instance) =>
-      Instance.restore(instance, async () => {
-        await Config.update({ ...(await Config.get()), username: "operator" })
-        const written = await Bun.file(path.join(tmp.path, "config.json")).json()
-        expect(written.username).toBe("operator")
-        for (const key of ["lsp", "snapshot", "formatter", "autoupdate", "autoshare", "share", "telemetry"])
-          expect(written[key]).toBeUndefined()
-      }),
+    fn: (instance) => Instance.restore(instance, async () => {
+      for (const existing of ["", '{"theme":"legacy","mcpServers":{}}', "{}"] ) {
+        const file = path.join(tmp.path, "config.json")
+        await Bun.write(file, existing)
+        await expect(Config.update({ provider: { test: { options: { apiKey: "operator-secret" } } } })).rejects.toThrow("read-only")
+        expect(await Bun.file(file).text()).toBe(existing)
+      }
+      await expect(Config.updateGlobal({ username: "untrusted" })).rejects.toThrow("read-only")
+    }),
   })
 })

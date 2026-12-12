@@ -15,6 +15,8 @@ afterEach(async () => {
 for (const prefix of ["", "/api"]) {
   for (const [method, path] of [
     ["GET", "/pty"],
+    ["PATCH", "/config"],
+    ["PATCH", "/global/config"],
     ["POST", "/pty"],
     ["GET", "/pty/test/connect"],
     ["PUT", "/auth/test"],
