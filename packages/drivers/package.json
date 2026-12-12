@@ -10,6 +10,9 @@
   "files": [
     "src"
   ],
+  "dependencies": {
+    "@opencode-ai/core": "workspace:*"
+  },
   "devDependencies": {
     "@types/pg": "^8.15.0",
     "mongodb": "^6.0.0"

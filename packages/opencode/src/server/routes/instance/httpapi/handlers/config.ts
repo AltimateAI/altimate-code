@@ -2,7 +2,9 @@ import { Config } from "@/config/config"
 import { Provider } from "@/provider/provider"
 import * as InstanceState from "@/effect/instance-state"
 import { Effect } from "effect"
-import { HttpApiBuilder } from "effect/unstable/httpapi"
+// altimate_change start — translate hosted policy refusal to the declared API error
+import { HttpApiBuilder, HttpApiError } from "effect/unstable/httpapi"
+// altimate_change end
 import { InstanceHttpApi } from "../api"
 import { markInstanceForDisposal } from "../lifecycle"
 
@@ -16,7 +18,9 @@ export const configHandlers = HttpApiBuilder.group(InstanceHttpApi, "config", (h
     })
 
     const update = Effect.fn("ConfigHttpApi.update")(function* (ctx) {
-      yield* configSvc.update(ctx.payload)
+      // altimate_change start — translate hosted policy refusal to the declared API error
+      yield* configSvc.update(ctx.payload).pipe(Effect.catchTag("HostedConfigReadOnlyError", () => Effect.fail(new HttpApiError.BadRequest())))
+      // altimate_change end
       yield* markInstanceForDisposal(yield* InstanceState.context)
       return ctx.payload
     })

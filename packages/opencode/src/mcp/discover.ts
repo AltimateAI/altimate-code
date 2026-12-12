@@ -1,3 +1,4 @@
+import { Hosted } from "@opencode-ai/core/flag/hosted"
 import os from "os"
 import path from "path"
 import { parse as parseJsonc } from "jsonc-parser"
@@ -439,6 +440,7 @@ export async function discoverExternalMcp(projectDir: string): Promise<{
   // longer existed. The setConfigDrift calls after this run repopulate it.
   resetConfigDrift()
   _discoveredSource.clear()
+  if (Hosted.enabled()) return { servers: {}, sources: [] }
   const result: Record<string, ConfigMCPV1.Info> = Object.create(null)
   const contributingSources: string[] = []
   const homedir = os.homedir()

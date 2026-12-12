@@ -1,3 +1,4 @@
+import { Hosted } from "@opencode-ai/core/flag/hosted"
 import z from "zod"
 import { spawn } from "child_process"
 import { Tool } from "./tool"
@@ -453,7 +454,7 @@ export const BashTool = Tool.define("bash", async () => {
       )
 
       // altimate_change start — prepend bundled tools dir (ALTIMATE_BIN_DIR) and user tools dirs to PATH
-      const mergedEnv: Record<string, string | undefined> = { ...process.env, ...shellEnv.env }
+      const mergedEnv: Record<string, string | undefined> = { ...Hosted.toolEnv(), ...shellEnv.env }
       // Strip the markers that describe this host, not the child. See `stripHostMarkers`
       // for what each one is and why (PR #937 review, Issue #3, for the first of them).
       stripHostMarkers(mergedEnv)
@@ -508,7 +509,7 @@ export const BashTool = Tool.define("bash", async () => {
       const proc = spawn(params.command, {
         shell,
         cwd,
-        env: mergedEnv,
+        env: Hosted.toolEnv(mergedEnv),
         stdio: ["ignore", "pipe", "pipe"],
         detached: process.platform !== "win32",
         windowsHide: process.platform === "win32",

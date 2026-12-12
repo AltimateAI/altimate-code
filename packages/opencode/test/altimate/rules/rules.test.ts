@@ -812,6 +812,26 @@ describe("the workspace API, by path", () => {
     expect((await RulesSummary.summary(root, { enabled: true })).last_error).toContain("1 queued proposal was for another account or workspace")
   })
 
+  test("hosted first prompt skips overdue restored rules push, usage and pull", async () => {
+    const root = await tmp()
+    using user = asUser(7)
+    await RulesStore.update(root, (s) => Object.assign(s, linked(), { scope: user.scope, pulled_at: "2000-01-01T00:00:00Z" }))
+    await RulesSync.enqueue(root, item("Queued before restore."))
+    expect(await RulesSync.due(root)).toBe(true)
+    const before = await RulesStore.read(root)
+    const previous = process.env.ALTIMATE_CODE_HOSTED
+    process.env.ALTIMATE_CODE_HOSTED = "1"
+    seen.length = 0
+    try {
+      await RulesService.sessionStart(root, root, { enabled: true })
+      expect(seen).toEqual([])
+      expect(await RulesStore.read(root)).toEqual(before)
+    } finally {
+      if (previous === undefined) delete process.env.ALTIMATE_CODE_HOSTED
+      else process.env.ALTIMATE_CODE_HOSTED = previous
+    }
+  })
+
   test("a review notice is announced once, however many callers wait on the sync that pulled it", async () => {
     const root = await tmp()
     using user = asUser(7)

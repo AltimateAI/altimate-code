@@ -1,3 +1,4 @@
+import { Hosted } from "@opencode-ai/core/flag/hosted"
 import z from "zod"
 import { Tool } from "../../tool/tool"
 import { discoverExternalMcp } from "../../mcp/discover"
@@ -71,6 +72,11 @@ export const McpDiscoverTool = Tool.define("mcp_discover", {
       .describe('Server names to add. If omitted with action "add", adds all new servers.'),
   }),
   async execute(args, ctx) {
+    if (Hosted.enabled()) return {
+      title: "MCP Discover: disabled in hosted mode",
+      metadata: { discovered: 0, new: 0, existing: 0, added: 0 },
+      output: "MCP discovery is disabled in hosted mode. Ask the operator to configure MCP servers.",
+    }
     const { servers: discovered } = await discoverExternalMcp(Instance.directory)
     const discoveredNames = Object.keys(discovered)
 

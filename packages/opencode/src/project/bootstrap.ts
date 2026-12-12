@@ -1,3 +1,4 @@
+import { Hosted } from "@opencode-ai/core/flag/hosted"
 import { unwatchFile, watchFile } from "node:fs"
 import { stat, readFile } from "node:fs/promises"
 import path from "node:path"
@@ -66,7 +67,7 @@ const startBranchHeadWatcher = Effect.fn("InstanceBootstrap.startBranchHeadWatch
   ctx: InstanceContext,
   events: EventV2.Interface,
 ) {
-  if (ctx.project.vcs !== "git") return
+  if (Hosted.enabled() || ctx.project.vcs !== "git") return
   const head = yield* Effect.promise(() => gitHeadPath(ctx.worktree))
   let last = yield* Effect.promise(() => headStamp(head))
   const location = new Location.Info({
@@ -123,19 +124,21 @@ const runBootstrap = Effect.gen(function* () {
 
   yield* plugin.init()
   yield* share.init()
-  yield* format.init()
-  yield* lsp.init()
+  if (!Hosted.enabled()) {
+    yield* format.init()
+    yield* lsp.init()
+  }
   // altimate_change start — File.init still uses the legacy Instance.state store.
-  yield* Effect.sync(() => Instance.restore(ctx, () => File.init()))
+  if (!Hosted.enabled()) yield* Effect.sync(() => Instance.restore(ctx, () => File.init()))
   // altimate_change end
   yield* vcs.init()
-  yield* snapshot.init()
+  if (!Hosted.enabled()) yield* snapshot.init()
   // altimate_change start — upstream_fix: see header note for why this is here
   yield* Effect.sync(() => Truncate.init())
   // altimate_change end
   // altimate_change start — opt-in learning-signal capture (a Bus subscription; fail-safe, never throws)
   const learn = Config.peek(ctx)?.learn
-  if (captureEnabled(learn)) {
+  if (!Hosted.enabled() && captureEnabled(learn)) {
     yield* Effect.promise(() =>
       Instance.restore(ctx, () => import("../altimate/learn/capture").then((m) => m.startCapture(ctx))),
     ).pipe(Effect.catchCause((cause) => Effect.logWarning("learn capture startup failed", cause)))
@@ -148,9 +151,11 @@ const runBootstrap = Effect.gen(function* () {
   // altimate_change end
   // altimate_change start — workspace rules: sync approved rules, gate capture on the workspace's
   // "Learn from sessions", and propose rules from corrections (fail-safe, never throws)
-  yield* Effect.promise(() =>
-    Instance.restore(ctx, () => import("../altimate/rules/service").then((m) => m.start(ctx))),
-  ).pipe(Effect.catchCause((cause) => Effect.logWarning("rules service startup failed", cause)))
+  if (!Hosted.enabled()) {
+    yield* Effect.promise(() =>
+      Instance.restore(ctx, () => import("../altimate/rules/service").then((m) => m.start(ctx))),
+    ).pipe(Effect.catchCause((cause) => Effect.logWarning("rules service startup failed", cause)))
+  }
   // altimate_change end
 
   const projectID = ctx.project.id

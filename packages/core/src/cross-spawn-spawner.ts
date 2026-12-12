@@ -1,3 +1,6 @@
+// altimate_change start — hosted process policy
+import { Hosted } from "./flag/hosted"
+// altimate_change end
 import type * as Arr from "effect/Array"
 import { NodeFileSystem, NodeSink, NodeStream } from "@effect/platform-node"
 import * as NodePath from "@effect/platform-node/NodePath"
@@ -106,8 +109,12 @@ export const make = Effect.gen(function* () {
     return path.resolve(opts.cwd)
   })
 
-  const env = (opts: ChildProcess.CommandOptions) =>
-    opts.extendEnv ? { ...globalThis.process.env, ...opts.env } : opts.env
+  const env = (opts: ChildProcess.CommandOptions) => {
+    // altimate_change start — filter inherited process environment
+    const resolved = opts.extendEnv ? { ...Hosted.toolEnv(), ...opts.env } : opts.env
+    return Hosted.enabled() ? (resolved ?? Hosted.toolEnv()) : resolved
+    // altimate_change end
+  }
 
   const input = (x: ChildProcess.CommandInput | undefined): NodeChildProcess.IOType | undefined =>
     Stream.isStream(x) ? "pipe" : x

@@ -51,3 +51,26 @@ describe("BunProc registry configuration", () => {
     }
   })
 })
+
+ test("hosted Bun self-spawn retains dispatch without inherited or caller secrets", async () => {
+  const { BunProc } = await import("../src/bun")
+  const previous = process.env.ALTIMATE_CODE_HOSTED
+  const secret = process.env.R4_SECRET
+  process.env.ALTIMATE_CODE_HOSTED = "1"
+  process.env.R4_SECRET = "parent-secret"
+  try {
+    const result = await BunProc.run(["-e", "console.log(JSON.stringify(process.env))"], {
+      env: { CALLER_TOKEN: "caller-secret" },
+    })
+    const env = JSON.parse(result.stdout.toString())
+    expect(env.BUN_BE_BUN).toBe("1")
+    expect(env.ALTIMATE_CODE_HOSTED).toBe("1")
+    expect(env.R4_SECRET).toBeUndefined()
+    expect(env.CALLER_TOKEN).toBeUndefined()
+  } finally {
+    if (previous === undefined) delete process.env.ALTIMATE_CODE_HOSTED
+    else process.env.ALTIMATE_CODE_HOSTED = previous
+    if (secret === undefined) delete process.env.R4_SECRET
+    else process.env.R4_SECRET = secret
+  }
+})

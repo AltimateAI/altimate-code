@@ -1,3 +1,4 @@
+import { Hosted } from "@opencode-ai/core/flag/hosted"
 import path from "path"
 import { Token } from "@/util/token"
 import { existsSync, readFileSync, statSync } from "node:fs"
@@ -4493,11 +4494,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
       detached: process.platform !== "win32",
       windowsHide: process.platform === "win32",
       stdio: ["ignore", "pipe", "pipe"],
-      env: {
-        ...process.env,
-        ...shellEnv.env,
-        TERM: "dumb",
-      },
+      env: Hosted.toolEnv({ ...Hosted.toolEnv(), ...shellEnv.env, TERM: "dumb" }),
     })
 
     let output = ""
@@ -4839,6 +4836,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
         shell.map(async ([, cmd]) => {
           try {
             const proc = Bun.spawn([sh, ...Shell.args(sh, cmd, Instance.directory)], {
+              env: Hosted.toolEnv(),
               // altimate_change start — upstream_fix: non-bash command-template shells need an explicit cwd.
               cwd: Instance.directory,
               // altimate_change end

@@ -6,6 +6,7 @@ import { tmpdir } from "node:os"
 import path from "node:path"
 import {
   socketName,
+  daemonEnv,
   socketPath,
   runViaDaemon,
   selfCommand,
@@ -565,4 +566,68 @@ describe("runViaDaemon", () => {
     cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())))
     await expect(runViaDaemon(dir, "1", { id: "1", name: "t" }, { file, spawn: () => {} })).rejects.toThrow()
   })
+})
+
+test("hosted daemon preserves socket identity and explicit connection settings", () => {
+  const previous = process.env.ALTIMATE_CODE_HOSTED
+  process.env.ALTIMATE_CODE_HOSTED = "1"
+  try {
+    const source = {
+      VIRTUAL_ENV: "/tmp/project-venv",
+      CONDA_PREFIX: "/tmp/conda",
+      ALTIMATE_CODE_CONN_TEST: "configured-connection",
+      ALTIMATE_DISABLE_SCHEMA_VALUES: "1",
+      ALTIMATE_INTEGRATIONS: "test",
+      ALTIMATE_DISABLE_WORKSPACE: "1",
+      OPENCODE_SERVER_PASSWORD: "server-secret",
+      OPENAI_API_KEY: "provider-secret",
+    }
+    const env = daemonEnv(source)
+    expect(socketName("/tmp/project", "1", undefined, undefined, env))
+      .toBe(socketName("/tmp/project", "1", undefined, undefined, source))
+    expect(env.ALTIMATE_CODE_CONN_TEST).toBe(source.ALTIMATE_CODE_CONN_TEST)
+    expect(env.ALTIMATE_CODE_HOSTED).toBe("1")
+    expect(env.OPENCODE_SERVER_PASSWORD).toBeUndefined()
+    expect(env.OPENAI_API_KEY).toBeUndefined()
+  } finally {
+    if (previous === undefined) delete process.env.ALTIMATE_CODE_HOSTED
+    else process.env.ALTIMATE_CODE_HOSTED = previous
+  }
+})
+
+test("hosted daemon forwards the operator tool opt-in policy to grandchildren", async () => {
+  const previous = { hosted: process.env.ALTIMATE_CODE_HOSTED, policy: process.env.ALTIMATE_CODE_HOSTED_TOOL_ENV }
+  process.env.ALTIMATE_CODE_HOSTED = "1"
+  process.env.ALTIMATE_CODE_HOSTED_TOOL_ENV = "BUILD_REGION,OPENAI_API_KEY"
+  try {
+    const env = daemonEnv({ ...process.env, BUILD_REGION: "test-region", OPENAI_API_KEY: "secret" })
+    const child = Bun.spawn([process.execPath, "-e", 'import { Hosted } from "@opencode-ai/core/flag/hosted"; console.log(JSON.stringify(Hosted.toolEnv()))'], {
+      cwd: import.meta.dir, env, stdout: "pipe", stderr: "pipe",
+    })
+    const result = await childJson(child)
+    expect(result.BUILD_REGION).toBe("test-region")
+    expect(result.OPENAI_API_KEY).toBeUndefined()
+  } finally {
+    for (const [key, value] of [["ALTIMATE_CODE_HOSTED", previous.hosted], ["ALTIMATE_CODE_HOSTED_TOOL_ENV", previous.policy]]) {
+      if (value === undefined) delete process.env[key!]
+      else process.env[key!] = value
+    }
+  }
+})
+
+async function childJson(child: { exited: Promise<number>; stdout: ReadableStream; stderr: ReadableStream }) {
+  const [code, stdout, stderr] = await Promise.all([
+    child.exited,
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+  ])
+  expect(code, stderr).toBe(0)
+  return JSON.parse(stdout)
+}
+
+test("daemon child failure reports stderr before parsing invalid JSON", async () => {
+  const child = Bun.spawn([process.execPath, "-e", 'console.error("child diagnostic sentinel"); process.exit(7)'], {
+    stdout: "pipe", stderr: "pipe",
+  })
+  await expect(childJson(child)).rejects.toThrow("child diagnostic sentinel")
 })

@@ -1,3 +1,4 @@
+import { Hosted } from "@opencode-ai/core/flag/hosted"
 import { BusEvent } from "@/bus/bus-event"
 import { Bus } from "@/bus"
 import { Log } from "../util/log"
@@ -258,6 +259,10 @@ export namespace Server {
 
   export const createApp = (opts: { cors?: string[] }): Hono => {
     const app = new Hono()
+    app.use("*", async (c, next) => {
+      if (Hosted.blocks(c.req.method, c.req.path)) return c.notFound()
+      return next()
+    })
     // altimate_change start — upstream_fix: forward shipped non-/api HttpApi routes used by the TUI
     const forwardHttpApiBridge = async (c: { req: { raw: Request } }) => {
       const bridge = await httpApiBridge()
@@ -1815,6 +1820,7 @@ export namespace Server {
       })
       // altimate_change end
       .all("/*", async (c) => {
+        if (Hosted.enabled()) return c.notFound()
         const path = c.req.path
 
         const response = await proxy(`https://app.altimate.ai${path}`, {
@@ -1876,6 +1882,7 @@ export namespace Server {
     if (!server) throw new Error(`Failed to start server on port ${opts.port}`)
 
     const shouldPublishMDNS =
+      !Hosted.enabled() &&
       opts.mdns &&
       server.port &&
       opts.hostname !== "127.0.0.1" &&
@@ -1884,7 +1891,9 @@ export namespace Server {
     if (shouldPublishMDNS) {
       MDNS.publish(server.port!, opts.mdnsDomain)
     } else if (opts.mdns) {
-      log.warn("mDNS enabled but hostname is loopback; skipping mDNS publish")
+      log.warn(Hosted.enabled()
+        ? "hosted mode disables mDNS; skipping mDNS publish"
+        : "mDNS enabled but hostname is loopback; skipping mDNS publish")
     }
 
     const originalStop = server.stop.bind(server)

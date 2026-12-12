@@ -126,6 +126,26 @@ const initialState: MockState = {
 }
 
 describe("ModelsDev Service", () => {
+  it.live("hosted core catalog never fetches on cold load or forced refresh", () =>
+    Effect.gen(function* () {
+      const previous = process.env.ALTIMATE_CODE_HOSTED
+      process.env.ALTIMATE_CODE_HOSTED = "1"
+      Flag.OPENCODE_DISABLE_MODELS_FETCH = false
+      yield* Effect.addFinalizer(() => Effect.sync(() => {
+        if (previous === undefined) delete process.env.ALTIMATE_CODE_HOSTED
+        else process.env.ALTIMATE_CODE_HOSTED = previous
+        Flag.OPENCODE_DISABLE_MODELS_FETCH = true
+      }))
+      const state = yield* Ref.make(initialState)
+      yield* provided(state, Effect.gen(function* () {
+        const service = yield* ModelsDev.Service
+        expect(yield* service.get()).toEqual({})
+        yield* service.refresh(true)
+        expect((yield* Ref.get(state)).calls).toEqual([])
+      }))
+    }),
+  )
+
   it.live("get() returns providers from disk when cache file exists", () =>
     Effect.gen(function* () {
       yield* writeCache(fixture)

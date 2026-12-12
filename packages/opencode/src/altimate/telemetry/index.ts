@@ -1,3 +1,4 @@
+import { Hosted } from "@opencode-ai/core/flag/hosted"
 import { Config } from "@/config/config"
 import { Flag } from "@/flag/flag"
 import { InstallationVersion } from "@opencode-ai/core/installation/version"
@@ -2615,6 +2616,10 @@ export namespace Telemetry {
 
   async function doInit() {
     try {
+      if (Hosted.enabled()) {
+        buffer = []
+        return
+      }
       // altimate_change — accept "true"/"TRUE"/"1" (case-insensitive) via truthyEnv,
       // and honor the OPENCODE_DISABLE_TELEMETRY fallback promised by v0.9.4's CHANGELOG
       // (previously only wired in test fixtures, silent no-op in product).
@@ -2709,7 +2714,7 @@ export namespace Telemetry {
       initDone = true
       // altimate_change start — the stall watcher also writes each stall to opencode.log, which `debug bundle`
       // reads, so it runs whether or not telemetry is on; with telemetry off its events are dropped by `track`.
-      startLoopMonitor()
+      if (!Hosted.enabled()) startLoopMonitor()
       // altimate_change end
     }
   }

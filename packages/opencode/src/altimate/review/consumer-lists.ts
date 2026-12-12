@@ -1,3 +1,4 @@
+import { Hosted } from "@opencode-ai/core/flag/hosted"
 import { execFile } from "node:child_process"
 import { lstatSync } from "node:fs"
 import path from "node:path"
@@ -247,7 +248,7 @@ function globMatcher(files: string): (path: string) => boolean {
  *  160000) is not a file of this repository and cannot be read as one. */
 async function listBlobs(gitRoot: string, head?: string): Promise<string[]> {
   const args = head ? ["ls-tree", "-r", "-z", head] : ["ls-files", "-z", "-s"]
-  const { stdout } = await exec("git", args, { cwd: gitRoot, maxBuffer: 64 * 1024 * 1024 })
+  const { stdout } = await exec("git", args, { cwd: gitRoot, maxBuffer: 64 * 1024 * 1024, env: Hosted.toolEnv() })
   const out: string[] = []
   for (const entry of stdout.split("\0")) {
     const tab = entry.indexOf("\t")

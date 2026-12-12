@@ -1,3 +1,4 @@
+import { Hosted } from "@opencode-ai/core/flag/hosted"
 /**
  * Supervised helper process that owns one local database handle, so a runaway
  * query can be stopped for certain.
@@ -188,7 +189,11 @@ function ensureChildScript(source: string): { dir: string; file: string } {
  * `BUN_BE_BUN` makes a compiled executable act as plain bun.
  */
 export function buildHelperEnv(dir: string, parent: Record<string, string | undefined> = process.env, scratch = false): Record<string, string> {
+  parent = Hosted.toolEnv(parent)
   const env: Record<string, string> = {
+    ...Object.fromEntries(
+      Object.entries(Hosted.enabled() ? parent : {}).filter((entry): entry is [string, string] => entry[1] !== undefined),
+    ),
     PATH: parent["PATH"] ?? "",
     TMPDIR: dir,
     TMP: dir,
@@ -231,6 +236,15 @@ export function buildHelperEnv(dir: string, parent: Record<string, string | unde
     )
   }
   // altimate_change end
+  if (scratch) {
+    for (const name of Object.keys(env)) {
+      if (name.startsWith("AWS_")) delete env[name]
+    }
+    env["AWS_SHARED_CREDENTIALS_FILE"] = path.join(dir, ".aws", "credentials")
+    env["AWS_CONFIG_FILE"] = path.join(dir, ".aws", "config")
+    delete env["AZURE_CONFIG_DIR"]
+    delete env["CLOUDSDK_CONFIG"]
+  }
   return env
 }
 

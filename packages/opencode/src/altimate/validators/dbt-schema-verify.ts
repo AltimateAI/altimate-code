@@ -1,3 +1,4 @@
+import { Hosted } from "@opencode-ai/core/flag/hosted"
 // altimate_change start — dbt schema-verify validator (harness-side enforcement)
 /**
  * dbt schema-verify validator.
@@ -66,7 +67,7 @@ async function runSchemaVerify(model: string, cwd: string): Promise<SchemaVerify
   return new Promise((resolve) => {
     const child = spawn("altimate-dbt", ["schema-verify", "--model", model], {
       cwd,
-      env: process.env,
+      env: Hosted.toolEnv(),
       stdio: ["ignore", "pipe", "pipe"],
     })
     const timer = setTimeout(() => {

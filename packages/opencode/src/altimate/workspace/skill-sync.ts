@@ -1,3 +1,4 @@
+import { Hosted } from "@opencode-ai/core/flag/hosted"
 // altimate_change - new file
 //
 // Mirror a bound workspace's custom skill bundles onto disk, where the existing
@@ -151,7 +152,7 @@ interface RemoteFile {
 }
 
 export function isEnabled(): boolean {
-  return !CoreFlag.ALTIMATE_DISABLE_WORKSPACE
+  return !Hosted.enabled() && !CoreFlag.ALTIMATE_DISABLE_WORKSPACE
 }
 
 function managedRoot(directory: string): string {

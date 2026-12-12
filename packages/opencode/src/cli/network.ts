@@ -1,3 +1,6 @@
+// altimate_change start — hosted mDNS cannot broaden the bind address
+import { Hosted } from "@opencode-ai/core/flag/hosted"
+// altimate_change end
 import type { Argv, InferredOptionTypes } from "yargs"
 import { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 import type { Config } from "@/config/config"
@@ -52,7 +55,9 @@ export function resolveNetworkOptionsNoConfig(args: NetworkOptions, config?: Con
   const hostnameExplicitlySet = process.argv.includes("--hostname")
   const mdnsExplicitlySet = process.argv.includes("--mdns")
   const mdnsDomainExplicitlySet = process.argv.includes("--mdns-domain")
-  const mdns = mdnsExplicitlySet ? args.mdns : (config?.server?.mdns ?? args.mdns)
+  // altimate_change start — disable discovery before deriving its default hostname
+  const mdns = !Hosted.enabled() && (mdnsExplicitlySet ? args.mdns : (config?.server?.mdns ?? args.mdns))
+  // altimate_change end
   const mdnsDomain = mdnsDomainExplicitlySet ? args["mdns-domain"] : (config?.server?.mdnsDomain ?? args["mdns-domain"])
   const port = portExplicitlySet ? args.port : (config?.server?.port ?? args.port)
   const hostname = hostnameExplicitlySet
