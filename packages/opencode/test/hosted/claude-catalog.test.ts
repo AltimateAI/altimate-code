@@ -14,7 +14,7 @@ for (const hosted of [false, true]) {
     const env = spyOn(ClaudeIO.real, "env").mockReturnValue({ ANTHROPIC_BASE_URL: "https://ambient.example" })
     const which = spyOn(ClaudeIO.real, "which").mockReturnValue("/fake/claude")
     const probe = spyOn(ClaudeProbe, "run").mockReturnValue(Effect.succeed({ version: "2.1.322", account: {}, models: [] }))
-    const catalog = spyOn(ClaudeAgentCatalog, "update").mockResolvedValue(undefined)
+    const catalog = spyOn(ClaudeAgentCatalog, "update").mockResolvedValue(true)
     yield* Effect.addFinalizer(() => Effect.sync(() => {
       for (const spy of [env, which, probe, catalog]) spy.mockRestore()
       if (previous === undefined) delete process.env.ALTIMATE_CODE_HOSTED
