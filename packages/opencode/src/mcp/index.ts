@@ -1,4 +1,6 @@
+// altimate_change start — hosted process policy
 import { Hosted } from "@opencode-ai/core/flag/hosted"
+// altimate_change end
 import path from "node:path"
 import { pathToFileURL } from "node:url"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
@@ -11,8 +13,9 @@ import { makeRuntime } from "@/effect/run-service"
 import { Client, type ClientOptions } from "@modelcontextprotocol/sdk/client/index.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
 import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js"
-// altimate_change — mask SDK default inheritance before applying hosted policy
+// altimate_change start — mask SDK default inheritance before applying hosted policy
 import { getDefaultEnvironment, StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
+// altimate_change end
 import { UnauthorizedError } from "@modelcontextprotocol/sdk/client/auth.js"
 import {
   ListRootsRequestSchema,

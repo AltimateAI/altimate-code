@@ -1,4 +1,6 @@
+// altimate_change start — hosted process policy
 import { Hosted } from "@opencode-ai/core/flag/hosted"
+// altimate_change end
 import { type ChildProcess } from "child_process"
 import type { Stream } from "node:stream"
 import launch from "cross-spawn"
@@ -64,7 +66,9 @@ export function spawn(cmd: string[], opts: Options = {}): Child {
   const proc = launch(cmd[0], cmd.slice(1), {
     cwd: opts.cwd,
     shell: opts.shell,
+    // altimate_change start — filter inherited environment before trusted overrides
     env: opts.env === null ? {} : Hosted.enabled() || opts.env ? { ...Hosted.toolEnv(), ...opts.env } : undefined,
+    // altimate_change end
     stdio: [opts.stdin ?? "ignore", opts.stdout ?? "ignore", opts.stderr ?? "ignore"],
     windowsHide: process.platform === "win32",
   })
