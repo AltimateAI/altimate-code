@@ -490,6 +490,8 @@ describe("Dippr apps client", () => {
     expect(err).toBeInstanceOf(Error)
     expect(err.message).toContain(`Could not connect to Dippr at http://127.0.0.1:${port} (DIPPR_MCP_URL)`)
     expect(err.message).toContain("NODE_EXTRA_CA_CERTS")
+    // The runtime reason keeps its own sentence end; no "?." or ".." where the hint is appended.
+    expect(err.message).not.toMatch(/[.?!]\. Check your network/)
     expect(err.message).not.toContain(KEY)
   })
 

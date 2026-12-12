@@ -374,9 +374,11 @@ export class AppsClient {
           `Your Dippr sign-in has expired. Run \`altimate-code mcp auth ${cfg.signIn.server}\` to sign in again.`,
         )
       // A bare "fetch failed" names neither Dippr nor the URL; say where the connection went and what to check.
-      const reason = e instanceof Error ? e.message : String(e)
+      const reason = (e instanceof Error ? e.message : String(e)).trim()
+      // Runtime messages may already end a sentence ("…access the url?"); add a full stop only when they don't.
+      const sentence = /[.?!]$/.test(reason) ? reason : `${reason}.`
       throw new Error(
-        `Could not connect to Dippr at ${url.origin} (${cfg.source}): ${reason}. ` +
+        `Could not connect to Dippr at ${url.origin} (${cfg.source}): ${sentence} ` +
           "Check your network and the MCP URL; behind a proxy that inspects HTTPS, set NODE_EXTRA_CA_CERTS to its CA certificate.",
         { cause: e },
       )
