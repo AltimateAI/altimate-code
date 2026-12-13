@@ -3720,3 +3720,42 @@ noLLMServer.instance(
   30_000,
 )
 // altimate_change end
+
+it.instance("hosted first prompt does not start overdue workspace rules sync", () =>
+  Effect.gen(function* () {
+    const { RulesStore } = yield* Effect.promise(() => import("../../src/altimate/rules/store"))
+    const { RulesSync } = yield* Effect.promise(() => import("../../src/altimate/rules/sync"))
+    const { RulesService } = yield* Effect.promise(() => import("../../src/altimate/rules/service"))
+    const { WorkspaceApi } = yield* Effect.promise(() => import("../../src/altimate/workspace/api-client"))
+    const { directory } = yield* TestInstance
+    const llm = yield* TestLLMServer
+    const names = ["ALTIMATE_CODE_HOSTED", "OPENCODE_CONFIG_CONTENT", "ALTIMATE_DISABLE_WORKSPACE"]
+    const previous = Object.fromEntries(names.map((name) => [name, process.env[name]]))
+    process.env.ALTIMATE_CODE_HOSTED = "1"
+    process.env.ALTIMATE_DISABLE_WORKSPACE = "0"
+    process.env.OPENCODE_CONFIG_CONTENT = JSON.stringify({ ...providerCfg(llm.url), learn: { enabled: true } })
+    const credentials = spyOn(WorkspaceApi, "captureCredentials").mockResolvedValue(null)
+    const start = spyOn(RulesService, "sessionStart")
+    yield* Effect.addFinalizer(() => Effect.sync(() => {
+      credentials.mockRestore()
+      start.mockRestore()
+      for (const [name, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[name]
+        else process.env[name] = value
+      }
+    }))
+    yield* Effect.promise(() => RulesStore.update(directory, (state) => {
+      state.scope = { apiUrl: "https://workspace.example", tenant: "test", account: "user:1", datamateId: 1, repoRemote: "https://github.com/example/project" }
+      state.pulled_at = "2000-01-01T00:00:00Z"
+    }))
+    expect(yield* Effect.promise(() => RulesSync.due(directory))).toBe(true)
+    const { prompt, chat } = yield* boot()
+    yield* llm.text("done")
+    yield* prompt.prompt({
+      sessionID: chat.id, agent: "build", model: promptRef,
+      parts: [{ type: "text", text: "Hello" }],
+    })
+    expect(start).toHaveBeenCalledTimes(1)
+    expect(credentials).not.toHaveBeenCalled()
+  }),
+)

@@ -1,3 +1,4 @@
+import { Hosted } from "@opencode-ai/core/flag/hosted"
 import { Global } from "../global"
 import { Log } from "../util/log"
 import path from "path"
@@ -126,7 +127,7 @@ export namespace ModelsDev {
       .then((m) => m.snapshot as Record<string, unknown>)
       .catch(() => undefined)
     if (snapshot) return snapshot
-    if (Flag.OPENCODE_DISABLE_MODELS_FETCH) return {}
+    if (Hosted.enabled() || Flag.OPENCODE_DISABLE_MODELS_FETCH) return {}
     return Flock.withLock(`models-dev:${filepath}`, async () => {
       const cachedUnderLock: unknown = await Filesystem.readJson(Flag.OPENCODE_MODELS_PATH ?? filepath).catch(() => {})
       if (isCatalog(cachedUnderLock)) return cachedUnderLock
@@ -164,6 +165,7 @@ export namespace ModelsDev {
   }
 
   export async function refresh(force = false) {
+    if (Hosted.enabled()) return
     if (skip(force)) return ModelsDev.Data.reset()
     await Flock.withLock(`models-dev:${filepath}`, async () => {
       if (skip(force)) return ModelsDev.Data.reset()
@@ -188,7 +190,7 @@ export namespace ModelsDev {
   }
 }
 
-if (!Flag.OPENCODE_DISABLE_MODELS_FETCH && !process.argv.includes("--get-yargs-completions")) {
+if (!Hosted.enabled() && !Flag.OPENCODE_DISABLE_MODELS_FETCH && !process.argv.includes("--get-yargs-completions")) {
   // altimate_change start — #1052 D14: drop the eager import-time ModelsDev.refresh().
   //
   // The previous `setTimeout(() => ModelsDev.refresh(), 0)` fired a fetch to

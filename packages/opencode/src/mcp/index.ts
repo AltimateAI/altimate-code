@@ -1,3 +1,6 @@
+// altimate_change start — hosted process policy
+import { Hosted } from "@opencode-ai/core/flag/hosted"
+// altimate_change end
 import path from "node:path"
 import { pathToFileURL } from "node:url"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
@@ -10,7 +13,9 @@ import { makeRuntime } from "@/effect/run-service"
 import { Client, type ClientOptions } from "@modelcontextprotocol/sdk/client/index.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
 import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js"
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
+// altimate_change start — mask SDK default inheritance before applying hosted policy
+import { getDefaultEnvironment, StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
+// altimate_change end
 import { UnauthorizedError } from "@modelcontextprotocol/sdk/client/auth.js"
 import {
   ListRootsRequestSchema,
@@ -31,7 +36,9 @@ const execFileAsync = promisify(execFile)
 // altimate_change end
 import { withTimeout } from "@/util/timeout"
 import { FSUtil } from "@opencode-ai/core/fs-util"
-import { McpOAuthProvider, OAUTH_CALLBACK_PATH } from "./oauth-provider"
+// altimate_change start — `oauthConfigOf`: the shared projection of a configured `oauth` block
+import { McpOAuthProvider, OAUTH_CALLBACK_PATH, oauthConfigOf } from "./oauth-provider"
+// altimate_change end
 import { McpOAuthCallback } from "./oauth-callback"
 import { McpAuth } from "./auth"
 import { EventV2Bridge } from "@/event-v2-bridge"
@@ -462,20 +469,19 @@ export const layer = Layer.effect(
       const oauthDisabled =
         oauthExplicitlyDisabled || (!oauthExplicitlyConfigured && hasAuthorizationHeader(mergedHeaders))
       // altimate_change end
-      const oauthConfig = typeof mcp.oauth === "object" ? mcp.oauth : undefined
+      // altimate_change start — the shared projection of the configured `oauth` block (`oauthConfigOf`),
+      // which `apps` uses too, instead of a field-by-field copy here
+      const oauthConfig = oauthConfigOf(mcp.oauth)
+      // altimate_change end
       let authProvider: McpOAuthProvider | undefined
 
       if (!oauthDisabled) {
         authProvider = new McpOAuthProvider(
           key,
           mcp.url,
-          {
-            clientId: oauthConfig?.clientId,
-            clientSecret: oauthConfig?.clientSecret,
-            scope: oauthConfig?.scope,
-            callbackPort: oauthConfig?.callbackPort,
-            redirectUri: oauthConfig?.redirectUri,
-          },
+          // altimate_change start — see `oauthConfig` above
+          oauthConfig,
+          // altimate_change end
           {
             onRedirect: async () => {},
           },
@@ -605,7 +611,12 @@ export const layer = Layer.effect(
         args,
         cwd,
         env: {
-          ...process.env,
+          // altimate_change start — undefined overrides prevent SDK defaults restoring excluded values
+          ...(Hosted.enabled()
+            ? Object.fromEntries(Object.keys(getDefaultEnvironment()).map((key) => [key, undefined]))
+            : {}),
+          ...Hosted.toolEnv(),
+          // altimate_change end
           // altimate_change start — brand: BUN_BE_BUN for altimate/altimate-code self-spawn
           ...(cmd === "opencode" || cmd === "altimate" || cmd === "altimate-code" ? { BUN_BE_BUN: "1" } : {}),
           // altimate_change end

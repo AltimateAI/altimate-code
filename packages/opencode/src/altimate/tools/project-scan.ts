@@ -1,3 +1,4 @@
+import { Hosted } from "@opencode-ai/core/flag/hosted"
 import z from "zod"
 import { Tool } from "../../tool/tool"
 import { Dispatcher } from "../native"
@@ -98,6 +99,7 @@ export function safeSpawnSync(
 ): { exitCode: number; stdout: string; stderr: string } | null {
   try {
     const result = Bun.spawnSync(args, {
+      env: Hosted.toolEnv(),
       stdout: "pipe",
       stderr: "pipe",
       ...(opts?.timeout !== undefined && { timeout: opts.timeout }),

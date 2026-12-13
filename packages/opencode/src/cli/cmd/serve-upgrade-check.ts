@@ -1,3 +1,4 @@
+import { Hosted } from "@opencode-ai/core/flag/hosted"
 // altimate_change start — self-update trigger for headless serve
 import { Instance } from "../../project/instance"
 import { InstanceBootstrap } from "../../project/bootstrap"
@@ -52,6 +53,7 @@ const defaultDeps: StartupUpgradeDeps = {
  * `Error` objects so `Log` formats the message + `cause` chain.
  */
 export async function runStartupUpgradeCheck(deps: StartupUpgradeDeps = defaultDeps): Promise<void> {
+  if (Hosted.enabled()) return
   try {
     await deps.provide(process.cwd(), () =>
       deps.run().catch((err) => log.error("startup upgrade check failed", { error: err })),
@@ -63,6 +65,7 @@ export async function runStartupUpgradeCheck(deps: StartupUpgradeDeps = defaultD
 
 /** Schedules {@link runStartupUpgradeCheck} after a short settle delay; non-blocking. */
 export function scheduleStartupUpgradeCheck(): void {
+  if (Hosted.enabled()) return
   // Jitter the delay so a fleet of servers restarting in the same window (rolling
   // deploy, node drain, mass IDE update) doesn't stampede the unauthenticated
   // GitHub releases API (60 req/hr/IP) in the same instant. Spreads checks over

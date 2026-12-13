@@ -1,3 +1,4 @@
+import { Hosted } from "@opencode-ai/core/flag/hosted"
 // altimate_change - new file
 //
 // Ambient access and the single test seam. `syncInternals` stays ONE flat
@@ -65,7 +66,7 @@ export const syncInternals: {
 } = {}
 
 export function isEnabled(): boolean {
-  return !CoreFlag.ALTIMATE_DISABLE_WORKSPACE
+  return !Hosted.enabled() && !CoreFlag.ALTIMATE_DISABLE_WORKSPACE
 }
 
 /** Headless `run`: no TUI can render a toast, so refusals print one stderr

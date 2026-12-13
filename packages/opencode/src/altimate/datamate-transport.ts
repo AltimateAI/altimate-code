@@ -1,3 +1,4 @@
+import { Hosted } from "@opencode-ai/core/flag/hosted"
 import { readFile, realpath } from "fs/promises"
 import path from "path"
 import { parseTree, findNodeAtLocation, getNodeValue } from "jsonc-parser"
@@ -217,6 +218,7 @@ async function findAllMcpJsonFiles(projectRootDir: string): Promise<string[]> {
 export async function readDatamateTransportFromIde(
   projectRootDir: string,
 ): Promise<DatamateTransport | null> {
+  if (Hosted.enabled()) return null
   for (const mcpJsonPath of await findAllMcpJsonFiles(projectRootDir)) {
     const relPath = path.relative(projectRootDir, mcpJsonPath)
     try {
@@ -293,6 +295,7 @@ export async function syncDatamateUrlFromVscodeMcp(
   // Overridable for tests only — the real global config dir is a static xdg path.
   globalConfigDir: string = Global.Path.config,
 ): Promise<string[]> {
+  if (Hosted.enabled()) return []
   const updated: string[] = []
   try {
     // IDE discovery is scoped to the project root; the config heal walks from

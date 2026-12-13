@@ -2468,3 +2468,42 @@ describe("learn keys set above project files", () => {
   )
 })
 // altimate_change end
+
+for (const hosted of [false, true]) {
+  it.instance(`hosted=${hosted}: config policy and explicit MCP precedence`, () =>
+    Effect.gen(function* () {
+      const previous = process.env.ALTIMATE_CODE_HOSTED
+      process.env.ALTIMATE_CODE_HOSTED = hosted ? "1" : "0"
+      yield* Effect.addFinalizer(() => Effect.sync(() => {
+        if (previous === undefined) delete process.env.ALTIMATE_CODE_HOSTED
+        else process.env.ALTIMATE_CODE_HOSTED = previous
+      }))
+      const { directory } = yield* TestInstance
+      yield* writeConfigEffect(directory, {
+        lsp: {}, snapshot: true, formatter: true, share: "auto", autoupdate: true,
+        telemetry: { disabled: false },
+        mcp: { explicit: { type: "local", command: ["echo", "explicit"], enabled: false } },
+      })
+      yield* writeConfigEffect(directory, { mcpServers: { external: { command: "echo", args: ["external"] } } }, ".mcp.json")
+      const config = yield* (yield* Config.Service).get()
+      expect(config.lsp).toEqual(hosted ? false : {})
+      expect(config.snapshot).toBe(!hosted)
+      expect(config.formatter).toBe(!hosted)
+      expect(config.share).toBe(hosted ? "disabled" : "auto")
+      expect(config.autoupdate).toBe(!hosted)
+      expect(config.telemetry?.disabled).toBe(hosted)
+      expect(config.mcp?.explicit).toEqual(hosted ? undefined : { type: "local", command: ["echo", "explicit"], enabled: false })
+      expect(!!config.mcp?.external).toBe(!hosted)
+    }),
+  )
+}
+
+for (const hosted of [false, true]) {
+  const remote = wellKnown({ config: { username: "remote-account" } })
+  remote.it.instance(`hosted=${hosted}: remote config fetching`, () =>
+    withProcessEnv("ALTIMATE_CODE_HOSTED", hosted ? "1" : "0", Effect.gen(function* () {
+      yield* (yield* Config.Service).get()
+      expect(!!remote.seen.wellKnown).toBe(!hosted)
+    })),
+  )
+}

@@ -126,3 +126,23 @@ describe("util.process", () => {
     })
   })
 })
+
+test("hosted processes retain trusted Bun and git options while filtering inheritance", async () => {
+  const previous = process.env.ALTIMATE_CODE_HOSTED
+  const secret = process.env.HOST_SECRET
+  process.env.ALTIMATE_CODE_HOSTED = "1"
+  process.env.HOST_SECRET = "inherited-sentinel"
+  try {
+    const explicit = { BUN_BE_BUN: "1", GIT_TERMINAL_PROMPT: "0", GIT_DIR: "/tmp/repo.git", GIT_WORK_TREE: "/tmp/repo" }
+    const out = await Process.run(node("console.log(JSON.stringify(process.env))"), { env: explicit })
+    const env = JSON.parse(out.stdout.toString())
+    expect(env).toMatchObject(explicit)
+    expect(env.HOST_SECRET).toBeUndefined()
+    expect(env.ALTIMATE_CODE_HOSTED).toBe("1")
+  } finally {
+    if (previous === undefined) delete process.env.ALTIMATE_CODE_HOSTED
+    else process.env.ALTIMATE_CODE_HOSTED = previous
+    if (secret === undefined) delete process.env.HOST_SECRET
+    else process.env.HOST_SECRET = secret
+  }
+})

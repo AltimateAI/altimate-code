@@ -3,6 +3,9 @@ import { Context, Duration, Effect, Layer, Option, Schedule, Schema } from "effe
 import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/unstable/http"
 import { Global } from "./global"
 import { Flag } from "./flag/flag"
+// altimate_change start — hosted catalog reads must remain offline
+import { Hosted } from "./flag/hosted"
+// altimate_change end
 import { Flock } from "./util/flock"
 import { Hash } from "./util/hash"
 import { FSUtil } from "./fs-util"
@@ -259,7 +262,9 @@ export const layer = Layer.effect(
       if (fromDisk) return fromDisk
       const snapshot = yield* loadSnapshot
       if (snapshot) return snapshot
-      if (Flag.OPENCODE_DISABLE_MODELS_FETCH) return {}
+      // altimate_change start — hosted mode permits disk and bundled metadata only
+      if (Hosted.enabled() || Flag.OPENCODE_DISABLE_MODELS_FETCH) return {}
+      // altimate_change end
       // Flock is cross-process: concurrent opencode CLIs can race on this cache file.
       // altimate_change start — a failed first load serves an empty catalogue instead of dying
       // Plugin boot waits on this load, and agent state and every prompt wait on plugin boot, so
@@ -287,6 +292,9 @@ export const layer = Layer.effect(
     const get = (): Effect.Effect<Record<string, Provider>> => cachedGet
 
     const refresh = Effect.fn("ModelsDev.refresh")(function* (force = false) {
+      // altimate_change start — also gate explicit refreshes in hosted mode
+      if (Hosted.enabled()) return
+      // altimate_change end
       if (!force && (yield* fresh())) return
       yield* Effect.scoped(
         Effect.gen(function* () {
@@ -304,10 +312,13 @@ export const layer = Layer.effect(
       )
     })
 
-    if (!Flag.OPENCODE_DISABLE_MODELS_FETCH && !process.argv.includes("--get-yargs-completions")) {
+    // altimate_change start — do not start the hosted refresh fiber
+    if (!Hosted.enabled() && !Flag.OPENCODE_DISABLE_MODELS_FETCH && !process.argv.includes("--get-yargs-completions")) {
       // Schedule.spaced runs the effect once, then waits between completions.
       yield* Effect.forkScoped(refresh().pipe(Effect.repeat(Schedule.spaced("60 minutes")), Effect.ignore))
     }
+
+    // altimate_change end
 
     return Service.of({ get, refresh })
   }),

@@ -4,6 +4,7 @@ import { rm, stat } from "node:fs/promises"
 import { Global } from "../../global"
 import { Filesystem } from "../../util/filesystem"
 import { currentCredentials } from "./credentials-context"
+import { SIGN_IN_COMMAND } from "./sign-in"
 import {
   findGlobalConfigPaths,
   findProjectConfigPaths,
@@ -91,9 +92,10 @@ export namespace AltimateApi {
   }
 
   /** A `${env:NAME}` in the credentials file names a variable that isn't set. */
-  class MissingEnvVar extends Error {}
+  export class MissingEnvVar extends Error {}
 
-  function resolveEnvVars(obj: unknown): unknown {
+  /** Replaces each `${env:NAME}` in the strings of a parsed JSON value; throws MissingEnvVar for an unset one. */
+  export function resolveEnvVars(obj: unknown): unknown {
     if (typeof obj === "string") {
       return obj.replace(/\$\{env:([^}]+)\}/g, (_, envVar) => {
         const value = process.env[envVar]
@@ -110,7 +112,9 @@ export namespace AltimateApi {
   /** The credentials file is there but a required field is blank: signed out, not unreadable. */
   export class IncompleteCredentials extends Error {
     constructor(readonly fields: string[]) {
-      super(`Altimate sign-in is incomplete (${fields.join(", ")} must not be blank); sign in again`)
+      super(
+        `Altimate sign-in is incomplete (${fields.join(", ")} must not be blank); sign in again with \`${SIGN_IN_COMMAND}\``,
+      )
       this.name = "IncompleteCredentials"
     }
   }
