@@ -77,6 +77,8 @@ altimate-code tool daemon stop
 
 The tools that start the dbt adapter (`dbt_lineage`, `dbt_cte_profile`, `dbt_sql_graph`, `dbt_health`, `dbt_cost_estimate`, and `sql_execute` routed through dbt) have dbt write its artifacts to `<target-path>/.altimate-code/` rather than the project's own `target/` in the `core` and `corecommand` integration modes: a dbt command rewrites `manifest.json` with compiled SQL for only what it compiled, so the project's `target/manifest.json` is left as your own `dbt compile` wrote it. The `fusion` and `cloud` modes read `<project>/target` whatever dbt is told, so there dbt still writes to it.
 
+dbt Fusion leaves what fails to parse out of `manifest.json`. While the dbt adapter is running and its last parse had errors, answers of `dbt_lineage`, `impact_analysis` and `dbt_map_relations` that come from that parse's manifest start with a note naming the files that failed and their errors (the first 10, each cut at 500 characters). `--json` carries the same note as `partial_manifest` in `metadata`, and so do the structured results of `dbt_lineage` and `impact_analysis` over MCP, unless the result is so large that only its text report is sent. Read-only calls (without `--allow-write`) and plan-mode calls carry no note.
+
 The daemon listens on a local socket (a named pipe on Windows) under the Altimate Code state directory and removes it on exit.
 
 ## Claude Code routing

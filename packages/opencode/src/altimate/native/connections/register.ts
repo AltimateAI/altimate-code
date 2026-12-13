@@ -320,18 +320,24 @@ export async function dbtAdapterHasLineage(): Promise<boolean> {
 /**
  * The running dbt adapter's note when its last parse had errors and the manifest dbt wrote is missing
  * what failed to parse (dbt Fusion), or undefined. Asking starts nothing: with no adapter running there
- * is no parse to ask about.
+ * is no parse to ask about. For an answer read from a `manifest` file, only when it is the one the
+ * adapter's parses read: another in the same project (a deferral manifest, say) came from another parse.
  */
-export async function dbtPartialManifestNote(): Promise<
+export async function dbtPartialManifestNote(manifest?: string): Promise<
   { message: string; errors: { file_path: string; message: string }[]; omitted_errors?: number } | undefined
 > {
   const adapter = dbtAdapter
   if (!adapter) return undefined
   try {
+    if (manifest !== undefined) {
+      const { realpathSync } = await import("fs")
+      // path.relative ignores case on win32.
+      if (path.relative(realpathSync(adapter.getManifestPath()), realpathSync(manifest))) return undefined
+    }
     const { partialManifestNote } = await import("../../../../../dbt-tools/src/partial-manifest")
     return partialManifestNote(adapter, dbtProjectRoot ?? undefined)
   } catch {
-    // dbt-tools not available
+    // dbt-tools not available, or no such manifest
     return undefined
   }
 }

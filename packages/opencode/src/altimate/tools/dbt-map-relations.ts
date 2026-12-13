@@ -5,6 +5,7 @@ import { Tool } from "../../tool/tool"
 import { Dispatcher } from "../native"
 import { loadRawManifest, detectDialect } from "../native/dbt/helpers"
 import { projectRoot } from "../native/connections/registry"
+import { withPartialNote } from "./partial-manifest-note"
 
 export type RelationMatch = "exact" | "case_insensitive" | "partial" | "none"
 export type RelationKind = "model" | "snapshot" | "seed" | "source"
@@ -716,7 +717,7 @@ export const DbtMapRelationsTool = Tool.define("dbt_map_relations", {
       .optional()
       .describe("dbt project folder whose manifest to use, found as dbt finds it (DBT_TARGET_PATH, then target-path); ignored when manifest_path is given"),
   }),
-  async execute(args): Promise<{ title: string; metadata: MapRelationsMetadata; output: string }> {
+  async execute(args, ctx): Promise<{ title: string; metadata: MapRelationsMetadata; output: string }> {
     const fail = (msg: string) => ({
       title: "dbt Map Relations: ERROR",
       metadata: { success: false, error: msg, mappings: [] } as MapRelationsMetadata,
@@ -737,11 +738,11 @@ export const DbtMapRelationsTool = Tool.define("dbt_map_relations", {
         : []
       const mappings = mapRelations(tables, args.sql, manifestRelations(manifest, dialect), dialect)
       const count = (m: RelationMatch) => mappings.filter((r) => r.match === m).length
-      return {
+      return withPartialNote(ctx, manifestPath, {
         title: `dbt Map Relations: ${mappings.length} tables, ${count("none")} unmatched`,
         metadata: { success: true, dialect, manifest_path: manifestPath, mappings },
         output: formatMapping(mappings),
-      }
+      })
     } catch (e) {
       return fail(e instanceof Error ? e.message : String(e))
     }

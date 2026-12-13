@@ -2,11 +2,12 @@
 //
 // dbt_lineage's note when the running dbt adapter's last parse had errors (dbt Fusion writes a manifest
 // without what failed to parse): its answers and its failures lead with the note while the mark is set,
-// and drop it after a clean parse; a read-only call, a call with no adapter running and a manifest of
-// another project carry none. The adapter is replaced through `dbtAdapterInternals`; the mark is
+// and drop it after a clean parse; a read-only call, a call with no adapter running and a manifest the
+// adapter's parse didn't write carry none. impact_analysis and dbt_map_relations, which read the same
+// manifest, carry it by the same rules. The adapter is replaced through `dbtAdapterInternals`; the mark is
 // recorded on it through dbt-tools' own recorder, the one its adapter's parse event feeds.
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, spyOn, test } from "bun:test"
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { Effect } from "effect"
@@ -15,6 +16,8 @@ import { SessionID, MessageID } from "@/session/schema"
 import { Dispatcher } from "@/altimate/native"
 import { dbtAdapterInternals, getDbtAdapter, resetDbtAdapter } from "@/altimate/native/connections/register"
 import { DbtLineageTool, type ModelLineage } from "@/altimate/tools/dbt-lineage"
+import { DbtMapRelationsTool } from "@/altimate/tools/dbt-map-relations"
+import { ImpactAnalysisTool } from "@/altimate/tools/impact-analysis"
 import { structuredResult } from "@/altimate/mcp-server/server"
 import { recordPartialManifest } from "../../../dbt-tools/src/partial-manifest"
 import { initTool } from "./tool-fixture"
@@ -59,15 +62,16 @@ async function runningAdapter(partial: boolean, lineage?: () => Promise<unknown>
   dbtAdapterInternals.create = async () => ({
     isInitialized: () => true,
     dispose: async () => {},
+    getManifestPath: () => path.join(project, "target", "manifest.json"),
     ...(lineage ? { getModelLineage: lineage } : {}),
   })
   const adapter = await getDbtAdapter()
-  recordPartialManifest(
-    adapter,
-    (partial ? { partial: { errors: [{ filePath: path.join(project, "models", "customers.sql"), message: MISSING_REF }] } } : {}) as any,
-  )
+  recordPartialManifest(adapter, parse(partial))
   return adapter
 }
+
+const parse = (partial: boolean) =>
+  (partial ? { partial: { errors: [{ filePath: path.join(project, "models", "customers.sql"), message: MISSING_REF }] } } : {}) as any
 
 const lineage = async (args: Record<string, unknown>, context: Tool.Context = ctx) =>
   (await initTool(DbtLineageTool)).execute({ model: "customers", ...args }, context)
@@ -77,6 +81,9 @@ beforeAll(async () => {
   await writeFile(path.join(project, "dbt_project.yml"), "name: jaffle_shop\n")
   await mkdir(path.join(project, "target"))
   await writeFile(path.join(project, "target", "manifest.json"), "{}")
+  // A second manifest in the same project, as a deferral one kept in the repo is.
+  await mkdir(path.join(project, "state"))
+  await writeFile(path.join(project, "state", "manifest.json"), "{}")
   other = await mkdtemp(path.join(os.tmpdir(), "dbt-lineage-partial-other-"))
   await writeFile(path.join(other, "dbt_project.yml"), "name: other\n")
   await mkdir(path.join(other, "target"))
@@ -216,6 +223,50 @@ describe("dbt_lineage with the dbt adapter running", () => {
     }
   })
 
+  test("another manifest in the adapter's own project carries no note", async () => {
+    await runningAdapter(true)
+    const call = manifestOnly()
+    try {
+      const result = await lineage({ manifest_path: path.join(project, "state", "manifest.json") })
+      expect(result.output).not.toContain("missing parts")
+      expect(result.metadata.partial_manifest).toBeUndefined()
+    } finally {
+      call.mockRestore()
+    }
+  })
+
+  test("the adapter's own manifest carries the note through a link to it", async () => {
+    await runningAdapter(true)
+    const link = path.join(other, "linked")
+    await symlink(path.join(project, "target"), link, "junction")
+    const call = manifestOnly()
+    try {
+      const result = await lineage({ manifest_path: path.join(link, "manifest.json") })
+      expect(result.metadata.partial_manifest?.message).toBe(NOTE)
+    } finally {
+      call.mockRestore()
+      await rm(link)
+    }
+  })
+
+  test("a parse that ends while the manifest is read decides the note", async () => {
+    for (const partial of [true, false]) {
+      resetDbtAdapter()
+      const adapter = await runningAdapter(!partial)
+      const call = spyOn(Dispatcher, "call").mockImplementation((async () => {
+        recordPartialManifest(adapter, parse(partial))
+        return { model_name: "customers", raw_lineage: {}, confidence: "low", confidence_factors: [] }
+      }) as any)
+      try {
+        const result = await lineage({})
+        expect(result.metadata.partial_manifest?.message).toBe(partial ? NOTE : undefined)
+        expect(result.output.startsWith(NOTE)).toBe(partial)
+      } finally {
+        call.mockRestore()
+      }
+    }
+  })
+
   test("a read-only call carries no note", async () => {
     await runningAdapter(true)
     const call = manifestOnly()
@@ -249,6 +300,75 @@ describe("dbt_lineage with no dbt adapter running", () => {
   })
 })
 
+describe("the other tools that read the manifest", () => {
+  /** What each tool's dispatcher calls return: a one-model manifest, and the SQL's one table. */
+  const answers = () =>
+    spyOn(Dispatcher, "call").mockImplementation((async (method: string) => {
+      if (method === "dbt.manifest") {
+        return { models: [{ name: "orders", unique_id: "model.jaffle_shop.orders", depends_on: [] }], model_count: 1, tests: [] }
+      }
+      if (method === "altimate_core.metadata") return { success: true, data: { tables: ["raw.customers"] } }
+      throw new Error(`unexpected ${method}`)
+    }) as any)
+
+  const run = {
+    impact_analysis: async (manifest: string, context = ctx, model = "orders") =>
+      (await initTool(ImpactAnalysisTool)).execute({ model, change_type: "remove", manifest_path: manifest }, context),
+    dbt_map_relations: async (manifest: string, context = ctx) =>
+      (await initTool(DbtMapRelationsTool)).execute({ sql: "select * from raw.customers", dialect: "duckdb", manifest_path: manifest }, context),
+  }
+
+  for (const [name, call] of Object.entries(run)) {
+    test(`${name} carries the note only for the manifest the adapter's parse wrote`, async () => {
+      await runningAdapter(true)
+      const spy = answers()
+      try {
+        const own = path.join(project, "target", "manifest.json")
+        const noted = await call(own)
+        expect(noted.metadata.success).toBe(true)
+        expect(noted.output.startsWith(`${NOTE}\n`)).toBe(true)
+        expect(noted.metadata.partial_manifest?.errors).toEqual([{ file_path: "models/customers.sql", message: MISSING_REF }])
+        const bare = [
+          await call(path.join(project, "state", "manifest.json")),
+          await call(own, { ...ctx, extra: { forceReadOnly: true } }),
+          await call(own, { ...ctx, agent: "plan" }),
+        ]
+        for (const result of bare) {
+          expect(result.metadata.success).toBe(true)
+          expect(result.output).not.toContain("missing parts")
+          expect(result.metadata).not.toHaveProperty("partial_manifest")
+        }
+      } finally {
+        spy.mockRestore()
+      }
+    })
+  }
+
+  test("impact_analysis says why a model that failed to parse isn't found", async () => {
+    await runningAdapter(true)
+    const spy = answers()
+    try {
+      const result = await run.impact_analysis(path.join(project, "target", "manifest.json"), ctx, "customers")
+      expect(result.title).toBe("Impact: MODEL NOT FOUND")
+      expect(result.output.startsWith(`${NOTE}\n`)).toBe(true)
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  test("impact_analysis's structured result carries the note", async () => {
+    await runningAdapter(true)
+    const spy = answers()
+    try {
+      const result = await run.impact_analysis(path.join(project, "target", "manifest.json"))
+      const structured = structuredResult("impact_analysis", result.metadata, result.output)
+      expect(structured.partial_manifest).toMatchObject({ message: NOTE })
+    } finally {
+      spy.mockRestore()
+    }
+  })
+})
+
 describe("the MCP server's structured result", () => {
   test("carries the note", async () => {
     await runningAdapter(true)
@@ -271,5 +391,37 @@ describe("the MCP server's structured result", () => {
     expect(structured).toMatchObject(TRACE)
     expect(structured.partial_manifest).toEqual(result.metadata.partial_manifest)
     expect(String(structured.report).startsWith(NOTE)).toBe(true)
+  })
+
+  test("an impact_analysis result that fits once its column answer is dropped keeps the note", () => {
+    const partial_manifest = { message: NOTE, errors: [{ file_path: "models/customers.sql", message: MISSING_REF }] }
+    const metadata = { model: "orders", partial_manifest, column_answer: { text: "x".repeat(70_000) } }
+    const structured = structuredResult("impact_analysis", metadata, `${NOTE}\n\nreport`)
+    expect(structured).not.toHaveProperty("column_answer")
+    expect(structured.partial_manifest).toEqual(partial_manifest)
+  })
+
+  test("over the size cap, keeps the note in the report alone", async () => {
+    const text = "x".repeat(70_000)
+    await runningAdapter(true)
+    const call = spyOn(Dispatcher, "call").mockImplementation((async () => ({
+      model_name: "customers",
+      raw_lineage: { column_dict: { id: [text] } },
+      confidence: "low",
+      confidence_factors: [],
+    })) as any)
+    const fromManifest = await lineage({}).finally(() => call.mockRestore())
+    resetDbtAdapter()
+    dbtAdapterInternals.hasModelLineage = () => true
+    await runningAdapter(true, async () => ({ ...TRACE, errors: [text] }))
+    const fromAdapter = await lineage({})
+    expect(fromAdapter.metadata.structuredContent).toBeDefined()
+    for (const result of [fromManifest, fromAdapter]) {
+      expect(result.metadata.partial_manifest?.message).toBe(NOTE)
+      const structured = structuredResult("dbt_lineage", result.metadata, result.output)
+      expect(Object.keys(structured)).toEqual(["report", "truncated"])
+      expect(structured.truncated).toBe(true)
+      expect(String(structured.report).startsWith(`${NOTE}\n  models/customers.sql: `)).toBe(true)
+    }
   })
 })
