@@ -806,6 +806,15 @@ describe("uniqueness-test keys that reach the engine as primary keys (real engin
     expect(await rulesOf(same, "models/fct_sessions.sql", INCREMENTAL_SQL)).not.toContain(MISMATCH)
   })
 
+  test("a quoted incremental merge key matches the same quoted uniqueness key", async () => {
+    await using tmp = await tmpdir()
+    const quoted = incremental(tmp.path, ['"session_id"', "user_id"], uniqueTest("fct_sessions", {
+      name: "unique_combination_of_columns",
+      kwargs: { combination_of_columns: ['"session_id"', "user_id"] },
+    }))
+    expect(await rulesOf(quoted, "models/fct_sessions.sql", INCREMENTAL_SQL)).not.toContain(MISMATCH)
+  })
+
   const joined = (dir: string, column_name: string) =>
     write(dir, {
       "model.d.events": model("events", ["id", "name"]),

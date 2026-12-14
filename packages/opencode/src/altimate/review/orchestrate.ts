@@ -2245,7 +2245,7 @@ async function uniqueKeyMismatchLane(
   const cfg = await runner.modelConfig(model)
   if (cfg?.materialized !== "incremental" || !cfg.unique_key) return []
   const uk = (Array.isArray(cfg.unique_key) ? cfg.unique_key : String(cfg.unique_key).split(","))
-    .map((c) => String(c).trim().toLowerCase())
+    .map((c) => (plainColumnName(String(c)) ?? String(c).trim()).toLowerCase())
     .filter(Boolean)
   const strategy = String(cfg.incremental_strategy ?? "").toLowerCase() || (uk.length ? capabilityFor(dialect)?.keyedDefaultStrategy : undefined)
   if (strategy !== "merge" && strategy !== "delete+insert") return []
