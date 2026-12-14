@@ -218,6 +218,20 @@ const hostedAllowedWrites = new Set([
 
 const writeMethods = ["POST", "PUT", "PATCH", "DELETE"]
 
+// Hono catch-alls (`.all`) accept writes too. Each one below only forwards to the Effect HttpApi,
+// whose routes are inventoried from its own definition, or serves the web UI (hosted returns 404).
+const reviewedCatchAlls = new Set([
+  "/*",
+  "/api/*",
+  "/experimental/control-plane/move-session",
+  "/experimental/project/:projectID/copy",
+  "/experimental/project/:projectID/copy/*",
+  "/experimental/workspace",
+  "/experimental/workspace/*",
+  "/project/:projectID/directories",
+  "/sync/*",
+])
+
 /** Every write route either router registers, as `METHOD /path/:param`. */
 function registeredWrites(): Set<string> {
   const hono = (Server.Default() as unknown as { routes: { method: string; path: string }[] }).routes
@@ -247,4 +261,14 @@ test("every hosted write route, in both routers, is either blocked or reviewed a
   expect([...routes].filter((route) => !hostedAllowedWrites.has(route) && !blocked(route))).toEqual([])
   expect([...hostedAllowedWrites].filter((route) => !routes.has(route))).toEqual([])
   expect([...hostedAllowedWrites].filter(blocked)).toEqual([])
+})
+
+test("every Hono catch-all route is a reviewed forwarder", () => {
+  const catchAlls = new Set(
+    (Server.Default() as unknown as { routes: { method: string; path: string }[] }).routes
+      .filter((route) => route.method === "ALL")
+      .map((route) => route.path),
+  )
+  expect([...catchAlls].filter((path) => !reviewedCatchAlls.has(path))).toEqual([])
+  expect([...reviewedCatchAlls].filter((path) => !catchAlls.has(path))).toEqual([])
 })

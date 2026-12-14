@@ -48,7 +48,7 @@ export function withNetworkOptions<T>(yargs: Argv<T>) {
 export const resolveNetworkOptions = Effect.fn("Cli.resolveNetworkOptions")(function* (args: NetworkOptions) {
   const { Config } = yield* Effect.promise(() => import("@/config/config"))
   const config = yield* Config.Service.use((cfg) => cfg.getGlobal())
-  // altimate_change start — every command that starts a server checks the hosted switch here
+  // altimate_change start — every command that starts the agent server checks the hosted switch here
   const opts = resolveNetworkOptionsNoConfig(args, config)
   const refusal = hostedStartupCheck(opts.hostname, Flag.OPENCODE_SERVER_PASSWORD)
   if (refusal) {
@@ -59,7 +59,8 @@ export const resolveNetworkOptions = Effect.fn("Cli.resolveNetworkOptions")(func
   // altimate_change end
 })
 
-// altimate_change start — hosted startup checks shared by serve, web, acp, tui and workspace-serve
+// altimate_change start — hosted startup checks for the agent-server commands that resolve their
+// address here: serve, web, acp, tui and workspace-serve (`trace view` runs only a local viewer)
 /** Returns the refusal for an unrecognised hosted switch; warns about a hosted listener that
  * other hosts can reach without a server password. */
 export function hostedStartupCheck(hostname: string, password: string | undefined): string | undefined {

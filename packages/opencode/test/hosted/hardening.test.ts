@@ -10,6 +10,7 @@ const keys = [
   "APPDATA",
   "ProgramFiles(x86)",
   "USERNAME",
+  "ALTIMATE_CODE_HOSTED_TOOL_ENV",
 ]
 const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]))
 afterEach(() => {
@@ -19,11 +20,14 @@ afterEach(() => {
   }
 })
 
-test.each(['"1"', "yes", "on", "enabled", "tru", "", "   "])("an unrecognised switch value %s is reported as invalid", (value) => {
-  process.env.ALTIMATE_CODE_HOSTED = value
-  expect(Hosted.invalid()).toBe(value)
-  expect(Hosted.enabled()).toBe(false)
-})
+test.each(['"1"', "yes", "on", "enabled", "tru", "", "   "])(
+  "an unrecognised switch value %s is reported as invalid",
+  (value) => {
+    process.env.ALTIMATE_CODE_HOSTED = value
+    expect(Hosted.invalid()).toBe(value)
+    expect(Hosted.enabled()).toBe(false)
+  },
+)
 
 test.each(["1", "true", " TRUE ", "0", "false"])("a recognised switch value %p is valid", (value) => {
   process.env.ALTIMATE_CODE_HOSTED = value
@@ -52,6 +56,8 @@ test.each([
   ["127.1", undefined, true],
   ["300.0.0.1", undefined, true],
   ["myhost", undefined, true],
+  ["fe80::1%eth0", undefined, true],
+  ["[fe80::1%25eth0]", undefined, true],
 ])("hosted listener %s with password %p is exposed=%p", (hostname, password, exposed) => {
   process.env.ALTIMATE_CODE_HOSTED = "1"
   expect(Hosted.exposedWithoutPassword(hostname, password)).toBe(exposed)
@@ -78,9 +84,21 @@ test("hosted tools receive proxy URLs without credentials", () => {
 
 test("hosted tools keep a proxy URL that has no credentials", () => {
   process.env.ALTIMATE_CODE_HOSTED = "1"
-  expect(Hosted.toolEnv({ HTTPS_PROXY: "http://proxy.internal:3128/path@x" }).HTTPS_PROXY).toBe(
-    "http://proxy.internal:3128/path@x",
+  expect(Hosted.toolEnv({ HTTPS_PROXY: "http://proxy.internal:3128/path" }).HTTPS_PROXY).toBe(
+    "http://proxy.internal:3128/path",
   )
+})
+
+test.each([
+  "http://alice:pa/ss@proxy:3128",
+  "http://alice:pa?ss@proxy:3128",
+  "http://alice:pa#ss@proxy:3128",
+  "http://proxy:3128/path@x",
+])("a proxy URL with an @ after the host, %p, is not passed on", (value) => {
+  process.env.ALTIMATE_CODE_HOSTED = "1"
+  const env = Hosted.toolEnv({ HTTPS_PROXY: value, PATH: "/bin" })
+  expect("HTTPS_PROXY" in env).toBe(false)
+  expect(env.PATH).toBe("/bin")
 })
 
 test("an ordinary server passes proxy credentials unchanged", () => {
@@ -110,20 +128,25 @@ test("hosted tools receive the standard Windows variables", () => {
   expect(env.UNLISTED).toBeUndefined()
 })
 
-test.each(["serve", "web"])("%s refuses to start with an unrecognised hosted switch", async (command) => {
-  const child = Bun.spawn(["bun", "run", "src/index.ts", command, "--hostname", "127.0.0.1", "--port", "0"], {
-    cwd: `${import.meta.dir}/../..`,
-    env: { ...process.env, ALTIMATE_CODE_HOSTED: '"1"' },
-    stdout: "pipe",
-    stderr: "pipe",
-  })
-  const timer = setTimeout(() => child.kill(), 30_000)
-  const [code, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()])
-  clearTimeout(timer)
-  expect(code).toBe(1)
-  expect(stderr).toContain('ALTIMATE_CODE_HOSTED="\\"1\\"" is not recognised')
-  expect(stderr).not.toContain("listening on")
-}, 40_000)
+test.each(["serve", "web"])(
+  "%s refuses to start with an unrecognised hosted switch",
+  async (command) => {
+    const child = Bun.spawn(["bun", "run", "src/index.ts", command, "--hostname", "127.0.0.1", "--port", "0"], {
+      cwd: `${import.meta.dir}/../..`,
+      env: { ...process.env, ALTIMATE_CODE_HOSTED: '"1"' },
+      stdout: "pipe",
+      stderr: "pipe",
+    })
+    // Generous: under CI load module loading alone can take a while before the check runs.
+    const timer = setTimeout(() => child.kill(), 75_000)
+    const [code, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()])
+    clearTimeout(timer)
+    expect(code).toBe(1)
+    expect(stderr).toContain('ALTIMATE_CODE_HOSTED="\\"1\\"" is not recognised')
+    expect(stderr).not.toContain("listening on")
+  },
+  90_000,
+)
 
 test.each([
   ["http://alice:pa@ss@proxy.internal:3128", "http://proxy.internal:3128"],
@@ -132,7 +155,7 @@ test.each([
   ["alice:secret@proxy.internal:3128", "proxy.internal:3128"],
   ["http://alice:secret@[::1]:3128/", "http://[::1]:3128/"],
   ["http://alice%40corp:s%3Acret@proxy:3128", "http://proxy:3128"],
-  ["http://proxy.internal:3128/path?x=a@b#c@d", "http://proxy.internal:3128/path?x=a@b#c@d"],
+  ["http://proxy.internal:3128/path?x=1", "http://proxy.internal:3128/path?x=1"],
 ])("hosted proxy URL %p reaches tools as %p", (input, output) => {
   process.env.ALTIMATE_CODE_HOSTED = "1"
   expect(Hosted.toolEnv({ HTTPS_PROXY: input }).HTTPS_PROXY).toBe(output)
@@ -141,30 +164,37 @@ test.each([
 test("proxy settings opted in through ALTIMATE_CODE_HOSTED_TOOL_ENV are cleaned too", () => {
   process.env.ALTIMATE_CODE_HOSTED = "1"
   process.env.ALTIMATE_CODE_HOSTED_TOOL_ENV = "ALL_PROXY,npm_config_https_proxy"
-  try {
-    const env = Hosted.toolEnv({
-      ALL_PROXY: "socks5://u:pw@proxy:1080",
-      npm_config_https_proxy: "http://u:pw@proxy:3128",
-      NO_PROXY: "user@host.example",
-    })
-    expect(env.ALL_PROXY).toBe("socks5://proxy:1080")
-    expect(env.npm_config_https_proxy).toBe("http://proxy:3128")
-    expect(env.NO_PROXY).toBe("user@host.example")
-  } finally {
-    delete process.env.ALTIMATE_CODE_HOSTED_TOOL_ENV
-  }
+  const env = Hosted.toolEnv({
+    ALL_PROXY: "socks5://u:pw@proxy:1080",
+    npm_config_https_proxy: "http://u:pw@proxy:3128",
+    NO_PROXY: "user@host.example",
+  })
+  expect(env.ALL_PROXY).toBe("socks5://proxy:1080")
+  expect(env.npm_config_https_proxy).toBe("http://proxy:3128")
+  expect(env.NO_PROXY).toBe("user@host.example")
 })
 
 test("a case-insensitive environment, as on Windows, reaches tools once per variable", () => {
   process.env.ALTIMATE_CODE_HOSTED = "1"
-  const values: Record<string, string> = { Path: "C:\\bin", "ProgramFiles(x86)": "C:\\PF86", SystemRoot: "C:\\Windows" }
+  const values: Record<string, string> = {
+    Path: "C:\\bin",
+    "ProgramFiles(x86)": "C:\\PF86",
+    SystemRoot: "C:\\Windows",
+    HTTPS_PROXY: "http://proxy:3128",
+  }
   const lookup = (name: string) => Object.keys(values).find((key) => key.toUpperCase() === name.toUpperCase())
   const windowsEnv = new Proxy(values, {
     get: (target, name) => (typeof name === "string" ? target[lookup(name) ?? name] : undefined),
     has: (_, name) => typeof name === "string" && lookup(name) !== undefined,
   }) as NodeJS.ProcessEnv
   const env = Hosted.toolEnv(windowsEnv)
-  expect(Object.keys(env).sort()).toEqual(["ALTIMATE_CODE_HOSTED", "Path", "ProgramFiles(x86)", "SystemRoot"])
+  expect(Object.keys(env).sort()).toEqual([
+    "ALTIMATE_CODE_HOSTED",
+    "HTTPS_PROXY",
+    "Path",
+    "ProgramFiles(x86)",
+    "SystemRoot",
+  ])
 })
 
 describe("server startup checks", () => {

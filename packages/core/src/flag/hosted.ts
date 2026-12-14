@@ -39,6 +39,8 @@ export function exposedWithoutPassword(hostname: string, password: string | unde
 function loopback(hostname: string): boolean {
   const host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "")
   if (host === "localhost") return true
+  // A zone index (`fe80::1%eth0`) is not loopback and does not parse as a URL host.
+  if (host.includes("%")) return false
   if (isIP(host) === 4) return host.startsWith("127.")
   if (isIP(host) !== 6) return false
   // The URL parser compresses IPv6 and turns IPv4-mapped addresses into hex (`::ffff:7f00:1`).
@@ -140,13 +142,16 @@ function proxySetting(name: string): boolean {
   return upper.endsWith("_PROXY") && upper !== "NO_PROXY"
 }
 
-/** A proxy URL without its userinfo. The authority ends at the first `/`, `?` or `#`, and its
- * userinfo at the last `@` in it, so a password containing `@` is removed whole. */
-function withoutCredentials(raw: string): string {
+/** A proxy URL without its userinfo, or undefined when it cannot be cleaned safely. The authority
+ * ends at the first `/`, `?` or `#`, and its userinfo at the last `@` in it, so a password containing
+ * `@` is removed whole. An `@` after the authority may be a password containing an unencoded `/`, `?`
+ * or `#`; such a value is dropped rather than passed on with the credentials in it. */
+function withoutCredentials(raw: string): string | undefined {
   const value = raw.trim()
   const match = /^((?:[a-z][a-z0-9+.-]*:)?\/\/)?([^/?#]*)([\s\S]*)$/i.exec(value)
-  if (!match) return value
+  if (!match) return undefined
   const [, prefix = "", authority, rest] = match
+  if (rest.includes("@")) return undefined
   const at = authority.lastIndexOf("@")
   return at < 0 ? value : prefix + authority.slice(at + 1) + rest
 }
@@ -157,7 +162,13 @@ function withoutCredentials(raw: string): string {
 function names(source: NodeJS.ProcessEnv): string[] {
   const own = Object.keys(source)
   const listed = new Set(own.map((name) => name.toUpperCase()))
-  return [...own, ...[...toolNames].filter((name) => !listed.has(name) && source[name] !== undefined)]
+  const probed = [...toolNames].filter((name) => {
+    const upper = name.toUpperCase()
+    if (listed.has(upper) || source[name] === undefined) return false
+    listed.add(upper) // `https_proxy` and `HTTPS_PROXY` are one variable on Windows
+    return true
+  })
+  return [...own, ...probed]
 }
 
 /** Filter inherited env (and untrusted shell/plugin overrides). Trusted internal settings
@@ -183,7 +194,10 @@ export function toolEnv(source: NodeJS.ProcessEnv = process.env): NodeJS.Process
     ),
   )
   for (const [name, value] of Object.entries(filtered)) {
-    if (value !== undefined && proxySetting(name)) filtered[name] = withoutCredentials(value)
+    if (value === undefined || !proxySetting(name)) continue
+    const clean = withoutCredentials(value)
+    if (clean === undefined) delete filtered[name]
+    else filtered[name] = clean
   }
   return { ...filtered, ALTIMATE_CODE_HOSTED: "1" }
 }
