@@ -19,6 +19,7 @@ import WorkspaceSidebar from "./workspace-sidebar"
 import LearnNudge from "./learn-nudge"
 import WorkspaceWelcome from "./workspace-welcome"
 import Rules from "./rules"
+import DipprNotice from "./dippr-notice"
 
 // Feature plugins are registered here as they are ported from the pre-merge sources on `main`
 // (see the ADR re-home plan). Each lives in its own file under this directory and default-exports
@@ -29,7 +30,7 @@ import Rules from "./rules"
 //   import TraceViewer from "./trace-viewer"
 //   import Workspace from "./workspace"
 export function altimateTuiPlugins(_flags: Pick<RuntimeFlags.Info, "experimentalEventSystem">): BuiltinTuiPlugin[] {
-  const base = [ProviderCredentials, PromptEnhance, SkillOps, TraceViewer, LearnNudge]
+  const base = [ProviderCredentials, PromptEnhance, SkillOps, TraceViewer, LearnNudge, DipprNotice]
   // Workspace TUI plugin and right-pane sidebar tile are left out entirely under
   // ALTIMATE_DISABLE_WORKSPACE, so the post-scan dialog, the
   // altimate.workspace.link palette command and the sidebar's 30s poll are gone.
