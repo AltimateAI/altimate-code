@@ -79,10 +79,15 @@ export function stripAggFilter(sql: string): string {
  */
 export function stripSql(sql: string): string {
   // A quoted name ("a--b", `c/*d`, [e--f]) is kept whole, so comment marks inside it start no comment.
+  // Postgres's escape string (E'it\'s') ends at an unescaped quote, not at a backslash-escaped one.
   return sql.replace(
-    /"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[(?:[^\]]|\]\])*\]|'(?:[^']|'')*'|\$([A-Za-z_]\w*)?\$[\s\S]*?\$\1\$|--[^\r\n]*|\/\*[\s\S]*?\*\//g,
+    /"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[(?:[^\]]|\]\])*\]|(?<![\w$])[eE]'(?:[^'\\]|\\[\s\S]|'')*'|'(?:[^']|'')*'|\$([A-Za-z_]\w*)?\$[\s\S]*?\$\1\$|--[^\r\n]*|\/\*[\s\S]*?\*\//g,
     (match) =>
-      match.startsWith('"') || match.startsWith("`") || match.startsWith("[") ? match : match.startsWith("'") || match.startsWith("$") ? "''" : " ",
+      match.startsWith('"') || match.startsWith("`") || match.startsWith("[")
+        ? match
+        : /^(?:[eE]?'|\$)/.test(match)
+          ? "''"
+          : " ",
   )
 }
 
@@ -92,7 +97,7 @@ export function hasNestedWith(sql: string): boolean {
 }
 
 const ENGINE_NAME = /^_(?:col_)?\d+$/i
-const COLUMNS_CALL = /(?<![\w$])columns\s*\(/i
+const COLUMNS_CALL = /(?<![\p{L}\p{N}_$])columns\s*\(/iu
 
 /**
  * The engine's own name for an unaliased expression in a SELECT list (`_1`, `_col_1`): not the warehouse's
@@ -123,8 +128,29 @@ function namesItsOutputs(outputs: string[]): boolean {
   return names.length > 0 && new Set(names).size === names.length
 }
 
-const QUOTED = '"(?:[^"]|"")*"|`[^`]*`|\\[[^\\]]*\\]'
-const unquoteName = (name: string) => name.replace(/^["`[]|["`\]]$/g, "").toLowerCase()
+// A bracketed name holds no `]`: brackets are also array literals and subscripts (`a[b[1]]`), where `]]` closes two.
+const QUOTED = '"(?:[^"]|"")*"|`(?:[^`]|``)*`|\\[[^\\]]*\\]'
+/** A name's text, lower-cased; a quoted one loses its quotes, and a `"` or `` ` `` one unescapes its own doubled quote (`"a""b"` is a"b). */
+function unquoteName(name: string): string {
+  const q = name[0]
+  if (q === '"' || q === "`") return name.slice(1, -1).replaceAll(q + q, q).toLowerCase()
+  if (q === "[") return name.slice(1, -1).toLowerCase()
+  return name.toLowerCase()
+}
+/** A name's characters, unquoted: letters and digits in any script, `_` and `$`. */
+const NAME = "[\\p{L}\\p{N}_$]"
+/** One name character, tested on a whole code point (`charBefore`). */
+const NAME_CHAR = new RegExp(NAME, "u")
+/** `select` as a whole name: followed by no name character, in any script. */
+const SELECT_KEYWORD = new RegExp(`^select(?!${NAME})`, "iu")
+
+/** The character before index `i`, a whole code point even outside the BMP (`𐐨` is two UTF-16 units); "" at the start. */
+function charBefore(text: string, i: number): string {
+  if (i <= 0) return ""
+  const unit = text.charCodeAt(i - 1)
+  if (unit >= 0xdc00 && unit <= 0xdfff && i >= 2) return String.fromCodePoint(text.codePointAt(i - 2)!)
+  return text[i - 1]!
+}
 
 /** Literal- and comment-stripped SQL with each quoted name blanked whole, so `"from"` or `"a,b"` ends no item. */
 const blankQuoted = (stripped: string) => stripped.replace(new RegExp(QUOTED, "g"), (q) => " ".repeat(q.length))
@@ -133,9 +159,10 @@ const blankQuoted = (stripped: string) => stripped.replace(new RegExp(QUOTED, "g
 function wordBefore(text: string, end: number): { word: string; start: number } {
   let j = end - 1
   while (j >= 0 && /[\s(]/.test(text[j]!)) j--
-  let k = j
-  while (k >= 0 && /[\w$]/.test(text[k]!)) k--
-  return { word: text.slice(k + 1, j + 1), start: k + 1 }
+  // A whole name in any script: `éunion` is no set operator.
+  let k = j + 1
+  for (let c = charBefore(text, k); c !== "" && NAME_CHAR.test(c); c = charBefore(text, k)) k -= c.length
+  return { word: text.slice(k, j + 1), start: k }
 }
 
 /**
@@ -149,7 +176,7 @@ function selectKeywords(text: string): { at: number; depth: number; later: boole
     const ch = text[i]!
     if (ch === "(") depth++
     else if (ch === ")") depth--
-    else if ((ch === "s" || ch === "S") && /^select(?![\w$])/i.test(text.slice(i, i + 7)) && !/[\w$]/.test(text[i - 1] ?? " ")) {
+    else if ((ch === "s" || ch === "S") && SELECT_KEYWORD.test(text.slice(i, i + 8)) && !NAME_CHAR.test(charBefore(text, i))) {
       // A set operator is the word before, past whitespace and `(`, or the one before an `all` or `distinct`.
       let before = wordBefore(text, i)
       if (/^(?:all|distinct)$/i.test(before.word)) before = wordBefore(text, before.start)
@@ -194,11 +221,12 @@ function listAt(text: string, stripped: string, at: number): { items: string[]; 
  */
 const FROM_ENDS = /^(?:where|group|order|limit|qualify|having|window|union|intersect|except|minus)$/i
 
-const WORD = /[\w$]+/y
+const WORD = new RegExp(`${NAME}+`, "yu")
 
 /** The whole name that starts at `i` in quote-blanked text, read in place (no copy of the rest); "" when none starts there. */
 function wordAt(text: string, i: number): string {
-  if (/[\w$]/.test(text[i - 1] ?? " ")) return ""
+  // A keyword is a whole name in any script: `from` inside `éfrom` or `𐐨from` ends nothing.
+  if (NAME_CHAR.test(charBefore(text, i))) return ""
   WORD.lastIndex = i
   return WORD.exec(text)?.[0] ?? ""
 }
@@ -261,36 +289,57 @@ function everySelectList(stripped: string): { items: string[]; from: string }[] 
 
 /** The relation a star's qualifier names, lower-cased (`f` for `f.*` or `"F".*`, `t` for `s.t.*`); "" for a bare `*`; null for no star. */
 export function starQualifier(item: string): string | null {
-  const m = new RegExp(`^((?:(?:${QUOTED}|[\\w$]+)\\.)*)\\*(?:\\s|$)`).exec(item)
+  const name = `(?:${QUOTED}|${NAME}+)`
+  const m = new RegExp(`^((?:${name}\\.)*)\\*(?:\\s|$)`, "u").exec(item)
   if (!m) return null
-  const parts = [...m[1]!.matchAll(new RegExp(`(${QUOTED}|[\\w$]+)\\.`, "g"))].map((part) => unquoteName(part[1]!))
+  const parts = [...m[1]!.matchAll(new RegExp(`(${name})\\.`, "gu"))].map((part) => unquoteName(part[1]!))
   return parts.at(-1) ?? ""
 }
 
 /** Words that follow a relation in FROM or JOIN without being its alias. */
 const NOT_ALIAS = /^(?:join|left|right|inner|outer|full|cross|natural|lateral|on|using|where|group|order|limit|union|intersect|except|minus|qualify|having|window|sample|tablesample|pivot|unpivot)$/i
 
-/** Words that end an expression (`x is null`, `case … end`) rather than alias it. */
-const ENDS_EXPRESSION = /^(?:null|true|false|end)$/i
-/** Words after which the next word is an operand (`a and b`, `sum(x) over w`), not an alias. */
-const TAKES_OPERAND = /^(?:and|or|not|is|in|like|ilike|rlike|regexp|similar|to|between|case|when|then|else|over|collate|escape|interval|distinct|by|as|at|zone|any|all|some|exists|div|mod|xor)$/i
+/** Words that join, compare or qualify operands (`a and b`, `x is null`, `sum(x) over w`): never an alias, never a type. */
+const OPERATOR_WORDS = ["and", "or", "not", "is", "isnull", "notnull", "in", "like", "ilike", "rlike", "regexp", "similar",
+  "between", "case", "when", "then", "else", "over", "filter", "collate", "escape", "div", "mod", "xor", "any", "all", "some", "exists"]
+/** Literal words: they end an expression (`x is null`, `case … end`), and a bare one is no column. */
+const LITERAL_WORDS = ["null", "true", "false", "end"]
+const wordList = (list: string[]) => new RegExp(`^(?:${list.join("|")})$`, "i")
+/** Words that end an expression rather than alias it. */
+const ENDS_EXPRESSION = wordList(LITERAL_WORDS)
+/**
+ * Words after which the next word is an operand, not an alias: the operators, and words that take one (`interval`,
+ * `at time zone`). `isnull` and `notnull` end an expression, and `filter` is followed by `(` (`count(*) filter (where …)`),
+ * so the word right after any of them is an alias (`x isnull flag`, `filter _1`).
+ */
+const NO_OPERAND = ["isnull", "notnull", "filter"]
+const TAKES_OPERAND = wordList([...OPERATOR_WORDS.filter((word) => !NO_OPERAND.includes(word)), "to", "interval", "distinct", "by", "as", "at", "zone"])
+/** Words a type name never holds: an item with one after `::` is more than a cast (`amount::numeric is not null`). */
+const NOT_TYPE = wordList([...OPERATOR_WORDS, ...LITERAL_WORDS, "as", "at"])
+/** An interval's fields: after a complete interval literal (`interval '1' day`) the word is part of it, not an alias. */
+const INTERVAL_FIELD = /^(?:year|month|week|day|hour|minute|second|millisecond|microsecond|quarter|decade|century|millennium)s?$/i
 
 /**
  * A SELECT item's output name when the SQL gives one (`x as name`, `x name`, a bare `t.col`), `*` for a star,
  * else null.
  */
 export function itemName(item: string): string | null {
+  const part = `(?:${QUOTED}|${NAME}+)`
   if (starQualifier(item) !== null) return "*"
-  const as = new RegExp(`\\s+as\\s+(${QUOTED}|[\\w$]+)$`, "i").exec(item)
+  const as = new RegExp(`\\s+as\\s+(${part})$`, "iu").exec(item)
   if (as) return unquoteName(as[1]!)
-  const bare = new RegExp(`^(?:(?:${QUOTED}|[\\w$]+)\\.)*(${QUOTED}|[\\w$]+)$`).exec(item)
+  const bare = new RegExp(`^(?:${part}\\.)*(${part})$`, "u").exec(item)
   if (bare) return unquoteName(bare[1]!)
   // An alias without AS: the last word, after an expression that ends in a name, a `)`, a quote or a literal.
-  const plain = new RegExp(`^([\\s\\S]*?[\\w$)"\`\\]'])\\s+(${QUOTED}|[\\w$]+)$`).exec(item)
+  const plain = new RegExp(`^([\\s\\S]*?(?:${NAME}|[)"\`\\]']))\\s+(${part})$`, "u").exec(item)
   if (!plain) return null
-  const before = /([\w$]+)\s*$/.exec(plain[1]!)?.[1]
-  if ((before && TAKES_OPERAND.test(before)) || /(?<![\w$])interval\s+(?:''|[\d.]+)$/i.test(plain[1]!)) return null
-  return ENDS_EXPRESSION.test(plain[2]!) ? null : unquoteName(plain[2]!)
+  const [, expression, alias] = plain as unknown as [string, string, string]
+  // The word before: an operator takes the next word as its operand, unless it is a column after a dot (`t.mod id`).
+  const before = new RegExp(`(\\.)?(${NAME}+)\\s*$`, "u").exec(expression)
+  if (before && !before[1] && TAKES_OPERAND.test(before[2]!)) return null
+  // After a complete interval literal (`interval '1' day`), a field is part of it; any other word is an alias.
+  if (new RegExp(`(?<!${NAME})interval\\s+(?:''|[\\d.]+)$`, "iu").test(expression) && INTERVAL_FIELD.test(alias)) return null
+  return ENDS_EXPRESSION.test(alias) ? null : unquoteName(alias)
 }
 
 /**
@@ -336,26 +385,31 @@ function castTokens(item: string): CastToken[] {
   return out
 }
 
-/** Words a type name never holds: an item with one after `::` is more than a cast (`amount::numeric is not null`). */
-const NOT_TYPE =
-  /^(?:as|is|not|isnull|notnull|null|true|false|between|in|like|ilike|similar|and|or|div|mod|xor|collate|at|over|filter|case|when|then|else|end|escape)$/i
+/** How deep `castColumn` follows parentheses and casts inside one another before it reads the item as no cast. */
+const CAST_NESTING = 64
 
 /**
  * The column a SELECT item casts, unaliased; null otherwise. It reads the item as tokens, in this grammar, and the
  * whole item must match:
  *
- *   item    = operand { "::" type }          (at least one cast or one pair of parentheses)
+ *   item    = operand { "::" type } [ "collate" name { "." name } ]   (at least one cast, collate or pair of parentheses)
  *   operand = column | "(" item ")" | "cast" "(" item "as" type ")"
  *   column  = name { "." name }              (a bare `null`, `true`, `false` or `end` is a literal)
  *   type    = word { word | "." | "(" mod { "," mod } ")" | "[" [ number ] "]" }   (mod = number | name)
  *
- * So `amount::numeric`, `(amount)::numeric`, `cast((amount)as numeric)`, `cast(amount as numeric)::int` and `q.end::int`
- * name a column; `amount::numeric + 1`, `coalesce(amount)::numeric`, `(1.5)::numeric` and `(null)::int` don't.
+ * So `amount::numeric`, `(amount)::numeric`, `cast((amount)as numeric)`, `cast(amount as numeric)::int`, `q.end::int`
+ * and `amount::text collate "C"` name a column; `amount::numeric + 1`, `coalesce(amount)::numeric`, `(1.5)::numeric` and
+ * `(null)::int` don't. Parentheses nested deeper than CAST_NESTING read as no cast.
+ *
+ * A type may be several words (`double precision`), so an alias without AS after a cast (`amount::numeric total`) reads
+ * as part of the type. The caller asks only about the engine's `_col_N` labels, and the engine names an aliased item
+ * itself, so that item never reaches it.
  */
 export function castColumn(item: string): string | null {
   const t = castTokens(item)
   let at = 0
   let shaped = false
+  let nesting = 0
   const punct = (k: number, text: string) => t[k]?.kind === "punct" && t[k]!.text === text
   const word = (k: number, text: string) => t[k]?.kind === "name" && t[k]!.text.toLowerCase() === text
   const named = (k: number) => t[k]?.kind === "quoted" || t[k]?.kind === "name"
@@ -385,17 +439,16 @@ export function castColumn(item: string): string | null {
     const start = at++
     while (punct(at, ".") && named(at + 1)) at += 2
     const last = t[at - 1]!
-    // Only the token's own quote is escaped by doubling: `"a``b"` is a``b.
-    if (last.kind === "quoted") {
-      const q = last.text[0]!
-      return last.text.slice(1, -1).replaceAll(q + q, q).toLowerCase()
-    }
-    return at - start === 1 && ENDS_EXPRESSION.test(last.text) ? null : last.text.toLowerCase()
+    if (last.kind === "quoted") return unquoteName(last.text)
+    return at - start === 1 && ENDS_EXPRESSION.test(last.text) ? null : unquoteName(last.text)
   }
   const operand = (): string | null => {
+    if ((punct(at, "(") || word(at, "cast")) && nesting >= CAST_NESTING) return null
     if (punct(at, "(")) {
       at++
+      nesting++
       const name = chain()
+      nesting--
       if (name === null || !punct(at, ")")) return null
       at++
       shaped = true
@@ -403,7 +456,9 @@ export function castColumn(item: string): string | null {
     }
     if (word(at, "cast") && punct(at + 1, "(")) {
       at += 2
+      nesting++
       const name = chain()
+      nesting--
       if (name === null || !word(at, "as")) return null
       at++
       if (!type() || !punct(at, ")")) return null
@@ -421,6 +476,12 @@ export function castColumn(item: string): string | null {
       if (!type()) return null
       shaped = true
     }
+    // A collation keeps the operand's name (`amount::text collate "C"` is amount).
+    if (word(at, "collate") && named(at + 1)) {
+      at += 2
+      while (punct(at, ".") && named(at + 1)) at += 2
+      shaped = true
+    }
     return name
   }
 
@@ -434,7 +495,7 @@ export function castColumn(item: string): string | null {
  */
 function columnsTemplates(stripped: string): Set<string> {
   const out = new Set<string>()
-  const call = new RegExp(COLUMNS_CALL.source, "gi")
+  const call = new RegExp(COLUMNS_CALL.source, "giu")
   // A quoted name is blanked whole, so a `)` or `columns(` inside one neither ends nor starts a call.
   const text = stripped.replace(new RegExp(QUOTED, "g"), (q) => " ".repeat(q.length))
   for (let m = call.exec(text); m; m = call.exec(text)) {
@@ -444,7 +505,7 @@ function columnsTemplates(stripped: string): Set<string> {
       if (text[i] === "(") depth++
       else if (text[i] === ")" && --depth === 0) break
     }
-    const alias = new RegExp(`^\\s*as\\s+(${QUOTED}|[\\w$]+)`, "i").exec(stripped.slice(i + 1))
+    const alias = new RegExp(`^\\s*as\\s+(${QUOTED}|${NAME}+)`, "iu").exec(stripped.slice(i + 1))
     if (alias && /\\\d/.test(alias[1]!)) out.add(unquoteName(alias[1]!))
   }
   return out
