@@ -261,7 +261,11 @@ export async function create(cfg: Config, options: CreateOptions = {}): Promise<
     const packages = await ensurePackages(cfg.projectRoot, dbtDepsInstaller(cfg))
     if (packages.action === "installed") options.onPackagesInstalled?.()
   } catch (err) {
-    if (err instanceof PackageLockTimeoutError) throw err
+    if (err instanceof PackageLockTimeoutError) {
+      // The integration started its Python bridge when it was constructed; stop it.
+      await adapter.dispose().catch(() => {})
+      throw err
+    }
     bufferLog(`[dbt-tools] package install check failed: ${err instanceof Error ? err.message : String(err)}`)
   }
 
