@@ -29,12 +29,32 @@ function fixture(info: unknown = offered, role_title: unknown = "Owner") {
 describe("Dippr migration notice", () => {
   test.each([
     {},
-    { frontendUrl, dipprMigration: "off" },
-    { frontendUrl, dipprMigration: "off", dipprMigrationStatus: "migrated" },
-  ])("off or missing shows nothing: %j", async (info) => {
+    ...["not_started", "running", "failed"].flatMap((dipprMigrationStatus) =>
+      [undefined, "off", true, "unknown"].map((dipprMigration) => ({
+        frontendUrl,
+        dipprMigration,
+        dipprMigrationStatus,
+      })),
+    ),
+  ])("an offer that is off or missing shows nothing before the move: %j", async (info) => {
     const f = fixture(info)
     expect(await f.load()).toBeUndefined()
     expect(f.deps.user).not.toHaveBeenCalled()
+  })
+
+  test.each([undefined, "off"])("the moved notice shows whatever the offer flag says: %j", async (dipprMigration) => {
+    const f = fixture({ frontendUrl, dipprMigration, dipprMigrationStatus: "migrated" })
+    expect(await f.load()).toMatchObject({ message: "This workspace has moved to Dippr", once: true, seen: false })
+  })
+
+  test.each([
+    { frontendUrl, dipprMigration: "off" },
+    { frontendUrl, dipprMigration: "off", dipprMigrationStatus: "unknown" },
+    { dipprMigration: "off", dipprMigrationStatus: "migrated" },
+    { frontendUrl: "http://acme.example.test", dipprMigration: "off", dipprMigrationStatus: "migrated" },
+  ])("a moved tenant with the offer off still needs a status and a usable link: %j", async (info) => {
+    const f = fixture(info)
+    expect(await f.load()).toBeUndefined()
   })
 
   test.each(["not_started", "running", "failed"])("offered Owner sees Migrate: %s", async (status) => {
@@ -154,9 +174,6 @@ describe("Dippr migration notice", () => {
     null,
     [],
     "offered",
-    { frontendUrl, dipprMigration: null },
-    { frontendUrl, dipprMigration: true },
-    { frontendUrl, dipprMigration: "unknown" },
     { frontendUrl, dipprMigration: "offered" },
     { frontendUrl, dipprMigration: "offered", dipprMigrationStatus: undefined },
     { frontendUrl, dipprMigration: "offered", dipprMigrationStatus: null },

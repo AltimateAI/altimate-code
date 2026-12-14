@@ -67,9 +67,11 @@ export async function loadDipprNotice(
     const credentials = await deps.credentials()
     if (!credentials) return undefined
     const info = await deps.tenant(credentials)
-    if (!record(info) || info.dipprMigration !== "offered") return undefined
+    if (!record(info)) return undefined
     const status = info.dipprMigrationStatus
     if (typeof status !== "string" || !STATUSES.includes(status)) return undefined
+    // The offer is an operator flag the move leaves alone: a moved tenant is told so even once it is off.
+    if (status !== "migrated" && info.dipprMigration !== "offered") return undefined
     const url = migrateToDipprUrl(info.frontendUrl)
     if (!url) return undefined
     const key = `dippr-notice:${JSON.stringify([credentials.url, credentials.instance, status])}`
