@@ -2,11 +2,19 @@ import type { TuiKV } from "@opencode-ai/plugin/tui"
 import type { ActAs } from "./api-client"
 
 export const DISMISS_MS = 7 * 24 * 60 * 60 * 1000
+export const NOTICE_TIMEOUT_MS = 5000
+const STATUSES = ["not_started", "running", "failed", "migrated"]
+const LOOPBACK_HOSTS = ["localhost", "127.0.0.1", "[::1]"]
+const MIGRATE_PATH = "/settings/migrate-to-dippr"
 
 export interface DipprNotice {
+  /** Per account and migration state, so dismissing one state does not hide the next. */
   key: string
   message: string
   action?: { label: string; url: string }
+  /** The moved notice shows once per account; after that only its palette command remains. */
+  once?: boolean
+  seen?: boolean
 }
 
 const defaults = {
@@ -16,20 +24,37 @@ const defaults = {
       base: "/auth",
       actAs,
       reportErrors: false,
-      timeoutMs: 5000,
+      timeoutMs: NOTICE_TIMEOUT_MS,
     }),
   user: async (actAs: ActAs) =>
     (await import("./api-client")).altimateRequest<unknown>("GET", "/me", {
       base: "/users",
       actAs,
       reportErrors: false,
-      timeoutMs: 5000,
+      timeoutMs: NOTICE_TIMEOUT_MS,
     }),
   now: () => Date.now(),
 }
 
 function record(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+/** The migrate page on the tenant's frontend: https (http only on loopback), no userinfo. */
+export function migrateToDipprUrl(frontendUrl: unknown): string | undefined {
+  if (typeof frontendUrl !== "string") return undefined
+  let url: URL
+  try {
+    url = new URL(frontendUrl.trim())
+  } catch {
+    return undefined
+  }
+  const secure = url.protocol === "https:" || (url.protocol === "http:" && LOOPBACK_HOSTS.includes(url.hostname))
+  if (!secure || url.username || url.password) return undefined
+  url.pathname = MIGRATE_PATH
+  url.search = ""
+  url.hash = ""
+  return url.href
 }
 
 /** Optional startup information: malformed responses and unavailable services stay invisible. */
@@ -41,26 +66,25 @@ export async function loadDipprNotice(
   try {
     const credentials = await deps.credentials()
     if (!credentials) return undefined
-    const key = `dippr-notice:${JSON.stringify([credentials.url, credentials.instance])}`
+    const info = await deps.tenant(credentials)
+    if (!record(info) || info.dipprMigration !== "offered") return undefined
+    const status = info.dipprMigrationStatus
+    if (typeof status !== "string" || !STATUSES.includes(status)) return undefined
+    const url = migrateToDipprUrl(info.frontendUrl)
+    if (!url) return undefined
+    const key = `dippr-notice:${JSON.stringify([credentials.url, credentials.instance, status])}`
     const dismissed = kv.get(key)
+    if (status === "migrated") {
+      return {
+        key,
+        message: "This workspace has moved to Dippr",
+        action: { label: "View Dippr workspaces", url },
+        once: true,
+        seen: dismissed !== undefined,
+      }
+    }
     if (typeof dismissed === "number" && Number.isFinite(dismissed) && deps.now() - dismissed < DISMISS_MS)
       return undefined
-    const info = await deps.tenant(credentials)
-    if (!record(info)) return undefined
-    const migration = info.dipprMigration === undefined ? "off" : info.dipprMigration
-    const status = info.dipprMigrationStatus === undefined ? "not_started" : info.dipprMigrationStatus
-    if (
-      migration !== "offered" ||
-      typeof status !== "string" ||
-      !["not_started", "running", "failed", "migrated"].includes(status)
-    )
-      return undefined
-    const base = info.frontendUrl
-    if (typeof base !== "string" || !["http:", "https:"].includes(new URL(base).protocol)) return undefined
-    const url = `${base.replace(/\/+$/, "")}/settings/migrate-to-dippr`
-    if (status === "migrated") {
-      return { key, message: "This workspace has moved to Dippr", action: { label: "View Dippr workspaces", url } }
-    }
     const user = await deps.user(credentials)
     if (record(user) && user.role_title === "Owner") {
       return { key, message: "Your Altimate workspace can move to Dippr.", action: { label: "Migrate", url } }

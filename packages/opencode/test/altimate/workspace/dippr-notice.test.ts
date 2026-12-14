@@ -4,7 +4,9 @@ import { DISMISS_MS, dismissDipprNotice, loadDipprNotice } from "../../../src/al
 
 const frontendUrl = "https://acme.app.myaltimate.com"
 
-function fixture(info: unknown = { frontendUrl, dipprMigration: "offered" }, role_title: unknown = "Owner") {
+const offered = { frontendUrl, dipprMigration: "offered", dipprMigrationStatus: "not_started" }
+
+function fixture(info: unknown = offered, role_title: unknown = "Owner") {
   const values = new Map<string, unknown>()
   const kv: TuiKV = {
     ready: true,
@@ -35,7 +37,7 @@ describe("Dippr migration notice", () => {
     expect(f.deps.user).not.toHaveBeenCalled()
   })
 
-  test.each([undefined, "not_started", "running", "failed"])("offered Owner sees Migrate: %s", async (status) => {
+  test.each(["not_started", "running", "failed"])("offered Owner sees Migrate: %s", async (status) => {
     const f = fixture({ frontendUrl, dipprMigration: "offered", dipprMigrationStatus: status })
     expect(await f.load()).toMatchObject({
       message: "Your Altimate workspace can move to Dippr.",
@@ -45,7 +47,7 @@ describe("Dippr migration notice", () => {
   })
 
   test.each(["Admin", "Member", "owner", null, {}])("non-Owner gets guidance only: %j", async (role_title) => {
-    const notice = await fixture({ frontendUrl, dipprMigration: "offered" }, role_title).load()
+    const notice = await fixture(offered, role_title).load()
     expect(notice?.message).toContain("Ask your Owner to move this workspace to Dippr.")
     expect(notice?.action).toBeUndefined()
   })
@@ -61,45 +63,73 @@ describe("Dippr migration notice", () => {
 
   test.each([
     ["https://enterprise.example.com///", "https://enterprise.example.com/settings/migrate-to-dippr"],
-    ["http://enterprise.example.com/", "http://enterprise.example.com/settings/migrate-to-dippr"],
-  ])(
-    "uses the tenant frontend URL for enterprise tenants: %s",
-    async (frontendUrl, expectedUrl) => {
-      const f = fixture({ frontendUrl, dipprMigration: "offered" })
-      f.deps.credentials = async () => ({ url: "https://api.enterprise.example.com", instance: "acme", apiKey: "test" })
-      expect((await f.load())?.action?.url).toBe(expectedUrl)
-    },
-  )
+    ["https://enterprise.example.com/app?x=1#frag", "https://enterprise.example.com/settings/migrate-to-dippr"],
+    ["  https://enterprise.example.com  ", "https://enterprise.example.com/settings/migrate-to-dippr"],
+    ["http://localhost:3000/", "http://localhost:3000/settings/migrate-to-dippr"],
+    ["http://127.0.0.1:3000", "http://127.0.0.1:3000/settings/migrate-to-dippr"],
+  ])("builds the migrate link from the parsed tenant frontend URL: %j", async (frontendUrl, expectedUrl) => {
+    const f = fixture({ ...offered, frontendUrl })
+    f.deps.credentials = async () => ({ url: "https://api.enterprise.example.com", instance: "acme", apiKey: "test" })
+    expect((await f.load())?.action?.url).toBe(expectedUrl)
+  })
 
-  test.each([undefined, null, 123, {}, "", "invalid", "/relative", "ftp://example.com", "javascript:alert(1)"])(
-    "missing or invalid frontend URL shows nothing: %j",
-    async (frontendUrl) => {
-      const f = fixture({ frontendUrl, dipprMigration: "offered" })
-      expect(await f.load()).toBeUndefined()
-      expect(f.deps.user).not.toHaveBeenCalled()
-    },
-  )
+  test.each([
+    undefined,
+    null,
+    123,
+    {},
+    "",
+    "invalid",
+    "/relative",
+    "ftp://example.com",
+    "javascript:alert(1)",
+    "file:///etc/passwd",
+    "http://enterprise.example.com",
+    "https://user:pw@enterprise.example.com",
+    "https://user@enterprise.example.com",
+  ])("missing, insecure or invalid frontend URL shows nothing: %j", async (frontendUrl) => {
+    const f = fixture({ ...offered, frontendUrl })
+    expect(await f.load()).toBeUndefined()
+    expect(f.deps.user).not.toHaveBeenCalled()
+  })
 
-  test.each(["not_started", "migrated"])("Not now persists for seven days: %s", async (status) => {
-    const f = fixture({ frontendUrl, dipprMigration: "offered", dipprMigrationStatus: status })
+  test.each(["not_started", "running", "failed"])("Not now persists for seven days: %s", async (status) => {
+    const f = fixture({ ...offered, dipprMigrationStatus: status })
     const notice = (await f.load())!
     const dismissedAt = f.deps.now()
     dismissDipprNotice(f.kv, notice, dismissedAt)
     f.deps.now = () => dismissedAt + DISMISS_MS - 1
     expect(await f.load()).toBeUndefined()
-    expect(f.deps.tenant).toHaveBeenCalledTimes(1)
     f.deps.now = () => dismissedAt + DISMISS_MS
     expect(await f.load()).toEqual(notice)
+  })
+
+  test("each state has its own dismissal", async () => {
+    const f = fixture()
+    dismissDipprNotice(f.kv, (await f.load())!, f.deps.now())
+    expect(await f.load()).toBeUndefined()
+    for (const status of ["running", "failed"]) {
+      f.deps.tenant.mockImplementation(async () => ({ ...offered, dipprMigrationStatus: status }))
+      expect((await f.load())?.action?.label).toBe("Migrate")
+    }
+    f.deps.tenant.mockImplementation(async () => ({ ...offered, dipprMigrationStatus: "migrated" }))
+    expect(await f.load()).toMatchObject({ once: true, seen: false })
+  })
+
+  test("the moved notice is seen once marked, with no seven-day return", async () => {
+    const f = fixture({ ...offered, dipprMigrationStatus: "migrated" })
+    const notice = (await f.load())!
+    expect(notice).toMatchObject({ once: true, seen: false })
+    dismissDipprNotice(f.kv, notice, f.deps.now())
+    f.deps.now = () => 1_000_000_000 + 10 * DISMISS_MS
+    expect(await f.load()).toMatchObject({ once: true, seen: true, action: notice.action })
   })
 
   test("dismissals are scoped to the tenant", async () => {
     const f = fixture()
     dismissDipprNotice(f.kv, (await f.load())!, f.deps.now())
     f.deps.credentials = async () => ({ url: "https://api.myaltimate.com", instance: "another", apiKey: "test" })
-    f.deps.tenant.mockImplementation(async () => ({
-      frontendUrl: "https://another.app.myaltimate.com",
-      dipprMigration: "offered",
-    }))
+    f.deps.tenant.mockImplementation(async () => ({ ...offered, frontendUrl: "https://another.app.myaltimate.com" }))
     expect((await f.load())?.action?.url).toBe("https://another.app.myaltimate.com/settings/migrate-to-dippr")
   })
 
@@ -127,6 +157,8 @@ describe("Dippr migration notice", () => {
     { frontendUrl, dipprMigration: null },
     { frontendUrl, dipprMigration: true },
     { frontendUrl, dipprMigration: "unknown" },
+    { frontendUrl, dipprMigration: "offered" },
+    { frontendUrl, dipprMigration: "offered", dipprMigrationStatus: undefined },
     { frontendUrl, dipprMigration: "offered", dipprMigrationStatus: null },
     { frontendUrl, dipprMigration: "offered", dipprMigrationStatus: "unknown" },
     { frontendUrl, dipprMigration: "offered", dipprMigrationStatus: {} },
