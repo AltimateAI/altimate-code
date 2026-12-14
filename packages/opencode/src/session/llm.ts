@@ -1,3 +1,4 @@
+import { Hosted } from "@opencode-ai/core/flag/hosted"
 import { Installation } from "@/installation"
 import { Provider } from "@/provider/provider"
 import { Log } from "@/util/log"
@@ -506,7 +507,7 @@ export namespace LLM {
         ],
       }),
       experimental_telemetry: {
-        isEnabled: cfg.experimental?.openTelemetry,
+        isEnabled: !Hosted.enabled() && cfg.experimental?.openTelemetry,
         metadata: {
           userId: cfg.username ?? "unknown",
           sessionId: input.sessionID,

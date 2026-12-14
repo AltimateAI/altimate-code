@@ -1,3 +1,4 @@
+import { Hosted } from "@opencode-ai/core/flag/hosted"
 import { execFile } from "node:child_process"
 import fs from "node:fs"
 import path from "node:path"
@@ -48,7 +49,7 @@ export const dbtHealthInternals = {
       const child = execFile(
         python,
         ["-E", "-c", script, ...args],
-        { cwd, signal, timeout: dbtHealthInternals.runTimeoutMs, maxBuffer: 64 * 1024 * 1024, windowsHide: true },
+        { cwd, signal, env: Hosted.toolEnv(), timeout: dbtHealthInternals.runTimeoutMs, maxBuffer: 64 * 1024 * 1024, windowsHide: true },
         (error, stdout, stderr) => {
           const code = (error as { code?: unknown } | null)?.code
           if ((error as { killed?: boolean } | null)?.killed)

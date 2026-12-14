@@ -1,3 +1,6 @@
+// altimate_change start — hosted process policy
+import { Hosted } from "@opencode-ai/core/flag/hosted"
+// altimate_change end
 export * as ConfigPaths from "./paths"
 
 import path from "path"
@@ -19,6 +22,9 @@ export const files = Effect.fn("ConfigPaths.projectFiles")(function* (
   directory: string,
   worktree?: string,
 ) {
+  // altimate_change start — project content is not an operator config source
+  if (Hosted.enabled()) return []
+  // altimate_change end
   const afs = yield* FSUtil.Service
   return (yield* afs.up({
     targets: [`${name}.jsonc`, `${name}.json`],
@@ -28,6 +34,9 @@ export const files = Effect.fn("ConfigPaths.projectFiles")(function* (
 })
 
 export const directories = Effect.fn("ConfigPaths.directories")(function* (directory: string, worktree?: string) {
+  // altimate_change start — only operator configuration directories are trusted
+  if (Hosted.enabled()) return [Global.Path.config]
+  // altimate_change end
   const afs = yield* FSUtil.Service
   // altimate_change start - dual config dir support: .altimate-code (primary) + .opencode (fallback)
   const configTargets = [".altimate-code", ".opencode"]

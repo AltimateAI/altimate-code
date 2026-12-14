@@ -1,3 +1,4 @@
+import { Hosted } from "@opencode-ai/core/flag/hosted"
 import { createHash } from "node:crypto"
 import { spawn } from "node:child_process"
 import { chmodSync, lstatSync, mkdirSync, realpathSync, rmSync, statSync } from "node:fs"
@@ -47,7 +48,17 @@ const CONN_ENV_PREFIX = "ALTIMATE_CODE_CONN_"
 // routing, workspace tools, and the Python environment its dbt adapter runs dbt with), so a caller with a
 // different value must not be served by a daemon started without it: a daemon started outside the project's
 // virtualenv would otherwise go on answering that dbt didn't load after the caller activated it.
-const BEHAVIOUR_ENV = ["ALTIMATE_DISABLE_SCHEMA_VALUES", "ALTIMATE_INTEGRATIONS", "ALTIMATE_DISABLE_WORKSPACE", "VIRTUAL_ENV", "CONDA_PREFIX"]
+const BEHAVIOUR_ENV = ["ALTIMATE_CODE_HOSTED_TOOL_ENV", "ALTIMATE_DISABLE_SCHEMA_VALUES", "ALTIMATE_INTEGRATIONS", "ALTIMATE_DISABLE_WORKSPACE", "VIRTUAL_ENV", "CONDA_PREFIX"]
+
+/** Internal daemon settings are trusted inputs, distinct from tool inheritance. */
+export function daemonEnv(source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  return {
+    ...Hosted.toolEnv(source),
+    ...Object.fromEntries(Object.entries(source).filter(([key]) =>
+      key.startsWith(CONN_ENV_PREFIX) || BEHAVIOUR_ENV.includes(key),
+    )),
+  }
+}
 
 /** A short digest of the caller's `ALTIMATE_CODE_CONN_*` variables and the behaviour variables above, empty when
  * none are set. A daemon reads them once at spawn, so callers with different values must not share one. */
@@ -381,6 +392,7 @@ function spawnDaemon(directory: string, connections?: string, workspaceTools?: b
   const extra = [...(connections ? ["--connections", path.resolve(connections)] : []), ...(workspaceTools === undefined ? [] : [workspaceTools ? "--workspace-tools" : "--no-workspace-tools"])]
   const child = spawn(command, [...rest, "tool", "daemon", "--dir", directory, ...extra], {
     cwd: directory,
+    env: daemonEnv(),
     detached: true,
     stdio: "ignore",
     windowsHide: true,

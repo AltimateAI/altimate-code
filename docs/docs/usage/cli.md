@@ -107,7 +107,7 @@ altimate-code apps disconnect linear
 ```
 
 - `connect` prints Dippr's one-use sign-in link and opens it in your browser (`--no-open` only prints it; with `--json` the browser opens only with `--open`). A link that is not https (loopback http is accepted only when the MCP URL is itself loopback http, for local development), or that contains spaces, quotes, `$`, backticks or control characters, is refused and never opened. An app Dippr turns on without a sign-in is reported connected.
-- An app is connected when Dippr reports its connection as connected. One whose connection expired or was revoked is offered as "Reconnect". Apps that need access approved by an admin are not offered; `apps list` shows them. Without a terminal, name the app: `apps connect <app>`.
+- An app is connected when Dippr reports its connection as connected. One whose connection expired or was revoked is offered as "Reconnect". Apps that need access approved by an admin are not offered; `apps list` shows them. Without a terminal, or with `--json`, name the app: `apps connect <app>`.
 
 **Configuration.** The Dippr MCP URL and key are read as a pair from one place: `DIPPR_MCP_URL` and `DIPPR_API_KEY` when either is set, otherwise `mcpUrl` and `apiKey` in `~/.altimate/dippr.json` (`${env:NAME}` in that file is replaced by the variable's value). The environment variables take precedence over the file, which is then not read. With only `DIPPR_MCP_URL` set, `apps` uses altimate-code's own sign-in to that URL (below) if there is one; otherwise it fails and says the two are read as a pair and the file is ignored. With only `DIPPR_API_KEY` set it always fails that way. A malformed MCP URL is reported as such, naming where it was set:
 

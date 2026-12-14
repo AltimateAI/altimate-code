@@ -131,6 +131,8 @@ beforeAll(async () => {
     if (!req.url?.startsWith("/mcp")) return void res.writeHead(404).end()
     if (req.headers.authorization === "Bearer expired-token")
       return void res.writeHead(401, { "www-authenticate": "Bearer" }).end()
+    if (req.headers.authorization === "Bearer forbidden-token") return void res.writeHead(403).end()
+    if (req.headers.authorization === "Bearer unavailable-token") return void res.writeHead(503).end()
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined })
     await fakeDippr().connect(transport)
     await transport.handleRequest(req, res)
@@ -250,6 +252,14 @@ describe("Dippr credentials", () => {
     )
   })
 
+  test("a sign-in Dippr refuses says to sign in again to that server, not to check an API key", async () => {
+    const s = store({ dippr: { serverUrl: url, tokens: { accessToken: "forbidden-token", refreshToken: "r" } } })
+    const cfg = await Dippr.config({ DIPPR_MCP_URL: url }, s.open, async () => ({ clientId: "pre-registered" }))
+    const err = await Dippr.AppsClient.open(cfg!).catch((e) => e)
+    expect(err.message).toContain("refused the connection (HTTP 403). Sign in again with `altimate-code mcp auth dippr`.")
+    expect(err.message).not.toContain("DIPPR_API_KEY")
+  })
+
   test("a key with a control character is refused without echoing it", async () => {
     const err = await Dippr.config({ DIPPR_MCP_URL: url, DIPPR_API_KEY: "tok\r\nX-Evil: 1" }, noSignIn().open).catch(
       (e) => e,
@@ -304,6 +314,15 @@ describe("Dippr config file", () => {
   test("an unset ${env:NAME} in the file is named, not sent as a key", async () => {
     await write(JSON.stringify({ mcpUrl: "https://acme.dippr.ai/mcp", apiKey: "${env:DIPPR_UNSET_VAR}" }))
     await expect(Dippr.config({}, noSignIn().open)).rejects.toThrow("DIPPR_UNSET_VAR")
+  })
+
+  test("a file saved with a UTF-8 byte-order mark is read", async () => {
+    await write("\uFEFF" + JSON.stringify({ mcpUrl: "https://acme.dippr.ai/mcp", apiKey: "person-token" }))
+    expect(await Dippr.config({}, noSignIn().open)).toEqual({
+      mcpUrl: "https://acme.dippr.ai/mcp",
+      source: '"mcpUrl" in ~/.altimate/dippr.json',
+      apiKey: "person-token",
+    })
   })
 
   test("a malformed file is reported, not read as unconfigured", async () => {
@@ -468,6 +487,53 @@ describe("connected predicate", () => {
 })
 
 describe("Dippr apps client", () => {
+  test("an unreachable Dippr is named with its URL and source, not a bare fetch error", async () => {
+    const closed = http.createServer()
+    await new Promise<void>((r) => closed.listen(0, "127.0.0.1", r))
+    const port = (closed.address() as AddressInfo).port
+    await new Promise<void>((r) => closed.close(() => r()))
+    const err = await Dippr.AppsClient.open({
+      mcpUrl: `http://127.0.0.1:${port}/mcp`,
+      source: "DIPPR_MCP_URL",
+      apiKey: KEY,
+    }).catch((e) => e)
+    expect(err).toBeInstanceOf(Error)
+    expect(err.message).toContain(`Could not connect to Dippr at http://127.0.0.1:${port} (DIPPR_MCP_URL)`)
+    expect(err.message).toContain("NODE_EXTRA_CA_CERTS")
+    // The runtime reason keeps its own sentence end; no "?." or ".." where the hint is appended.
+    expect(err.message).not.toMatch(/[.?!]\. Check your network/)
+    expect(err.message).not.toContain(KEY)
+    // The token in the URL's query is not echoed, and the network error stays as the cause.
+    const withQuery = await Dippr.AppsClient.open({
+      mcpUrl: `http://127.0.0.1:${port}/mcp?token=query-secret`,
+      source: "DIPPR_MCP_URL",
+      apiKey: KEY,
+    }).catch((e) => e)
+    expect(withQuery.message).toStartWith(`Could not connect to Dippr at http://127.0.0.1:${port} (DIPPR_MCP_URL): `)
+    expect(withQuery.message).not.toContain("query-secret")
+    expect(withQuery.cause).toBeInstanceOf(Error)
+  })
+
+  test("a key Dippr refuses is reported as a refusal with its HTTP status, not as a network problem", async () => {
+    const err = await Dippr.AppsClient.open({ mcpUrl: url, source: "DIPPR_MCP_URL", apiKey: "expired-token" }).catch(
+      (e) => e,
+    )
+    expect(err).toBeInstanceOf(Error)
+    expect(err.message).toContain(`Dippr at ${new URL(url).origin} (DIPPR_MCP_URL) refused the connection (HTTP 401)`)
+    expect(err.message).toContain("DIPPR_API_KEY")
+    expect(err.message).not.toContain("NODE_EXTRA_CA_CERTS")
+    expect(err.message).not.toContain("expired-token")
+  })
+
+  test("a server-side error from Dippr says to try again later, not to check the key or URL", async () => {
+    const err = await Dippr.AppsClient.open({ mcpUrl: url, source: "DIPPR_MCP_URL", apiKey: "unavailable-token" }).catch(
+      (e) => e,
+    )
+    expect(err.message).toBe(
+      `Dippr at ${new URL(url).origin} (DIPPR_MCP_URL) answered with an error (HTTP 503). Try again later.`,
+    )
+  })
+
   test("lists apps with the configured bearer", async () => {
     await withClient(async (c) => {
       const apps = await c.list()

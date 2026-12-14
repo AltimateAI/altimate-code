@@ -1,3 +1,4 @@
+import { Hosted } from "@opencode-ai/core/flag/hosted"
 // altimate_change - new file
 //
 // Credentials flow for the integrations: the fields each provider asks for (the same ones the
@@ -294,14 +295,14 @@ function jiraCliConfig(): { server?: string; login?: string; authType?: string }
 }
 
 function gitEmail(): string | undefined {
-  const r = spawnSync("git", ["config", "user.email"], { encoding: "utf8", timeout: 3000, stdio: ["ignore", "pipe", "ignore"], env: process.env })
+  const r = spawnSync("git", ["config", "user.email"], { encoding: "utf8", timeout: 3000, stdio: ["ignore", "pipe", "ignore"], env: Hosted.toolEnv() })
   return r.status === 0 && r.stdout.trim() ? r.stdout.trim() : undefined
 }
 
 function detectField(id: ProviderId, field: string): Found | undefined {
   if (core.demoMode()) return undefined
   if (field === "github_token") {
-    const r = spawnSync("gh", ["auth", "token", "--hostname", "github.com"], { encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"], env: ghEnv() })
+    const r = spawnSync("gh", ["auth", "token", "--hostname", "github.com"], { encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"], env: Hosted.toolEnv(ghEnv()) })
     if (r.status === 0 && r.stdout.trim()) return { value: r.stdout.trim(), source: { kind: "cli", label: "gh CLI" } }
   }
   const cli = jiraCliConfig()
@@ -560,7 +561,7 @@ export function readClipboard(): string | undefined {
             ["xsel", ["-ob"]],
           ]
   for (const [bin, args] of attempts) {
-    const r = spawnSync(bin, args, { encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"] })
+    const r = spawnSync(bin, args, { encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"], env: Hosted.toolEnv() })
     if (r.status === 0 && r.stdout) return r.stdout
   }
 }
