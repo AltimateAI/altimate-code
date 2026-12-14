@@ -81,9 +81,9 @@ ALTIMATE_CODE_HOSTED=1 altimate-code serve --hostname 127.0.0.1 --port 4096
 
 `true` also enables it (case-insensitive). Unset, `0`, or `false` preserves ordinary behavior.
 
-**Any other value leaves hosted mode off.** A value such as `yes`, `on` or `enabled` starts an ordinary server with none of the protections below, and the only sign is one warning line on startup: `Unrecognized ALTIMATE_CODE_HOSTED value; hosted protections are disabled.` Check the startup log after changing the switch.
+**Any other value, an empty one included, stops the server from starting.** A value such as `yes`, `on`, `enabled` or `""` is refused with `Error: ALTIMATE_CODE_HOSTED="yes" is not recognised` and exit code 1, so a typo can never run a server without the protections below. This applies to every command that starts a server: `serve`, `web`, `acp`, the TUI and `workspace-serve`. Other commands print a warning and run without the hosted profile.
 
-On Windows, set the variable without quotes, because `cmd` keeps them in the value (`set ALTIMATE_CODE_HOSTED="1"` stores `"1"`, which is not recognised):
+On Windows, set the variable without quotes, because `cmd` keeps them in the value (`set ALTIMATE_CODE_HOSTED="1"` stores `"1"`, which is refused):
 
 ```bat
 :: cmd
@@ -124,24 +124,30 @@ The following return **404**, before their handlers run, on both legacy and appl
 
 - `/pty*`, including terminal creation and WebSocket connections.
 - Every non-GET `/auth*` request, provider OAuth authorize/callback routes, and all MCP auth routes (no OAuth exception).
-- Non-GET `/mcp/<name>/connect` and `/mcp/<name>/disconnect` requests.
+- Non-GET `/mcp`, which would add and start an MCP server at runtime, and non-GET `/mcp/<name>/connect` and `/mcp/<name>/disconnect` requests.
+- `POST /altimate/mcp/reload-datamate`, which rewrites MCP configuration from IDE files.
+- Non-GET `/api/credential/*` and `/api/integration/*`, which store, change, delete and sign in credentials.
+- `POST /experimental/console/switch`, which changes the active account.
+- Non-GET `/experimental/workspace*` and `/experimental/control-plane/*`: workspace adapters receive the stored credentials, and moving a session can take it out of the project. Non-GET `/sync/*`, which syncs workspaces.
 - `/global/upgrade` and non-GET `/config` and `/global/config` requests.
 - `/altimate/base/*` and `/altimate/workspace/*` desktop integration actions, and non-GET `/altimate/rules/*` and `/altimate/skill/*` actions.
 - The catch-all web UI/upstream web-app proxy; unknown routes no longer reach `app.altimate.ai`.
 
 The API remains available, including health checks, sessions, prompts, permissions, and explicitly configured MCP servers. Keep the listener on localhost when only the runner should reach it; the profile does not change authentication or tool permissions.
 
-Hosted mode adds no authentication. If anything other than the runner can reach the listener, for example with `--hostname 0.0.0.0`, set a server password (see [Authentication](#authentication)). Adding an MCP server at runtime through `POST /mcp` is not blocked, so a caller that can reach the API can start a local MCP process, just as it can run bash.
+Hosted mode adds no authentication. If anything other than the runner can reach the listener, for example with `--hostname 0.0.0.0`, set a server password (see [Authentication](#authentication)). A server warns on startup when hosted mode listens on an address other than `localhost` or a loopback address without `OPENCODE_SERVER_PASSWORD`.
+
+Every write route either router registers (the legacy routes and the HttpApi that `/api/*` is forwarded to) is either blocked above or on a reviewed list of routes that act only inside the agent's own sessions and project; a test fails when a new write route is neither.
 
 Hosted configuration is read-only through the API and configuration services; supply changes through operator-owned files or environment and restart the server. This prevents config round trips from copying operator credentials into the agent workspace. Disabling snapshots means revert/undo has no snapshots to restore; disabling LSP removes post-edit diagnostics. Well-known provider tokens are not exported.
 
 ### Tool subprocess environment
 
-Hosted agent subprocesses receive only `PATH`, `HOME`, `LANG`, `LC_*`, `TZ`, `TMPDIR`, `TERM`, and `USER` plus `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` (and their lowercase forms), `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, and `REQUESTS_CA_BUNDLE` from the server. On Windows, `Path`, `SystemRoot`, `WINDIR`, `COMSPEC`, `PATHEXT`, `USERPROFILE`, `TEMP`, and `TMP` are also preserved; standard names are matched case-insensitively. Children always receive `ALTIMATE_CODE_HOSTED=1`. This applies to bash, persistent shells, session shell commands, command-template expansion, and subprocess helpers used by tools. Shell filtering happens after plugin environment overrides are merged. Internal subprocess helpers filter the inherited base before adding trusted caller-supplied settings such as `BUN_BE_BUN` and git control variables. Claude connection credentials are added explicitly after filtering. Filtering does not modify the server's environment or provider configuration.
+Hosted agent subprocesses receive only `PATH`, `HOME`, `LANG`, `LC_*`, `TZ`, `TMPDIR`, `TERM`, and `USER` plus `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` (and their lowercase forms), `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, and `REQUESTS_CA_BUNDLE` from the server. On Windows, `Path`, `SystemRoot`, `SystemDrive`, `WINDIR`, `COMSPEC`, `PATHEXT`, `USERPROFILE`, `USERNAME`, `APPDATA`, `LOCALAPPDATA`, `ProgramFiles`, `ProgramFiles(x86)`, `ProgramData`, `TEMP`, and `TMP` are also preserved; standard names are matched case-insensitively. Children always receive `ALTIMATE_CODE_HOSTED=1`. This applies to bash, persistent shells, session shell commands, command-template expansion, and subprocess helpers used by tools. Shell filtering happens after plugin environment overrides are merged. Internal subprocess helpers filter the inherited base before adding trusted caller-supplied settings such as `BUN_BE_BUN` and git control variables. Claude connection credentials are added explicitly after filtering. Filtering does not modify the server's environment or provider configuration.
 
-A proxy URL is passed on as it is, so credentials embedded in it (`https://user:pass@proxy:3128`) reach every tool process. Use a proxy that authenticates by network or client certificate, or one on localhost.
+Proxy settings reach tools without the credentials embedded in the URL: `https://user:pass@proxy:3128` is passed on as `https://proxy:3128`. This covers `HTTPS_PROXY`, `HTTP_PROXY` and any other `*_PROXY` variable opted in below, but not `NO_PROXY`; a password containing `@` is removed whole. A tool behind a proxy that needs those credentials must be given them through operator configuration, such as an MCP server's `environment`.
 
-Other standard variables, such as Windows' `APPDATA`, `LOCALAPPDATA`, `SystemDrive`, `ProgramFiles`, `ProgramData` and `USERNAME`, are not passed on any platform, and neither are CA and proxy settings other than those listed, such as `GIT_SSL_CAINFO`, `SSL_CERT_DIR`, `CURL_CA_BUNDLE` and `ALL_PROXY`. A tool or MCP server that needs one of them must be given it through `ALTIMATE_CODE_HOSTED_TOOL_ENV` below.
+Other variables are not passed, including CA and proxy settings other than those listed, such as `GIT_SSL_CAINFO`, `SSL_CERT_DIR`, `CURL_CA_BUNDLE` and `ALL_PROXY`. A tool or MCP server that needs one of them must be given it through `ALTIMATE_CODE_HOSTED_TOOL_ENV` below.
 
 To pass additional non-secret variables, set an exact, comma-separated list before starting the server:
 

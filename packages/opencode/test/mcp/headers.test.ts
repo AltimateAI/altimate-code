@@ -1,51 +1,57 @@
-import { describe, expect, mock, beforeEach } from "bun:test"
+import { afterAll, beforeAll, describe, expect, beforeEach, spyOn } from "bun:test"
 import { Effect } from "effect"
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
+import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js"
+import { MCP } from "../../src/mcp/index"
 import { testEffect } from "../lib/effect"
 
-// Track what options were passed to each transport constructor
+// Track what options each transport was constructed with
 const transportCalls: Array<{
   type: "streamable" | "sse"
   url: string
   options: { authProvider?: unknown; requestInit?: RequestInit }
 }> = []
 
-// Mock the transport constructors to capture their arguments
-void mock.module("@modelcontextprotocol/sdk/client/streamableHttp.js", () => ({
-  StreamableHTTPClientTransport: class MockStreamableHTTP {
-    constructor(url: URL, options?: { authProvider?: unknown; requestInit?: RequestInit }) {
-      transportCalls.push({
-        type: "streamable",
-        url: url.toString(),
-        options: options ?? {},
-      })
-    }
-    async start() {
-      throw new Error("Mock transport cannot connect")
-    }
-  },
-}))
-
-void mock.module("@modelcontextprotocol/sdk/client/sse.js", () => ({
-  SSEClientTransport: class MockSSE {
-    constructor(url: URL, options?: { authProvider?: unknown; requestInit?: RequestInit }) {
-      transportCalls.push({
-        type: "sse",
-        url: url.toString(),
-        options: options ?? {},
-      })
-    }
-    async start() {
-      throw new Error("Mock transport cannot connect")
-    }
-  },
-}))
+// Stop each real transport at start() and record the options it was built with. spyOn on the
+// prototype is restored after this file; mock.module would replace the SDK for every test file
+// sharing the process (the Dippr apps tests use the real transport). The fields read below are the
+// SDK's internal names in @modelcontextprotocol/sdk 1.29; if an upgrade renames them, `start`
+// throws on `this._url` and every test here fails rather than passing vacuously.
+type Recorded = { _url: URL; _authProvider?: unknown; _requestInit?: RequestInit }
+function record(type: "streamable" | "sse") {
+  return async function (this: Recorded) {
+    transportCalls.push({
+      type,
+      url: this._url.toString(),
+      options: {
+        ...(this._authProvider === undefined ? {} : { authProvider: this._authProvider }),
+        ...(this._requestInit === undefined ? {} : { requestInit: this._requestInit }),
+      },
+    })
+    throw new Error("Mock transport cannot connect")
+  }
+}
+let spies: { mockRestore(): void }[] = []
+beforeAll(() => {
+  spies = [
+    spyOn(StreamableHTTPClientTransport.prototype, "start").mockImplementation(record("streamable")),
+    spyOn(SSEClientTransport.prototype, "start").mockImplementation(record("sse")),
+  ]
+})
+afterAll(() => {
+  for (const spy of spies) spy.mockRestore()
+})
 
 beforeEach(() => {
   transportCalls.length = 0
 })
 
-// Import MCP after mocking
-const { MCP } = await import("../../src/mcp/index")
+/** Both transports were tried for `url`, so the per-call assertions cover each of them. */
+function bothTried(url = "https://example.com/mcp") {
+  const tried = transportCalls.filter((call) => call.url === url).map((call) => call.type)
+  expect(new Set(tried)).toEqual(new Set(["streamable", "sse"]))
+}
+
 const it = testEffect(MCP.defaultLayer)
 
 describe("mcp.headers", () => {
@@ -65,6 +71,7 @@ describe("mcp.headers", () => {
 
       // Both transports should have been created with headers
       expect(transportCalls.length).toBeGreaterThanOrEqual(1)
+      bothTried()
 
       for (const call of transportCalls) {
         expect(call.options.requestInit).toBeDefined()
@@ -93,6 +100,7 @@ describe("mcp.headers", () => {
         .pipe(Effect.catch(() => Effect.void))
 
       expect(transportCalls.length).toBeGreaterThanOrEqual(1)
+      bothTried()
 
       for (const call of transportCalls) {
         expect(call.options.requestInit).toBeDefined()
@@ -116,6 +124,7 @@ describe("mcp.headers", () => {
         .pipe(Effect.catch(() => Effect.void))
 
       expect(transportCalls.length).toBeGreaterThanOrEqual(1)
+      bothTried()
 
       for (const call of transportCalls) {
         // No headers means requestInit should be undefined
@@ -145,6 +154,7 @@ describe("mcp.headers", () => {
         .pipe(Effect.catch(() => Effect.void))
 
       expect(transportCalls.length).toBeGreaterThanOrEqual(1)
+      bothTried()
       for (const call of transportCalls) {
         expect(call.options.requestInit?.headers).toMatchObject({
           Authorization: "Bearer static-token",
@@ -169,6 +179,7 @@ describe("mcp.headers", () => {
         .pipe(Effect.catch(() => Effect.void))
 
       expect(transportCalls.length).toBeGreaterThanOrEqual(1)
+      bothTried()
       for (const call of transportCalls) {
         expect(call.options.requestInit?.headers).toMatchObject({
           Authorization: "Bearer dynamic-token",
@@ -191,6 +202,7 @@ describe("mcp.headers", () => {
         .pipe(Effect.catch(() => Effect.void))
 
       expect(transportCalls.length).toBeGreaterThanOrEqual(1)
+      bothTried()
       for (const call of transportCalls) {
         // User explicitly opted in to OAuth, so provider is attached even
         // though a static Authorization header is also present.
@@ -214,6 +226,7 @@ describe("mcp.headers", () => {
         .pipe(Effect.catch(() => Effect.void))
 
       expect(transportCalls.length).toBeGreaterThanOrEqual(1)
+      bothTried()
       for (const call of transportCalls) {
         // HTTP header names are case-insensitive: only the dynamic value may
         // survive, or two Authorization headers would be sent on the wire.

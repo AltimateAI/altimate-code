@@ -1,6 +1,8 @@
 import { afterEach, expect, spyOn, test } from "bun:test"
 import { Server } from "../../src/server/server"
 import { Hosted } from "@opencode-ai/core/flag/hosted"
+import { OpenApi } from "effect/unstable/httpapi"
+import { OpenCodeHttpApi } from "../../src/server/routes/instance/httpapi/api"
 import { Instance } from "../../src/project/instance"
 import { resetDatabase } from "./db"
 
@@ -23,6 +25,21 @@ for (const prefix of ["", "/api"]) {
     ["DELETE", "/auth/test"],
     ["POST", "/provider/test/oauth/authorize"],
     ["POST", "/provider/test/oauth/callback"],
+    ["POST", "/mcp"],
+    ["POST", "/altimate/mcp/reload-datamate"],
+    ["PATCH", "/credential/test"],
+    ["DELETE", "/credential/test"],
+    ["POST", "/integration/test/connect/key"],
+    ["POST", "/integration/test/connect/oauth"],
+    ["POST", "/integration/attempt/test/complete"],
+    ["DELETE", "/integration/attempt/test"],
+    ["POST", "/experimental/console/switch"],
+    ["POST", "/experimental/workspace"],
+    ["POST", "/experimental/workspace/warp"],
+    ["DELETE", "/experimental/workspace/test"],
+    ["POST", "/experimental/control-plane/move-session"],
+    ["POST", "/sync/start"],
+    ["POST", "/sync/steal"],
     ["POST", "/mcp/test/connect"],
     ["POST", "/mcp/test/disconnect"],
     ["POST", "/mcp/test/auth"],
@@ -132,3 +149,102 @@ for (const path of ["/config", "/global/config", "/api/config", "/api/global/con
     expect(response.headers.get("access-control-allow-headers")).toContain("Authorization")
   })
 }
+
+// Write routes a hosted server keeps, across both routers (Hono, and the Effect HttpApi that `/api/*`
+// and several bridged paths are forwarded to). Each one was reviewed: it acts only inside the agent's
+// own sessions and project, which bash can already reach. A new write route must be blocked in
+// `Hosted.blocks` or added here after the same review.
+const hostedAllowedWrites = new Set([
+  "DELETE /api/permission/saved/:id",
+  "DELETE /experimental/project/:projectID/copy",
+  "DELETE /experimental/worktree",
+  "DELETE /session/:sessionID",
+  "DELETE /session/:sessionID/message/:messageID",
+  "DELETE /session/:sessionID/message/:messageID/part/:partID",
+  "DELETE /session/:sessionID/share",
+  "PATCH /project/:projectID",
+  "PATCH /session/:sessionID",
+  "PATCH /session/:sessionID/message/:messageID/part/:partID",
+  "POST /altimate/prompt/enhance",
+  "POST /api/session",
+  "POST /api/session/:sessionID/compact",
+  "POST /api/session/:sessionID/permission/:requestID/reply",
+  "POST /api/session/:sessionID/prompt",
+  "POST /api/session/:sessionID/question/:requestID/reject",
+  "POST /api/session/:sessionID/question/:requestID/reply",
+  "POST /api/session/:sessionID/wait",
+  "POST /experimental/project/:projectID/copy",
+  "POST /experimental/project/:projectID/copy/generate-name",
+  "POST /experimental/project/:projectID/copy/refresh",
+  "POST /experimental/session/:sessionID/background",
+  "POST /experimental/worktree",
+  "POST /experimental/worktree/reset",
+  "POST /global/dispose",
+  "POST /instance/dispose",
+  "POST /log",
+  "POST /permission/:requestID/reply",
+  "POST /project/git/init",
+  "POST /question/:requestID/reject",
+  "POST /question/:requestID/reply",
+  "POST /rule-proposal/:id/reply",
+  "POST /rule-proposal/renderer",
+  "POST /session",
+  "POST /session/:sessionID/abort",
+  "POST /session/:sessionID/command",
+  "POST /session/:sessionID/fork",
+  "POST /session/:sessionID/init",
+  "POST /session/:sessionID/message",
+  "POST /session/:sessionID/permissions/:permissionID",
+  "POST /session/:sessionID/prompt_async",
+  "POST /session/:sessionID/revert",
+  "POST /session/:sessionID/share",
+  "POST /session/:sessionID/shell",
+  "POST /session/:sessionID/summarize",
+  "POST /session/:sessionID/unrevert",
+  "POST /tui/append-prompt",
+  "POST /tui/clear-prompt",
+  "POST /tui/control/response",
+  "POST /tui/execute-command",
+  "POST /tui/open-help",
+  "POST /tui/open-models",
+  "POST /tui/open-sessions",
+  "POST /tui/open-themes",
+  "POST /tui/publish",
+  "POST /tui/select-session",
+  "POST /tui/show-toast",
+  "POST /tui/submit-prompt",
+  "POST /vcs/apply",
+])
+
+const writeMethods = ["POST", "PUT", "PATCH", "DELETE"]
+
+/** Every write route either router registers, as `METHOD /path/:param`. */
+function registeredWrites(): Set<string> {
+  const hono = (Server.Default() as unknown as { routes: { method: string; path: string }[] }).routes
+    .filter((route) => writeMethods.includes(route.method))
+    .map((route) => `${route.method} ${route.path}`)
+  const spec = OpenApi.fromApi(OpenCodeHttpApi) as { paths: Record<string, Record<string, unknown>> }
+  const effect = Object.entries(spec.paths).flatMap(([path, operations]) =>
+    Object.keys(operations)
+      .map((method) => method.toUpperCase())
+      .filter((method) => writeMethods.includes(method))
+      .map((method) => `${method} ${path.replace(/\{([^}]+)\}/g, ":$1")}`),
+  )
+  return new Set([...hono, ...effect])
+}
+
+const blocked = (route: string) => {
+  const [method, path] = route.split(" ")
+  return Hosted.blocks(method, path.replace(/:[^/]+/g, "test"))
+}
+
+test("every hosted write route, in both routers, is either blocked or reviewed as allowed", () => {
+  process.env.ALTIMATE_CODE_HOSTED = "1"
+  const routes = registeredWrites()
+  // Both routers contribute: the Effect HttpApi alone has routes such as the credential ones.
+  expect(routes.has("PATCH /api/credential/:credentialID")).toBe(true)
+  expect(routes.has("POST /altimate/rules/sync")).toBe(true)
+  expect([...routes].filter((route) => !hostedAllowedWrites.has(route) && !blocked(route))).toEqual([])
+  expect([...hostedAllowedWrites].filter((route) => !routes.has(route))).toEqual([])
+  expect([...hostedAllowedWrites].filter(blocked)).toEqual([])
+})
