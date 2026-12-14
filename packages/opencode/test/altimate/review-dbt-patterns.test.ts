@@ -1703,3 +1703,96 @@ describe("join predicate repeated from an earlier join", () => {
     expect(redundant(inner, [inner])).toHaveLength(1)
   })
 })
+
+describe("cross join: flagged only when it can be a cartesian product", () => {
+  // A diff with hunk headers, the shape a real PR carries: every line of `sql` is
+  // added unless `context` lists it (0-based), in which case it is unchanged.
+  function hunkFile(sql: string, context: number[] = []): ChangedFile {
+    const lines = sql.split("\n")
+    const old = lines.filter((_, i) => context.includes(i)).length
+    const body = lines.map((l, i) => (context.includes(i) ? " " : "+") + l)
+    return { path: "models/marts/m.sql", status: "modified", diff: [`@@ -1,${old} +1,${lines.length} @@`, ...body].join("\n") }
+  }
+  const run = (sql: string, context: number[] = []) => detectModelPatterns(hunkFile(sql, context), sql, DEFAULT_RUBRIC)
+  // The same SQL as a diff without hunk headers (every line added).
+  const runBare = (sql: string) => detectModelPatterns(modelFile("models/marts/m.sql", sql, sql.split("\n")), sql, DEFAULT_RUBRIC)
+  const crossJoin = (fs: any[]) => fs.filter((f) => f.rule === "dbt-patterns:cross-join")
+  const commaJoin = (fs: any[]) => fs.filter((f) => f.rule === "rule-catalog:implicit-cross-join-comma")
+  const joinRisk = (fs: any[]) => fs.filter((f) => f.category === "join_risk")
+
+  // Expansion of each row's own array: one input row becomes N rows of ITSELF, not M×N.
+  const notCartesian: [string, string][] = [
+    [
+      "Trino: cross join unnest(sequence(...)) from a one-row CTE",
+      [
+        "with scheduled_repair as (",
+        "    select min(day) as recovery_start_day, max(day) as last_complete_day",
+        "    from {{ ref('daily_usage') }}",
+        ")",
+        "select with_timezone(cast(repair_day as timestamp(6)), 'UTC') as repair_ts",
+        "from scheduled_repair",
+        "cross join unnest(",
+        "    sequence(least(recovery_start_day, last_complete_day), last_complete_day)",
+        ") as repair(repair_day)",
+      ].join("\n"),
+    ],
+    ["BigQuery: cross join unnest(arr) as x", "select o.id, item\nfrom {{ ref('orders') }} o\ncross join unnest(o.items) as item"],
+    ["cross join unnest ... with ordinality", "select t.id, x, i\nfrom {{ ref('m') }} t\ncross join unnest(t.arr) with ordinality as u(x, i)"],
+    ["`cross join` and `unnest(` on different lines", "select t.id, x\nfrom {{ ref('m') }} t\ncross join\n    unnest(t.arr) as u(x)"],
+    ["Snowflake: cross join table(flatten(...))", "select t.id, f.value\nfrom {{ ref('m') }} t\ncross join table(flatten(input => t.payload)) f"],
+    ["Snowflake: , lateral flatten(input => ...)", "select t.id, f.value\nfrom events t, lateral flatten(input => t.payload) f"],
+    ["BigQuery: , unnest(arr) as x", "select t.id, x\nfrom events t, unnest(t.arr) as x"],
+    ["Databricks: lateral view explode", "select t.id, x\nfrom {{ ref('m') }} t\nlateral view explode(t.arr) e as x"],
+    ["Postgres: cross join lateral single-row subquery", "select a.id, x.b\nfrom {{ ref('m') }} a\ncross join lateral (select a.v + 1 as b) x"],
+    [
+      "cross join to an aggregate CTE with no GROUP BY",
+      "with bounds as (\n    select max(day) as hi, coalesce(min(day), current_date) as lo\n    from {{ ref('daily_usage') }}\n)\nselect u.*, b.hi\nfrom {{ ref('daily_usage') }} u\ncross join bounds b",
+    ],
+    ["cross join to a LIMIT 1 CTE", "with latest as (\n    select * from {{ ref('m') }} order by d desc limit 1\n)\nselect a.id, l.d\nfrom {{ ref('m') }} a\ncross join latest l"],
+    ["cross join to a one-row aggregate subquery", "select u.id, m.hi\nfrom {{ ref('daily_usage') }} u\ncross join (select max(day) as hi from {{ ref('daily_usage') }}) m"],
+    ["cross join to a constant one-row subquery", "select u.id, p.rate\nfrom {{ ref('daily_usage') }} u\ncross join (select 0.2 as rate) p"],
+    ["`cross join` inside a multi-line block comment", "select a.id\n/* the old version did\n   a cross join b here,\n   now removed */\nfrom {{ ref('m') }} a"],
+    ["`cross join` inside a string literal", "select a.id, 'avoid a cross join b' as note\nfrom {{ ref('m') }} a"],
+  ]
+  for (const [name, sql] of notCartesian) {
+    test(`not flagged: ${name}`, () => {
+      expect(joinRisk(run(sql))).toEqual([])
+      expect(joinRisk(runBare(sql))).toEqual([])
+    })
+  }
+
+  test("not flagged: only the `cross join` line is added, the operand line is unchanged", () => {
+    const sql = "select t.id, x\nfrom {{ ref('m') }} t\ncross join\n    unnest(t.arr) as u(x)"
+    expect(crossJoin(run(sql, [0, 1, 3]))).toEqual([])
+  })
+
+  // Two relations whose row counts are not bounded by the text: still critical.
+  const cartesian: [string, string][] = [
+    ["two relations", "select * from a cross join b"],
+    ["a cross join to a ref()", "select a.id, b.id\nfrom {{ ref('a') }} a\ncross join {{ ref('b') }} b"],
+    ["a cross join to a multi-row CTE", "with days as (\n    select day from {{ ref('daily_usage') }} where day > '2026-01-01'\n)\nselect a.id, d.day\nfrom {{ ref('m') }} a\ncross join days d"],
+    ["a cross join to a GROUP BY CTE", "with per_day as (\n    select day, max(v) as v from {{ ref('daily_usage') }} group by day\n)\nselect a.id, p.v\nfrom {{ ref('m') }} a\ncross join per_day p"],
+    ["a cross join to a window-aggregate CTE (no GROUP BY, many rows)", "with w as (\n    select id, sum(v) over () as total from {{ ref('daily_usage') }}\n)\nselect a.id, w.total\nfrom {{ ref('m') }} a\ncross join w"],
+    ["a cross join to a LIMIT 10 CTE", "with top10 as (\n    select * from {{ ref('m') }} order by d desc limit 10\n)\nselect a.id\nfrom {{ ref('m') }} a\ncross join top10"],
+    ["a cross join to a multi-row constant subquery", "select a.id, k.k\nfrom {{ ref('m') }} a\ncross join (select 1 as k union all select 2) k"],
+    ["a cross join to a subquery over a relation", "select a.id, b.id\nfrom {{ ref('a') }} a\ncross join (select id from {{ ref('b') }}) b"],
+    ["unnest of an array built from a whole table", "select a.id, x\nfrom {{ ref('a') }} a\ncross join unnest((select array_agg(id) from {{ ref('b') }})) as u(x)"],
+    ["a lateral subquery that reads a relation", "select a.id, x.v\nfrom {{ ref('a') }} a\ncross join lateral (select v from {{ ref('b') }}) x"],
+    ["a model with an UNNEST and a real cross join", "select t.id, x, b.id\nfrom {{ ref('m') }} t\ncross join unnest(t.arr) as u(x)\ncross join {{ ref('b') }} b"],
+  ]
+  for (const [name, sql] of cartesian) {
+    test(`flagged critical: ${name}`, () => {
+      for (const fs of [run(sql), runBare(sql)]) {
+        const hits = crossJoin(fs)
+        expect(hits).toHaveLength(1)
+        expect(hits[0].severity).toBe("critical")
+      }
+    })
+  }
+
+  test("flagged: a comma join to a relation after an UNNEST item", () => {
+    const sql = "select m.id, l.x\nfrom members m, unnest(m.tags) t with offset pos, leak l"
+    expect(commaJoin(run(sql))).toHaveLength(1)
+    expect(commaJoin(run("select * from orders o, customers c"))).toHaveLength(1)
+  })
+})

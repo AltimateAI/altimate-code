@@ -4,6 +4,7 @@ import { type Rubric, clampSeverity, exclusionReason } from "./rubric"
 import path from "node:path"
 import { createHash } from "node:crypto"
 import { capabilityFor, type AdapterCapability } from "./adapter-capabilities"
+import { commaItemsAreBounded } from "./cartesian"
 
 /**
  * Declarative rule catalog for dbt/SQL PR review.
@@ -3627,6 +3628,9 @@ export function inputFromExample(ex: RuleExample, kind: RuleKind = "model_sql"):
 // RULE CATALOG — grouped by concern. Each entry is a real-world review catch.
 // ===========================================================================
 
+/** `from a, b`: two relations listed with a comma. */
+const COMMA_JOIN = /\bfrom\s+[\w.`{}']+(\s+\w+)?\s*,\s*[\w.`{}']+/i
+
 const r = (
   id: string,
   category: ReviewCategory,
@@ -4518,7 +4522,8 @@ const PERF: Rule[] = [
     "warning",
     "comma-separated tables in FROM (implicit cross join)",
     "`from a, b` cross-joins unless a WHERE ties them — fragile; use explicit JOIN … ON.",
-    { added: /\bfrom\s+[\w.`{}']+(\s+\w+)?\s*,\s*[\w.`{}']+/i },
+    // A comma that only expands rows (`, unnest(arr)`, `, lateral flatten(…)`) is not a join.
+    { added: { test: (s: string) => COMMA_JOIN.test(s) && !commaItemsAreBounded(s) } },
     { add: "from orders o, customers c" },
     { add: "from orders o" },
   ),
@@ -5061,16 +5066,9 @@ const BIGQUERY: Rule[] = [
     { add: "from [my-proj:ds.table]" },
     { add: "from `my-proj`.`ds`.`table`" },
   ),
-  r(
-    "bq-cross-join-unnest",
-    "fanout",
-    "suggestion",
-    "BigQuery: CROSS JOIN UNNEST can explode rows",
-    "`CROSS JOIN UNNEST(array)` multiplies rows by array length; confirm the fan-out is intended.",
-    { added: /cross\s+join\s+unnest\s*\(/i },
-    { add: "cross join unnest(items) as item" },
-    { add: "left join unnest(items) as item" },
-  ),
+  // bq-cross-join-unnest removed: `CROSS JOIN UNNEST(arr)` is how Trino, Presto,
+  // Athena and BigQuery expand an array, so the rule flagged every correct use of
+  // the idiom. An UNNEST fed by a whole relation is still a cross-join finding.
   // bq-safe-cast-missing removed: it flagged EVERY numeric/date CAST as "consider
   // SAFE_CAST", which is a false-positive on the overwhelmingly common case of a
   // clean cast. The genuine dirty-data concern is too context-dependent for a

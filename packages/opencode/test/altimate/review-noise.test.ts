@@ -1484,7 +1484,6 @@ describe("per-rule tiers", () => {
       "rule-catalog:boolean-as-int",
       "rule-catalog:boolean-eq-literal",
       "rule-catalog:bq-array-no-offset",
-      "rule-catalog:bq-cross-join-unnest",
       "rule-catalog:bq-generate-array-large",
       "rule-catalog:bq-legacy-sql",
       "rule-catalog:cast-float-to-int",

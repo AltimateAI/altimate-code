@@ -1185,6 +1185,16 @@ Notes on a few rules:
   only reformats or moves an existing join (same joined model, same keys). An
   aggregate over no column (`count(*)`, `sum(1)`) or one the check does not know
   (`stddev`, `countif`, …) counts the multiplied rows, so the rule still fires.
+- `dbt-patterns:cross-join` and `rule-catalog:implicit-cross-join-comma`: silent
+  when what follows `CROSS JOIN` (or a comma in `FROM`) cannot multiply the rows
+  by another relation: a table function that expands the current row
+  (`UNNEST(arr)`, with or without `WITH ORDINALITY` / `WITH OFFSET`,
+  `LATERAL FLATTEN(input => …)`, `TABLE(FLATTEN(…))`, `EXPLODE(…)`), a `LATERAL`
+  subquery, derived table or CTE that returns at most one row (an aggregate with
+  no `GROUP BY`, `LIMIT 1`, or a `SELECT` with no `FROM`). `dbt-patterns:cross-join`
+  reads an operand on the line after `CROSS JOIN` and ignores comments and string
+  literals. A cross join to a model, a table or a CTE with more than one row is
+  still `critical`, and so is an `UNNEST` of an array built by a subquery.
 - `dbt-project-rules:dispatch-kwarg-not-in-variant`: a search that fails or times
   out, even after some matches, and a variant file that cannot be read, list the
   macro as not fully verified.
@@ -1300,7 +1310,6 @@ Notes on a few rules:
 | `rule-catalog:boolean-eq-literal` | suggestion | off |  |
 | `rule-catalog:bq-approx-good` | suggestion | summary |  |
 | `rule-catalog:bq-array-no-offset` | suggestion | off |  |
-| `rule-catalog:bq-cross-join-unnest` | suggestion | off |  |
 | `rule-catalog:bq-datetime-vs-timestamp` | suggestion | summary | yes |
 | `rule-catalog:bq-float64-money` | suggestion | summary |  |
 | `rule-catalog:bq-generate-array-large` | suggestion | off |  |

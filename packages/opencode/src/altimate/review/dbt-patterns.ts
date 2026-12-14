@@ -6,6 +6,7 @@ import { type ChangedFile, fileKind, walkDiffLines } from "./diff-filter"
 import { type Rubric, clampSeverity, exclusionReason } from "./rubric"
 import { evaluateCatalog, selectItemColumns, stripLiterals, type CatalogContext } from "./rule-catalog"
 import { codeSpan } from "./format"
+import { cteBodies, commaItemsAreBounded, isBoundedOperand, maskSql } from "./cartesian"
 
 /** A name or value from the PR as one inline code span (whitespace and control characters folded). */
 const cs = (x: unknown) => codeSpan(String(x).replace(/[\u0000-\u001f\u007f\s]+/g, " ").trim())
@@ -140,10 +141,46 @@ const detectClock: Detector = (c) => {
 
 // 5. LEFT/RIGHT JOIN silently collapsed to INNER by a WHERE/AND on the outer table.
 
-// 6. Cross join / cartesian product added.
+/** `CROSS JOIN` matches in `text` whose right-hand side may be an unbounded
+ *  relation, as offsets into `text` (see cartesian.ts for the bounded shapes). */
+function unboundedCrossJoins(text: string, ctes: Map<string, string>): number[] {
+  const out: number[] = []
+  for (const m of text.matchAll(/\bcross\s+join\b/gi)) {
+    if (!isBoundedOperand(text.slice(m.index! + m[0].length), ctes)) out.push(m.index!)
+  }
+  return out
+}
+
+/**
+ * 6. Cross join / cartesian product added.
+ *
+ * Read from the whole file, so an operand on the line after `cross join` (the
+ * common layout of `CROSS JOIN UNNEST(`) and a CTE defined elsewhere are seen,
+ * with comments and string literals masked. A match counts when its `cross`
+ * keyword is on an added line. Without hunk headers (or when the file text does
+ * not carry the added cross join) the added lines are read as one block.
+ */
 const detectCrossJoin: Detector = (c) => {
-  const hit = c.added.find((l) => /\bcross\s+join\b/i.test(stripComments(l)))
-  if (!hit) return null
+  const masked = maskSql(c.newSql)
+  const ctes = cteBodies(masked)
+  const lineOf = (text: string, offset: number) => text.slice(0, offset).split("\n").length
+  const numbers = addedLineNumbers(c.file.diff)
+  let hit: string | undefined
+  if (numbers) {
+    const added = [...masked.matchAll(/\bcross\s+join\b/gi)].some((m) => numbers.has(lineOf(masked, m.index!)))
+    if (added) {
+      const lines = c.newSql.split("\n")
+      const first = unboundedCrossJoins(masked, ctes).find((o) => numbers.has(lineOf(masked, o)))
+      if (first === undefined) return null
+      hit = lines[lineOf(masked, first) - 1]
+    }
+  }
+  if (hit === undefined) {
+    const block = maskSql(c.added.join("\n"))
+    const first = unboundedCrossJoins(block, ctes)[0]
+    if (first === undefined) return null
+    hit = c.added[lineOf(block, first) - 1]
+  }
   return makeFinding({
     severity: "critical",
     category: "join_risk",
@@ -774,7 +811,7 @@ const detectCaseNoElse: Detector = (c) => {
 
 // 36. Implicit comma cross join: `from a, b`.
 const detectCommaJoin: Detector = (c) => {
-  const hit = c.added.find((l) => fromClauseHasTopLevelComma(l))
+  const hit = c.added.find((l) => fromClauseHasTopLevelComma(l) && !commaItemsAreBounded(l))
   if (!hit) return null
   return pattern(
     c,
