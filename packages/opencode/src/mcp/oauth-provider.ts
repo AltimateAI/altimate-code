@@ -7,8 +7,9 @@ import type {
 } from "@modelcontextprotocol/sdk/shared/auth.js"
 import { Effect } from "effect"
 import { McpAuth } from "./auth"
-// altimate_change start — see `oauthConfigOf`
+// altimate_change start — see `oauthConfigOf`, and `saveDiscoveryState` for the discovery state
 import type { ConfigMCPV1 } from "@opencode-ai/core/v1/config/mcp"
+import type { OAuthDiscoveryState } from "@modelcontextprotocol/sdk/client/auth.js"
 // altimate_change end
 
 const OAUTH_CALLBACK_PORT = 19876
@@ -140,9 +141,22 @@ export class McpOAuthProvider implements OAuthClientProvider {
     )
   }
 
-  async redirectToAuthorization(authorizationUrl: URL): Promise<void> {
-    await this.callbacks.onRedirect(authorizationUrl)
+  // altimate_change start — ask for `offline_access` when the authorization server offers it.
+  // The SDK takes its scope from the 401 challenge, and the MCP spec says servers don't challenge
+  // for `offline_access`, so without this a server that issues refresh tokens only for that scope
+  // never gives one and the sign-in ends when the access token expires. The spec lets a client add
+  // it when the authorization server metadata lists it.
+  private discovery?: OAuthDiscoveryState
+
+  /** The SDK calls this after discovery and before `redirectToAuthorization`, in the same `auth()` call. */
+  saveDiscoveryState(state: OAuthDiscoveryState): void {
+    this.discovery = state
   }
+
+  async redirectToAuthorization(authorizationUrl: URL): Promise<void> {
+    await this.callbacks.onRedirect(withOfflineAccess(authorizationUrl, this.discovery))
+  }
+  // altimate_change end
 
   async saveCodeVerifier(codeVerifier: string): Promise<void> {
     await Effect.runPromise(this.auth.updateCodeVerifier(this.mcpName, codeVerifier))
@@ -198,6 +212,28 @@ export class McpOAuthProvider implements OAuthClientProvider {
     }
   }
 }
+
+// altimate_change start — see `redirectToAuthorization`
+const OFFLINE_ACCESS = "offline_access"
+
+/**
+ * The authorization URL with `offline_access` added to its scope when the authorization server
+ * lists it in `scopes_supported` and the scope lacks it, plus `prompt=consent`, as the SDK sets
+ * whenever it requests `offline_access` itself. A URL without a scope is left alone: adding one
+ * would narrow the server's default grant to `offline_access` alone.
+ */
+export function withOfflineAccess(authorizationUrl: URL, discovery: OAuthDiscoveryState | undefined): URL {
+  const supported = discovery?.authorizationServerMetadata?.scopes_supported ?? []
+  if (!supported.includes(OFFLINE_ACCESS)) return authorizationUrl
+  const scope = authorizationUrl.searchParams.get("scope")?.trim()
+  if (!scope) return authorizationUrl
+  if (scope.split(/\s+/).includes(OFFLINE_ACCESS)) return authorizationUrl
+  const url = new URL(authorizationUrl)
+  url.searchParams.set("scope", `${scope} ${OFFLINE_ACCESS}`)
+  url.searchParams.append("prompt", "consent")
+  return url
+}
+// altimate_change end
 
 export { OAUTH_CALLBACK_PORT, OAUTH_CALLBACK_PATH }
 

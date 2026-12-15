@@ -109,18 +109,18 @@ altimate-code apps disconnect linear
 - `connect` prints Dippr's one-use sign-in link and opens it in your browser (`--no-open` only prints it; with `--json` the browser opens only with `--open`). A link that is not https (loopback http is accepted only when the MCP URL is itself loopback http, for local development), or that contains spaces, quotes, `$`, backticks or control characters, is refused and never opened. An app Dippr turns on without a sign-in is reported connected.
 - An app is connected when Dippr reports its connection as connected. One whose connection expired or was revoked is offered as "Reconnect". Apps that need access approved by an admin are not offered; `apps list` shows them. Without a terminal, or with `--json`, name the app: `apps connect <app>`.
 
-**Configuration.** The Dippr MCP URL and key are read as a pair from one place: `DIPPR_MCP_URL` and `DIPPR_API_KEY` when either is set, otherwise `mcpUrl` and `apiKey` in `~/.altimate/dippr.json` (`${env:NAME}` in that file is replaced by the variable's value). The environment variables take precedence over the file, which is then not read. With only `DIPPR_MCP_URL` set, `apps` uses altimate-code's own sign-in to that URL (below) if there is one; otherwise it fails and says the two are read as a pair and the file is ignored. With only `DIPPR_API_KEY` set it always fails that way. A malformed MCP URL is reported as such, naming where it was set:
+**Configuration.** The Dippr MCP URL and key are read as a pair from one place: `DIPPR_MCP_URL` and `DIPPR_API_KEY` when either is set, otherwise `mcpUrl` and `apiKey` in `~/.altimate/dippr.json` (`${env:NAME}` in that file is replaced by the variable's value). The environment variables take precedence over the file, which is then not read. With only `DIPPR_MCP_URL` set, `apps` uses altimate-code's own sign-in to that URL (below) if there is one; otherwise it fails and says the two are read as a pair and the file is ignored. With only `DIPPR_API_KEY` set it always fails that way. A malformed MCP URL is reported as such, naming where it was set. The MCP URL has the form `https://<workspace>.mcp.<plane>.us.dippr.ai`; Dippr's console shows yours under Settings > Plan > Workspace MCP address:
 
 ```json
-{ "mcpUrl": "https://<workspace>.mcp.us.dippr.ai", "apiKey": "${env:DIPPR_TOKEN}" }
+{ "mcpUrl": "https://<workspace>.mcp.us1.us.dippr.ai", "apiKey": "${env:DIPPR_TOKEN}" }
 ```
 
 Dippr connects apps only for a person, so the credential sent is the first that applies:
 
 1. A key that is not a Dippr API key (`alt_...`), i.e. a token issued to you.
-2. altimate-code's own sign-in to that MCP URL: add it as a remote MCP server and sign in once. Tokens are refreshed automatically, with the server's `oauth.clientId` / `clientSecret` when it uses a pre-registered client and is still configured at the URL it signed in to (read from your local config files; remote and account configs are not read). If more than one MCP server is signed in to the same URL, `apps` refuses until you sign out of the extras with `altimate-code mcp logout <name>`.
+2. altimate-code's own sign-in to that MCP URL: add it as a remote MCP server and sign in once. Tokens are refreshed automatically, with the server's `oauth.clientId` / `clientSecret` when it uses a pre-registered client and is still configured at the URL it signed in to (read from your local config files; remote and account configs are not read). A sign-in made before this version has no refresh token and ends when its access token expires: run `altimate-code mcp auth <name>` once more. If more than one MCP server is signed in to the same URL, `apps` refuses until you sign out of the extras with `altimate-code mcp logout <name>`.
    ```bash
-   altimate-code mcp add --type remote --name dippr --url https://<workspace>.mcp.us.dippr.ai
+   altimate-code mcp add --type remote --name dippr --url https://<workspace>.mcp.us1.us.dippr.ai
    altimate-code mcp auth dippr
    ```
 3. A Dippr API key (`alt_...`). It acts as a service user, so `apps list` works but Dippr refuses `connect`; the error then names the two steps above.
