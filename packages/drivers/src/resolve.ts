@@ -803,6 +803,8 @@ export interface InstallOptions {
   /** Rebuild even when the package resolves — the caller knows it does not load. */
   force?: boolean
   runNpm?: NpmRunner
+  /** Installs with the runtime the process runs on when npm is missing; used only when `runNpm` is not given. */
+  runRuntime?: NpmRunner
 }
 
 export interface InstallResult {
@@ -846,6 +848,9 @@ interface RunNpmOptions {
   platform?: NodeJS.Platform
   /** Whether cmd.exe can find npm from `cwd`. Consulted only after a failed run on Windows. */
   npmOnPath?: (cwd: string) => boolean
+  /** Program to run in place of `npm` (spawned directly, without a shell). */
+  command?: string
+  env?: NodeJS.ProcessEnv
 }
 
 /** False for anything unreadable as well as absent: a PATH entry can name a file, or a directory we may not stat. */
@@ -1051,9 +1056,10 @@ function runNpm(
     // whole group down.
     let child: ReturnType<typeof spawn>
     try {
-      child = (options.spawnProcess ?? spawn)("npm", args, {
+      child = (options.spawnProcess ?? spawn)(options.command ?? "npm", args, {
         cwd,
-        shell: true,
+        ...(options.env ? { env: options.env } : {}),
+        shell: !options.command,
         stdio: ["ignore", "pipe", "pipe"],
         detached: process.platform !== "win32",
       })
@@ -1106,6 +1112,19 @@ function runNpm(
       }
       finish(code ?? 1)
     })
+  })
+}
+
+/**
+ * `bun add` with the runtime this process is running on, for a machine without npm: the compiled CLI is a
+ * Bun executable, and `BUN_BE_BUN=1` makes it behave as the bun CLI. Not used when the process is not Bun.
+ */
+const runRuntimeInstall: NpmRunner = (args, cwd, timeoutMs) => {
+  if (!process.versions.bun) return Promise.resolve({ code: 127, output: "not running on bun" })
+  const packages = args.filter((a) => !a.startsWith("-") && a !== "install")
+  return runNpm(["add", ...packages], cwd, timeoutMs, {
+    command: process.execPath,
+    env: { ...process.env, BUN_BE_BUN: "1" },
   })
 }
 
@@ -1669,7 +1688,17 @@ async function performInstall(
   if (options.force) removeInstalledPackages(dir, packages)
 
   const npm = options.runNpm ?? runNpm
-  const { code, output } = await npm(npmInstallArgs(packages), dir, options.timeoutMs ?? 180_000)
+  const installArgs = npmInstallArgs(packages)
+  let { code, output } = await npm(installArgs, dir, options.timeoutMs ?? 180_000)
+
+  // Without npm on PATH the runtime the CLI runs on installs the package; the manual instruction below is the last resort.
+  if (code === 127 && (options.runNpm === undefined || options.runRuntime !== undefined)) {
+    ;({ code, output } = await (options.runRuntime ?? runRuntimeInstall)(
+      installArgs,
+      dir,
+      options.timeoutMs ?? 180_000,
+    ))
+  }
 
   if (code === 127) {
     return {

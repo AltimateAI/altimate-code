@@ -236,6 +236,12 @@ export async function connect(config: ConnectionConfig): Promise<Connector> {
             if (azureIdentityError) hints.push(`@azure/identity: ${String(azureIdentityError).slice(0, 120)}`)
             if (azCliStderr) hints.push(`az CLI: ${azCliStderr}`)
             const detail = hints.length > 0 ? ` (${hints.join("; ")})` : ""
+            // An expired or revoked sign-in is fixed by signing in again; installing @azure/identity would not help.
+            if (/AADSTS70043|AADSTS50173|AADSTS700082|invalid_grant|token_expired/i.test(detail)) {
+              throw new Error(
+                `Azure AD token acquisition failed${detail}. The Azure sign-in has expired; run \`az login\` to sign in again.`,
+              )
+            }
             throw new Error(
               `Azure AD token acquisition failed${detail}. Either install @azure/identity (npm install @azure/identity) ` +
               "or log in with Azure CLI (az login).",

@@ -76,7 +76,7 @@ function generatedRead(sql: string, warehouse: string, stage: "source" | "result
 
 const parameters = z
   .object({
-  query: z.string().nullish().describe("SQL query to execute; omit when using query_from or queries"),
+  query: z.string().nullish().describe("SQL query to execute; exactly one of query or query_from is required unless queries is used"),
   queries: z
     .array(
       z.object({
@@ -97,7 +97,7 @@ const parameters = z
     })
     .nullish()
     .describe(
-      "Fetch SQL internally instead of copying generated SQL through the conversation; requires an explicit target warehouse",
+      "Fetch SQL internally instead of copying generated SQL through the conversation; requires an explicit target warehouse. Provide exactly one of query or query_from, never both",
     ),
   warehouse: z.string().optional().describe("Warehouse connection name"),
   limit: z

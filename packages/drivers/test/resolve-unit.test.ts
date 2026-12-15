@@ -856,6 +856,34 @@ describe("manual-install hints are copy-pasteable", () => {
     expect(prefix!.startsWith("'") || prefix!.startsWith('"')).toBe(true)
   })
 
+  test("without npm, the runtime the CLI runs on is tried before the manual instruction", async () => {
+    process.env["ALTIMATE_DRIVER_DIR"] = path.join(tmpRoot, "Runtime Drivers")
+    const calls: string[][] = []
+    const result = await installOptionalDriver("snowflake", {
+      force: true,
+      runNpm: async () => ({ code: 127, output: "npm: command not found" }),
+      runRuntime: async (args) => {
+        calls.push(args)
+        return { code: 0, output: "" }
+      },
+    })
+    expect(calls).toHaveLength(1)
+    expect(calls[0]).toContain("snowflake-sdk")
+    // The runtime reported success, so the install proceeds to confirming the package resolves.
+    expect(result.error ?? "").not.toContain("npm is not available")
+  })
+
+  test("the manual instruction is given when the runtime cannot install either", async () => {
+    process.env["ALTIMATE_DRIVER_DIR"] = path.join(tmpRoot, "No Runtime Drivers")
+    const result = await installOptionalDriver("snowflake", {
+      force: true,
+      runNpm: async () => ({ code: 127, output: "npm: command not found" }),
+      runRuntime: async () => ({ code: 127, output: "" }),
+    })
+    expect(result.installed).toBe(false)
+    expect(result.error).toContain("npm is not available on PATH")
+  })
+
   test("DriverNotInstalledError quotes the directory", () => {
     process.env["ALTIMATE_DRIVER_DIR"] = "/Users/John Doe/Library/drivers"
 

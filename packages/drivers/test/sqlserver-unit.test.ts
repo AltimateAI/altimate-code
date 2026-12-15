@@ -799,5 +799,22 @@ describe("SQL Server driver unit tests", () => {
       await expect(c.connect()).rejects.toThrow(/Azure AD token acquisition failed/)
       await expect(c.connect()).rejects.toThrow(/az CLI:.*az login/)
     })
+
+    test.each(["AADSTS70043", "AADSTS50173", "AADSTS700082", "invalid_grant", "token_expired"])(
+      "an expired sign-in (%s) says to run az login without suggesting @azure/identity",
+      async (code) => {
+        azureIdentityState.throwOnGetToken = true
+        cliState.throwError = { stderr: `ERROR: ${code}: The refresh token has expired`, message: "failed" }
+        resetMocks()
+        const c = await connect({
+          host: "h.database.windows.net", database: "d",
+          authentication: "azure-active-directory-default",
+        })
+        const error = await c.connect().catch((e: Error) => e)
+        expect((error as Error).message).toContain("sign-in has expired")
+        expect((error as Error).message).toContain("az login")
+        expect((error as Error).message).not.toContain("npm install @azure/identity")
+      },
+    )
   })
 })

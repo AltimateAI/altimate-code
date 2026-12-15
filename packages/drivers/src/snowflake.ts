@@ -683,6 +683,14 @@ export async function connect(
       // ---------------------------------------------------------------
       } else if (config.password) {
         options.password = config.password
+
+      // ---------------------------------------------------------------
+      // 9. No credentials at all
+      // ---------------------------------------------------------------
+      } else {
+        throw new Error(
+          "Snowflake connection has no credentials: set password, private_key_path, or authenticator (e.g. externalbrowser).",
+        )
       }
 
       // Use connectAsync for browser-based auth (SSO/Okta), connect for everything else
