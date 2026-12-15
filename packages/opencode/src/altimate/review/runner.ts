@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks"
 import { Dispatcher } from "../native"
 import { EngineCoerce } from "../native/engine-coerce"
-import { parseManifest } from "../native/dbt/manifest"
+import { parseManifest, plainColumnName } from "../native/dbt/manifest"
 import { findModel, loadRawManifest } from "../native/dbt/helpers"
 import { columnReach } from "../native/dbt/column-reach"
 import { isRootPackage } from "../native/dbt/graph"
@@ -803,7 +803,7 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
       }
     },
 
-    async declaredUniqueKeys(model: string): Promise<string[][]> {
+    async declaredUniqueKeys(model: string, select?: { comparable?: boolean }): Promise<string[][]> {
       try {
         const raw = loadRawManifest(opts.manifestPath)
         if (!raw) return []
@@ -818,7 +818,13 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
           // A model-level `unique` keeps its column (or expression) only in the kwargs;
           // dbt 1.10 nests test arguments under `arguments`.
           const column = n.column_name || kw.column_name || kw.arguments?.column_name
-          if (name === "unique" && column) keys.push([String(column)])
+          // A model-level `unique` with a `where:` filter asserts uniqueness only among the
+          // filtered rows (an SCD2 `is_current`), so it is no key. With `comparable`, a
+          // model-level `unique` on an expression also stays out of the key lanes.
+          const modelLevel = !n.column_name
+          const filtered = modelLevel && Boolean(n.config?.where)
+          const expression = modelLevel && column && plainColumnName(String(column)) === undefined
+          if (name === "unique" && column && !filtered && !(select?.comparable && expression)) keys.push([String(column)])
           const combo = kw.combination_of_columns ?? kw.arguments?.combination_of_columns
           if (name === "unique_combination_of_columns" && Array.isArray(combo)) keys.push(combo.map(String))
         }

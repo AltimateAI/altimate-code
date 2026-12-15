@@ -789,10 +789,24 @@ describe("uniqueness-test keys that reach the engine as primary keys (real engin
     })
   const INCREMENTAL_SQL = "{{ config(materialized='incremental', unique_key=['session_id', 'user_id'], incremental_strategy='merge') }}\nselect session_id, started_at, user_id from raw_sessions"
 
-  test("an expression uniqueness key is not compared with an incremental merge key", async () => {
+  const combo = (owner: string, columns: string[]) =>
+    uniqueTest(owner, { name: "unique_combination_of_columns", kwargs: { combination_of_columns: columns } })
+
+  test("a model-level expression `unique` is not compared with an incremental merge key", async () => {
     await using tmp = await tmpdir()
     const manifestPath = incremental(tmp.path, ["session_id", "user_id"], modelLevelUnique("fct_sessions", "session_id || '-' || user_id"))
     expect(await rulesOf(manifestPath, "models/fct_sessions.sql", INCREMENTAL_SQL)).not.toContain(MISMATCH)
+  })
+
+  test("a combination key with an expression entry is compared as written with the merge key", async () => {
+    await using tmp = await tmpdir()
+    const key = ["session_id", "date_trunc('day', started_at)"]
+    // The test says session_id repeats across days, so merging on session_id alone collapses rows.
+    const narrower = incremental(tmp.path, ["session_id"], combo("fct_sessions", key))
+    expect(await rulesOf(narrower, "models/fct_sessions.sql", INCREMENTAL_SQL)).toContain(MISMATCH)
+    // A merge key holding the same expression is the same key.
+    const same = incremental(tmp.path, ["session_id", "date_trunc('day',  started_at)"], combo("fct_sessions", key))
+    expect(await rulesOf(same, "models/fct_sessions.sql", INCREMENTAL_SQL)).not.toContain(MISMATCH)
   })
 
   test("a plain uniqueness key still drives the incremental merge-key comparison", async () => {
@@ -832,6 +846,33 @@ describe("uniqueness-test keys that reach the engine as primary keys (real engin
     await using tmp = await tmpdir()
     expect(await rulesOf(joined(tmp.path, "id"), "models/fct.sql", joinSql("name"))).toContain(JOIN_KEY)
     expect(await rulesOf(joined(tmp.path, "id"), "models/fct.sql", joinSql("id"))).not.toContain(JOIN_KEY)
+  })
+
+  const joinedOn = (dir: string, test: Record<string, unknown>) =>
+    write(dir, {
+      "model.d.events": model("events", ["id", "name"]),
+      "model.d.dim": model("dim", ["id", "name", "email"]),
+      "test.d.u": test,
+    })
+
+  test("a uniqueness key with an expression entry never covers a LEFT JOIN on columns", async () => {
+    await using tmp = await tmpdir()
+    expect(await rulesOf(joinedOn(tmp.path, combo("dim", ["id", "md5(email)"])), "models/fct.sql", joinSql("name"))).toContain(JOIN_KEY)
+    // `unique` skips NULLs, so `nullif(email, '')` leaves blank emails free to repeat.
+    const nullif = { ...uniqueTest("dim", { name: "unique", kwargs: { column_name: "nullif(email, '')" } }), column_name: "nullif(email, '')" }
+    expect(await rulesOf(joinedOn(tmp.path, nullif), "models/fct.sql", joinSql("email"))).toContain(JOIN_KEY)
+  })
+
+  test("a model-level `unique` with a `where:` filter is not a key for the LEFT JOIN check", async () => {
+    await using tmp = await tmpdir()
+    // SCD2: `id` is unique only among current rows; the full key is [id, code].
+    const manifestPath = write(tmp.path, {
+      "model.d.events": model("events", ["id", "name"]),
+      "model.d.dim": model("dim", ["id", "code"]),
+      "test.d.current": { ...modelLevelUnique("dim", "id"), config: { where: "is_current" } },
+      "test.d.scd": combo("dim", ["id", "code"]),
+    })
+    expect(await rulesOf(manifestPath, "models/fct.sql", joinSql("id"))).toContain(JOIN_KEY)
   })
 
   test("a plain key on a column the model does not document is not passed to the engine", async () => {

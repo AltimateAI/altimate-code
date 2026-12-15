@@ -309,8 +309,10 @@ export interface ReviewRunner {
    *  (the one named `name` first), else by name (this project first). Never throws. */
   macroCard?(name: string, opts?: { path?: string; changedModels?: string[] }): Promise<MacroCard | undefined>
   /** Keys the model's `unique` / `unique_combination_of_columns` tests declare unique, as
-   *  written: entries can be quoted names or SQL expressions (see `columnKeySets`). */
-  declaredUniqueKeys?(model: string): Promise<string[][]>
+   *  written: entries can be quoted names or SQL expressions (see `declaredKeys`).
+   *  `comparable` leaves out a model-level `unique` on an expression: its column is
+   *  only in the test's arguments, and the key lanes compare column-level tests. */
+  declaredUniqueKeys?(model: string, opts?: { comparable?: boolean }): Promise<string[][]>
   /** Column-lineage edges for a query: source `"table"."col"` → target output column. */
   columnLineage?(sql: string, dialect: string): Promise<Array<{ source: string; target: string }>>
   /** Classify a set of column names as PII (Email/SSN/…) with confidence + masking. */
@@ -2143,8 +2145,9 @@ async function joinKeyUniquenessLane(ctx: ModelContext, runner: ReviewRunner): P
     if (!t.left || !(await runner.modelConfig(t.model))) continue
     // Joined rows aggregated back to the left side's grain: the fan-out is the intent.
     if (t.aggregated || before.some((b) => sameJoin(b, t))) continue
-    const declared = columnKeySets(await runner.declaredUniqueKeys(t.model))
-    if (!declared.length || declared.some((k) => k.every((c) => t.keys.includes(c.toLowerCase())))) continue
+    const keys = declaredKeys(await runner.declaredUniqueKeys(t.model, { comparable: true }))
+    if (!keys.length || keys.some((k) => k.entries.every((c) => t.keys.includes(c)))) continue
+    const declared = keys.map((k) => k.shown)
     out.push(
       makeFinding({
         severity: "suggestion",
@@ -2166,13 +2169,26 @@ async function joinKeyUniquenessLane(ctx: ModelContext, runner: ReviewRunner): P
   return out
 }
 
-/** Declared unique keys that are column sets, entries unquoted. A key with an expression
- *  entry (`session_id || '-' || started_at`) is dropped: it is not a set of columns, so
- *  comparing it with a join or merge key could only mismatch. */
-function columnKeySets(keys: string[][]): string[][] {
+/** A declared uniqueness key: `shown` is each entry as printed, `entries` as compared. */
+interface DeclaredKey {
+  shown: string[]
+  entries: string[]
+}
+
+/** A key entry as compared: a plain or quoted column name unquoted, an expression as
+ *  written (whitespace collapsed); both lowercased. */
+function keyEntry(entry: string): string {
+  return (plainColumnName(entry) ?? entry.trim().replace(/\s+/g, " ")).toLowerCase()
+}
+
+/** Declared unique keys, compared as written: an expression entry never equals a column,
+ *  so a key with one never matches a column merge key or covers a join on columns.
+ *  `unique(nullif(email, ''))` says nothing about blank emails, so reading the
+ *  expression's columns as the key would hide real fan-out. */
+function declaredKeys(keys: string[][]): DeclaredKey[] {
   return keys
-    .map((k) => k.map((c) => plainColumnName(c)))
-    .filter((k): k is string[] => k.length > 0 && k.every((c) => c !== undefined))
+    .filter((k) => k.length > 0)
+    .map((k) => ({ shown: k.map((e) => plainColumnName(e) ?? e.trim()), entries: k.map(keyEntry) }))
 }
 
 const TIME_PARTITION_COLUMN = /(^|_)(date|day|week|month|quarter|year|period|hour|ts|time|timestamp)(_|$)|_at$/i
@@ -2245,24 +2261,23 @@ async function uniqueKeyMismatchLane(
   const cfg = await runner.modelConfig(model)
   if (cfg?.materialized !== "incremental" || !cfg.unique_key) return []
   const uk = (Array.isArray(cfg.unique_key) ? cfg.unique_key : String(cfg.unique_key).split(","))
-    .map((c) => (plainColumnName(String(c)) ?? String(c).trim()).toLowerCase())
+    .map((c) => keyEntry(String(c)))
     .filter(Boolean)
   const strategy = String(cfg.incremental_strategy ?? "").toLowerCase() || (uk.length ? capabilityFor(dialect)?.keyedDefaultStrategy : undefined)
   if (strategy !== "merge" && strategy !== "delete+insert") return []
-  const declared = columnKeySets(await runner.declaredUniqueKeys(model))
-  if (!uk.length || !declared.length) return []
-  const same = (k: string[]) => k.length === uk.length && k.every((c) => uk.includes(c.toLowerCase()))
-  if (declared.some(same)) return []
+  const keys = declaredKeys(await runner.declaredUniqueKeys(model, { comparable: true }))
+  if (!uk.length || !keys.length) return []
+  const same = (k: string[]) => k.length === uk.length && k.every((c) => uk.includes(c))
+  if (keys.some((k) => same(k.entries))) return []
   // A merge key that is a declared key plus date/partition columns (`block_month`,
   // `effective_date`) is the common pruning pattern; those columns don't change which rows match.
-  const timeOnlyExtra = (k: string[]) => {
-    const lk = k.map((c) => c.toLowerCase())
-    return lk.every((c) => uk.includes(c)) && uk.filter((c) => !lk.includes(c)).every((c) => TIME_PARTITION_COLUMN.test(c))
-  }
-  if (declared.some(timeOnlyExtra)) return []
+  const timeOnlyExtra = (k: string[]) =>
+    k.every((c) => uk.includes(c)) && uk.filter((c) => !k.includes(c)).every((c) => TIME_PARTITION_COLUMN.test(c))
+  if (keys.some((k) => timeOnlyExtra(k.entries))) return []
   // One hashed surrogate of a tested column set is that key in another form.
   const sql = ctx.newSql ?? ""
-  if (uk.length === 1 && declared.some((k) => hashedSurrogateOf(sql, uk[0], k))) return []
+  if (uk.length === 1 && keys.some((k) => hashedSurrogateOf(sql, uk[0], k.entries))) return []
+  const declared = keys.map((k) => k.shown)
   const tests = declared.map((k) => `[${ticks(k)}]`).join(", ")
   return [
     makeFinding({

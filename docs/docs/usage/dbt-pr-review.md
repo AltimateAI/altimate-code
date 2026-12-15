@@ -1937,13 +1937,22 @@ The deterministic rules group into four families:
   non-portable dialect functions, integer-multiplication overflow, PK-aware
   join fan-out, timezone-in-hash-key. Fan-out takes a model's key from its
   contract primary key, else from its `unique` /
-  `unique_combination_of_columns` tests when they declare a single key. The
-  key is used only when every entry is a column name, bare or quoted, that the
-  schema sent to the engine lists: catalog.json's columns when there is one
-  (so a key on a column only the catalog lists is kept), else the columns the
-  yml documents. The match ignores case and the key takes the listed spelling
-  (`ID` resolves to `id`). A key with an expression entry
-  (`date_trunc('day', started_at)`) is not used.
+  `unique_combination_of_columns` tests when, ignoring keys with an expression
+  entry (`date_trunc('day', started_at)`), they declare exactly one key
+  (`unique(id)` next to `unique(coalesce(name, ''))` gives `id`). The key is
+  used only when every entry is a column name, bare or quoted, that the schema
+  sent to the engine lists: catalog.json's columns when there is one (so a key
+  on a column only the catalog lists is kept), else the columns the yml
+  documents. The match ignores case and the key takes the listed spelling (`ID`
+  resolves to `id`). The incremental `unique_key` and `LEFT JOIN` key checks
+  compare keys as written: a bare or quoted name is the column it names, and an
+  expression entry is compared as written (case and spacing aside), so it
+  matches only the same expression in `unique_key` and never covers a join on
+  columns. Both checks read model-level `unique` tests on a bare or quoted
+  column as well as column-level ones; a model-level `unique` test on an
+  expression is left out of both. A model-level `unique` test with a `where:`
+  filter is not used by these checks or by the missing-grain-test check, since
+  it holds only for the filtered rows.
 - **Engine-dependent rules read an adapter table.** Where behavior differs by
   engine, a rule checks the project's adapter (from the manifest or `dialect`)
   instead of assuming one. Example: `int / int` (and `count(…) / count(…)`)
