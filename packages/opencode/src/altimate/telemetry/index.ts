@@ -18,6 +18,8 @@ import fs from "fs"
 import path from "path"
 import os from "os"
 import { fileLog } from "@/altimate/util/file-log"
+// altimate_change — cli_fatal excludes exactly what the CLI formatter treats as a cancel
+import { isCancelledError } from "@/cli/error"
 
 const log = Log.create({ service: "telemetry" })
 
@@ -1963,8 +1965,10 @@ export namespace Telemetry {
   // altimate_change start — cli_fatal: the error that ended a CLI command, from the top-level catch
   /** yargs usage failures: the YError name, and the message prefixes the CLI's `.fail` handler knows. */
   const YARGS_USAGE_PREFIXES = ["Unknown argument", "Not enough non-option arguments", "Invalid values:"]
-  /** A CliError exit code that is not a failure: 130 is a user cancel (Ctrl-C, declined prompt). */
+  /** Exit codes that are not a failure: 130 is a user cancel (Ctrl-C, declined prompt). */
   const CLI_NON_FAILURE_EXIT_CODES = new Set([0, 130])
+  /** A name that is safe to send as is. Anything else (an email, a path, free text) is not sent. */
+  const ERROR_NAME_PATTERN = /^[A-Za-z_$][\w$.:-]{0,99}$/
 
   function thrownName(error: unknown): string {
     if (typeof error !== "object" || error === null) return `thrown_${error === null ? "null" : typeof error}`
@@ -1975,9 +1979,9 @@ export namespace Telemetry {
       name === "Error" ? undefined : name,
       ctor === "Object" || ctor === "Error" ? undefined : ctor,
       name,
+      ctor === "Object" ? undefined : ctor,
     ]
-    const found = candidates.find((c): c is string => typeof c === "string" && c.length > 0)
-    return (found ?? "object").slice(0, 100)
+    return candidates.find((c): c is string => typeof c === "string" && ERROR_NAME_PATTERN.test(c)) ?? "object"
   }
 
   function thrownMessage(error: unknown): string {
@@ -1990,23 +1994,24 @@ export namespace Telemetry {
   }
 
   /** Build the `error` event for an uncaught error that ended a CLI command, or undefined when the
-   *  error is not a crash: a yargs usage error, a user cancel, or a CliError whose own exit code is
-   *  not a failure. Pure apart from reading the process session id and command. */
-  export function cliFatalEvent(error: unknown): Extract<Event, { type: "error" }> | undefined {
-    const name = thrownName(error)
+   *  error is not a crash: a yargs usage error, a cancel as the CLI formatter defines it, or an exit
+   *  code that is not a failure. `exitCode` is the code the process will exit with, read after
+   *  FormatError has applied a CliError's own code. Pure apart from reading the session id and command. */
+  export function cliFatalEvent(
+    error: unknown,
+    exitCode: number | string | null | undefined,
+  ): Extract<Event, { type: "error" }> | undefined {
     const raw = thrownMessage(error)
-    if (name === "YError" || YARGS_USAGE_PREFIXES.some((prefix) => raw.startsWith(prefix))) return undefined
-    if (name === "UICancelledError") return undefined
-    if (name === "CliError") {
-      const exitCode = (error as { exitCode?: unknown }).exitCode
-      if (typeof exitCode === "number" && CLI_NON_FAILURE_EXIT_CODES.has(exitCode)) return undefined
-    }
+    const realName = typeof error === "object" && error !== null ? (error as { name?: unknown }).name : undefined
+    if (realName === "YError" || YARGS_USAGE_PREFIXES.some((prefix) => raw.startsWith(prefix))) return undefined
+    if (isCancelledError(error)) return undefined
+    if (CLI_NON_FAILURE_EXIT_CODES.has(Number(exitCode ?? 1))) return undefined
     const masked = maskString(raw).slice(0, 500)
     return {
       type: "error",
       timestamp: Date.now(),
       session_id: sessionId,
-      error_name: name,
+      error_name: thrownName(error),
       error_message: masked,
       context: "cli_fatal",
       error_class: raw ? classifyError(raw) : "unknown",

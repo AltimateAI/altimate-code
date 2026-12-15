@@ -338,7 +338,7 @@ try {
   // altimate_change start — report the error that ended the command (usage errors and user cancels
   // excluded by cliFatalEvent); telemetry must never change the exit path
   try {
-    const event = Telemetry.cliFatalEvent(e)
+    const event = Telemetry.cliFatalEvent(e, process.exitCode)
     if (event) Telemetry.track(event)
   } catch {
     // Telemetry failure must never change the exit code or output
