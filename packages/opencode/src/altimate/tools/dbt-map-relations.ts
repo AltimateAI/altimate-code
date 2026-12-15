@@ -704,7 +704,7 @@ type MapRelationsMetadata = {
 
 export const DbtMapRelationsTool = Tool.define("dbt_map_relations", {
   description:
-    "Map the tables in a SQL query to dbt ref() and source() calls, from the project's manifest: each table is matched to the relation_name of a model, snapshot, seed or source. Returns, per table, the replacement, how it matched (exact, case_insensitive, partial, none) and the candidates. Read-only. While the dbt integration is running and its last parse had errors, an answer from the manifest that parse wrote starts with a note naming the files that failed to parse: dbt Fusion leaves them out of the manifest, so the graph is missing parts. A read-only or plan-mode call carries no such note.",
+    "Map the tables in a SQL query to dbt ref() and source() calls, from the project's manifest: each table is matched to the relation_name of a model, snapshot, seed or source. Returns, per table, the replacement, how it matched (exact, case_insensitive, partial, none) and the candidates. Read-only. While the dbt integration is running and its last parse had errors, an answer from the manifest that parse wrote starts with a note naming the files that failed to parse: dbt Fusion leaves them out of the manifest, so the graph is missing parts. A call without write permission (MCP, or `tool run` without --allow-write) or in plan mode carries no such note.",
   parameters: z.object({
     sql: z.string().describe("The raw SQL to map"),
     dialect: z.string().optional().describe("SQL dialect (default: the manifest's adapter)"),
