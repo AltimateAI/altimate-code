@@ -1976,6 +1976,8 @@ export namespace Telemetry {
         "sasl",
         "scram",
         "password must be",
+        "connection has no credentials",
+        "cannot sign in with the fields",
       ],
     },
     // altimate_change start — split not_configured out of connection for clearer triage
