@@ -66,7 +66,7 @@ describe("Dippr migration notice", () => {
     expect(f.deps.tenant).toHaveBeenCalledTimes(1)
   })
 
-  test.each(["Admin", "Member", "owner", null, {}])("non-Owner gets guidance only: %j", async (role_title) => {
+  test.each(["Admin", "User", "Owner (Read Only)", "owner"])("non-Owner gets guidance only: %j", async (role_title) => {
     const notice = await fixture(offered, role_title).load()
     expect(notice?.message).toContain("Ask your Owner to move this workspace to Dippr.")
     expect(notice?.action).toBeUndefined()
@@ -143,6 +143,34 @@ describe("Dippr migration notice", () => {
     dismissDipprNotice(f.kv, notice, f.deps.now())
     f.deps.now = () => 1_000_000_000 + 10 * DISMISS_MS
     expect(await f.load()).toMatchObject({ once: true, seen: true, action: notice.action })
+  })
+
+  test.each([null, 42, {}])("a users/me answer without a readable role shows nothing: %j", async (role_title) => {
+    const f = fixture(offered, role_title)
+    expect(await f.load()).toBeUndefined()
+    expect(f.deps.user).toHaveBeenCalledTimes(1)
+  })
+
+  test.each([null, [], {}])("a malformed users/me answer shows nothing: %j", async (payload) => {
+    const f = fixture()
+    f.deps.user.mockImplementation(async () => payload)
+    expect(await f.load()).toBeUndefined()
+  })
+
+  test("signed out, nothing is asked and nothing shows", async () => {
+    const f = fixture()
+    const deps = { ...f.deps, credentials: async () => null }
+    expect(await loadDipprNotice(f.kv, deps)).toBeUndefined()
+    expect(f.deps.tenant).not.toHaveBeenCalled()
+    expect(f.deps.user).not.toHaveBeenCalled()
+  })
+
+  test("dismissals are scoped to the API URL", async () => {
+    const f = fixture()
+    dismissDipprNotice(f.kv, (await f.load())!, f.deps.now())
+    expect(await f.load()).toBeUndefined()
+    f.deps.credentials = async () => ({ url: "https://api.enterprise.example.com", instance: "acme", apiKey: "test" })
+    expect((await f.load())?.action?.label).toBe("Migrate")
   })
 
   test("dismissals are scoped to the tenant", async () => {

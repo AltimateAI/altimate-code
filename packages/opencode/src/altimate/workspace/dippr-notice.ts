@@ -88,7 +88,9 @@ export async function loadDipprNotice(
     if (typeof dismissed === "number" && Number.isFinite(dismissed) && deps.now() - dismissed < DISMISS_MS)
       return undefined
     const user = await deps.user(credentials)
-    if (record(user) && user.role_title === "Owner") {
+    // A user without a readable role gets nothing, rather than a guess.
+    if (!record(user) || typeof user.role_title !== "string") return undefined
+    if (user.role_title === "Owner") {
       return { key, message: "Your Altimate workspace can move to Dippr.", action: { label: "Migrate", url } }
     }
     return {
