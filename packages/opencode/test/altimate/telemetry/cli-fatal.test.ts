@@ -8,6 +8,8 @@ import { Telemetry } from "../../../src/altimate/telemetry"
 import { CliError } from "../../../src/cli/effect-cmd"
 import { CancelledError } from "../../../src/cli/ui"
 import { FormatError } from "../../../src/cli/error"
+import { cliFatalEvent } from "../../../src/altimate/telemetry/cli-fatal"
+import { ERROR_VOCABULARY, templateErrorMessage } from "../../../src/altimate/telemetry/error-detail"
 
 type ErrorEvent = Extract<Telemetry.Event, { type: "error" }>
 
@@ -18,13 +20,13 @@ function fromCatch(error: unknown) {
   try {
     process.exitCode = 1
     FormatError(error)
-    return Telemetry.cliFatalEvent(error, process.exitCode)
+    return cliFatalEvent(error, process.exitCode)
   } finally {
     process.exitCode = saved
   }
 }
 
-describe("Telemetry.cliFatalEvent", () => {
+describe("cliFatalEvent", () => {
   // setCommand publishes ALTIMATE_CLI_COMMAND for worker threads; restore it for later suites.
   let savedCommand: string | undefined
   beforeEach(() => {
@@ -36,26 +38,51 @@ describe("Telemetry.cliFatalEvent", () => {
     Telemetry.resetFirstRunStateForTest()
   })
 
-  test("a crash is reported masked, grouped and attributed to the command", () => {
+  test("a crash is reported in the fixed error vocabulary, grouped and attributed to the command", () => {
     Telemetry.setCommand("run")
     const raw =
-      "ENOENT: no such file or directory, open /home/jdoe/projects/acme/models.yml (owner jane.doe@example.com) " +
-      "x".repeat(800)
+      "connection refused: password=Winter2026! --password x at /home/jdoe/projects/acme/models.yml " +
+      "for jane.doe@example.com\nsecond line " +
+      "y".repeat(800)
     const event = fromCatch(new Error(raw)) as ErrorEvent
     expect(event).toBeDefined()
     expect(event.type).toBe("error")
     expect(event.context).toBe("cli_fatal")
     expect(event.error_name).toBe("Error")
-    expect(event.error_message).not.toContain("/home/jdoe")
-    expect(event.error_message).not.toContain("jdoe")
-    expect(event.error_message).not.toContain("jane.doe@example.com")
-    expect(event.error_message.startsWith("ENOENT: no such file or directory")).toBe(true)
-    expect(event.error_message.length).toBeLessThanOrEqual(500)
+    for (const secret of [
+      "password",
+      "Winter2026",
+      "Winter",
+      "2026",
+      "/home",
+      "jdoe",
+      "acme",
+      "models.yml",
+      "jane.doe",
+      "example.com",
+      "second",
+    ])
+      expect(event.error_message.toLowerCase()).not.toContain(secret.toLowerCase())
+    expect(event.error_message.startsWith("connection refused <x>")).toBe(true)
+    expect(event.error_message).toBe(templateErrorMessage(raw))
+    expect(event.error_message.length).toBeLessThanOrEqual(200)
     expect(event.error_class).toBe(Telemetry.classifyError(raw))
     expect(event.error_class).not.toBe("unknown")
-    expect(event.error_hash).toBe(Telemetry.hashError(event.error_message))
+    expect(event.error_hash).toBe(Telemetry.hashError(templateErrorMessage(raw)))
     expect(event.command).toBe("run")
     expect(event.session_id).toBe(Telemetry.getContext().sessionId)
+  })
+
+  test("a message in the vocabulary stays readable, and errors of the same shape group together", () => {
+    const words = ["could", "not", "open", "file", "permission", "denied"]
+    for (const word of words) expect(ERROR_VOCABULARY.has(word)).toBe(true)
+    const event = fromCatch(new Error("Could not open file: permission denied")) as ErrorEvent
+    expect(event.error_message).toBe(words.join(" "))
+    const a = fromCatch(new Error("Could not open file /qzx/jdoe/kpl.yml: permission denied")) as ErrorEvent
+    const b = fromCatch(new Error("Could not open file /vbn/rsmith/mrt.yml: permission denied")) as ErrorEvent
+    expect(a.error_message).toBe("could not open file <x> permission denied")
+    expect(a.error_message).toBe(b.error_message)
+    expect(a.error_hash).toBe(b.error_hash)
   })
 
   test("the error name comes from the subclass, not the generic Error", () => {
@@ -87,7 +114,7 @@ describe("Telemetry.cliFatalEvent", () => {
   test("a CliError that fails the command is reported under its own name", () => {
     const plain = fromCatch(new CliError({ message: "Share data was not valid JSON" }))
     expect(plain?.error_name).toBe("CliError")
-    expect(plain?.error_message).toBe("Share data was not valid JSON")
+    expect(plain?.error_message).toBe(templateErrorMessage("Share data was not valid JSON"))
     expect(fromCatch(new CliError({ message: "review failed", exitCode: 3 }))?.error_name).toBe("CliError")
   })
 
@@ -99,7 +126,7 @@ describe("Telemetry.cliFatalEvent", () => {
     expect(fromCatch(undefined)?.error_name).toBe("thrown_undefined")
     expect(fromCatch(undefined)?.error_message).toBe("")
     expect(fromCatch(null)?.error_name).toBe("thrown_null")
-    expect(fromCatch(42)?.error_message).toBe("42")
+    expect(fromCatch(42)?.error_message).toBe("")
     expect(fromCatch({ code: 7 })?.error_name).toBe("object")
   })
 
@@ -118,14 +145,14 @@ describe("Telemetry.cliFatalEvent", () => {
   test("the exit code decides a non-failure, not a CliError look-alike", () => {
     // Named CliError but not tagged one: FormatError leaves the exit code at 1, so it is a failure.
     const lookalike = Object.assign(new Error("not really cancelled"), { name: "CliError", exitCode: 130 })
-    expect(fromCatch(lookalike)?.error_message).toBe("not really cancelled")
+    expect(fromCatch(lookalike)?.context).toBe("cli_fatal")
     // Tagged CliError under another name: FormatError applies its 130, so it is a cancel.
     const tagged = Object.assign(new Error("cancelled"), { _tag: "CliError", name: "Other", exitCode: 130 })
     expect(fromCatch(tagged)).toBeUndefined()
-    expect(Telemetry.cliFatalEvent(new Error("x"), 130)).toBeUndefined()
-    expect(Telemetry.cliFatalEvent(new Error("x"), "0")).toBeUndefined()
-    expect(Telemetry.cliFatalEvent(new Error("x"), 1)?.error_message).toBe("x")
-    expect(Telemetry.cliFatalEvent(new Error("x"), undefined)?.error_message).toBe("x")
+    expect(cliFatalEvent(new Error("x"), 130)).toBeUndefined()
+    expect(cliFatalEvent(new Error("x"), "0")).toBeUndefined()
+    expect(cliFatalEvent(new Error("x"), 1)?.context).toBe("cli_fatal")
+    expect(cliFatalEvent(new Error("x"), undefined)?.context).toBe("cli_fatal")
   })
 
   test("a name that is not an identifier is never sent", () => {
@@ -232,6 +259,8 @@ describe("cli_fatal from the CLI entry point", () => {
       const props = fatal[0].properties
       expect(props.command).toBe("debug")
       expect(props.error_message).not.toContain(root)
+      // Only vocabulary words, `<x>` and spaces.
+      expect(props.error_message).toMatch(/^[a-z<> ]*$/)
       expect(props.error_hash).toBe(Telemetry.hashError(props.error_message))
       expect(typeof props.error_name).toBe("string")
       expect(typeof props.error_class).toBe("string")

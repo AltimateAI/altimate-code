@@ -81,6 +81,9 @@ import { Heap } from "./cli/heap"
 // altimate_change start - telemetry import
 import { Telemetry } from "./telemetry"
 // altimate_change end
+// altimate_change start — cli_fatal: the error event for an uncaught command error
+import { cliFatalEvent } from "./altimate/telemetry/cli-fatal"
+// altimate_change end
 // altimate_change start - welcome banner
 import { showWelcomeBannerIfNeeded } from "./cli/welcome"
 // altimate_change start — debug mode
@@ -338,7 +341,7 @@ try {
   // altimate_change start — report the error that ended the command (usage errors and user cancels
   // excluded by cliFatalEvent); telemetry must never change the exit path
   try {
-    const event = Telemetry.cliFatalEvent(e, process.exitCode)
+    const event = cliFatalEvent(e, process.exitCode)
     if (event) Telemetry.track(event)
   } catch {
     // Telemetry failure must never change the exit code or output
