@@ -82,7 +82,8 @@ export function detectDialect(manifest: any): string {
     sqlserver: "tsql",
     trino: "trino",
   }
-  return dialectMap[adapter] || adapter || "snowflake"
+  // Own keys only: an adapter named like an Object method (`constructor`) passes through as its name, like any other.
+  return (Object.hasOwn(dialectMap, adapter) && dialectMap[adapter]) || adapter || "snowflake"
 }
 
 /**

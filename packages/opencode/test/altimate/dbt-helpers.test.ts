@@ -136,6 +136,10 @@ describe("detectDialect", () => {
     expect(detectDialect({ metadata: { adapter_type: "athena" } })).toBe("athena")
   })
 
+  test("returns an adapter type named like an Object method verbatim", () => {
+    for (const adapter of ["constructor", "toString", "__proto__"]) expect(detectDialect({ metadata: { adapter_type: adapter } })).toBe(adapter)
+  })
+
   test("defaults to 'snowflake' when no metadata", () => {
     expect(detectDialect({})).toBe("snowflake")
   })

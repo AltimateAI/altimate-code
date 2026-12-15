@@ -1429,6 +1429,13 @@ describe("both tools: names at the edges", () => {
     }
   })
 
+  test("an adapter named like an Object method still gets an answer", () => {
+    for (const adapter of ["constructor", "toString"]) {
+      const path = write(nodes(adapter, [model("f", [], "select 1 as id", ["id"]), model("r", ["f"], `select id from ${T("f")}`)]))
+      expect(() => columnAnswer(path, "f", "id")).not.toThrow()
+    }
+  })
+
   test("in DuckDB, a Unicode space before E'…' ends the name before it, as an ASCII space does", () => {
     // DuckDB reads these as spaces before it tokenizes; Postgres reads them as name characters.
     for (const space of [" ", "\u00a0", "\u2000", "\u2009", "\u200b", "\u202f", "\u205f", "\u2060", "\u3000", "\ufeff"]) {
