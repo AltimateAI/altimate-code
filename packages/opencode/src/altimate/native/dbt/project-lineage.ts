@@ -73,15 +73,22 @@ export function stripAggFilter(sql: string): string {
   return out + sql.slice(at)
 }
 
+// A quoted name ("a--b", `c/*d`, [e--f]) is kept whole, so comment marks inside it start no comment.
+const LITERALS = /"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[(?:[^\]]|\]\])*\]|'(?:[^']|'')*'|\$([A-Za-z_]\w*)?\$[\s\S]*?\$\1\$|--[^\r\n]*|\/\*[\s\S]*?\*\//g
+// Postgres's escape string (E'it\'s') ends at an unescaped quote, not at a backslash-escaped one. Its `E` starts a
+// token of its own, so it follows no letter, mark or digit in any script: `ée'…'` is the name `ée` and a string.
+const LITERALS_AND_ESCAPE_STRINGS =
+  /"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[(?:[^\]]|\]\])*\]|(?<![\p{L}\p{M}\p{N}_$])[eE]'(?:[^'\\]|\\[\s\S]|'')*'|'(?:[^']|'')*'|\$([A-Za-z_]\w*)?\$[\s\S]*?\$\1\$|--[^\r\n]*|\/\*[\s\S]*?\*\//gu
+/** The dialects with escape strings (DuckDB reads them as Postgres does); in the rest, `e'x'` is the column `e` and a string. */
+const ESCAPE_STRING_DIALECTS = new Set(["postgres", "redshift", "duckdb"])
+
 /**
  * SQL with comments blanked and string literals (quoted or dollar-quoted) emptied, in one pass so
  * none can swallow another.
  */
-export function stripSql(sql: string): string {
-  // A quoted name ("a--b", `c/*d`, [e--f]) is kept whole, so comment marks inside it start no comment.
-  // Postgres's escape string (E'it\'s') ends at an unescaped quote, not at a backslash-escaped one.
+export function stripSql(sql: string, dialect: string): string {
   return sql.replace(
-    /"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[(?:[^\]]|\]\])*\]|(?<![\w$])[eE]'(?:[^'\\]|\\[\s\S]|'')*'|'(?:[^']|'')*'|\$([A-Za-z_]\w*)?\$[\s\S]*?\$\1\$|--[^\r\n]*|\/\*[\s\S]*?\*\//g,
+    ESCAPE_STRING_DIALECTS.has(dialect) ? LITERALS_AND_ESCAPE_STRINGS : LITERALS,
     (match) =>
       match.startsWith('"') || match.startsWith("`") || match.startsWith("[")
         ? match
@@ -92,8 +99,8 @@ export function stripSql(sql: string): string {
 }
 
 /** A WITH opened inside a parenthesis: a CTE (or subquery) with its own WITH. */
-export function hasNestedWith(sql: string): boolean {
-  return /\(\s*with\s+(?:recursive\s+)?[a-z_][a-z0-9_]*\s+as\s*\(/i.test(stripSql(sql))
+export function hasNestedWith(sql: string, dialect: string): boolean {
+  return /\(\s*with\s+(?:recursive\s+)?[a-z_][a-z0-9_]*\s+as\s*\(/i.test(stripSql(sql, dialect))
 }
 
 const ENGINE_NAME = /^_(?:col_)?\d+$/i
@@ -299,7 +306,7 @@ export function starQualifier(item: string): string | null {
 /** Words that follow a relation in FROM or JOIN without being its alias. */
 const NOT_ALIAS = /^(?:join|left|right|inner|outer|full|cross|natural|lateral|on|using|where|group|order|limit|union|intersect|except|minus|qualify|having|window|sample|tablesample|pivot|unpivot)$/i
 
-/** Words that join, compare or qualify operands (`a and b`, `x is null`, `sum(x) over w`): never an alias, never a type. */
+/** Words that join, compare or qualify operands (`a and b`, `x is null`, `sum(x) over w`): never an alias. */
 const OPERATOR_WORDS = ["and", "or", "not", "is", "isnull", "notnull", "in", "like", "ilike", "rlike", "regexp", "similar",
   "between", "case", "when", "then", "else", "over", "filter", "collate", "escape", "div", "mod", "xor", "any", "all", "some", "exists"]
 /** Literal words: they end an expression (`x is null`, `case … end`), and a bare one is no column. */
@@ -314,8 +321,12 @@ const ENDS_EXPRESSION = wordList(LITERAL_WORDS)
  */
 const NO_OPERAND = ["isnull", "notnull", "filter"]
 const TAKES_OPERAND = wordList([...OPERATOR_WORDS.filter((word) => !NO_OPERAND.includes(word)), "to", "interval", "distinct", "by", "as", "at", "zone"])
-/** Words a type name never holds: an item with one after `::` is more than a cast (`amount::numeric is not null`). */
-const NOT_TYPE = wordList([...OPERATOR_WORDS, ...LITERAL_WORDS, "as", "at"])
+/**
+ * Words a type name never holds: an item with one after `::` is more than a cast (`amount::numeric is not null`).
+ * `regexp` and `rlike` are operators that can also name a user-defined type (`amount::public.regexp`).
+ */
+const TYPE_NAMES_TOO = ["regexp", "rlike"]
+const NOT_TYPE = wordList([...OPERATOR_WORDS.filter((word) => !TYPE_NAMES_TOO.includes(word)), ...LITERAL_WORDS, "as", "at"])
 /** An interval's fields: after a complete interval literal (`interval '1' day`) the word is part of it, not an alias. */
 const INTERVAL_FIELD = /^(?:year|month|week|day|hour|minute|second|millisecond|microsecond|quarter|decade|century|millennium)s?$/i
 
@@ -537,9 +548,9 @@ function duckdbRepeats(outputs: string[]): string[] {
  * backslash, bracket, dollar-quote or unclosed comment. Fail-closed: when this is false, the text checks
  * below can't be sure what the SQL names, so the model gets that as its reason.
  */
-export function quotingIsClear(sql: string): boolean {
+export function quotingIsClear(sql: string, dialect: string): boolean {
   if (/\$[A-Za-z_]*\$/.test(sql)) return false
-  const rest = stripSql(sql)
+  const rest = stripSql(sql, dialect)
     .replace(/''/g, " ")
     .replace(/"(?:[^"]|"")*"|`(?:[^`]|``)*`/g, " ")
   return !/['"`\\[\]]|\/\*|\*\//.test(rest)
@@ -553,8 +564,8 @@ export function quotingIsClear(sql: string): boolean {
  * Fail-closed: anything it can't classify is "unclear". A column that shares a table's name counts as a row,
  * which only adds doubt.
  */
-export function relationUse(sql: string): "row" | "unclear" | null {
-  const code = stripSql(sql).toLowerCase()
+export function relationUse(sql: string, dialect: string): "row" | "unclear" | null {
+  const code = stripSql(sql, dialect).toLowerCase()
   const word = '"[^"]+"|`[^`]+`|\\[[^\\]]+\\]|[\\p{L}_][\\p{L}\\p{N}_$]*'
   const punct = /^[.,()=<>+\-*/:;]$/
   const isWord = (t: string | undefined) => !!t && !punct.test(t) && !/^\d/.test(t)
@@ -682,8 +693,8 @@ export function relationUse(sql: string): "row" | "unclear" | null {
  * quoted qualifiers, EXCLUDE/EXCEPT/REPLACE/RENAME modifiers). Every `*` counts except count(*) and
  * multiplication, which has an operand on both sides that is not a keyword ending the projection.
  */
-export function selectsStar(sql: string): boolean {
-  const code = stripSql(sql)
+export function selectsStar(sql: string, dialect: string): boolean {
+  const code = stripSql(sql, dialect)
   const ends = /^(from|exclude|except|replace|rename|ilike|columns)\b/i
   for (let at = code.indexOf("*"); at !== -1; at = code.indexOf("*", at + 1)) {
     const before = code.slice(0, at).trimEnd()
@@ -706,8 +717,8 @@ export function selectsStar(sql: string): boolean {
   return false
 }
 
-export function shapeFlags(sql: string): ShapeFlag[] {
-  const code = stripSql(sql)
+export function shapeFlags(sql: string, dialect: string): ShapeFlag[] {
+  const code = stripSql(sql, dialect)
   const flags: ShapeFlag[] = []
   if (/\b(?:unnest|flatten|explode(?:_outer)?|posexplode)\s*\(/i.test(code)) flags.push("unnest")
   if (/\b(?:un)?pivot\b/i.test(code)) flags.push("pivot")
@@ -932,7 +943,7 @@ export class ProjectLineage {
       // (`_1`, `_col_1`), and the alias template a COLUMNS(...) item gives (`as "col_\0"`). A documented name is
       // kept as it is.
       const sql = this.sqlOf(id)
-      const stripped = sql ? stripSql(sql) : ""
+      const stripped = sql ? stripSql(sql, this.dialect) : ""
       const templates = columnsTemplates(stripped)
       const edges = this.lineage(id).edges
       // A name a parent column of the same name passes on (`select * from r` over r's real `_1`) is that column.
@@ -972,9 +983,9 @@ export class ProjectLineage {
       settled = this.node(id)?.resource_type === "seed" && this.seedHeader(this.node(id)).some((c) => c.trim() !== "")
     if (settled && this.traced(id)) {
       const sql = this.sqlOf(id)
-      settled = !!sql && !/(?<![\w$])(?:identifier|columns)\s*\(/i.test(stripSql(sql)) && (selectsStar(sql)
+      settled = !!sql && !/(?<![\w$])(?:identifier|columns)\s*\(/i.test(stripSql(sql, this.dialect)) && (selectsStar(sql, this.dialect)
         ? !this.lineage(id).unresolved && this.parents(id).every((p) => this.settledColumns(p) !== undefined) &&
-          !this.renamesBesideStar(id, stripSql(sql))
+          !this.renamesBesideStar(id, stripSql(sql, this.dialect))
         : namesItsOutputs(this.outputColumns(sql)))
     }
     const out = settled ? names : undefined
@@ -1065,9 +1076,9 @@ export class ProjectLineage {
     const raw = this.sqlOf(id)
     if (!raw) return { edges: [], unresolved: "no compiled SQL: run `dbt compile`", flags: [] }
     const sql = stripAggFilter(raw)
-    const flags = shapeFlags(raw)
+    const flags = shapeFlags(raw, this.dialect)
     if (sql !== raw) flags.push("filter_rewritten")
-    if (hasNestedWith(sql)) {
+    if (hasNestedWith(sql, this.dialect)) {
       flags.push("nested_with")
       return { edges: [], unresolved: "a WITH nested inside a CTE: the engine's columns here are unreliable", flags }
     }
@@ -1125,7 +1136,7 @@ export class ProjectLineage {
       seen.add(dedupe)
       edges.push({ from, fromCol, to, ...howOfEdge(e, fromCol, to) })
     }
-    const names = warehouseNames(edges.map((e) => ({ source: `${e.from}|${e.fromCol}`, to: e.to })), stripSql(raw), this.dialect)
+    const names = warehouseNames(edges.map((e) => ({ source: `${e.from}|${e.fromCol}`, to: e.to })), stripSql(raw, this.dialect), this.dialect)
     for (let i = edges.length - 1; i >= 0; i--) {
       const name = names[i]
       if (name === null) edges.splice(i, 1)
