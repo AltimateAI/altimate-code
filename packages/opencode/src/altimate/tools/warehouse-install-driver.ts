@@ -12,6 +12,8 @@ import {
   installOptionalDriver,
   isDriverInstalled,
   npmInstallArgs,
+  runtimeCanInstall,
+  runtimeInstallArgs,
   type DriverName,
 } from "@altimateai/drivers/resolve"
 
@@ -94,10 +96,16 @@ export const WarehouseInstallDriverTool = Tool.define("warehouse_install_driver"
     // agreed to.
     const lockPattern = FSUtil.normalizePathPattern(path.join(installLockPath(dir), "*"))
     const externalPatterns = [externalPattern, lockPattern]
-    const installCommand = ["npm", ...npmInstallArgs(DRIVER_PACKAGES[driver])].join(" ")
+    const askToRun = (installCommand: string) =>
+      ctx.ask({
+        permission: "bash",
+        patterns: [installCommand],
+        always: [installCommand],
+        metadata: { driver, dir, packages: DRIVER_PACKAGES[driver] },
+      })
 
     // This tool bypasses the bash and edit tools, so it must broker the same
-    // permissions itself before npm (including lifecycle scripts) can run or
+    // permissions itself before npm or bun (including lifecycle scripts) can run or
     // the managed directory can be changed. Keep the command exact: callers
     // choose only a driver enum, never shell text or package names.
     await ctx.ask({
@@ -106,14 +114,16 @@ export const WarehouseInstallDriverTool = Tool.define("warehouse_install_driver"
       always: externalPatterns,
       metadata: { driver, dir, lockDir: installLockPath(dir) },
     })
-    await ctx.ask({
-      permission: "bash",
-      patterns: [installCommand],
-      always: [installCommand],
-      metadata: { driver, dir, packages: DRIVER_PACKAGES[driver] },
-    })
+    await askToRun(["npm", ...npmInstallArgs(DRIVER_PACKAGES[driver])].join(" "))
 
-    const result = await installOptionalDriver(driver, { force: resolves && !loads })
+    const force = resolves && !loads
+    let result = await installOptionalDriver(driver, { force })
+    // Without npm the runtime this CLI runs on can install the package. It is another command, so it is asked for too.
+    const npmMissing = result.npmMissing === true
+    if (npmMissing && runtimeCanInstall()) {
+      await askToRun(["bun", ...runtimeInstallArgs(DRIVER_PACKAGES[driver])].join(" "))
+      result = await installOptionalDriver(driver, { force, installer: "bun" })
+    }
 
     if (!result.installed) {
       return {
@@ -129,7 +139,7 @@ export const WarehouseInstallDriverTool = Tool.define("warehouse_install_driver"
         output:
           `Could not install the ${label} driver (${packages}).\n` +
           `${result.error}\n\n` +
-          `Install it manually with:\n  npm install --prefix ${shellQuote(result.dir)} ${packages}`,
+          `${npmMissing ? "Install Node.js, then install it manually with" : "Install it manually with"}:\n  npm install --prefix ${shellQuote(result.dir)} ${packages}`,
       }
     }
 

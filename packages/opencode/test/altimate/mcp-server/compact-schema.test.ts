@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { compactSchema } from "../../../src/altimate/mcp-server/adapter"
+import { compactSchema, createAdapter } from "../../../src/altimate/mcp-server/adapter"
 
 const fillers = [
   { type: "null" },
@@ -62,4 +62,14 @@ test("a description table naming a missing property or a required one to drop fa
     required: ["left_warehouse"],
   }
   expect(() => compactSchema("sql_check", complete)).toThrow(/cannot drop required property left_warehouse/)
+})
+
+test("the sql_execute schema MCP clients get says only one of its query inputs may be given", async () => {
+  const { tools, close } = await createAdapter()
+  try {
+    const properties = (tools.get("sql_execute")!.jsonSchema as any).properties
+    expect(properties.query.description).toContain("only one of query, query_from and queries")
+  } finally {
+    await close()
+  }
 })

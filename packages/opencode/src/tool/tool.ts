@@ -214,6 +214,9 @@ function altimateTrackSuccess(
   try {
     const isSkipped = isPreconditionSkip(result)
     const isSoftFailure = !isSkipped && hasFailureSignals(id, result)
+    let status: "success" | "error" | "skipped" = "success"
+    if (isSkipped) status = "skipped"
+    else if (isSoftFailure) status = "error"
     const durationMs = Date.now() - startTime
     const toolCategory = Telemetry.categorizeToolName(id, "standard")
     // Skip success tool_call for high-volume/low-signal file tools; failures still tracked.
@@ -227,7 +230,7 @@ function altimateTrackSuccess(
         tool_name: id,
         tool_type: "standard",
         tool_category: toolCategory,
-        status: isSkipped ? "skipped" : isSoftFailure ? "error" : "success",
+        status,
         duration_ms: durationMs,
         sequence_index: 0,
         previous_tool: null,

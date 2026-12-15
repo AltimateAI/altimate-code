@@ -118,7 +118,8 @@ export const DbtDocsCoverageTool = Tool.define("dbt_docs_coverage", {
   description: [
     "Report how much of a dbt model's documentation is written: which output columns of its compiled",
     "SQL have no description in the project's YAML, and whether the model has a description.",
-    "Reads target/manifest.json only; run `dbt compile` first so the manifest is current.",
+    "Reads target/manifest.json only; run `dbt compile` first so the manifest is current. Without compiled SQL,",
+    "only the columns the manifest lists are counted.",
     "",
     "Examples:",
     '- dbt_docs_coverage({ model: "stg_orders" })',
@@ -165,7 +166,9 @@ export const DbtDocsCoverageTool = Tool.define("dbt_docs_coverage", {
       }
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e)
-      const reason = e instanceof DocsCoverageError ? e.reason : e instanceof ManifestBusyError ? "manifest_busy" : undefined
+      let reason: string | undefined
+      if (e instanceof DocsCoverageError) reason = e.reason
+      else if (e instanceof ManifestBusyError) reason = "manifest_busy"
       return {
         title: "Docs coverage: ERROR",
         metadata: { success: false, ...(reason ? { reason } : {}), error: msg },

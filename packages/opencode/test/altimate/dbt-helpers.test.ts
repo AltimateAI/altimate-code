@@ -349,6 +349,11 @@ describe("loadRawManifest", () => {
     await expect(loadSettledManifest(manifestPath, AbortSignal.abort())).rejects.toThrow(/abort/i)
   })
 
+  test("a path that runs through a file is a missing manifest, not an error", async () => {
+    fs.writeFileSync(path.join(tmpDir, "target"), "")
+    expect(await loadSettledManifest(path.join(tmpDir, "target", "manifest.json"))).toBeNull()
+  })
+
   test("a missing manifest is null without waiting", async () => {
     expect(await loadSettledManifest(path.join(tmpDir, "absent.json"))).toBeNull()
   })

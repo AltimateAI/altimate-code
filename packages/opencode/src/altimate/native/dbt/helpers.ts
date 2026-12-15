@@ -40,7 +40,7 @@ export function loadRawManifest(manifestPath: string): any | null {
   return parsed
 }
 
-/** Raised when the manifest kept changing, or vanished, while it was read: dbt is still writing it. */
+/** Raised when the manifest kept changing while it was read: dbt is still writing it. */
 export class ManifestBusyError extends Error {
   constructor(manifestPath: string) {
     super(`The manifest at ${manifestPath} is still being written by dbt. Wait for the dbt command to finish, then retry.`)
@@ -52,8 +52,12 @@ const MANIFEST_READ_ATTEMPTS = 4
 const MANIFEST_RETRY_DELAY_MS = 200
 
 const manifestStamp = (manifestPath: string) => {
-  const stat = fs.statSync(manifestPath, { throwIfNoEntry: false })
-  return stat && `${stat.size}:${stat.mtimeMs}`
+  try {
+    const stat = fs.statSync(manifestPath)
+    return `${stat.size}:${stat.mtimeMs}`
+  } catch {
+    return undefined
+  }
 }
 
 /**

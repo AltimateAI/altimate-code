@@ -741,11 +741,9 @@ export const DbtMapRelationsTool = Tool.define("dbt_map_relations", {
       // SQL the parser rejects (pipe syntax, say) still has FROM/JOIN references the text scan can read. Any other error is the engine's own.
       const partial = unread && isParseFailure(String(error ?? ""))
       if (unread && !partial) return unreadable()
-      const tables: string[] = partial
-        ? scanTableReferences(args.sql, dialect).refs.map((r) => r.parts.join("."))
-        : Array.isArray(data.tables)
-          ? data.tables.filter((t: unknown) => typeof t === "string")
-          : []
+      let tables: string[] = []
+      if (partial) tables = scanTableReferences(args.sql, dialect).refs.map((r) => r.parts.join("."))
+      else if (Array.isArray(data.tables)) tables = data.tables.filter((t: unknown) => typeof t === "string")
       const mappings = mapRelations(tables, args.sql, manifestRelations(manifest, dialect), dialect)
       // The scan also reads CTE names, which the mapping leaves out.
       if (partial && mappings.length === 0) return unreadable()

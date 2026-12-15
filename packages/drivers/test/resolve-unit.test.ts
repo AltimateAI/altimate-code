@@ -856,30 +856,45 @@ describe("manual-install hints are copy-pasteable", () => {
     expect(prefix!.startsWith("'") || prefix!.startsWith('"')).toBe(true)
   })
 
-  test("without npm, the runtime the CLI runs on is tried before the manual instruction", async () => {
+  test("a missing npm is reported, and nothing else is run in its place", async () => {
+    process.env["ALTIMATE_DRIVER_DIR"] = path.join(tmpRoot, "No Npm Drivers")
+    const result = await installOptionalDriver("snowflake", {
+      force: true,
+      runNpm: async () => ({ code: 127, output: "/bin/sh: npm: command not found" }),
+      runRuntime: async () => {
+        throw new Error("bun must not run unless asked for")
+      },
+    })
+    expect(result.npmMissing).toBe(true)
+    expect(result.error).toContain("npm is not available on PATH")
+  })
+
+  test("an install script's own exit 127 is npm's failure, not a missing npm", async () => {
+    process.env["ALTIMATE_DRIVER_DIR"] = path.join(tmpRoot, "Script Failure Drivers")
+    const result = await installOptionalDriver("snowflake", {
+      force: true,
+      runNpm: async () => ({ code: 127, output: "npm error code 127\nnpm error command sh -c missing-tool" }),
+    })
+    expect(result.npmMissing).toBeUndefined()
+    expect(result.error).toContain("npm install failed (exit 127)")
+    expect(result.error).toContain("missing-tool")
+  })
+
+  test("installer bun runs bun add, and its failure carries bun's own output", async () => {
     process.env["ALTIMATE_DRIVER_DIR"] = path.join(tmpRoot, "Runtime Drivers")
     const calls: string[][] = []
     const result = await installOptionalDriver("snowflake", {
       force: true,
-      runNpm: async () => ({ code: 127, output: "npm: command not found" }),
+      installer: "bun",
+      runNpm: async () => {
+        throw new Error("npm must not run")
+      },
       runRuntime: async (args) => {
         calls.push(args)
-        return { code: 0, output: "" }
+        return { code: 1, output: "registry unreachable" }
       },
     })
-    expect(calls).toHaveLength(1)
-    expect(calls[0]).toEqual(["add", "--trust", ...DRIVER_PACKAGES.snowflake])
-    // The runtime reported success, so the install proceeds to confirming the package resolves.
-    expect(result.error ?? "").not.toContain("npm is not available")
-  })
-
-  test("a runtime install that fails reports bun's own output, not a missing npm", async () => {
-    process.env["ALTIMATE_DRIVER_DIR"] = path.join(tmpRoot, "Failing Runtime Drivers")
-    const result = await installOptionalDriver("snowflake", {
-      force: true,
-      runNpm: async () => ({ code: 127, output: "npm: command not found" }),
-      runRuntime: async () => ({ code: 1, output: "registry unreachable" }),
-    })
+    expect(calls).toEqual([["add", "--trust", ...DRIVER_PACKAGES.snowflake]])
     expect(result.error).toContain("bun add failed (exit 1)")
     expect(result.error).toContain("registry unreachable")
   })
@@ -887,17 +902,6 @@ describe("manual-install hints are copy-pasteable", () => {
   test("the runtime installer runs this process's executable as bun", async () => {
     const result = await _testing.runRuntimeInstall(["--version"], tmpRoot, 60_000)
     expect(result).toEqual({ code: 0, output: process.versions.bun! })
-  })
-
-  test("the manual instruction is given when the runtime cannot install either", async () => {
-    process.env["ALTIMATE_DRIVER_DIR"] = path.join(tmpRoot, "No Runtime Drivers")
-    const result = await installOptionalDriver("snowflake", {
-      force: true,
-      runNpm: async () => ({ code: 127, output: "npm: command not found" }),
-      runRuntime: async () => ({ code: 127, output: "" }),
-    })
-    expect(result.installed).toBe(false)
-    expect(result.error).toContain("npm is not available on PATH")
   })
 
   test("DriverNotInstalledError quotes the directory", () => {

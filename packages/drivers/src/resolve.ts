@@ -803,7 +803,8 @@ export interface InstallOptions {
   /** Rebuild even when the package resolves — the caller knows it does not load. */
   force?: boolean
   runNpm?: NpmRunner
-  /** Installs with the runtime the process runs on when npm is missing. With an injected `runNpm`, used only when given too. */
+  /** `bun` installs with the runtime this process runs on, for a machine without npm (see `npmMissing`). Default: `npm`. */
+  installer?: "npm" | "bun"
   runRuntime?: NpmRunner
 }
 
@@ -814,6 +815,8 @@ export interface InstallResult {
   readonly installed: boolean
   readonly alreadyPresent: boolean
   readonly error?: string
+  /** npm is not on PATH, so nothing was run: the caller can ask to install with `installer: "bun"` instead. */
+  readonly npmMissing?: boolean
 }
 
 interface KillTreeResult {
@@ -1120,7 +1123,7 @@ function runNpm(
  * Bun executable, and `BUN_BE_BUN=1` makes it behave as the bun CLI. Not used when the process is not Bun.
  */
 const runRuntimeInstall: NpmRunner = (args, cwd, timeoutMs) => {
-  if (!process.versions.bun) return Promise.resolve({ code: 127, output: "not running on bun" })
+  if (!runtimeCanInstall()) return Promise.resolve({ code: 127, output: "not running on bun" })
   return runNpm(args, cwd, timeoutMs, {
     command: process.execPath,
     env: { ...process.env, BUN_BE_BUN: "1" },
@@ -1161,6 +1164,19 @@ function removeInstalledPackages(dir: string, packages: readonly string[]): void
  */
 export function npmInstallArgs(packages: readonly string[]): string[] {
   return ["install", "--save", "--no-audit", "--no-fund", "--loglevel=error", ...packages]
+}
+
+/**
+ * Arguments for installing with Bun. Bun runs a package's install script only when it is trusted; npm runs them
+ * all, and duckdb fetches its native binary in one.
+ */
+export function runtimeInstallArgs(packages: readonly string[]): string[] {
+  return ["add", "--trust", ...packages]
+}
+
+/** Whether this process can install packages itself: the compiled CLI is a Bun executable. */
+export function runtimeCanInstall(): boolean {
+  return Boolean(process.versions.bun)
 }
 
 /**
@@ -1687,28 +1703,23 @@ async function performInstall(
   // forces *fetching*, not overwriting an already-satisfied dependency.
   if (options.force) removeInstalledPackages(dir, packages)
 
-  const npm = options.runNpm ?? runNpm
-  let installer = "npm"
-  let { code, output } = await npm(npmInstallArgs(packages), dir, options.timeoutMs ?? 180_000)
+  const bun = options.installer === "bun"
+  const run = bun ? (options.runRuntime ?? runRuntimeInstall) : (options.runNpm ?? runNpm)
+  const { code, output } = await run(
+    bun ? runtimeInstallArgs(packages) : npmInstallArgs(packages),
+    dir,
+    options.timeoutMs ?? 180_000,
+  )
 
-  // Without npm on PATH the runtime the CLI runs on installs the package; the manual instruction below is the last resort.
-  if (code === 127 && (options.runNpm === undefined || options.runRuntime !== undefined)) {
-    installer = "bun"
-    // Bun runs a package's install script only when it is trusted; npm runs them all, and duckdb fetches its binary in one.
-    ;({ code, output } = await (options.runRuntime ?? runRuntimeInstall)(
-      ["add", "--trust", ...packages],
-      dir,
-      options.timeoutMs ?? 180_000,
-    ))
-  }
-
-  if (code === 127) {
+  // npm passes on a lifecycle script's own 127, in a report of its own; a shell that finds no npm writes none.
+  if (!bun && code === 127 && !/^npm (error|ERR!)/m.test(output)) {
     return {
       driver,
       packages,
       dir,
       installed: false,
       alreadyPresent: false,
+      npmMissing: true,
       error:
         `npm is not available on PATH, so ${DRIVER_LABELS[driver]} cannot be installed automatically. ` +
         `Install Node.js, then run: npm install --prefix ${shellQuote(dir)} ${packages.join(" ")}`,
@@ -1722,7 +1733,7 @@ async function performInstall(
       dir,
       installed: false,
       alreadyPresent: false,
-      error: `${installer === "npm" ? "npm install" : "bun add"} failed (exit ${code}) for ${packages.join(", ")}: ${output || "no output"}`,
+      error: `${bun ? "bun add" : "npm install"} failed (exit ${code}) for ${packages.join(", ")}: ${output || "no output"}`,
     }
   }
 
@@ -1736,7 +1747,7 @@ async function performInstall(
       dir,
       installed: false,
       alreadyPresent: false,
-      error: `${installer} reported success but ${packages.join(", ")} is still not resolvable from ${dir}.`,
+      error: `${bun ? "bun" : "npm"} reported success but ${packages.join(", ")} is still not resolvable from ${dir}.`,
     }
   }
 
