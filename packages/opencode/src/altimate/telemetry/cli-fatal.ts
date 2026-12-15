@@ -11,18 +11,15 @@ const NON_FAILURE_EXIT_CODES = new Set([0, 130])
 /** A name that is safe to send as is. Anything else (an email, a path, free text) is not sent. */
 const ERROR_NAME_PATTERN = /^[A-Za-z_$][\w$.:-]{0,99}$/
 
+/** The error's class as code defines it. Only an Error instance is read, and its class comes from
+ *  the prototype: a thrown plain object (a parsed response body, say) carries data, not a class. */
 function thrownName(error: unknown): string {
   if (typeof error !== "object" || error === null) return `thrown_${error === null ? "null" : typeof error}`
+  if (!(error instanceof Error)) return "object"
   const { _tag, name } = error as { _tag?: unknown; name?: unknown }
-  const ctor = (error as object).constructor?.name
-  const candidates = [
-    _tag,
-    name === "Error" ? undefined : name,
-    ctor === "Object" || ctor === "Error" ? undefined : ctor,
-    name,
-    ctor === "Object" ? undefined : ctor,
-  ]
-  return candidates.find((c): c is string => typeof c === "string" && ERROR_NAME_PATTERN.test(c)) ?? "object"
+  const ctor = Object.getPrototypeOf(error)?.constructor?.name
+  const candidates = [_tag, name === "Error" ? undefined : name, ctor === "Error" ? undefined : ctor]
+  return candidates.find((c): c is string => typeof c === "string" && ERROR_NAME_PATTERN.test(c)) ?? "Error"
 }
 
 function thrownMessage(error: unknown): string {

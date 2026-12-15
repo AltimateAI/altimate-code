@@ -162,6 +162,15 @@ describe("cliFatalEvent", () => {
     expect(JSON.stringify(named)).not.toContain(email)
     expect(fromCatch(Object.assign(new Error("boom"), { _tag: email }))?.error_name).toBe("Error")
     expect(fromCatch({ name: email, message: "boom" })?.error_name).toBe("object")
+    // A thrown plain object carries data, not a class: none of its fields name the error
+    expect(fromCatch(JSON.parse('{"constructor":{"name":"tenant-42.internal"},"message":"failed"}'))?.error_name).toBe(
+      "object",
+    )
+    expect(fromCatch({ name: "tenant-42", message: "failed" })?.error_name).toBe("object")
+    expect(fromCatch({ _tag: "tenant-42", message: "failed" })?.error_name).toBe("object")
+    // An own `constructor` field on an Error doesn't stand in for its class
+    const spoofed = Object.assign(new Error("boom"), { constructor: { name: "tenant-42.internal" } })
+    expect(fromCatch(spoofed)?.error_name).toBe("Error")
     expect(fromCatch(Object.assign(new Error("boom"), { name: "/home/jdoe/x" }))?.error_name).toBe("Error")
     expect(fromCatch(Object.assign(new Error("boom"), { name: "A".repeat(101) }))?.error_name).toBe("Error")
   })
