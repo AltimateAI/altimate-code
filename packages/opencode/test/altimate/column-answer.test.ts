@@ -1416,15 +1416,30 @@ describe("both tools: names at the edges", () => {
   })
 
   test("only Postgres, Redshift and DuckDB read E'…' as an escape string; elsewhere e is a column", () => {
-    for (const dialect of ["postgres", "redshift", "duckdb"]) {
+    // A dialect named in any case, or as `postgresql`, is the same dialect.
+    for (const dialect of ["postgres", "redshift", "duckdb", "Postgres", "POSTGRES", "postgresql", "PostgreSQL", "Redshift", "DuckDB"]) {
       expect(stripSql("select e'label' from t", dialect)).toBe("select '' from t")
+      expect(stripSql("select E'it\\'s, x', c from t", dialect)).toBe("select '', c from t")
       expect(namesColumn("select e'label' from t", "e", dialect)).toBe(false)
     }
-    for (const dialect of ["mysql", "tsql", "snowflake", "bigquery", "databricks", "spark", "clickhouse", "trino"]) {
+    for (const dialect of ["mysql", "tsql", "snowflake", "bigquery", "databricks", "spark", "clickhouse", "trino", "constructor"]) {
       expect(stripSql("select e'label' from t", dialect)).toBe("select e'' from t")
       expect(stripSql("select E'label' as x from t", dialect)).toBe("select E'' as x from t")
       expect(namesColumn("select e'label' from t", "e", dialect)).toBe(true)
     }
+  })
+
+  test("in DuckDB, a Unicode space before E'…' ends the name before it, as an ASCII space does", () => {
+    // DuckDB reads these as spaces before it tokenizes; Postgres reads them as name characters.
+    for (const space of [" ", "\u00a0", "\u2000", "\u2009", "\u200b", "\u202f", "\u205f", "\u2060", "\u3000", "\ufeff"]) {
+      const sql = `select 1,${space}E'it\\'s pivot', c from t`
+      expect(stripSql(sql, "duckdb")).toBe(`select 1,${space}'', c from t`)
+      expect(shapeFlags(sql, "duckdb")).toEqual([])
+      expect(quotingIsClear(sql, "duckdb")).toBe(true)
+    }
+    expect(stripSql("select 1,\u00a0E'it\\'s pivot', c from t", "postgres")).toBe("select 1,\u00a0E''s pivot', c from t")
+    // Any other non-ASCII character still continues a name in DuckDB.
+    expect(selectItems(stripSql("select ée'a\\', c::int, 'b', b::int from t", "duckdb"))).toEqual(["ée''", "c::int", "''", "b::int"])
   })
 
   test("regexp and rlike can name a type after ::, as on main before the shared word list", () => {

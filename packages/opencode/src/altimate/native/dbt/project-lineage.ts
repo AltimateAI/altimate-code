@@ -74,14 +74,26 @@ export function stripAggFilter(sql: string): string {
 }
 
 // A quoted name ("a--b", `c/*d`, [e--f]) is kept whole, so comment marks inside it start no comment.
-const LITERALS = /"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[(?:[^\]]|\]\])*\]|'(?:[^']|'')*'|\$([A-Za-z_]\w*)?\$[\s\S]*?\$\1\$|--[^\r\n]*|\/\*[\s\S]*?\*\//g
-// Postgres's escape string (E'it\'s') ends at an unescaped quote, not at a backslash-escaped one. Its `E` starts a
-// token of its own. As in Postgres's scanner, every non-ASCII character continues a name, so `ée'…'` and `€e'…'` are a
-// name and a string. The class reads one UTF-16 unit at a time, so a character outside the BMP counts too.
-const LITERALS_AND_ESCAPE_STRINGS =
-  /"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[(?:[^\]]|\]\])*\]|(?<![\w$\u0080-\uffff])[eE]'(?:[^'\\]|\\[\s\S]|'')*'|'(?:[^']|'')*'|\$([A-Za-z_]\w*)?\$[\s\S]*?\$\1\$|--[^\r\n]*|\/\*[\s\S]*?\*\//g
-/** The dialects with escape strings (DuckDB reads them as Postgres does); in the rest, `e'x'` is the column `e` and a string. */
-const ESCAPE_STRING_DIALECTS = new Set(["postgres", "redshift", "duckdb"])
+const QUOTED_NAMES = /"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[(?:[^\]]|\]\])*\]/.source
+// Postgres's escape string (E'it\'s') ends at an unescaped quote, not at a backslash-escaped one.
+const ESCAPE_STRING = /[eE]'(?:[^'\\]|\\[\s\S]|'')*'/.source
+const STRINGS_AND_COMMENTS = /'(?:[^']|'')*'|\$([A-Za-z_]\w*)?\$[\s\S]*?\$\1\$|--[^\r\n]*|\/\*[\s\S]*?\*\//.source
+/** The lexer; with `nameChar`, it reads escape strings too, whose `E` starts a token: it follows no `nameChar`. */
+const lexer = (nameChar?: string) =>
+  new RegExp(nameChar ? `${QUOTED_NAMES}|(?<!${nameChar})${ESCAPE_STRING}|${STRINGS_AND_COMMENTS}` : `${QUOTED_NAMES}|${STRINGS_AND_COMMENTS}`, "g")
+// As in Postgres's scanner, every non-ASCII character continues a name, so `ée'…'` and `€e'…'` are a name and a string.
+// The class reads one UTF-16 unit at a time, so a character outside the BMP counts too.
+const POSTGRES_NAME_CHAR = String.raw`[\w$\u0080-\uffff]`
+// DuckDB reads these Unicode spaces as spaces before it tokenizes, so one of them ends a name.
+const DUCKDB_NAME_CHAR = String.raw`(?![\u00a0\u2000-\u200b\u202f\u205f\u2060\u3000\ufeff])${POSTGRES_NAME_CHAR}`
+const LITERALS = lexer()
+/** The dialects with escape strings, by lowercase name; in the rest, `e'x'` is the column `e` and a string. */
+const ESCAPE_STRING_LEXERS = new Map([
+  ["postgres", lexer(POSTGRES_NAME_CHAR)],
+  ["postgresql", lexer(POSTGRES_NAME_CHAR)],
+  ["redshift", lexer(POSTGRES_NAME_CHAR)],
+  ["duckdb", lexer(DUCKDB_NAME_CHAR)],
+])
 
 /**
  * SQL with comments blanked and string literals (quoted or dollar-quoted) emptied, in one pass so
@@ -89,7 +101,7 @@ const ESCAPE_STRING_DIALECTS = new Set(["postgres", "redshift", "duckdb"])
  */
 export function stripSql(sql: string, dialect: string): string {
   return sql.replace(
-    ESCAPE_STRING_DIALECTS.has(dialect) ? LITERALS_AND_ESCAPE_STRINGS : LITERALS,
+    ESCAPE_STRING_LEXERS.get(dialect.toLowerCase()) ?? LITERALS,
     (match) =>
       match.startsWith('"') || match.startsWith("`") || match.startsWith("[")
         ? match
