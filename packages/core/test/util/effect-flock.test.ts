@@ -4,6 +4,7 @@ import fs from "fs/promises"
 import path from "path"
 import os from "os"
 import { Cause, Effect, Exit, Layer } from "effect"
+import * as TestClock from "effect/testing/TestClock"
 import { testEffect } from "../lib/effect"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { EffectFlock } from "@opencode-ai/core/util/effect-flock"
@@ -354,6 +355,44 @@ describe("util.effect-flock", () => {
         }
       }),
     60_000,
+  )
+
+  it.effect(
+    "the heartbeat moves the heartbeat file's mtime forward on every tick",
+    Effect.gen(function* () {
+      const flock = yield* EffectFlock.Service
+      const tmp = yield* Effect.promise(() => fs.mkdtemp(path.join(os.tmpdir(), "eflock-heartbeat-")))
+      const dir = path.join(tmp, "locks")
+      const heartbeat = path.join(lock(dir, "eflock:heartbeat"), "heartbeat")
+      const backdated = new Date(Date.now() - 600_000)
+      const mtime = () => Effect.promise(async () => (await fs.stat(heartbeat)).mtimeMs)
+
+      /** Backdates the file, advances the test clock one heartbeat, and waits for the write. */
+      const tick = Effect.fnUntraced(function* () {
+        // Real time passes, so a fresh date differs from any taken earlier
+        yield* Effect.promise(() => sleep(50))
+        const before = Date.now()
+        yield* Effect.promise(() => fs.utimes(heartbeat, backdated, backdated))
+        yield* TestClock.adjust("20 seconds")
+        for (let i = 0; i < 200 && (yield* mtime()) === backdated.getTime(); i++) {
+          yield* Effect.promise(() => sleep(10))
+        }
+        const after = yield* mtime()
+        // Millisecond dates against a filesystem mtime: allow the truncated millisecond
+        expect(after).toBeGreaterThanOrEqual(before - 1)
+        return after
+      })
+
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          yield* flock.acquire("eflock:heartbeat", dir)
+          const first = yield* tick()
+          const second = yield* tick()
+          expect(second).toBeGreaterThan(first)
+        }),
+      )
+      yield* Effect.promise(() => fs.rm(tmp, { recursive: true, force: true }))
+    }),
   )
 
   it.live(
