@@ -256,7 +256,7 @@ Some of them start the project's dbt integration (the dbt adapter), which runs `
 | `dbt_map_relations` | For each table in a raw SQL query, the `ref()` or `source()` call that replaces it, how it matched (`exact`, `case_insensitive`, `partial`, `none`) and the candidates. | `sql`, `dialect`, `manifest_path`, `project_dir` |
 | `dbt_defer_state` | The dbt Power User defer setting (`dbt.deferConfigPerProject`) and the profile's default target and target names. It reads only the workspace's `.vscode/settings.json`, not user settings or a `.code-workspace` file. | `project_dir`, `workspace_dir` |
 
-While the dbt adapter is running, a `dbt_map_relations` call with `--allow-write` starts its answer with a note when it comes from the manifest that the adapter's last dbt Fusion parse wrote with errors, which is missing what failed to parse. See [Tool CLI](../../usage/tool.md).
+While the dbt adapter is running, a `dbt_lineage`, `impact_analysis` or `dbt_map_relations` call with `--allow-write` starts its answer with a note when it comes from the manifest that the adapter's last dbt Fusion parse wrote with errors, which is missing what failed to parse. See [Tool CLI](../../usage/tool.md).
 
 ### Shared-docs comments
 
