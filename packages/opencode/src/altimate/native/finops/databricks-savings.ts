@@ -41,14 +41,27 @@ const LIST_PRICE_JOIN = `LEFT JOIN system.billing.list_prices lp
    AND u.usage_start_time >= lp.price_start_time
    AND (lp.price_end_time IS NULL OR u.usage_start_time < lp.price_end_time)`
 
+/** `hour`:00 UTC on a date, whatever the session time zone (casting a date to a timestamp uses the session's). */
+function utcTimestamp(date: string, hour = 0): string {
+  return `make_timestamp(year(${date}), month(${date}), day(${date}), ${hour}, 0, 0, 'UTC')`
+}
+
+/** The UTC date of a timestamp, whatever the session time zone. */
+function utcDate(timestamp: string): string {
+  return `CAST(to_utc_timestamp(${timestamp}, current_timezone()) AS DATE)`
+}
+
+const WINDOW_START = utcTimestamp("DATE_SUB(p.we_date, 7)")
+const WINDOW_END = utcTimestamp("p.we_date")
+
 /**
  * Per-warehouse usage over the seven days to 06:00 UTC on the parameter, for every warehouse of
- * every workspace the connection's system tables cover (as Altimate's pipeline reads them), each
- * row naming its workspace.
- * Billing that landed after the window's end is left out, so a past window gives the
- * same facts on every run. Billing is read as Altimate's opportunity pipeline reads it for
- * these checks: whole usage days inside the window, ingested before its end day, which is
- * the six full days before that day.
+ * every workspace the connection's system tables cover, each row naming its workspace. Uptime runs
+ * from each event to the next: the last event before the window says whether a warehouse was
+ * running when it opened, and a period still open at the window's end closes there, so a warehouse
+ * that never stops is measured too. Busy time is the union of the queries' execution intervals, so
+ * queries running side by side count their shared time once. Billing is the seven full UTC days
+ * before the parameter.
  */
 export const DATABRICKS_WAREHOUSE_FACTS_SQL = `
 WITH p AS (
@@ -56,8 +69,8 @@ WITH p AS (
 ),
 w AS (
   SELECT we_date,
-         CAST(we_date AS TIMESTAMP) + INTERVAL 6 HOURS                   AS r,
-         CAST(we_date AS TIMESTAMP) + INTERVAL 6 HOURS - INTERVAL 7 DAYS AS rs
+         ${utcTimestamp("we_date", 6)}                AS r,
+         ${utcTimestamp("DATE_SUB(we_date, 7)", 6)} AS rs
   FROM p
 ),
 inv AS (
@@ -65,25 +78,37 @@ inv AS (
   FROM system.compute.warehouses
   QUALIFY ROW_NUMBER() OVER (PARTITION BY workspace_id, warehouse_id ORDER BY change_time DESC) = 1
 ),
-ev AS (
-  SELECT e.workspace_id, e.warehouse_id, e.event_type, e.event_time, e.cluster_count,
-         unix_timestamp(LEAD(e.event_time) OVER (PARTITION BY e.workspace_id, e.warehouse_id ORDER BY e.event_time))
-           - unix_timestamp(e.event_time) AS dur_sec
+ev_in AS (
+  SELECT e.workspace_id, e.warehouse_id, e.event_time, e.cluster_count, 1 AS ord
   FROM system.compute.warehouse_events e CROSS JOIN w
-  -- As in Altimate's pipeline, uptime counts only the time between two events inside the window:
-  -- a warehouse that runs all week without a scale or stop event reads no uptime.
   WHERE e.event_time >= w.rs AND e.event_time < w.r
     AND e.workspace_id IN (SELECT workspace_id FROM inv) AND e.warehouse_id IN (SELECT warehouse_id FROM inv)
 ),
+ev_before AS (
+  SELECT e.workspace_id, e.warehouse_id, w.rs AS event_time, e.cluster_count, 0 AS ord
+  FROM system.compute.warehouse_events e CROSS JOIN w
+  WHERE e.event_time < w.rs
+    AND e.workspace_id IN (SELECT workspace_id FROM inv) AND e.warehouse_id IN (SELECT warehouse_id FROM inv)
+  QUALIFY ROW_NUMBER() OVER (PARTITION BY e.workspace_id, e.warehouse_id ORDER BY e.event_time DESC) = 1
+),
+ev AS (
+  SELECT x.workspace_id, x.warehouse_id, x.cluster_count,
+         unix_timestamp(COALESCE(LEAD(x.event_time) OVER (PARTITION BY x.workspace_id, x.warehouse_id ORDER BY x.event_time, x.ord), w.r))
+           - unix_timestamp(x.event_time) AS dur_sec
+  FROM (SELECT * FROM ev_in UNION ALL SELECT * FROM ev_before) x CROSS JOIN w
+),
 up AS (
   SELECT workspace_id, warehouse_id,
-         SUM(CASE WHEN cluster_count > 0 AND dur_sec IS NOT NULL THEN dur_sec ELSE 0 END)                 AS wall_clock_uptime_sec,
-         SUM(CASE WHEN cluster_count > 0 AND dur_sec IS NOT NULL THEN cluster_count * dur_sec ELSE 0 END) AS cluster_weighted_uptime_sec
+         SUM(CASE WHEN cluster_count > 0 THEN dur_sec ELSE 0 END)                 AS wall_clock_uptime_sec,
+         SUM(CASE WHEN cluster_count > 0 THEN cluster_count * dur_sec ELSE 0 END) AS cluster_weighted_uptime_sec
   FROM ev GROUP BY workspace_id, warehouse_id
 ),
 q AS (
   SELECT h.workspace_id, h.compute.warehouse_id AS warehouse_id,
          h.execution_duration_ms, h.total_task_duration_ms,
+         timestampadd(MILLISECOND, COALESCE(h.waiting_for_compute_duration_ms, 0) + COALESCE(h.waiting_at_capacity_duration_ms, 0)
+                                   + COALESCE(h.compilation_duration_ms, 0), h.start_time) AS exec_start,
+         w.r AS window_end,
          h.waiting_at_capacity_duration_ms, h.spilled_local_bytes,
          (h.execution_status = 'FINISHED'
           AND (h.from_result_cache IS NULL OR h.from_result_cache = false)
@@ -93,10 +118,30 @@ q AS (
   WHERE h.start_time >= w.rs AND h.start_time < w.r AND h.compute.warehouse_id IS NOT NULL
     AND h.workspace_id IN (SELECT workspace_id FROM inv) AND h.compute.warehouse_id IN (SELECT warehouse_id FROM inv)
 ),
+qi AS (
+  SELECT workspace_id, warehouse_id, exec_start AS s,
+         LEAST(timestampadd(MILLISECOND, execution_duration_ms, exec_start), window_end) AS e
+  FROM q WHERE execution_duration_ms > 0 AND exec_start < window_end
+),
+qf AS (
+  SELECT *, CASE WHEN s <= MAX(e) OVER (PARTITION BY workspace_id, warehouse_id ORDER BY s, e
+                                        ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) THEN 0 ELSE 1 END AS starts_stretch
+  FROM qi
+),
+qg AS (
+  SELECT *, SUM(starts_stretch) OVER (PARTITION BY workspace_id, warehouse_id ORDER BY s, e
+                                      ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS stretch
+  FROM qf
+),
+busy AS (
+  SELECT workspace_id, warehouse_id, SUM(sec) AS busy_sec FROM (
+    SELECT workspace_id, warehouse_id, stretch, (unix_millis(MAX(e)) - unix_millis(MIN(s))) / 1000.0 AS sec
+    FROM qg GROUP BY workspace_id, warehouse_id, stretch
+  ) GROUP BY workspace_id, warehouse_id
+),
 aq AS (
   SELECT workspace_id, warehouse_id,
          COUNT(*)                                                   AS total_query_count,
-         SUM(COALESCE(execution_duration_ms, 0)) / 1000.0           AS active_query_sec,
          COUNT_IF(is_compute_query)                                 AS compute_query_count,
          COUNT_IF(is_compute_query AND COALESCE(spilled_local_bytes, 0) = 0)            AS no_spill_query_count,
          COUNT_IF(is_compute_query AND COALESCE(waiting_at_capacity_duration_ms, 0) = 0) AS no_queue_query_count,
@@ -122,9 +167,7 @@ bill_rows AS (
   WHERE u.billing_origin_product = 'SQL'
     AND u.usage_metadata.warehouse_id IS NOT NULL
     AND u.workspace_id IN (SELECT workspace_id FROM inv) AND u.usage_metadata.warehouse_id IN (SELECT warehouse_id FROM inv)
-    AND CAST(u.usage_date AS TIMESTAMP) >= w.rs
-    AND CAST(u.usage_date AS TIMESTAMP) <= w.r
-    AND u.ingestion_date < w.we_date
+    AND u.usage_date >= DATE_SUB(w.we_date, 7) AND u.usage_date < w.we_date
 ),
 bill AS (
   SELECT workspace_id, warehouse_id, SUM(usage_quantity) AS total_dbu_consumed, SUM(COALESCE(cost, 0)) AS total_cost
@@ -138,7 +181,7 @@ SELECT inv.workspace_id, inv.warehouse_id, inv.warehouse_name, inv.warehouse_typ
        COALESCE(up.wall_clock_uptime_sec, 0.0)          AS wall_clock_uptime_sec,
        COALESCE(up.cluster_weighted_uptime_sec, 0.0)    AS cluster_weighted_uptime_sec,
        CASE WHEN COALESCE(up.wall_clock_uptime_sec, 0) <= 0 THEN 0.0
-            ELSE GREATEST(0.0, LEAST(1.0, 1.0 - COALESCE(aq.active_query_sec, 0) / up.wall_clock_uptime_sec)) END AS idle_ratio,
+            ELSE GREATEST(0.0, LEAST(1.0, 1.0 - COALESCE(busy.busy_sec, 0) / up.wall_clock_uptime_sec)) END AS idle_ratio,
        COALESCE(bill.total_dbu_consumed, 0.0)           AS total_dbu_consumed,
        COALESCE(bill.total_cost, 0.0)                   AS total_cost,
        CASE WHEN bill.total_dbu_consumed > 0 THEN bill.total_cost / bill.total_dbu_consumed ELSE 0.0 END AS price_per_dbu,
@@ -153,6 +196,7 @@ SELECT inv.workspace_id, inv.warehouse_id, inv.warehouse_name, inv.warehouse_typ
 FROM inv
 LEFT JOIN up   ON up.workspace_id = inv.workspace_id AND up.warehouse_id = inv.warehouse_id
 LEFT JOIN aq   ON aq.workspace_id = inv.workspace_id AND aq.warehouse_id = inv.warehouse_id
+LEFT JOIN busy ON busy.workspace_id = inv.workspace_id AND busy.warehouse_id = inv.warehouse_id
 LEFT JOIN bill ON bill.workspace_id = inv.workspace_id AND bill.warehouse_id = inv.warehouse_id
 CROSS JOIN type_prices tp
 WHERE inv.delete_time IS NULL
@@ -161,10 +205,11 @@ ORDER BY inv.warehouse_name
 
 /**
  * Per all-purpose cluster (created from the UI or API, not deleted) of every workspace the
- * connection's system tables cover: worker node minutes, active days, idle worker minutes (CPU
+ * connection's system tables cover: worker node minutes, active UTC days, idle worker minutes (CPU
  * under 5%, CPU wait under 5%, under 10 MB of network a minute), CPU averages, and the
  * all-purpose cost it billed (Databricks does not mark job runs on these billing rows, so their
- * time is included). Seven full days before the window end, the parameter.
+ * time is included). A single-node cluster has no workers, so its driver is measured instead.
+ * Seven full UTC days before the window end, the parameter.
  */
 export const DATABRICKS_CLUSTER_FACTS_SQL = `
 WITH p AS (
@@ -175,19 +220,24 @@ inv AS (
   FROM system.compute.clusters
   QUALIFY ROW_NUMBER() OVER (PARTITION BY workspace_id, cluster_id ORDER BY change_time DESC) = 1
 ),
-nodes AS (
-  SELECT n.workspace_id, n.cluster_id, n.start_time, n.end_time,
+all_nodes AS (
+  SELECT n.workspace_id, n.cluster_id, n.start_time, n.end_time, COALESCE(n.driver, false) AS is_driver,
          COALESCE(n.cpu_user_percent, 0) + COALESCE(n.cpu_system_percent, 0)        AS cpu_active,
          COALESCE(n.cpu_wait_percent, 0)                                              AS cpu_wait,
          COALESCE(n.network_sent_bytes, 0) + COALESCE(n.network_received_bytes, 0)    AS network_bytes
   FROM system.compute.node_timeline n CROSS JOIN p
-  WHERE n.start_time >= CAST(DATE_SUB(p.we_date, 7) AS TIMESTAMP) AND n.start_time < CAST(p.we_date AS TIMESTAMP)
-    AND NOT COALESCE(n.driver, false)
+  WHERE n.start_time >= ${WINDOW_START} AND n.start_time < ${WINDOW_END}
     AND n.cluster_id IN (SELECT cluster_id FROM inv)
+),
+nodes AS (
+  SELECT * FROM (
+    SELECT *, MAX(CASE WHEN is_driver THEN 0 ELSE 1 END) OVER (PARTITION BY workspace_id, cluster_id) AS has_workers
+    FROM all_nodes
+  ) WHERE is_driver = (has_workers = 0)
 ),
 util AS (
   SELECT workspace_id, cluster_id,
-         COUNT(DISTINCT CAST(start_time AS DATE))                                       AS active_util_days,
+         COUNT(DISTINCT ${utcDate("start_time")})                                    AS active_util_days,
          SUM(timestampdiff(MINUTE, start_time, end_time))                              AS total_node_minutes,
          COUNT(*)                                                                      AS total_worker_minutes,
          COUNT_IF(cpu_active < 5.0 AND cpu_wait < 5.0 AND network_bytes < 10485760)    AS idle_node_minutes,
@@ -234,7 +284,7 @@ timeline AS (
          COALESCE(NULLIF(t.job_run_id, ''), t.run_id) AS job_run_id,
          t.run_id, t.period_start_time, t.period_end_time, explode(t.compute_ids) AS compute_id
   FROM system.lakeflow.job_task_run_timeline t CROSS JOIN p
-  WHERE t.period_start_time >= CAST(DATE_SUB(p.we_date, 7) AS TIMESTAMP) AND t.period_start_time < CAST(p.we_date AS TIMESTAMP)
+  WHERE t.period_start_time >= ${WINDOW_START} AND t.period_start_time < ${WINDOW_END}
     AND t.job_id IS NOT NULL AND t.job_id <> ''
 ),
 timeline_row AS (
@@ -289,7 +339,8 @@ jobs_rate AS (
  * the workspace's jobs-compute rate to price them. The task timeline names the compute a run used
  * (billing does not name the job on all-purpose compute). It splits a run into contiguous rows cut
  * at each hour, so a run's hours are the sum of its rows, credited to the cluster it spent most of
- * them on. Deleted jobs are left out. Job ids repeat across workspaces, so every key pairs the
+ * them on. Deleted jobs, and one-time submissions (`SUBMIT_RUN`, which the submitted-run check
+ * reads), are left out. Job ids repeat across workspaces, so every key pairs the
  * workspace with the id. Seven full days before the window end, the parameter.
  */
 export const DATABRICKS_JOB_FACTS_SQL = `
@@ -305,9 +356,10 @@ task_run AS (
   GROUP BY workspace_id, job_id, task_key, job_run_id
 ),
 run_trigger AS (
-  SELECT r.workspace_id, r.run_id, MAX(r.trigger_type) AS trigger_type
+  SELECT r.workspace_id, r.run_id, MAX(r.trigger_type) AS trigger_type,
+         MAX(CASE WHEN r.run_type = 'SUBMIT_RUN' THEN 1 ELSE 0 END) AS submitted
   FROM system.lakeflow.job_run_timeline r CROSS JOIN p
-  WHERE r.period_start_time >= CAST(DATE_SUB(p.we_date, 7) AS TIMESTAMP) AND r.period_start_time < CAST(p.we_date AS TIMESTAMP)
+  WHERE r.period_start_time >= ${WINDOW_START} AND r.period_start_time < ${WINDOW_END}
   GROUP BY r.workspace_id, r.run_id
 ),
 task AS (
@@ -315,6 +367,7 @@ task AS (
          COUNT(*) AS task_runs, SUM(tr.hours) AS task_hours
   FROM task_run tr
   LEFT JOIN run_trigger rt ON rt.workspace_id = tr.workspace_id AND rt.run_id = tr.job_run_id
+  WHERE COALESCE(rt.submitted, 0) = 0
   GROUP BY tr.workspace_id, tr.job_id, tr.task_key, tr.cluster_id, rt.trigger_type
 ),
 ${CLUSTER_BILL_CTES},
@@ -390,7 +443,7 @@ run_cluster AS (
 submitted AS (
   SELECT r.workspace_id, r.run_id, MAX(r.run_name) AS raw_name
   FROM system.lakeflow.job_run_timeline r CROSS JOIN p
-  WHERE r.period_start_time >= CAST(DATE_SUB(p.we_date, 7) AS TIMESTAMP) AND r.period_start_time < CAST(p.we_date AS TIMESTAMP)
+  WHERE r.period_start_time >= ${WINDOW_START} AND r.period_start_time < ${WINDOW_END}
     AND r.run_type = 'SUBMIT_RUN'
   GROUP BY r.workspace_id, r.run_id
 ),

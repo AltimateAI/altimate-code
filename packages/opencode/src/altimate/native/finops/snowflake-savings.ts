@@ -43,14 +43,15 @@ const WINDOW_END_UTC = `TO_TIMESTAMP_NTZ(?, 'YYYY-MM-DD')`
 export const SNOWFLAKE_WAREHOUSES_SQL = `SHOW WAREHOUSES`
 
 /**
- * Credits per warehouse by UTC day (`usage_day`), and by the 24 hours from 23:00 UTC the day before
- * (`idle_day`), the window the idle check reads. Every fact query also returns `first_start`, its rows'
+ * Compute credits per warehouse by UTC day (`usage_day`), and by the 24 hours from 23:00 UTC the day before
+ * (`idle_day`), the window the idle check reads. Cloud services credits are left out: they bill only above
+ * 10% of the day's compute, and idle time does not cause them. Every fact query also returns `first_start`, its rows'
  * earliest start in epoch seconds (UTC), which tells a recreated warehouse's usage from its predecessor's.
  */
 export const SNOWFLAKE_METERING_FACTS_SQL = `
 WITH m AS (
   SELECT WAREHOUSE_ID AS warehouse_id, WAREHOUSE_NAME AS warehouse_name,
-         TO_TIMESTAMP_NTZ(CONVERT_TIMEZONE('UTC', START_TIME)) AS hour_start, CREDITS_USED AS credits_used
+         TO_TIMESTAMP_NTZ(CONVERT_TIMEZONE('UTC', START_TIME)) AS hour_start, CREDITS_USED_COMPUTE AS credits_used
   FROM SNOWFLAKE.ACCOUNT_USAGE.WAREHOUSE_METERING_HISTORY
   WHERE START_TIME >= DATEADD(hour, -169, ${WINDOW_END}) AND START_TIME < ${WINDOW_END} AND WAREHOUSE_ID > 0
 )

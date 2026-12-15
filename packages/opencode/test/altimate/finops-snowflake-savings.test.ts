@@ -359,6 +359,8 @@ describe("the fact queries", () => {
     // Seven days plus the hour the first idle window starts early; system warehouse 0 is left out.
     expect(SNOWFLAKE_METERING_FACTS_SQL).toContain("DATEADD(hour, -169,")
     expect(SNOWFLAKE_METERING_FACTS_SQL).toContain("WAREHOUSE_ID > 0")
+    // Idle time does not cause cloud services credits, which bill only above 10% of daily compute.
+    expect(SNOWFLAKE_METERING_FACTS_SQL).toContain("CREDITS_USED_COMPUTE AS credits_used")
     expect(SNOWFLAKE_METERING_FACTS_SQL).toContain("TO_VARCHAR(DATEADD(hour, 1, hour_start)::DATE, 'YYYY-MM-DD'), NULL")
     expect(SNOWFLAKE_PERIOD_FACTS_SQL).toContain("TO_VARCHAR(DATEADD(hour, 1, valid_from)::DATE, 'YYYY-MM-DD'), NULL")
     expect(SNOWFLAKE_PERIOD_FACTS_SQL).toContain("EVENT_NAME IN ('RESUME_CLUSTER', 'SUSPEND_CLUSTER') AND EVENT_STATE = 'STARTED'")

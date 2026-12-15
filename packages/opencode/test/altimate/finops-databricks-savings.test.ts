@@ -530,6 +530,28 @@ describe("cluster and job findings", () => {
     }
   })
 
+  test("warehouse busy time is the union of query executions, and uptime spans the whole window", () => {
+    // Queries side by side share their time: execution intervals are merged before they are summed.
+    expect(DATABRICKS_WAREHOUSE_FACTS_SQL).toContain("THEN 0 ELSE 1 END AS starts_stretch")
+    expect(DATABRICKS_WAREHOUSE_FACTS_SQL).toContain("(unix_millis(MAX(e)) - unix_millis(MIN(s))) / 1000.0 AS sec")
+    expect(DATABRICKS_WAREHOUSE_FACTS_SQL).toContain("1.0 - COALESCE(busy.busy_sec, 0) / up.wall_clock_uptime_sec")
+    // The state a warehouse was in when the window opened carries in, and an open period closes at the window's end.
+    expect(DATABRICKS_WAREHOUSE_FACTS_SQL).toContain("SELECT e.workspace_id, e.warehouse_id, w.rs AS event_time, e.cluster_count, 0 AS ord")
+    expect(DATABRICKS_WAREHOUSE_FACTS_SQL).toContain("ORDER BY e.event_time DESC) = 1")
+    expect(DATABRICKS_WAREHOUSE_FACTS_SQL).toContain("ORDER BY x.event_time, x.ord), w.r))")
+    // Seven whole UTC billing days, and window edges in UTC whatever the session time zone.
+    expect(DATABRICKS_WAREHOUSE_FACTS_SQL).toContain("u.usage_date >= DATE_SUB(w.we_date, 7) AND u.usage_date < w.we_date")
+    expect(DATABRICKS_WAREHOUSE_FACTS_SQL).toContain("make_timestamp(year(we_date), month(we_date), day(we_date), 6, 0, 0, 'UTC')")
+  })
+
+  test("a single-node cluster is measured by its driver, and the job query leaves one-time submissions to their own check", () => {
+    expect(DATABRICKS_CLUSTER_FACTS_SQL).toContain("MAX(CASE WHEN is_driver THEN 0 ELSE 1 END) OVER (PARTITION BY workspace_id, cluster_id) AS has_workers")
+    expect(DATABRICKS_CLUSTER_FACTS_SQL).toContain("WHERE is_driver = (has_workers = 0)")
+    expect(DATABRICKS_CLUSTER_FACTS_SQL).toContain("COUNT(DISTINCT CAST(to_utc_timestamp(start_time, current_timezone()) AS DATE))")
+    expect(DATABRICKS_JOB_FACTS_SQL).toContain("MAX(CASE WHEN r.run_type = 'SUBMIT_RUN' THEN 1 ELSE 0 END) AS submitted")
+    expect(DATABRICKS_JOB_FACTS_SQL).toContain("WHERE COALESCE(rt.submitted, 0) = 0")
+  })
+
   test("the job query finds runs through the compute they used, on live all-purpose clusters, for jobs not deleted", () => {
     // Billing leaves the job id empty on all-purpose compute, so it cannot find these jobs.
     expect(DATABRICKS_JOB_FACTS_SQL).not.toContain("usage_metadata.job_id")
@@ -546,7 +568,11 @@ describe("cluster and job findings", () => {
     // Latest inventory rows, the window on both timelines, one duration per billed period, the
     // jobs rate from jobs compute, and the largest rows first when the row limit cuts the list.
     expect(DATABRICKS_JOB_FACTS_SQL.match(/ORDER BY change_time DESC\) = 1/g)).toHaveLength(2)
-    expect(DATABRICKS_JOB_FACTS_SQL.match(/period_start_time >= CAST\(DATE_SUB\(p\.we_date, 7\) AS TIMESTAMP\) AND \w+\.period_start_time < CAST\(p\.we_date AS TIMESTAMP\)/g)).toHaveLength(2)
+    const utcWindow =
+      "period_start_time >= make_timestamp(year(DATE_SUB(p.we_date, 7)), month(DATE_SUB(p.we_date, 7)), day(DATE_SUB(p.we_date, 7)), 0, 0, 0, 'UTC') " +
+      "AND {t}.period_start_time < make_timestamp(year(p.we_date), month(p.we_date), day(p.we_date), 0, 0, 0, 'UTC')"
+    expect(DATABRICKS_JOB_FACTS_SQL).toContain(utcWindow.replace("{t}", "t"))
+    expect(DATABRICKS_JOB_FACTS_SQL).toContain(utcWindow.replace("{t}", "r"))
     expect(DATABRICKS_JOB_FACTS_SQL).toContain("GROUP BY workspace_id, cluster_id, usage_start_time, usage_end_time")
     expect(DATABRICKS_JOB_FACTS_SQL).toContain("FROM bill WHERE product = 'JOBS' AND NOT serverless GROUP BY workspace_id")
     expect(DATABRICKS_JOB_FACTS_SQL).toContain("ORDER BY t.task_hours DESC")
