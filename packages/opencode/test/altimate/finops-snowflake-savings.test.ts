@@ -253,7 +253,7 @@ describe("finops_snowflake_savings tool", () => {
       limited: ["active periods"],
       report: { ...REPORT.report!, findings: [], total: { monthly_min: 0, monthly_max: 0, resources: 0 } },
     })
-    expect(output).toContain("$3.00 a credit, list price (no dollar rate could be read from the account's rate sheet)")
+    expect(output).toContain("$3.00 a credit, assumed Enterprise list price (no dollar rate could be read from the account's rate sheet)")
     expect(output).toContain("Not checked: Frequent Restart Overcharge (not authorized)")
     expect(output).toContain("Only part of the active periods could be read; the rest was not checked.")
     // Some checks did not run, so this is not a clean bill of health.

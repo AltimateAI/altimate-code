@@ -143,6 +143,17 @@ describe("finops_databricks_savings tool", () => {
     expect(result.metadata.window).toEqual({ start: "2026-11-05", end: "2026-11-12" })
   })
 
+  test("a size that would cost more is shown as the extra cost, not a negative saving", async () => {
+    const pricier = { label: "MEDIUM", monthly_cost: 1043.91, monthly_saving: -942.86, fits: true, cores: 64, cores_needed: 5.34 }
+    const base = REPORT.report!
+    const report = { ...base, what_if: [{ ...base.what_if[0], choices: [pricier] }] }
+    Dispatcher.register("finops.databricks_savings" as any, async () => ({ ...REPORT, report }))
+    const tool = await initTool(FinopsDatabricksSavingsTool)
+    const result = await tool.execute({}, stubCtx())
+
+    expect(result.output).toContain("  MEDIUM: $1,044 a month, costs $943 more")
+  })
+
   test("the number of workspaces checked reaches the metadata", async () => {
     Dispatcher.register("finops.databricks_savings" as any, async () => ({ ...REPORT, workspaces_checked: 3 }))
     const tool = await initTool(FinopsDatabricksSavingsTool)

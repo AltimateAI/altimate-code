@@ -79,7 +79,7 @@ function priceLine(result: SnowflakeSavingsResult): string {
   if (!price) return ""
   return price.source === "rate_sheet"
     ? `$${price.per_credit.toFixed(2)} a credit from the account's rate sheet`
-    : `$${price.per_credit.toFixed(2)} a credit, list price (no dollar rate could be read from the account's rate sheet)`
+    : `$${price.per_credit.toFixed(2)} a credit, assumed Enterprise list price (no dollar rate could be read from the account's rate sheet)`
 }
 
 function headline(report: SnowflakeSavingsReport, partial = false): string {

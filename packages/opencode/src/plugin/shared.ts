@@ -1,5 +1,7 @@
 import path from "path"
+// altimate_change start — assessment mode flag
 import { Flag } from "../flag/flag"
+// altimate_change end
 import { fileURLToPath, pathToFileURL } from "url"
 import npa from "npm-package-arg"
 import semver from "semver"

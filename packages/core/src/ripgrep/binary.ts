@@ -8,7 +8,9 @@ import { LayerNode } from "../effect/layer-node"
 import { httpClient } from "../effect/layer-node-platform"
 import { FSUtil } from "../fs-util"
 import { Global } from "../global"
+// altimate_change start — assessment mode flag
 import { Flag } from "../flag/flag"
+// altimate_change end
 import { which } from "../util/which"
 // altimate_change start — upstream_fix: unzip in-process instead of shelling out to PowerShell.
 import { randomUUID } from "node:crypto"

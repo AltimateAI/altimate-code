@@ -120,7 +120,9 @@ export function formatSavings(result: DatabricksSavingsResult): string {
     lines.push("", `What ${oneLine(option.resource_name) || option.resource_id} (now ${option.current_label}, ${dollars(option.current_monthly_cost)} a month) would cost instead:`)
     for (const choice of option.choices) {
       const fit = choice.fits ? "" : ` (too small: ${choice.cores} cores, its queries need ${choice.cores_needed.toFixed(0)})`
-      lines.push(`  ${size(choice.label)}: ${dollars(choice.monthly_cost)} a month, saving ${dollars(choice.monthly_saving)}${fit}`)
+      const change =
+        choice.monthly_saving >= 0 ? `saving ${dollars(choice.monthly_saving)}` : `costs ${dollars(-choice.monthly_saving)} more`
+      lines.push(`  ${size(choice.label)}: ${dollars(choice.monthly_cost)} a month, ${change}${fit}`)
     }
   }
   return lines.join("\n")
