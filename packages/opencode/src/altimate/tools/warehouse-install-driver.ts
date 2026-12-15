@@ -76,9 +76,12 @@ export const WarehouseInstallDriverTool = Tool.define("warehouse_install_driver"
     // a native addon built for another platform, or a half-written copy — used to
     // report "already installed", so the one command that could repair it refused
     // to run. Probe an actual load and only decline when it succeeds.
-    const resolves = isDriverInstalled(driver)
-    const loads = resolves && (await driverLoads(driver))
-    if (resolves && loads) {
+    const state = async () => {
+      if (!isDriverInstalled(driver)) return "absent"
+      return (await driverLoads(driver)) ? "usable" : "broken"
+    }
+    const before = await state()
+    if (before === "usable") {
       return {
         title: `${label} driver: already installed`,
         metadata: { success: true, driver, installed: true, alreadyPresent: true, dir },
@@ -116,13 +119,13 @@ export const WarehouseInstallDriverTool = Tool.define("warehouse_install_driver"
     })
     await askToRun(["npm", ...npmInstallArgs(DRIVER_PACKAGES[driver])].join(" "))
 
-    const force = resolves && !loads
-    let result = await installOptionalDriver(driver, { force })
+    let result = await installOptionalDriver(driver, { force: before === "broken" })
     // Without npm the runtime this CLI runs on can install the package. It is another command, so it is asked for too.
     const npmMissing = result.npmMissing === true
     if (npmMissing && runtimeCanInstall()) {
       await askToRun(["bun", ...runtimeInstallArgs(DRIVER_PACKAGES[driver])].join(" "))
-      result = await installOptionalDriver(driver, { force, installer: "bun" })
+      // Another session may have repaired the driver while the question was open: a forced install would delete its copy.
+      result = await installOptionalDriver(driver, { force: (await state()) === "broken", installer: "bun" })
     }
 
     if (!result.installed) {

@@ -137,6 +137,31 @@ describe("warehouse_install_driver permissions", () => {
     })
   }
 
+  test("a broken driver another session repaired during the bun question is not installed by force", async () => {
+    let repaired = false
+    spyOn(DriverResolve, "isDriverInstalled").mockReturnValue(true)
+    spyOn(DriverResolve, "loadOptionalDriver").mockImplementation(async () => {
+      if (!repaired) throw new Error("native addon is incompatible")
+      return {}
+    })
+    const install = spyOn(DriverResolve, "installOptionalDriver").mockImplementation(async (driver, options) => ({
+      driver,
+      packages: DriverResolve.DRIVER_PACKAGES[driver],
+      dir: DriverResolve.driverInstallDir(),
+      installed: options?.installer === "bun",
+      alreadyPresent: options?.installer === "bun",
+      ...(options?.installer === "bun" ? {} : { npmMissing: true, error: "npm is not available" }),
+    }))
+    const result = await tool.execute(
+      { driver: "postgres" },
+      context(async (request) => {
+        if (request.patterns[0].startsWith("bun ")) repaired = true
+      }),
+    )
+    expect(install.mock.calls.map(([, options]) => options)).toEqual([{ force: true }, { force: false, installer: "bun" }])
+    expect(result.metadata.installed).toBe(true)
+  })
+
   test("an already-usable driver does not request mutation permissions", async () => {
     spyOn(DriverResolve, "isDriverInstalled").mockReturnValue(true)
     spyOn(DriverResolve, "loadOptionalDriver").mockResolvedValue({})

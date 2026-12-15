@@ -708,7 +708,7 @@ type MapRelationsMetadata = {
 
 export const DbtMapRelationsTool = Tool.define("dbt_map_relations", {
   description:
-    "Map the tables in a SQL query to dbt ref() and source() calls, from the project's manifest: each table is matched to the relation_name of a model, snapshot, seed or source. Returns, per table, the replacement, how it matched (exact, case_insensitive, partial, none) and the candidates. Read-only.",
+    "Map the tables in a SQL query to dbt ref() and source() calls, from the project's manifest: each table is matched to the relation_name of a model, snapshot, seed or source. Returns, per table, the replacement, how it matched (exact, case_insensitive, partial, none) and the candidates. SQL that cannot be fully parsed is scanned as text instead, and the answer says so. Read-only.",
   parameters: z.object({
     sql: z.string().describe("The raw SQL to map"),
     dialect: z.string().optional().describe("SQL dialect (default: the manifest's adapter)"),

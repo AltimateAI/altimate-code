@@ -869,11 +869,15 @@ describe("manual-install hints are copy-pasteable", () => {
     expect(result.error).toContain("npm is not available on PATH")
   })
 
-  test("an install script's own exit 127 is npm's failure, not a missing npm", async () => {
+  test.each([
+    ["plain", "npm error code 127\nnpm error command sh -c missing-tool"],
+    ["coloured", "\u001b[1mnpm\u001b[22m \u001b[31merror\u001b[39m \u001b[94mcode\u001b[39m 127\nmissing-tool"],
+    ["custom heading", "foo error code 127\nfoo error command sh -c missing-tool"],
+  ])("an install script's own exit 127 is npm's failure, not a missing npm (%s)", async (_name, output) => {
     process.env["ALTIMATE_DRIVER_DIR"] = path.join(tmpRoot, "Script Failure Drivers")
     const result = await installOptionalDriver("snowflake", {
       force: true,
-      runNpm: async () => ({ code: 127, output: "npm error code 127\nnpm error command sh -c missing-tool" }),
+      runNpm: async () => ({ code: 127, output }),
     })
     expect(result.npmMissing).toBeUndefined()
     expect(result.error).toContain("npm install failed (exit 127)")

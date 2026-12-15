@@ -18,6 +18,7 @@
  * upgrade path touches.
  */
 
+import { stripVTControlCharacters } from "node:util"
 import * as fs from "fs"
 import * as os from "os"
 import * as path from "path"
@@ -815,7 +816,7 @@ export interface InstallResult {
   readonly installed: boolean
   readonly alreadyPresent: boolean
   readonly error?: string
-  /** npm is not on PATH, so nothing was run: the caller can ask to install with `installer: "bun"` instead. */
+  /** npm is not on PATH, so nothing was installed: the caller can ask to install with `installer: "bun"` instead. */
   readonly npmMissing?: boolean
 }
 
@@ -1711,8 +1712,8 @@ async function performInstall(
     options.timeoutMs ?? 180_000,
   )
 
-  // npm passes on a lifecycle script's own 127, in a report of its own; a shell that finds no npm writes none.
-  if (!bun && code === 127 && !/^npm (error|ERR!)/m.test(output)) {
+  // npm passes on a lifecycle script's own 127, with a report that names the code; a shell that finds no npm writes none.
+  if (!bun && code === 127 && !/\bcode\b\W+127\b/.test(stripVTControlCharacters(output))) {
     return {
       driver,
       packages,
