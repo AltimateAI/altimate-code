@@ -500,6 +500,9 @@ async function req<T>(
     // caller can decide differently (retry, longer timeout, offline banner).
     // The abort fires equally when it kills the fetch OR the body read. (m8)
     const name = (err as { name?: string } | undefined)?.name
+    // An abort our timer didn't fire is a cancellation, not a failure of the call: it ends the request
+    // as itself, with no row, and `retriesLookup` (which retries only a WorkspaceApiError) never resends it.
+    if (name === "AbortError" && !controller.signal.aborted) throw err
     if (name === "AbortError") {
       // A timeout after the server answered (the body stalled) keeps the answer's status:
       // a 500 whose body never arrives is still a 5xx row; a 2xx whose body never arrives
@@ -652,9 +655,9 @@ export function reportUnrecoveredStatus(method: string, basePath: string, subpat
 }
 
 /** How a link-check lookup that still fails after its retry is reported. `error`: as
- * `workspace_api_error`, like any failed call. `stale`: the caller serves the saved link instead, which
- * the user never notices, so it is `workspace_link_check_stale`. A 401 is `workspace_auth_expired` in
- * both: the sign-in has expired whatever the caller serves. */
+ * `workspace_api_error`, like any failed call. `stale`: the caller serves the saved link instead, so it is
+ * `workspace_link_check_stale`, whether that caller carries on with the link or tells the user it couldn't
+ * confirm it. A 401 is `workspace_auth_expired` in both: the sign-in has expired whatever the caller serves. */
 export type LookupFailureReport = "error" | "stale"
 
 /** A lookup that failed before any answer (a timeout, a dropped or refused connection), that timed out
