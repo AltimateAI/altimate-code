@@ -535,6 +535,9 @@ describe("cluster and job findings", () => {
     expect(DATABRICKS_WAREHOUSE_FACTS_SQL).toContain("THEN 0 ELSE 1 END AS starts_stretch")
     expect(DATABRICKS_WAREHOUSE_FACTS_SQL).toContain("(unix_millis(MAX(e)) - unix_millis(MIN(s))) / 1000.0 AS sec")
     expect(DATABRICKS_WAREHOUSE_FACTS_SQL).toContain("1.0 - COALESCE(busy.busy_sec, 0) / up.wall_clock_uptime_sec")
+    // A query that started before the window counts the part it executed inside it.
+    expect(DATABRICKS_WAREHOUSE_FACTS_SQL).toContain("h.start_time >= w.rs - INTERVAL 2 DAYS AND h.start_time < w.r")
+    expect(DATABRICKS_WAREHOUSE_FACTS_SQL).toContain("SELECT workspace_id, warehouse_id, GREATEST(exec_start, rs) AS s,")
     // The state a warehouse was in when the window opened carries in, and an open period closes at the window's end.
     expect(DATABRICKS_WAREHOUSE_FACTS_SQL).toContain("SELECT e.workspace_id, e.warehouse_id, w.rs AS event_time, e.cluster_count, 0 AS ord")
     expect(DATABRICKS_WAREHOUSE_FACTS_SQL).toContain("ORDER BY e.event_time DESC) = 1")

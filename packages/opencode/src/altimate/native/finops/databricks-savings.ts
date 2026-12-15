@@ -60,7 +60,8 @@ const WINDOW_END = utcTimestamp("p.we_date")
  * from each event to the next: the last event before the window says whether a warehouse was
  * running when it opened, and a period still open at the window's end closes there, so a warehouse
  * that never stops is measured too. Busy time is the union of the queries' execution intervals, so
- * queries running side by side count their shared time once. Billing is the seven full UTC days
+ * queries running side by side count their shared time once, and a query that started before the window
+ * counts the part it executed inside it. Billing is the seven full UTC days
  * before the parameter.
  */
 export const DATABRICKS_WAREHOUSE_FACTS_SQL = `
@@ -106,9 +107,6 @@ up AS (
 q AS (
   SELECT h.workspace_id, h.compute.warehouse_id AS warehouse_id,
          h.execution_duration_ms, h.total_task_duration_ms,
-         timestampadd(MILLISECOND, COALESCE(h.waiting_for_compute_duration_ms, 0) + COALESCE(h.waiting_at_capacity_duration_ms, 0)
-                                   + COALESCE(h.compilation_duration_ms, 0), h.start_time) AS exec_start,
-         w.r AS window_end,
          h.waiting_at_capacity_duration_ms, h.spilled_local_bytes,
          (h.execution_status = 'FINISHED'
           AND (h.from_result_cache IS NULL OR h.from_result_cache = false)
@@ -118,10 +116,22 @@ q AS (
   WHERE h.start_time >= w.rs AND h.start_time < w.r AND h.compute.warehouse_id IS NOT NULL
     AND h.workspace_id IN (SELECT workspace_id FROM inv) AND h.compute.warehouse_id IN (SELECT warehouse_id FROM inv)
 ),
+query_exec AS (
+  SELECT h.workspace_id, h.compute.warehouse_id AS warehouse_id, w.rs, w.r,
+         timestampadd(MILLISECOND, COALESCE(h.waiting_for_compute_duration_ms, 0) + COALESCE(h.waiting_at_capacity_duration_ms, 0)
+                                   + COALESCE(h.compilation_duration_ms, 0), h.start_time) AS exec_start,
+         h.execution_duration_ms
+  FROM system.query.history h CROSS JOIN w
+  -- A query that started before the window can still be executing in it: statements time out after two days.
+  WHERE h.start_time >= w.rs - INTERVAL 2 DAYS AND h.start_time < w.r AND h.compute.warehouse_id IS NOT NULL
+    AND h.execution_duration_ms > 0
+    AND h.workspace_id IN (SELECT workspace_id FROM inv) AND h.compute.warehouse_id IN (SELECT warehouse_id FROM inv)
+),
 qi AS (
-  SELECT workspace_id, warehouse_id, exec_start AS s,
-         LEAST(timestampadd(MILLISECOND, execution_duration_ms, exec_start), window_end) AS e
-  FROM q WHERE execution_duration_ms > 0 AND exec_start < window_end
+  SELECT workspace_id, warehouse_id, GREATEST(exec_start, rs) AS s,
+         LEAST(timestampadd(MILLISECOND, execution_duration_ms, exec_start), r) AS e
+  FROM query_exec
+  WHERE exec_start < r AND timestampadd(MILLISECOND, execution_duration_ms, exec_start) > rs
 ),
 qf AS (
   SELECT *, CASE WHEN s <= MAX(e) OVER (PARTITION BY workspace_id, warehouse_id ORDER BY s, e
