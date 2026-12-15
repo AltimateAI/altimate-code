@@ -27,6 +27,9 @@ function memoryAuth(): McpAuth.Interface {
     getOAuthState: (name) => Effect.sync(() => data[name]?.oauthState),
     clearOAuthState: (name) => Effect.sync(() => void delete entry(name).oauthState),
     isTokenExpired: () => Effect.succeed(null),
+    withRefreshLock: (_name, body) => Effect.promise(body),
+    clearTokens: (name) => Effect.sync(() => void delete entry(name).tokens),
+    clearClientInfo: (name) => Effect.sync(() => void delete entry(name).clientInfo),
   }
 }
 
@@ -87,6 +90,15 @@ describe("McpOAuthProvider adds offline_access to the authorization request", ()
     expect(url.searchParams.getAll("prompt")).toEqual(["consent"])
   })
 
+  test("adds consent to an existing prompt instead of a second prompt parameter", async () => {
+    const state = discovery(["read", "write", "offline_access"])
+    const login = await redirectWith(state, `${AUTHORIZE}&prompt=login`)
+    expect(login.searchParams.get("scope")).toBe("read write offline_access")
+    expect(login.searchParams.getAll("prompt")).toEqual(["login consent"])
+    const consent = await redirectWith(state, `${AUTHORIZE}&prompt=consent`)
+    expect(consent.searchParams.getAll("prompt")).toEqual(["consent"])
+  })
+
   test("leaves the URL alone when no discovery state was saved", async () => {
     const url = await redirectWith(undefined, AUTHORIZE)
     expect(url.searchParams.get("scope")).toBe("read write")
@@ -133,7 +145,10 @@ describe("the SDK's auth() through McpOAuthProvider", () => {
   test("requests offline_access when the challenge omits it and the authorization server lists it", async () => {
     let seen: URL | undefined
     const { fetchFn } = fakeServer(["read", "offline_access"])
-    const result = await auth(provider((u) => void (seen = u)), { serverUrl: SERVER, scope: "read", fetchFn })
+    const result = await auth(
+      provider((u) => void (seen = u)),
+      { serverUrl: SERVER, scope: "read", fetchFn },
+    )
     expect(result).toBe("REDIRECT")
     expect(seen?.searchParams.get("scope")).toBe("read offline_access")
     expect(seen?.searchParams.getAll("prompt")).toEqual(["consent"])
@@ -142,7 +157,10 @@ describe("the SDK's auth() through McpOAuthProvider", () => {
   test("requests only the challenged scope when the authorization server does not list offline_access", async () => {
     let seen: URL | undefined
     const { fetchFn } = fakeServer(["read"])
-    const result = await auth(provider((u) => void (seen = u)), { serverUrl: SERVER, scope: "read", fetchFn })
+    const result = await auth(
+      provider((u) => void (seen = u)),
+      { serverUrl: SERVER, scope: "read", fetchFn },
+    )
     expect(result).toBe("REDIRECT")
     expect(seen?.searchParams.get("scope")).toBe("read")
     expect(seen?.searchParams.has("prompt")).toBe(false)
