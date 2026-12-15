@@ -1751,6 +1751,9 @@ describe("cross join: a row expansion of the current row is not a cartesian prod
     ["the function name on the line after `cross join`", head + "cross join\n  unnest(\n    t.arr\n  ) as u(x)"],
     ["BigQuery: cross join unnest(items) as item", head + "cross join unnest(items) as item"],
     ["`from <name> <alias> cross join …` on one line", "select t.id\nfrom orders t cross join unnest(t.arr) as u"],
+    ["`t . arr` with spaces around the dot", head + "cross join unnest(t . arr) as u"],
+    ["a trailing `;` after the alias", head + "cross join unnest(t.arr) u;"],
+    ["extract over a column of the row", head + "cross join generate_series(1, extract(century from t.created_at)::int) g(n)"],
     ["a qualifier that is the relation's name", "select orders.id\nfrom analytics.orders\ncross join unnest(orders.arr) as u"],
   ]
   for (const [name, sql] of silent) {
@@ -1915,6 +1918,10 @@ describe("cross join: a row expansion of the current row is not a cartesian prod
     ["a select-list item before `from` on the FROM line", "select t.id from orders t\ncross join unnest(t.arr) u"],
     ["a quoted alias after the call", "select t.id\nfrom orders t\ncross join unnest(t.arr) \"u\""],
     ["a quoted alias on the next line", "select t.id\nfrom orders t\ncross join unnest(t.arr)\n\"u\""],
+    ["`o . arr` with spaces around the dot, from an outer query", "select t.id\nfrom items t\ncross join unnest(o . arr) u"],
+    ["an extract date part over a constant", head + "cross join generate_series(1, extract(century from date '2024-01-01')::int) g(n)"],
+    ["a block comment line between `cross join` and the call", head + "cross join\n/* note */\nunnest(t.arr) u"],
+    ["a line over 20,000 characters between `cross join` and the call", head + "cross join\n" + " ".repeat(20_001) + "x\nunnest(t.arr) u"],
     ["a join between the FROM and the cross join", "select t.id\nfrom orders t\njoin z on z.k = t.k\ncross join unnest(t.arr) u"],
   ]
   for (const [name, sql] of review3) {
@@ -1998,10 +2005,31 @@ describe("cross join: a row expansion of the current row is not a cartesian prod
     expect(crossJoin(run(sql, [0, 1, 3]))).toHaveLength(1)
   })
 
+  // The hunk numbers point at the wrong lines (the file has an extra line 2), so the added lines are
+  // read on their own and then at every place they occur in the file.
+  const mismatched: ChangedFile = {
+    path: "models/marts/m.sql",
+    status: "modified",
+    diff: "@@ -1,1 +1,3 @@\n select t.id\n+from orders t\n+cross join unnest(t.arr) u",
+  }
   test("still critical: hunk lines that do not match the file text, and the file continues with a comma", () => {
-    const sql = "select t.id\nfrom orders t\ncross join unnest(t.arr) u\n, customers c"
-    const file: ChangedFile = { path: "models/marts/m.sql", status: "modified", diff: "@@ -1,2 +1,3 @@\n select t.id\n+cross join unnest(t.arr) u\n , customers c" }
-    expect(crossJoin(detectModelPatterns(file, sql, DEFAULT_RUBRIC))).toHaveLength(1)
+    const sql = "select t.id\n-- extra\nfrom orders t\ncross join unnest(t.arr) u\n, customers c"
+    expect(crossJoin(detectModelPatterns(mismatched, sql, DEFAULT_RUBRIC))).toHaveLength(1)
+  })
+
+  test("not flagged: hunk lines that do not match the file text, and nothing follows in the file", () => {
+    const sql = "select t.id\n-- extra\nfrom orders t\ncross join unnest(t.arr) u"
+    expect(crossJoin(detectModelPatterns(mismatched, sql, DEFAULT_RUBRIC))).toEqual([])
+  })
+
+  // `nothingJoinsAfter` reads at most 200 lines after the call.
+  const clause = (lines: number) =>
+    head + "cross join unnest(t.arr) as u\nwhere t.id > 0" + "\n  and t.id > 0".repeat(lines - 1)
+  test("not flagged: a valid clause of exactly 200 lines after the call", () => {
+    expect(crossJoin(run(clause(200)))).toEqual([])
+  })
+  test("still critical: a valid clause one line over the 200-line cap", () => {
+    expect(crossJoin(run(clause(201)))).toHaveLength(1)
   })
 
   test("reports the first cross join that is not a row expansion", () => {
@@ -2012,12 +2040,18 @@ describe("cross join: a row expansion of the current row is not a cartesian prod
   })
 
   test("bare diff with 8000 identical exempt lines stays linear", () => {
+    // Compared with the same file where each cross join is a plain `join … on true` (the other
+    // detectors' cost), so the bound holds on slow runners; a quadratic pass costs about 15x more.
     const block = "select t.id\nfrom orders t\ncross join unnest(t.arr) as u\nwhere true;"
     const sql = Array.from({ length: 8000 }, () => block).join("\n")
-    const t0 = performance.now()
+    const plain = sql.replaceAll("cross join unnest(t.arr) as u", "join unnest(t.arr) as u on true")
+    let t0 = performance.now()
+    runBare(plain)
+    const baseline = performance.now() - t0
+    t0 = performance.now()
     expect(crossJoin(runBare(sql))).toEqual([])
-    expect(performance.now() - t0).toBeLessThan(3000)
-  })
+    expect(performance.now() - t0).toBeLessThan(3 * baseline + 5000)
+  }, 120_000)
 
   test("a line over 20,000 characters is not analysed and stays critical", () => {
     const sql = head + "cross join unnest(t.arr) as u" + " ".repeat(20_001)

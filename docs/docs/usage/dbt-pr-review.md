@@ -1198,16 +1198,18 @@ Notes on a few rules:
   `FLATTEN`, `TABLE(FLATTEN(…))`, `EXPLODE`, `EXPLODE_OUTER`, `POSEXPLODE`,
   `POSEXPLODE_OUTER`, `INLINE`, `JSON_EACH`, `JSON_ARRAY_ELEMENTS`,
   `JSONB_ARRAY_ELEMENTS`, `GENERATE_SERIES` or `SEQUENCE`. The call may start
-  on the line after `cross join` and run over up to 20 lines; parentheses
+  on the line after `cross join` (only blank or plain `--` lines between) and
+  run over up to 20 lines; parentheses
   inside quotes do not count. `<args>` must name a column of the row: a
   qualified column whose qualifier is the FROM's alias (or its name when it
   has no alias), or a bare name that is not a function name, a `=>` label, a
-  type, a `:param` or `@var`, a keyword, a date part or a constant such as
-  `CURRENT_DATE`. A bare name cannot be checked against a schema, so a bare
+  type, a `:param` or `@var`, a keyword, a date part (including the part in
+  `EXTRACT(<part> FROM …)`) or a constant such as `CURRENT_DATE`; `t . arr`
+  with spaces reads as `t.arr`. A bare name cannot be checked against a schema, so a bare
   column of an outer query also counts. The call holds no `;`, subquery,
   Jinja, backslash, `$`, backtick, unterminated quote, `INTERVAL`, lambda or
   `FOR … IN`. The alias is on the line where the call closes. What follows
-  is the end of input, `)`, or one of `WHERE`, `GROUP`, `ORDER`, `HAVING`,
+  is the end of input, `;`, `)`, or one of `WHERE`, `GROUP`, `ORDER`, `HAVING`,
   `QUALIFY`, `WINDOW`, `LIMIT` or `FETCH` (not followed by `,` or `(`). After
   such a keyword, the rest of the query is read up to `;` or the end of input
   (at most 200 lines). A set operator (`UNION`, `INTERSECT`, `EXCEPT`) ends the

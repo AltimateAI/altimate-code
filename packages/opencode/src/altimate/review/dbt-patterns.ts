@@ -251,6 +251,10 @@ function argsUseAColumn(args: string, from: SimpleFrom): boolean {
   if (args.split("\n").some((l) => (l.match(/'/g) ?? []).length % 2)) return false
   let unquoted = args.replace(/'(?:[^']|'')*'|"[^"]*"|`[^`]*`/g, "''")
   if (/["`]/.test(unquoted) || /(?:\)|(?<![\w$.])[A-Za-z_][\w$]*)\s*->/.test(unquoted)) return false
+  // `o . arr` is the qualified name `o.arr`; the date part of `extract(<part> from …)` is not a column.
+  unquoted = unquoted
+    .replace(/([A-Za-z_][\w$]*)\s*\.\s*(?=[A-Za-z_])/g, "$1.")
+    .replace(/(?<![\w$.])extract\s*\(\s*[A-Za-z_][\w$]*(?=\s+from(?![\w$]))/gi, "extract(")
   // Type text names fields, not columns: `array<struct<a int64>>`, `as row(a int)`, `::decimal(10, 2)`.
   for (let prev = ""; prev !== unquoted; ) {
     prev = unquoted
@@ -320,12 +324,6 @@ function rowExpansionEnd(
   return { end, rest }
 }
 
-/** Index of the first line after `i` that holds code (blank and comment-only lines skipped), or -1. */
-function nextCodeLine(lines: string[], i: number): number {
-  for (let j = i + 1; j < lines.length; j++) if (stripComments(lines[j]).trim()) return j
-  return -1
-}
-
 /**
  * True when what follows a row expansion cannot add a relation: starting with
  * `rest` (the rest of line `end`), the next code is the end of input, a `)`,
@@ -350,7 +348,8 @@ function nothingJoinsAfter(lines: string[], end: number, rest: string): boolean 
       line++
       // After a `)` the opener is unknown: the end of input may close a derived table.
       if (line >= lines.length) return state !== "afterParen"
-      if (++read > MAX_SCAN_LINES || lines[line].length > MAX_LINE_CHARS || /\/\*|\{#|\\/.test(lines[line])) return false
+      if (++read > MAX_SCAN_LINES || lines[line].length > MAX_LINE_CHARS || /\\/.test(lines[line])) return false
+      if (COMMENT_MARK.test(lines[line])) return false
       const code = stripComments(lines[line])
       text = blankQuoted(code)
       // Outside a clause, a line of only quoted text is not empty: it may be an alias.
@@ -363,6 +362,8 @@ function nothingJoinsAfter(lines: string[], end: number, rest: string): boolean 
     }
     if (state !== "clause") {
       text = text.trimStart()
+      // A top-level `;` right after the call ends the statement.
+      if (state === "start" && text[0] === ";") return true
       if (state === "afterParen" && /^(?:,\s*[A-Za-z_][\w$]*\s+as\s*\(|select(?![\w$]))/i.test(text)) return true
       if (state === "afterParen" && /^,\s*$/.test(text)) {
         pendingComma = true
@@ -400,6 +401,8 @@ function nothingJoinsAfter(lines: string[], end: number, rest: string): boolean 
 
 /** A block or Jinja comment mark: the line may sit inside, or end, a comment. */
 const COMMENT_MARK = /\/\*|\*\/|\{#|#\}/
+/** A blank line, or a `--` line with nothing that could make it code (a comment end, Jinja or a quote). */
+const PLAIN_LINE = /^\s*(?:--(?!.*(?:\*\/|#\}|\{%|\{\{|['"])).*)?$/
 
 /**
  * Index of the nearest line before `i` that is not blank or a plain `--`
@@ -409,7 +412,7 @@ const COMMENT_MARK = /\/\*|\*\/|\{#|#\}/
  */
 function skipBack(lines: string[], i: number): number {
   let j = i - 1
-  while (j >= 0 && /^\s*(?:--(?!.*(?:\*\/|#\}|\{%|\{\{|['"])).*)?$/.test(lines[j])) j--
+  while (j >= 0 && PLAIN_LINE.test(lines[j])) j--
   return j
 }
 
@@ -456,8 +459,12 @@ function crossJoinExpandsTheRow(lines: string[], i: number, isAdded: (j: number)
   let operand = code.slice(matches[0].index! + matches[0][0].length)
   let at = i
   if (!operand.trim()) {
-    at = nextCodeLine(lines, i)
-    if (at < 0 || !isAdded(at) || lines[at].length > MAX_LINE_CHARS || /\/\*|\{#/.test(lines[at])) return false
+    // Only blank lines and plain `--` comments may sit between `cross join` and its operand.
+    at = i + 1
+    while (at < lines.length && PLAIN_LINE.test(lines[at])) at++
+    if (at >= lines.length || !isAdded(at) || lines[at].length > MAX_LINE_CHARS || COMMENT_MARK.test(lines[at])) {
+      return false
+    }
     operand = stripComments(lines[at])
   }
   const call = rowExpansionEnd(lines, at, operand, from)
