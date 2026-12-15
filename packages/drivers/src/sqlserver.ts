@@ -242,6 +242,7 @@ export async function connect(config: ConnectionConfig): Promise<Connector> {
             if (azCliStderr) hints.push(`az CLI: ${azCliStderr}`)
             const detail = hints.length > 0 ? ` (${hints.join("; ")})` : ""
             // An expired or revoked sign-in is fixed by signing in again; installing @azure/identity would not help.
+            // invalid_grant and token_expired count only from az: from @azure/identity they can be another credential's, such as a wrong service principal password.
             if (signInExpired || EXPIRED_SIGN_IN.test(String(azureIdentityError ?? ""))) {
               throw new Error(
                 `Azure AD token acquisition failed${detail}. The Azure sign-in has expired; run \`az login\` to sign in again.`,
