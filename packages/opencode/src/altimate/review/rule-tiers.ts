@@ -54,6 +54,7 @@ const OFF = [
   "rule-catalog:double-aggregation-alias",
   "rule-catalog:empty-string-eq",
   "rule-catalog:join-no-on",
+  "rule-catalog:bq-cross-join-unnest",
   "altimate-core.structural-diff:coalesce-removed",
   "dbt-patterns:window-no-partition",
   "rule-catalog:inequality-join",

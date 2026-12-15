@@ -1704,7 +1704,7 @@ describe("join predicate repeated from an earlier join", () => {
   })
 })
 
-describe("cross join: flagged only when it can be a cartesian product", () => {
+describe("cross join: a row expansion of the current row is not a cartesian product", () => {
   // A diff with hunk headers, the shape a real PR carries: every line of `sql` is
   // added unless `context` lists it (0-based), in which case it is unchanged.
   function hunkFile(sql: string, context: number[] = []): ChangedFile {
@@ -1717,71 +1717,132 @@ describe("cross join: flagged only when it can be a cartesian product", () => {
   // The same SQL as a diff without hunk headers (every line added).
   const runBare = (sql: string) => detectModelPatterns(modelFile("models/marts/m.sql", sql, sql.split("\n")), sql, DEFAULT_RUBRIC)
   const crossJoin = (fs: any[]) => fs.filter((f) => f.rule === "dbt-patterns:cross-join")
-  const commaJoin = (fs: any[]) => fs.filter((f) => f.rule === "rule-catalog:implicit-cross-join-comma")
-  const joinRisk = (fs: any[]) => fs.filter((f) => f.category === "join_risk")
+  const head = "select t.id, x\nfrom {{ ref('orders') }} t\n"
 
-  // Expansion of each row's own array: one input row becomes N rows of ITSELF, not M×N.
-  const notCartesian: [string, string][] = [
+  // The model from #1971 (Trino), as written.
+  const repair = (args: string) =>
     [
-      "Trino: cross join unnest(sequence(...)) from a one-row CTE",
-      [
-        "with scheduled_repair as (",
-        "    select min(day) as recovery_start_day, max(day) as last_complete_day",
-        "    from {{ ref('daily_usage') }}",
-        ")",
-        "select with_timezone(cast(repair_day as timestamp(6)), 'UTC') as repair_ts",
-        "from scheduled_repair",
-        "cross join unnest(",
-        "    sequence(least(recovery_start_day, last_complete_day), last_complete_day)",
-        ") as repair(repair_day)",
-      ].join("\n"),
-    ],
-    ["BigQuery: cross join unnest(arr) as x", "select o.id, item\nfrom {{ ref('orders') }} o\ncross join unnest(o.items) as item"],
-    ["cross join unnest ... with ordinality", "select t.id, x, i\nfrom {{ ref('m') }} t\ncross join unnest(t.arr) with ordinality as u(x, i)"],
-    ["`cross join` and `unnest(` on different lines", "select t.id, x\nfrom {{ ref('m') }} t\ncross join\n    unnest(t.arr) as u(x)"],
-    ["Snowflake: cross join table(flatten(...))", "select t.id, f.value\nfrom {{ ref('m') }} t\ncross join table(flatten(input => t.payload)) f"],
-    ["Snowflake: , lateral flatten(input => ...)", "select t.id, f.value\nfrom events t, lateral flatten(input => t.payload) f"],
-    ["BigQuery: , unnest(arr) as x", "select t.id, x\nfrom events t, unnest(t.arr) as x"],
-    ["Databricks: lateral view explode", "select t.id, x\nfrom {{ ref('m') }} t\nlateral view explode(t.arr) e as x"],
-    ["Postgres: cross join lateral single-row subquery", "select a.id, x.b\nfrom {{ ref('m') }} a\ncross join lateral (select a.v + 1 as b) x"],
-    [
-      "cross join to an aggregate CTE with no GROUP BY",
-      "with bounds as (\n    select max(day) as hi, coalesce(min(day), current_date) as lo\n    from {{ ref('daily_usage') }}\n)\nselect u.*, b.hi\nfrom {{ ref('daily_usage') }} u\ncross join bounds b",
-    ],
-    ["cross join to a LIMIT 1 CTE", "with latest as (\n    select * from {{ ref('m') }} order by d desc limit 1\n)\nselect a.id, l.d\nfrom {{ ref('m') }} a\ncross join latest l"],
-    ["cross join to a one-row aggregate subquery", "select u.id, m.hi\nfrom {{ ref('daily_usage') }} u\ncross join (select max(day) as hi from {{ ref('daily_usage') }}) m"],
-    ["cross join to a constant one-row subquery", "select u.id, p.rate\nfrom {{ ref('daily_usage') }} u\ncross join (select 0.2 as rate) p"],
-    ["`cross join` inside a multi-line block comment", "select a.id\n/* the old version did\n   a cross join b here,\n   now removed */\nfrom {{ ref('m') }} a"],
-    ["`cross join` inside a string literal", "select a.id, 'avoid a cross join b' as note\nfrom {{ ref('m') }} a"],
+      "with scheduled_repair as (",
+      "    select min(day) as recovery_start_day, max(day) as last_complete_day",
+      "    from {{ ref('daily_usage') }}",
+      ")",
+      "select with_timezone(cast(repair_day as timestamp(6)), 'UTC') as repair_ts",
+      "from scheduled_repair",
+      "cross join unnest(",
+      `    ${args}`,
+      ") as repair(repair_day)",
+    ].join("\n")
+  const issueArgs = "sequence(least(recovery_start_day, last_complete_day), last_complete_day)"
+
+  // Each input row is repeated once per element of its own value: not M×N.
+  const silent: [string, string][] = [
+    ["cross join unnest(t.arr) as u", head + "cross join unnest(t.arr) as u"],
+    ["cross join unnest(t.arr) u(x)", head + "cross join unnest(t.arr) u(x)"],
+    ["cross join lateral flatten(input => t.col) f", head + "cross join lateral flatten(input => t.col) f"],
+    ["cross join table(flatten(input => o.items))", "select o.id, value\nfrom {{ ref('orders') }} o\ncross join table(flatten(input => o.items))"],
+    ["`cross join` and `unnest(` on different lines", head + "cross join\n  unnest(t.arr)"],
+    ["cross join explode(t.arr) e", head + "cross join explode(t.arr) e"],
+    ["cross join jsonb_array_elements(t.payload -> 'items') as j", head + "cross join jsonb_array_elements(t.payload -> 'items') as j"],
+    ["followed by a WHERE line", head + "cross join unnest(t.arr) as u\nwhere t.id > 0"],
+    ["at the end of a CTE", "with x as (\n" + head + "cross join unnest(t.arr) as u\n)\nselect * from x"],
+    ["the #1971 model: a call over three lines with unqualified columns", repair(issueArgs)],
+    ["cross join unnest(arr) with an unqualified column", head + "cross join unnest(arr) as u"],
+    ["a call that continues on the next line", head + "cross join unnest(\n  t.arr\n) as u"],
+    ["the function name on the line after `cross join`", head + "cross join\n  unnest(\n    t.arr\n  ) as u(x)"],
+    ["BigQuery: cross join unnest(items) as item", head + "cross join unnest(items) as item"],
+    ["`from <name> <alias> cross join …` on one line", "select t.id\nfrom orders t cross join unnest(t.arr) as u"],
+    ["a qualifier that is the relation's name", "select orders.id\nfrom analytics.orders\ncross join unnest(orders.arr) as u"],
   ]
-  for (const [name, sql] of notCartesian) {
+  for (const [name, sql] of silent) {
     test(`not flagged: ${name}`, () => {
-      expect(joinRisk(run(sql))).toEqual([])
-      expect(joinRisk(runBare(sql))).toEqual([])
+      expect(crossJoin(run(sql))).toEqual([])
+      expect(crossJoin(runBare(sql))).toEqual([])
     })
   }
 
-  test("not flagged: only the `cross join` line is added, the operand line is unchanged", () => {
-    const sql = "select t.id, x\nfrom {{ ref('m') }} t\ncross join\n    unnest(t.arr) as u(x)"
-    expect(crossJoin(run(sql, [0, 1, 3]))).toEqual([])
-  })
-
-  // Two relations whose row counts are not bounded by the text: still critical.
-  const cartesian: [string, string][] = [
-    ["two relations", "select * from a cross join b"],
-    ["a cross join to a ref()", "select a.id, b.id\nfrom {{ ref('a') }} a\ncross join {{ ref('b') }} b"],
-    ["a cross join to a multi-row CTE", "with days as (\n    select day from {{ ref('daily_usage') }} where day > '2026-01-01'\n)\nselect a.id, d.day\nfrom {{ ref('m') }} a\ncross join days d"],
-    ["a cross join to a GROUP BY CTE", "with per_day as (\n    select day, max(v) as v from {{ ref('daily_usage') }} group by day\n)\nselect a.id, p.v\nfrom {{ ref('m') }} a\ncross join per_day p"],
-    ["a cross join to a window-aggregate CTE (no GROUP BY, many rows)", "with w as (\n    select id, sum(v) over () as total from {{ ref('daily_usage') }}\n)\nselect a.id, w.total\nfrom {{ ref('m') }} a\ncross join w"],
-    ["a cross join to a LIMIT 10 CTE", "with top10 as (\n    select * from {{ ref('m') }} order by d desc limit 10\n)\nselect a.id\nfrom {{ ref('m') }} a\ncross join top10"],
-    ["a cross join to a multi-row constant subquery", "select a.id, k.k\nfrom {{ ref('m') }} a\ncross join (select 1 as k union all select 2) k"],
-    ["a cross join to a subquery over a relation", "select a.id, b.id\nfrom {{ ref('a') }} a\ncross join (select id from {{ ref('b') }}) b"],
-    ["unnest of an array built from a whole table", "select a.id, x\nfrom {{ ref('a') }} a\ncross join unnest((select array_agg(id) from {{ ref('b') }})) as u(x)"],
-    ["a lateral subquery that reads a relation", "select a.id, x.v\nfrom {{ ref('a') }} a\ncross join lateral (select v from {{ ref('b') }}) x"],
-    ["a model with an UNNEST and a real cross join", "select t.id, x, b.id\nfrom {{ ref('m') }} t\ncross join unnest(t.arr) as u(x)\ncross join {{ ref('b') }} b"],
+  // A second relation, a constant expansion, or anything not read cleanly: still critical.
+  const critical: [string, string][] = [
+    ["cross join customers c", head + "cross join customers c"],
+    ["a cross join to a ref()", head + "cross join {{ ref('customers') }} c"],
+    ["unnest(array[1,2,3])", head + "cross join unnest(array[1,2,3]) as u(x)"],
+    ["generate_series(1,10)", head + "cross join generate_series(1,10) as g(n)"],
+    ["unnest of a dbt var", head + "cross join unnest({{ var('ids') }}) as u"],
+    ["unnest(1.5)", head + "cross join unnest(1.5) as u"],
+    ["unnest(:ids)", head + "cross join unnest(:ids) as u"],
+    ["the #1971 model with sequence(1, 10)", repair("sequence(1, 10)")],
+    ["the #1971 model with sequence(current_date, current_date)", repair("sequence(current_date, current_date)")],
+    ["the #1971 model followed by `, customers c`", repair(issueArgs) + "\n, customers c"],
+    ["a multi-line call that never closes", head + "cross join unnest(\n  t.arr\n  , t.b\nwhere t.id > 0"],
+    ["a multi-line call whose window holds a subquery", head + "cross join unnest(\n  (select array_agg(c.id) from customers c)\n) as u"],
+    ["a multi-line call with a block comment", head + "cross join unnest(\n  /* ids */ t.arr\n) as u"],
+    ["a multi-line call with a Jinja tag", head + "cross join unnest(\n  {{ col }}\n) as u"],
+    ["a call that closes after 20 lines", head + "cross join unnest(\n" + "  t.arr\n".repeat(20) + ") as u"],
+    ["a lambda over a constant array", head + "cross join unnest(transform(array[1, 2, 3], v -> v * 2)) as u"],
+    ["a cast of a literal to a type", head + "cross join unnest(cast(array[1] as array<int64>)) as u"],
+    ["a constant with a typed array", head + "cross join unnest(array<int64>[1, 2, 3]) as u"],
+    ["a constant array of typed structs", head + "cross join unnest(array<struct<a int64>>[(1), (2)]) as x"],
+    ["a constant cast to a row type", head + "cross join unnest(cast(array[1] as array(row(a int)))) as x"],
+    // Whatever follows the call must be a clause keyword, `)` or the end: an alias on the next line, a
+    // join or a comma keeps the finding.
+    ["an alias on the next line, then a comma join", head + "cross join unnest(t.arr)\n  u, customers c"],
+    ["`as u(x)` on the next line, then a comma join", head + "cross join unnest(t.arr)\n  as u(x), customers c"],
+    ["lateral flatten with its alias on the next line", head + "cross join lateral flatten(input => t.col)\n  f, customers c"],
+    ["the same in upper case", "SELECT T.ID, X\nFROM ORDERS T\nCROSS JOIN UNNEST(T.ARR)\n  U, CUSTOMERS C"],
+    ["a derived table aliased on the line after `)`, then a comma join", "select * from (\n" + head + "cross join unnest(t.arr) u\n)\nsub, customers c"],
+    ["a derived table with `as sub` after `)`, then a comma join", "select * from (\n" + head + "cross join unnest(t.arr) u\n)\nas sub, customers c"],
+    ["`join … on true` on the next line", head + "cross join unnest(t.arr) as u\njoin customers c on true"],
+    ["`natural join` on the next line", head + "cross join unnest(t.arr) as u\nnatural join customers c"],
+    ["`with offset` on the next line", head + "cross join unnest(t.arr) as u\nwith offset as pos"],
+    ["`with ordinality` on the next line", head + "cross join unnest(t.arr)\nwith ordinality as u(x, i)"],
+    ["another cross join on the next line", head + "cross join unnest(t.arr) as u\ncross join customers c"],
+    // A comma join before the cross join is a cartesian product the line would otherwise hide.
+    ["a leading-comma join on the line before", "select t.id\nfrom orders t\n, customers c\ncross join unnest(t.arr) u"],
+    ["a comma join in the FROM line before", "select t.id\nfrom orders t, customers c\ncross join unnest(t.arr) u"],
+    ["no FROM within 20 lines before", "select t.id\n" + "-- x\n".repeat(2) + "  a\n".repeat(21) + "cross join unnest(t.arr) u"],
+    // Parentheses inside quotes do not close the call.
+    ["a `(` inside a string, then a comma join in the CTE", "with x as (\n  select t.id from orders t\n  cross join unnest(string_to_array(t.path, '(')) as p(part)\n  , customers c\n)\nselect * from x"],
+    ["a `(` inside a string, comma join on the same line", head + "cross join unnest(string_to_array(t.path, '(')) as p(part), customers c"],
+    ["a `(` inside a string, then `join … on true`", "with x as (\n  select t.id from orders t\n  cross join unnest(string_to_array(t.path, '(')) as p(part)\n  join customers c on true\n)\nselect * from x"],
+    ["a `(` inside a string in a derived table", "select * from (\n  select t.id from orders t\n  cross join unnest(string_to_array(t.path, '(')) as p(part)\n  , customers c\n) q"],
+    ["a dollar-quoted `(`", "with x as (\n  select t.id from orders t\n  cross join unnest(string_to_array(t.path, $$($$)) as p(part)\n  , customers c\n)\nselect * from x"],
+    ["a `(` inside a quoted identifier", "with x as (\n  select t.id from orders t\n  cross join unnest(t.\"b(c\") as p(part)\n  , customers c\n)\nselect * from x"],
+    // Constant arguments written with words that are not columns.
+    ["an interval with a plural unit", head + "cross join generate_series(date '2020-01-01', current_date, interval 1 days) as g(d)"],
+    ["a lambda keyword", head + "cross join unnest(list_transform([1, 2, 3], lambda v: v * 2)) as u"],
+    ["a list comprehension", head + "cross join unnest([v * 2 for v in [1, 2, 3]]) as u"],
+    ["interval 1 isoweek", head + "cross join generate_series(current_date, current_date + interval 1 isoweek) as g(d)"],
+    ["interval '1-2' year to month", head + "cross join generate_series(current_date, current_date + interval '1-2' year to month) as g(d)"],
+    ["date(current_datetime)", head + "cross join unnest(generate_date_array(date(current_datetime), date(current_datetime))) as d"],
+    ["current_path", head + "cross join unnest(split(current_path, ',')) as u"],
+    ["a placeholder in braces", head + "cross join unnest(${ids}) as u"],
+    ["a bare e", head + "cross join unnest(array[e, 2]) as u"],
+    ["generate_series to sysdate", head + "cross join generate_series('2020-01-01'::date, sysdate, interval '1 day') as g(d)"],
+    ["a qualified name only inside a string", head + "cross join unnest(split('t.a,t.b', ',')) as u"],
+    ["a schema-qualified function argument", head + "cross join unnest(util.ids()) as u"],
+    ["an array built by a subquery", head + "cross join unnest((select array_agg(c.id) from customers c)) as u"],
+    ["table(generator(rowcount=>10))", head + "cross join table(generator(rowcount=>10)) g"],
+    ["table() over a user table function", head + "cross join table(my_udtf(t.id)) u"],
+    ["a comma join after the expansion", head + "cross join unnest(t.arr) u, customers c"],
+    ["a comma join on the next line", head + "cross join unnest(t.arr) u\n, customers c"],
+    ["a comma join after a comment line", head + "cross join unnest(t.arr) u\n-- more\n, customers c"],
+    ["a comma join after a closing paren line", head + "cross join unnest(t.arr) u\n)\n, customers c"],
+    ["a Jinja block on the next line", head + "cross join unnest(t.arr) u\n{% if x %}\n, customers c\n{% endif %}"],
+    ["more text after the alias", head + "cross join unnest(t.arr) u join customers c on true"],
+    ["a keyword where the alias goes", head + "cross join unnest(t.arr) join\n  customers c on true"],
+    ["a second cross join on the line", head + "cross join unnest(t.arr) u cross join customers c"],
+    ["a function not in the list", head + "cross join json_each_text(t.payload) j"],
+    ["PIVOT in a derived table", head + "cross join (select * from sales pivot(sum(amt) for month in ('jan', 'feb')) p) q"],
+    ["the operand line is unchanged", head + "cross join\n  customers c"],
+    // A quote or comment the line-based reading does not understand cannot hide a later cross join.
+    ["after a backslash-escaped quote", "select replace(a.name, '\\'', '') as n, a.id\nfrom orders a\ncross join customers b"],
+    ["after 'it\\'s'", "select 'it\\'s' as n, a.id\nfrom orders a\ncross join customers b"],
+    ["after a Jinja set with an escaped quote", "{% set note = 'don\\'t' %}\nselect a.id\nfrom orders a\ncross join customers b"],
+    ["after a # comment", "# don't touch\nselect a.id\nfrom orders a\ncross join customers b"],
+    ["after a backtick identifier with an apostrophe", "select a.id\nfrom `proj`.`ds`.`cust's` a\ncross join customers b"],
+    ["after a $x$ column name", "select a.id, a.v$x$ as p\nfrom orders a\ncross join customers b"],
   ]
-  for (const [name, sql] of cartesian) {
-    test(`flagged critical: ${name}`, () => {
+  for (const [name, sql] of critical) {
+    test(`still critical: ${name}`, () => {
       for (const fs of [run(sql), runBare(sql)]) {
         const hits = crossJoin(fs)
         expect(hits).toHaveLength(1)
@@ -1790,9 +1851,176 @@ describe("cross join: flagged only when it can be a cartesian product", () => {
     })
   }
 
-  test("flagged: a comma join to a relation after an UNNEST item", () => {
-    const sql = "select m.id, l.x\nfrom members m, unnest(m.tags) t with offset pos, leak l"
-    expect(commaJoin(run(sql))).toHaveLength(1)
-    expect(commaJoin(run("select * from orders o, customers c"))).toHaveLength(1)
+  // Third review: real multiplications the earlier FROM read-back missed (multi-line subqueries,
+  // comments, IS DISTINCT FROM, clause keywords in derived tables, set operators, outer columns).
+  const review3: [string, string][] = [
+    ["where derived", "select sub.id, c.name\nfrom (\n  select t.id from orders t\n  cross join unnest(t.arr) u\n  where t.id > 0\n) sub, customers c"],
+    ["where derived nl", "select sub.id, c.name\nfrom (\n  select t.id from orders t\n  cross join unnest(t.arr) u\n  where t.id > 0\n) sub\n, customers c"],
+    ["where derived join true", "select sub.id, c.name\nfrom (\n  select t.id from orders t\n  cross join unnest(t.arr) u\n  where t.id > 0\n) sub\njoin customers c on true"],
+    ["where sameline", "select sub.id\nfrom (\n  select t.id from orders t\n  cross join unnest(t.arr) u where t.id > 0) sub, customers c"],
+    ["limit derived", "select sub.id, c.name\nfrom (\n  select t.id from orders t\n  cross join unnest(t.arr) u\n  limit 10\n) sub, customers c"],
+    ["group derived", "select sub.id, c.name\nfrom (\n  select t.id from orders t\n  cross join unnest(t.arr) u\n  group by t.id\n) sub, customers c"],
+    ["order derived", "select sub.id, c.name\nfrom (\n  select t.id from orders t\n  cross join unnest(t.arr) u\n  order by t.id\n) sub, customers c"],
+    ["qualify derived", "select sub.id, c.name\nfrom (\n  select t.id from orders t\n  cross join unnest(t.arr) u\n  qualify row_number() over (partition by t.id order by u) = 1\n) sub, customers c"],
+    ["window derived", "select sub.id, c.name\nfrom (\n  select t.id from orders t\n  cross join unnest(t.arr) u\n  window w as (partition by t.id)\n) sub, customers c"],
+    ["fetch derived", "select sub.id, c.name\nfrom (\n  select t.id from orders t\n  cross join unnest(t.arr) u\n  fetch first 5 rows only\n) sub, customers c"],
+    ["having derived", "select sub.id, c.name\nfrom (\n  select t.id from orders t\n  cross join unnest(t.arr) u\n  group by t.id having count(*) > 1\n) sub, customers c"],
+    ["where lateral paren", "select o.id\nfrom orders o\n, lateral (\n  select t.id from items t\n  cross join unnest(t.arr) u\n  where t.oid = o.id\n) sub, customers c"],
+    ["scalar subq where", "select\n  (select count(*) from items i cross join unnest(i.tags) g where i.id > 0) as n,\n  t.id\nfrom orders t\n, customers c"],
+    ["union comma", "select t.id from orders t\ncross join unnest(t.arr) u\nunion all\nselect o.id from orders o\n, customers c"],
+    ["union comma where", "select t.id from orders t\ncross join unnest(t.arr) u\nwhere t.id > 0\nunion all\nselect o.id\nfrom orders o\n, customers c"],
+    ["except comma", "select t.id from orders t\ncross join unnest(t.arr) u\nexcept\nselect o.id from orders o\n, customers c"],
+    ["cte outer comma nl", "with x as (\n  select t.id from orders t\n  cross join unnest(t.arr) u\n)\nselect *\nfrom x\n, customers c"],
+    ["cte where outer comma nl", "with x as (\n  select t.id from orders t\n  cross join unnest(t.arr) u\n  where t.id > 0\n)\nselect *\nfrom x\n, customers c"],
+    ["cte outer comma sameline", "with x as (\n  select t.id from orders t\n  cross join unnest(t.arr) u\n)\nselect * from x, customers c"],
+    ["block comment from", "select t.id\nfrom orders t\n, customers c\n/*\n  from legacy_orders\n*/\ncross join unnest(t.arr) u"],
+    ["jinja comment from", "select t.id\nfrom orders t\n, customers c\n{#\n  from legacy_orders\n#}\ncross join unnest(t.arr) u"],
+    ["distinct from", "select t.id\nfrom orders t\n, customers c\njoin z on t.k is not distinct from z.k\ncross join unnest(t.arr) u"],
+    ["distinct from2", "select t.id\nfrom orders t\n, customers c\njoin z on t.k is distinct from z.k\ncross join unnest(t.arr) u"],
+    ["distinct from sameline op", "select t.id\nfrom orders t\n, customers c\njoin z on t.k is distinct from z.k cross join unnest(t.arr) u"],
+    ["qualify alias same", "select t.id\nfrom orders t\ncross join unnest(t.arr) qualify, customers c"],
+    ["fetch alias same", "select t.id\nfrom orders t\ncross join unnest(t.arr) fetch, customers c"],
+    ["window alias same", "select t.id\nfrom orders t\ncross join unnest(t.arr) window, customers c"],
+    ["qualify alias next", "select t.id\nfrom orders t\ncross join unnest(t.arr)\n  qualify, customers c"],
+    ["fetch alias next", "select t.id\nfrom orders t\ncross join unnest(t.arr)\n  fetch, customers c"],
+    ["dollar alias next", "select t.id\nfrom orders t\ncross join unnest(t.arr)\n  order$x, customers c"],
+    ["dollar alias next2", "select t.id\nfrom orders t\ncross join unnest(t.arr)\n  where$u, customers c"],
+    ["dollar alias flatten", "select t.id\nfrom orders t\ncross join table(flatten(input => t.arr))\n  limit$f, customers c"],
+    ["where id alias comma", "select t.id\nfrom orders t\ncross join unnest(t.arr)\n  where_id, customers c"],
+    ["correlated scalar", "select o.id,\n  (select count(*) from products p\n   cross join unnest(o.skus) s\n   where p.active) as n\nfrom orders o"],
+    ["correlated bare", "select o.id,\n  (select count(*) from products p\n   cross join unnest(skus) s\n   where p.active) as n\nfrom orders o"],
+    ["cte name qualified", "with ids as (select [1,2,3] as arr)\nselect t.id\nfrom orders t\ncross join unnest(ids.arr) u"],
+    ["tabs comma", "select t.id\nfrom\torders t\ncross\tjoin\tunnest(t.arr)\tu,\tcustomers c"],
+    ["crlf comma next", "select t.id\r\nfrom orders t\r\ncross join unnest(t.arr) u\r\n, customers c\r\n"],
+    ["crlf derived where", "select sub.id, c.name\r\nfrom (\r\n  select t.id from orders t\r\n  cross join unnest(t.arr) u\r\n  where t.id > 0\r\n) sub, customers c"],
+    ["blank then comma", "select t.id\nfrom orders t\ncross join unnest(t.arr) u\n\n\n\n, customers c"],
+    ["comment lines then comma", "select t.id\nfrom orders t\ncross join unnest(t.arr) u\n-- where\n-- where\n, customers c"],
+    ["block comment where then comma", "select t.id\nfrom orders t\ncross join unnest(t.arr) u\n/* where */ , customers c"],
+    ["block ml where then comma", "select t.id\nfrom orders t\ncross join unnest(t.arr) u\n/*\nwhere\n*/\n, customers c"],
+    ["jinja ml where then comma", "select t.id\nfrom orders t\ncross join unnest(t.arr) u\n{#\nwhere\n#}\n, customers c"],
+    ["unicode const", "select t.id\nfrom orders t\ncross join unnest([1, 2, 3]) as ü(x), customers c"],
+    ["unicode alias comma", "select t.id\nfrom orders t\ncross join unnest(t.arr) ü, customers c"],
+    ["ml derived join before", "select t.id\nfrom orders t\n, customers c\njoin (\n  select k from z\n) zz on zz.k = t.k\ncross join unnest(t.arr) u"],
+    ["ml derived leftjoin before", "select t.id\nfrom orders t, customers c\nleft join (\n  select k\n  from z\n  group by k\n) zz on zz.k = t.k\ncross join unnest(t.arr) as u(x)\nwhere t.id > 0"],
+    ["ml in subq on", "select t.id\nfrom orders t\n, customers c\njoin z on z.k in (\n  select k from z\n)\ncross join unnest(t.arr) u"],
+    ["ml extract on", "select t.id\nfrom orders t\n, customers c\njoin z on z.k = extract(\n  day from t.d\n)\ncross join unnest(t.arr) u"],
+    ["ml scalar select list from paren", "select t.id\nfrom orders t\n, customers c\njoin z on z.k = (\n  select max(k) from z\n)\ncross join unnest(t.arr) u"],
+    ["a derived table with its FROM on its own line, then `where` and `) sub, c`", "select sub.id\nfrom (\n  select t.id\n  from orders t\n  cross join unnest(t.arr) u\n  where t.id > 0\n) sub, customers c"],
+    ["a derived table with its FROM on its own line, then `limit` and `, c` on the next line", "select sub.id\nfrom (\n  select t.id\n  from orders t\n  cross join unnest(t.arr) u\n  limit 10\n) sub\n, customers c"],
+    ["union all after the expansion", "select t.id\nfrom orders t\ncross join unnest(t.arr) u\nunion all\nselect o.id from orders o\n, customers c"],
+    ["where, then union all", "select t.id\nfrom orders t\ncross join unnest(t.arr) u\nwhere t.id > 0\nunion all\nselect o.id\nfrom orders o\n, customers c"],
+    ["a correlated column from the outer query", "select o.id,\n  (select count(*)\n   from products p\n   cross join unnest(o.skus) s\n   where p.active) as n\nfrom orders o"],
+    ["a qualifier that is not the FROM's alias", "select t.id\nfrom orders t\ncross join unnest(c.arr) u"],
+    ["a keyword followed by `(` after the call", "select t.id\nfrom orders t\ncross join unnest(t.arr) u\nwhere (t.id > 0)"],
+    ["a select-list item before `from` on the FROM line", "select t.id from orders t\ncross join unnest(t.arr) u"],
+    ["a quoted alias after the call", "select t.id\nfrom orders t\ncross join unnest(t.arr) \"u\""],
+    ["a quoted alias on the next line", "select t.id\nfrom orders t\ncross join unnest(t.arr)\n\"u\""],
+    ["a join between the FROM and the cross join", "select t.id\nfrom orders t\njoin z on z.k = t.k\ncross join unnest(t.arr) u"],
+  ]
+  for (const [name, sql] of review3) {
+    test(`still critical: ${name}`, () => {
+      for (const fs of [run(sql), runBare(sql)]) {
+        const hits = crossJoin(fs)
+        expect(hits).toHaveLength(1)
+        expect(hits[0].severity).toBe("critical")
+      }
+    })
+  }
+
+  // Fourth review: text that only looks like a comment or a FROM, a derived table without an
+  // alias at the end of input, and backslash-escaped quotes after the call.
+  const review4: [string, string][] = [
+    ["blockcmt dashdash close", "select t.id\nfrom customers c /* legacy:\nfrom orders t\n-- */, orders t\ncross join unnest(t.arr) u"],
+    ["blockcmt dashdash close join", "select t.id\nfrom orders t\njoin customers c on true /* legacy:\nfrom orders t\n-- */\ncross join unnest(t.arr) u"],
+    ["jinja cmt in dashdash", "select t.id\nfrom orders t\n, customers c\n-- {#\nfrom orders t\n-- #}\ncross join unnest(t.arr) u"],
+    ["jinja else in dashdash", "select t.id\n{% if is_incremental() %}\nfrom orders t\n-- {% else %} from orders t, customers c {% endif %}\ncross join unnest(t.arr) u"],
+    ["string dashdash", "select t.id, 'legacy:\nfrom orders t\n--' as note from customers c, orders t\ncross join unnest(arr) u"],
+    ["distinct from split", "select t.id\nfrom orders t\njoin customers c on t.k is not distinct\nfrom t.k\ncross join unnest(arr) u"],
+    ["distinct from split q", "select t.id\nfrom orders t\njoin customers c on c.id is not distinct\nfrom c.id\ncross join unnest(t.arr) u"],
+    ["prevline comma", "select t.id\nfrom customers c,\nfrom orders t\ncross join unnest(t.arr) u"],
+    ["from date line", "select t.id\nfrom orders t\n, customers c\nfrom_date\ncross join unnest(t.arr) u"],
+    ["extract line", "select extract(year from t.d)\nfrom orders t\n, customers c\ncross join unnest(t.arr) u"],
+    ["jinja if before", "select t.id\nfrom orders t\n{% if x %}, customers c{% endif %}\ncross join unnest(t.arr) u"],
+    ["jinja if lines", "select t.id\nfrom orders t\n{% if true %}\n, customers c\n{% endif %}\ncross join unnest(t.arr) u"],
+    ["ref multiline", "select t.id\nfrom {{ ref(\n'orders') }} t, customers c\ncross join unnest(t.arr) u"],
+    ["ref multiline2", "select t.id\nfrom customers c, {{ ref(\n'orders') }} t\ncross join unnest(t.arr) u"],
+    ["ref tilde", "select t.id\nfrom {{ ref('orders') ~ ', customers c' }} t\ncross join unnest(t.arr) u"],
+    ["duck fromfirst sub eof", "select *\nfrom customers c, (\n  from orders t\n  cross join unnest(t.arr) u\n)"],
+    ["derived noalias eof", "select *\nfrom customers c, (\n  select t.id\n  from orders t\n  cross join unnest(t.arr) u\n)"],
+    ["derived noalias eof lead", "select *\nfrom customers c\n, (\n  select t.id\n  from orders t\n  cross join unnest(t.arr) u\n)"],
+    ["derived noalias where eof", "select *\nfrom customers c, (\n  select t.id\n  from orders t\n  cross join unnest(t.arr) u\n  where t.id > 0\n)"],
+    ["derived noalias semicolon", "select *\nfrom customers c, (\n  select t.id\n  from orders t\n  cross join unnest(t.arr) u\n);"],
+    ["lateral noalias eof", "select *\nfrom customers c, lateral (\n  select t.id\n  from orders t\n  cross join unnest(t.arr) u\n)"],
+    ["join no on eof", "select *\nfrom customers c\njoin (\n  select t.id\n  from orders t\n  cross join unnest(t.arr) u\n)"],
+    ["nested paren eof", "select *\nfrom customers c, ((\n  select t.id\n  from orders t\n  cross join unnest(t.arr) u\n))"],
+    ["cap 199", "select s.id\nfrom (\n  select t.id\n  from orders t\n  cross join unnest(t.arr) u\n  where true\n    and t.id <> 1000\n    and t.id <> 1001\n    and t.id <> 1002\n    and t.id <> 1003\n    and t.id <> 1004\n    and t.id <> 1005\n    and t.id <> 1006\n    and t.id <> 1007\n    and t.id <> 1008\n    and t.id <> 1009\n    and t.id <> 1010\n    and t.id <> 1011\n    and t.id <> 1012\n    and t.id <> 1013\n    and t.id <> 1014\n    and t.id <> 1015\n    and t.id <> 1016\n    and t.id <> 1017\n    and t.id <> 1018\n    and t.id <> 1019\n    and t.id <> 1020\n    and t.id <> 1021\n    and t.id <> 1022\n    and t.id <> 1023\n    and t.id <> 1024\n    and t.id <> 1025\n    and t.id <> 1026\n    and t.id <> 1027\n    and t.id <> 1028\n    and t.id <> 1029\n    and t.id <> 1030\n    and t.id <> 1031\n    and t.id <> 1032\n    and t.id <> 1033\n    and t.id <> 1034\n    and t.id <> 1035\n    and t.id <> 1036\n    and t.id <> 1037\n    and t.id <> 1038\n    and t.id <> 1039\n    and t.id <> 1040\n    and t.id <> 1041\n    and t.id <> 1042\n    and t.id <> 1043\n    and t.id <> 1044\n    and t.id <> 1045\n    and t.id <> 1046\n    and t.id <> 1047\n    and t.id <> 1048\n    and t.id <> 1049\n    and t.id <> 1050\n    and t.id <> 1051\n    and t.id <> 1052\n    and t.id <> 1053\n    and t.id <> 1054\n    and t.id <> 1055\n    and t.id <> 1056\n    and t.id <> 1057\n    and t.id <> 1058\n    and t.id <> 1059\n    and t.id <> 1060\n    and t.id <> 1061\n    and t.id <> 1062\n    and t.id <> 1063\n    and t.id <> 1064\n    and t.id <> 1065\n    and t.id <> 1066\n    and t.id <> 1067\n    and t.id <> 1068\n    and t.id <> 1069\n    and t.id <> 1070\n    and t.id <> 1071\n    and t.id <> 1072\n    and t.id <> 1073\n    and t.id <> 1074\n    and t.id <> 1075\n    and t.id <> 1076\n    and t.id <> 1077\n    and t.id <> 1078\n    and t.id <> 1079\n    and t.id <> 1080\n    and t.id <> 1081\n    and t.id <> 1082\n    and t.id <> 1083\n    and t.id <> 1084\n    and t.id <> 1085\n    and t.id <> 1086\n    and t.id <> 1087\n    and t.id <> 1088\n    and t.id <> 1089\n    and t.id <> 1090\n    and t.id <> 1091\n    and t.id <> 1092\n    and t.id <> 1093\n    and t.id <> 1094\n    and t.id <> 1095\n    and t.id <> 1096\n    and t.id <> 1097\n    and t.id <> 1098\n    and t.id <> 1099\n    and t.id <> 1100\n    and t.id <> 1101\n    and t.id <> 1102\n    and t.id <> 1103\n    and t.id <> 1104\n    and t.id <> 1105\n    and t.id <> 1106\n    and t.id <> 1107\n    and t.id <> 1108\n    and t.id <> 1109\n    and t.id <> 1110\n    and t.id <> 1111\n    and t.id <> 1112\n    and t.id <> 1113\n    and t.id <> 1114\n    and t.id <> 1115\n    and t.id <> 1116\n    and t.id <> 1117\n    and t.id <> 1118\n    and t.id <> 1119\n    and t.id <> 1120\n    and t.id <> 1121\n    and t.id <> 1122\n    and t.id <> 1123\n    and t.id <> 1124\n    and t.id <> 1125\n    and t.id <> 1126\n    and t.id <> 1127\n    and t.id <> 1128\n    and t.id <> 1129\n    and t.id <> 1130\n    and t.id <> 1131\n    and t.id <> 1132\n    and t.id <> 1133\n    and t.id <> 1134\n    and t.id <> 1135\n    and t.id <> 1136\n    and t.id <> 1137\n    and t.id <> 1138\n    and t.id <> 1139\n    and t.id <> 1140\n    and t.id <> 1141\n    and t.id <> 1142\n    and t.id <> 1143\n    and t.id <> 1144\n    and t.id <> 1145\n    and t.id <> 1146\n    and t.id <> 1147\n    and t.id <> 1148\n    and t.id <> 1149\n    and t.id <> 1150\n    and t.id <> 1151\n    and t.id <> 1152\n    and t.id <> 1153\n    and t.id <> 1154\n    and t.id <> 1155\n    and t.id <> 1156\n    and t.id <> 1157\n    and t.id <> 1158\n    and t.id <> 1159\n    and t.id <> 1160\n    and t.id <> 1161\n    and t.id <> 1162\n    and t.id <> 1163\n    and t.id <> 1164\n    and t.id <> 1165\n    and t.id <> 1166\n    and t.id <> 1167\n    and t.id <> 1168\n    and t.id <> 1169\n    and t.id <> 1170\n    and t.id <> 1171\n    and t.id <> 1172\n    and t.id <> 1173\n    and t.id <> 1174\n    and t.id <> 1175\n    and t.id <> 1176\n    and t.id <> 1177\n    and t.id <> 1178\n    and t.id <> 1179\n    and t.id <> 1180\n    and t.id <> 1181\n    and t.id <> 1182\n    and t.id <> 1183\n    and t.id <> 1184\n    and t.id <> 1185\n    and t.id <> 1186\n    and t.id <> 1187\n    and t.id <> 1188\n    and t.id <> 1189\n    and t.id <> 1190\n    and t.id <> 1191\n    and t.id <> 1192\n    and t.id <> 1193\n    and t.id <> 1194\n    and t.id <> 1195\n    and t.id <> 1196\n    and t.id <> 1197\n) s, customers c"],
+    ["cap 200", "select s.id\nfrom (\n  select t.id\n  from orders t\n  cross join unnest(t.arr) u\n  where true\n    and t.id <> 1000\n    and t.id <> 1001\n    and t.id <> 1002\n    and t.id <> 1003\n    and t.id <> 1004\n    and t.id <> 1005\n    and t.id <> 1006\n    and t.id <> 1007\n    and t.id <> 1008\n    and t.id <> 1009\n    and t.id <> 1010\n    and t.id <> 1011\n    and t.id <> 1012\n    and t.id <> 1013\n    and t.id <> 1014\n    and t.id <> 1015\n    and t.id <> 1016\n    and t.id <> 1017\n    and t.id <> 1018\n    and t.id <> 1019\n    and t.id <> 1020\n    and t.id <> 1021\n    and t.id <> 1022\n    and t.id <> 1023\n    and t.id <> 1024\n    and t.id <> 1025\n    and t.id <> 1026\n    and t.id <> 1027\n    and t.id <> 1028\n    and t.id <> 1029\n    and t.id <> 1030\n    and t.id <> 1031\n    and t.id <> 1032\n    and t.id <> 1033\n    and t.id <> 1034\n    and t.id <> 1035\n    and t.id <> 1036\n    and t.id <> 1037\n    and t.id <> 1038\n    and t.id <> 1039\n    and t.id <> 1040\n    and t.id <> 1041\n    and t.id <> 1042\n    and t.id <> 1043\n    and t.id <> 1044\n    and t.id <> 1045\n    and t.id <> 1046\n    and t.id <> 1047\n    and t.id <> 1048\n    and t.id <> 1049\n    and t.id <> 1050\n    and t.id <> 1051\n    and t.id <> 1052\n    and t.id <> 1053\n    and t.id <> 1054\n    and t.id <> 1055\n    and t.id <> 1056\n    and t.id <> 1057\n    and t.id <> 1058\n    and t.id <> 1059\n    and t.id <> 1060\n    and t.id <> 1061\n    and t.id <> 1062\n    and t.id <> 1063\n    and t.id <> 1064\n    and t.id <> 1065\n    and t.id <> 1066\n    and t.id <> 1067\n    and t.id <> 1068\n    and t.id <> 1069\n    and t.id <> 1070\n    and t.id <> 1071\n    and t.id <> 1072\n    and t.id <> 1073\n    and t.id <> 1074\n    and t.id <> 1075\n    and t.id <> 1076\n    and t.id <> 1077\n    and t.id <> 1078\n    and t.id <> 1079\n    and t.id <> 1080\n    and t.id <> 1081\n    and t.id <> 1082\n    and t.id <> 1083\n    and t.id <> 1084\n    and t.id <> 1085\n    and t.id <> 1086\n    and t.id <> 1087\n    and t.id <> 1088\n    and t.id <> 1089\n    and t.id <> 1090\n    and t.id <> 1091\n    and t.id <> 1092\n    and t.id <> 1093\n    and t.id <> 1094\n    and t.id <> 1095\n    and t.id <> 1096\n    and t.id <> 1097\n    and t.id <> 1098\n    and t.id <> 1099\n    and t.id <> 1100\n    and t.id <> 1101\n    and t.id <> 1102\n    and t.id <> 1103\n    and t.id <> 1104\n    and t.id <> 1105\n    and t.id <> 1106\n    and t.id <> 1107\n    and t.id <> 1108\n    and t.id <> 1109\n    and t.id <> 1110\n    and t.id <> 1111\n    and t.id <> 1112\n    and t.id <> 1113\n    and t.id <> 1114\n    and t.id <> 1115\n    and t.id <> 1116\n    and t.id <> 1117\n    and t.id <> 1118\n    and t.id <> 1119\n    and t.id <> 1120\n    and t.id <> 1121\n    and t.id <> 1122\n    and t.id <> 1123\n    and t.id <> 1124\n    and t.id <> 1125\n    and t.id <> 1126\n    and t.id <> 1127\n    and t.id <> 1128\n    and t.id <> 1129\n    and t.id <> 1130\n    and t.id <> 1131\n    and t.id <> 1132\n    and t.id <> 1133\n    and t.id <> 1134\n    and t.id <> 1135\n    and t.id <> 1136\n    and t.id <> 1137\n    and t.id <> 1138\n    and t.id <> 1139\n    and t.id <> 1140\n    and t.id <> 1141\n    and t.id <> 1142\n    and t.id <> 1143\n    and t.id <> 1144\n    and t.id <> 1145\n    and t.id <> 1146\n    and t.id <> 1147\n    and t.id <> 1148\n    and t.id <> 1149\n    and t.id <> 1150\n    and t.id <> 1151\n    and t.id <> 1152\n    and t.id <> 1153\n    and t.id <> 1154\n    and t.id <> 1155\n    and t.id <> 1156\n    and t.id <> 1157\n    and t.id <> 1158\n    and t.id <> 1159\n    and t.id <> 1160\n    and t.id <> 1161\n    and t.id <> 1162\n    and t.id <> 1163\n    and t.id <> 1164\n    and t.id <> 1165\n    and t.id <> 1166\n    and t.id <> 1167\n    and t.id <> 1168\n    and t.id <> 1169\n    and t.id <> 1170\n    and t.id <> 1171\n    and t.id <> 1172\n    and t.id <> 1173\n    and t.id <> 1174\n    and t.id <> 1175\n    and t.id <> 1176\n    and t.id <> 1177\n    and t.id <> 1178\n    and t.id <> 1179\n    and t.id <> 1180\n    and t.id <> 1181\n    and t.id <> 1182\n    and t.id <> 1183\n    and t.id <> 1184\n    and t.id <> 1185\n    and t.id <> 1186\n    and t.id <> 1187\n    and t.id <> 1188\n    and t.id <> 1189\n    and t.id <> 1190\n    and t.id <> 1191\n    and t.id <> 1192\n    and t.id <> 1193\n    and t.id <> 1194\n    and t.id <> 1195\n    and t.id <> 1196\n    and t.id <> 1197\n    and t.id <> 1198\n) s, customers c"],
+    ["cap 201", "select s.id\nfrom (\n  select t.id\n  from orders t\n  cross join unnest(t.arr) u\n  where true\n    and t.id <> 1000\n    and t.id <> 1001\n    and t.id <> 1002\n    and t.id <> 1003\n    and t.id <> 1004\n    and t.id <> 1005\n    and t.id <> 1006\n    and t.id <> 1007\n    and t.id <> 1008\n    and t.id <> 1009\n    and t.id <> 1010\n    and t.id <> 1011\n    and t.id <> 1012\n    and t.id <> 1013\n    and t.id <> 1014\n    and t.id <> 1015\n    and t.id <> 1016\n    and t.id <> 1017\n    and t.id <> 1018\n    and t.id <> 1019\n    and t.id <> 1020\n    and t.id <> 1021\n    and t.id <> 1022\n    and t.id <> 1023\n    and t.id <> 1024\n    and t.id <> 1025\n    and t.id <> 1026\n    and t.id <> 1027\n    and t.id <> 1028\n    and t.id <> 1029\n    and t.id <> 1030\n    and t.id <> 1031\n    and t.id <> 1032\n    and t.id <> 1033\n    and t.id <> 1034\n    and t.id <> 1035\n    and t.id <> 1036\n    and t.id <> 1037\n    and t.id <> 1038\n    and t.id <> 1039\n    and t.id <> 1040\n    and t.id <> 1041\n    and t.id <> 1042\n    and t.id <> 1043\n    and t.id <> 1044\n    and t.id <> 1045\n    and t.id <> 1046\n    and t.id <> 1047\n    and t.id <> 1048\n    and t.id <> 1049\n    and t.id <> 1050\n    and t.id <> 1051\n    and t.id <> 1052\n    and t.id <> 1053\n    and t.id <> 1054\n    and t.id <> 1055\n    and t.id <> 1056\n    and t.id <> 1057\n    and t.id <> 1058\n    and t.id <> 1059\n    and t.id <> 1060\n    and t.id <> 1061\n    and t.id <> 1062\n    and t.id <> 1063\n    and t.id <> 1064\n    and t.id <> 1065\n    and t.id <> 1066\n    and t.id <> 1067\n    and t.id <> 1068\n    and t.id <> 1069\n    and t.id <> 1070\n    and t.id <> 1071\n    and t.id <> 1072\n    and t.id <> 1073\n    and t.id <> 1074\n    and t.id <> 1075\n    and t.id <> 1076\n    and t.id <> 1077\n    and t.id <> 1078\n    and t.id <> 1079\n    and t.id <> 1080\n    and t.id <> 1081\n    and t.id <> 1082\n    and t.id <> 1083\n    and t.id <> 1084\n    and t.id <> 1085\n    and t.id <> 1086\n    and t.id <> 1087\n    and t.id <> 1088\n    and t.id <> 1089\n    and t.id <> 1090\n    and t.id <> 1091\n    and t.id <> 1092\n    and t.id <> 1093\n    and t.id <> 1094\n    and t.id <> 1095\n    and t.id <> 1096\n    and t.id <> 1097\n    and t.id <> 1098\n    and t.id <> 1099\n    and t.id <> 1100\n    and t.id <> 1101\n    and t.id <> 1102\n    and t.id <> 1103\n    and t.id <> 1104\n    and t.id <> 1105\n    and t.id <> 1106\n    and t.id <> 1107\n    and t.id <> 1108\n    and t.id <> 1109\n    and t.id <> 1110\n    and t.id <> 1111\n    and t.id <> 1112\n    and t.id <> 1113\n    and t.id <> 1114\n    and t.id <> 1115\n    and t.id <> 1116\n    and t.id <> 1117\n    and t.id <> 1118\n    and t.id <> 1119\n    and t.id <> 1120\n    and t.id <> 1121\n    and t.id <> 1122\n    and t.id <> 1123\n    and t.id <> 1124\n    and t.id <> 1125\n    and t.id <> 1126\n    and t.id <> 1127\n    and t.id <> 1128\n    and t.id <> 1129\n    and t.id <> 1130\n    and t.id <> 1131\n    and t.id <> 1132\n    and t.id <> 1133\n    and t.id <> 1134\n    and t.id <> 1135\n    and t.id <> 1136\n    and t.id <> 1137\n    and t.id <> 1138\n    and t.id <> 1139\n    and t.id <> 1140\n    and t.id <> 1141\n    and t.id <> 1142\n    and t.id <> 1143\n    and t.id <> 1144\n    and t.id <> 1145\n    and t.id <> 1146\n    and t.id <> 1147\n    and t.id <> 1148\n    and t.id <> 1149\n    and t.id <> 1150\n    and t.id <> 1151\n    and t.id <> 1152\n    and t.id <> 1153\n    and t.id <> 1154\n    and t.id <> 1155\n    and t.id <> 1156\n    and t.id <> 1157\n    and t.id <> 1158\n    and t.id <> 1159\n    and t.id <> 1160\n    and t.id <> 1161\n    and t.id <> 1162\n    and t.id <> 1163\n    and t.id <> 1164\n    and t.id <> 1165\n    and t.id <> 1166\n    and t.id <> 1167\n    and t.id <> 1168\n    and t.id <> 1169\n    and t.id <> 1170\n    and t.id <> 1171\n    and t.id <> 1172\n    and t.id <> 1173\n    and t.id <> 1174\n    and t.id <> 1175\n    and t.id <> 1176\n    and t.id <> 1177\n    and t.id <> 1178\n    and t.id <> 1179\n    and t.id <> 1180\n    and t.id <> 1181\n    and t.id <> 1182\n    and t.id <> 1183\n    and t.id <> 1184\n    and t.id <> 1185\n    and t.id <> 1186\n    and t.id <> 1187\n    and t.id <> 1188\n    and t.id <> 1189\n    and t.id <> 1190\n    and t.id <> 1191\n    and t.id <> 1192\n    and t.id <> 1193\n    and t.id <> 1194\n    and t.id <> 1195\n    and t.id <> 1196\n    and t.id <> 1197\n    and t.id <> 1198\n    and t.id <> 1199\n) s, customers c"],
+    ["nested derived", "select s.id\nfrom (\n  select x.id from (\n    select t.id\n    from orders t\n    cross join unnest(t.arr) u\n    where t.id > 0\n  ) x\n) s, customers c"],
+    ["nested derived2", "select s.id\nfrom (\n  select x.id from (\n    select t.id\n    from orders t\n    cross join unnest(t.arr) u\n    where t.id > 0\n  ) x, customers c\n) s"],
+    ["semicolon in string", "select s.id\nfrom (\n  select t.id\n  from orders t\n  cross join unnest(t.arr) u\n  where t.name <> ';'\n) s, customers c"],
+    ["semicolon in comment", "select s.id\nfrom (\n  select t.id\n  from orders t\n  cross join unnest(t.arr) u\n  where t.id > 0 -- ;\n) s, customers c"],
+    ["paren in string", "select s.id\nfrom (\n  select t.id\n  from orders t\n  cross join unnest(t.arr) u\n  where t.name <> ')'\n) s, customers c"],
+    ["paren in comment", "select s.id\nfrom (\n  select t.id\n  from orders t\n  cross join unnest(t.arr) u\n  where t.id > 0 -- )\n) s, customers c"],
+    ["paren in dqident", "select s.id\nfrom (\n  select t.id\n  from orders t\n  cross join unnest(t.arr) u\n  where t.\")\" > 0\n) s, customers c"],
+    ["backslash dashdash", "select s.id\nfrom (\n  select t.id\n  from orders t\n  cross join unnest(t.arr) u\n  where t.name <> E'a\\'--' ) s, customers c"],
+    ["backslash quote", "select s.id\nfrom (\n  select t.id\n  from orders t\n  cross join unnest(t.arr) u\n  where t.name <> E'a\\'' ) s, customers c where c.name <> E'z\\''"],
+    ["quoted alias u", "select t.id\nfrom orders t\ncross join unnest(t.arr) \"u\", customers c"],
+    ["quoted alias as u", "select t.id\nfrom orders t\ncross join unnest(t.arr) as \"u\", customers c"],
+    ["quoted qual other", "select t.id\nfrom orders t\ncross join unnest(\"c\".ids) u, customers \"c\""],
+    ["dq alias next line", "select t.id\nfrom orders t\ncross join unnest(t.arr)\n\"u\", customers c"],
+    ["dq where then", "select s.id\nfrom (\n  select t.id\n  from orders t\n  cross join unnest(t.arr) u\n  where t.\"where\" > 0\n) \"s\", customers c"],
+    ["dq alias cte", "with a as (\n  select t.id\n  from orders t\n  cross join unnest(t.arr) u\n  where t.id > 0\n), \"b\" as (select 1)\nselect * from a, customers c"],
+    ["alias paren quoted", "select t.id\nfrom orders t\ncross join unnest(t.arr) u(\"x\"), customers c"],
+    ["sq alias", "select t.id\nfrom orders t\ncross join unnest(t.arr) 'u', customers c"],
+    ["gate line dashdash close", "select t.id\nfrom customers c /* legacy\nfrom orders t -- */, orders t\ncross join unnest(t.arr) u"],
+    ["cj line dashdash close", "select t.id\nfrom customers c /* legacy\nfrom orders t\ncross join unnest(t.arr) u -- */, orders t2"],
+    ["delete from", "delete from orders t\ncross join unnest(t.arr) u, customers c"],
+    ["jinja set block", "{% set q %}\nfrom orders t\n{% endset %}\nselect t.id\nfrom orders t, customers c\n-- {{ q }}\ncross join unnest(t.arr) u"],
+  ]
+  for (const [name, sql] of review4) {
+    test(`still critical (review 4): ${name}`, () => {
+      for (const fs of [run(sql), runBare(sql)]) {
+        const hits = crossJoin(fs)
+        expect(hits).toHaveLength(1)
+        expect(hits[0].severity).toBe("critical")
+      }
+    })
+  }
+
+  test("still critical: the operand is on a line the PR does not add", () => {
+    const sql = head + "cross join\n  unnest(t.arr) as u"
+    expect(crossJoin(run(sql, [0, 1, 3]))).toHaveLength(1)
+  })
+
+  test("still critical: a later unchanged line continues the FROM list with a comma", () => {
+    const sql = head + "cross join unnest(t.arr) as u\n, customers c"
+    expect(crossJoin(run(sql, [0, 1, 3]))).toHaveLength(1)
+  })
+
+  test("still critical: hunk lines that do not match the file text, and the file continues with a comma", () => {
+    const sql = "select t.id\nfrom orders t\ncross join unnest(t.arr) u\n, customers c"
+    const file: ChangedFile = { path: "models/marts/m.sql", status: "modified", diff: "@@ -1,2 +1,3 @@\n select t.id\n+cross join unnest(t.arr) u\n , customers c" }
+    expect(crossJoin(detectModelPatterns(file, sql, DEFAULT_RUBRIC))).toHaveLength(1)
+  })
+
+  test("reports the first cross join that is not a row expansion", () => {
+    const sql = "with x as (\n" + head + "cross join unnest(t.arr) as u\n)\nselect * from x\ncross join customers c"
+    const hits = crossJoin(run(sql))
+    expect(hits).toHaveLength(1)
+    expect(hits[0].evidence.result.line).toBe("cross join customers c")
+  })
+
+  test("bare diff with 8000 identical exempt lines stays linear", () => {
+    const block = "select t.id\nfrom orders t\ncross join unnest(t.arr) as u\nwhere true;"
+    const sql = Array.from({ length: 8000 }, () => block).join("\n")
+    const t0 = performance.now()
+    expect(crossJoin(runBare(sql))).toEqual([])
+    expect(performance.now() - t0).toBeLessThan(3000)
+  })
+
+  test("a line over 20,000 characters is not analysed and stays critical", () => {
+    const sql = head + "cross join unnest(t.arr) as u" + " ".repeat(20_001)
+    expect(crossJoin(run(sql))).toHaveLength(1)
   })
 })
