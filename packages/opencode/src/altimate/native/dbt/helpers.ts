@@ -68,15 +68,19 @@ const manifestStamp = (manifestPath: string) => {
 export async function loadSettledManifest(manifestPath: string, signal?: AbortSignal): Promise<any | null> {
   const first = manifestStamp(manifestPath)
   for (let attempt = 1; ; attempt++) {
+    let failure: unknown
     try {
-      return loadRawManifest(manifestPath)
+      const manifest = loadRawManifest(manifestPath)
+      // Absent from the start is the answer; gone after a failed read means dbt is replacing it.
+      if (manifest !== null || attempt === 1) return manifest
     } catch (e) {
       const transient = e instanceof SyntaxError || ["ENOENT", "EBUSY", "EPERM"].includes((e as NodeJS.ErrnoException)?.code ?? "")
       if (!transient) throw e
-      if (attempt === MANIFEST_READ_ATTEMPTS) {
-        if (manifestStamp(manifestPath) !== first) throw new ManifestBusyError(manifestPath)
-        throw e
-      }
+      failure = e
+    }
+    if (attempt === MANIFEST_READ_ATTEMPTS) {
+      if (failure && manifestStamp(manifestPath) === first) throw failure
+      throw new ManifestBusyError(manifestPath)
     }
     await delay(MANIFEST_RETRY_DELAY_MS, undefined, { signal })
   }

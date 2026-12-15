@@ -279,4 +279,17 @@ describe("dbt_docs_coverage tool", () => {
     expect(r.metadata.success).toBe(false)
     expect(r.metadata.reason).toBeUndefined()
   })
+
+  test("a call cancelled while it waits for the manifest is cancelled, not a failed answer", async () => {
+    const path = join(dir, "manifest.json")
+    writeFileSync(path, '{"nodes": {"model.shop.orders": {"name": "ord')
+    const call = new AbortController()
+    const timer = setTimeout(() => call.abort(), 30)
+    const tool = await initTool(DbtDocsCoverageTool)
+    try {
+      await expect(tool.execute({ model: "orders", manifest_path: path }, { ...(ctx as any), abort: call.signal })).rejects.toThrow(/abort/i)
+    } finally {
+      clearTimeout(timer)
+    }
+  })
 })

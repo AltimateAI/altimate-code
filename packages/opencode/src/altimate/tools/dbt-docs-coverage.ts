@@ -165,6 +165,7 @@ export const DbtDocsCoverageTool = Tool.define("dbt_docs_coverage", {
         output: lines.join("\n"),
       }
     } catch (e) {
+      if (ctx.abort.aborted) throw e
       const msg = e instanceof Error ? e.message : String(e)
       let reason: string | undefined
       if (e instanceof DocsCoverageError) reason = e.reason

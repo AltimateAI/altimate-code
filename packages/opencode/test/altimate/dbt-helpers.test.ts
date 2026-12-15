@@ -346,7 +346,40 @@ describe("loadRawManifest", () => {
   test("an aborted call stops waiting", async () => {
     const manifestPath = path.join(tmpDir, "aborted.json")
     fs.writeFileSync(manifestPath, '{"nodes": {"a": "unterminated')
-    await expect(loadSettledManifest(manifestPath, AbortSignal.abort())).rejects.toThrow(/abort/i)
+    const call = new AbortController()
+    const timer = setTimeout(() => call.abort(), 30)
+    const started = Date.now()
+    try {
+      await expect(loadSettledManifest(manifestPath, call.signal)).rejects.toThrow(/abort/i)
+      expect(Date.now() - started).toBeLessThan(400)
+    } finally {
+      clearTimeout(timer)
+    }
+  })
+
+  test("a manifest removed and written again during the wait is read", async () => {
+    const manifestPath = path.join(tmpDir, "replaced.json")
+    fs.writeFileSync(manifestPath, '{"nodes": {"a": "unterminated')
+    const timers = [
+      setTimeout(() => fs.rmSync(manifestPath), 50),
+      setTimeout(() => fs.writeFileSync(manifestPath, '{"v": 8}'), 300),
+    ]
+    try {
+      expect(await loadSettledManifest(manifestPath)).toEqual({ v: 8 })
+    } finally {
+      timers.forEach(clearTimeout)
+    }
+  })
+
+  test("a manifest removed during the wait and not written again is busy", async () => {
+    const manifestPath = path.join(tmpDir, "removed.json")
+    fs.writeFileSync(manifestPath, '{"nodes": {"a": "unterminated')
+    const timer = setTimeout(() => fs.rmSync(manifestPath), 50)
+    try {
+      await expect(loadSettledManifest(manifestPath)).rejects.toThrow(ManifestBusyError)
+    } finally {
+      clearTimeout(timer)
+    }
   })
 
   test("a path that runs through a file is a missing manifest, not an error", async () => {

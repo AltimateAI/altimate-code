@@ -756,6 +756,7 @@ export const DbtMapRelationsTool = Tool.define("dbt_map_relations", {
           : formatMapping(mappings),
       }
     } catch (e) {
+      if (ctx.abort.aborted) throw e
       return fail(e instanceof Error ? e.message : String(e), e instanceof ManifestBusyError ? "manifest_busy" : undefined)
     }
   },
