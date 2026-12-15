@@ -495,7 +495,7 @@ export function detectProblems(f: Facts): Finding[] {
         title: `Connection '${c.name}' has no password or other sign-in details`,
         detail:
           c.auth === "unknown"
-            ? 'No password, key, token or single sign-on setting is saved for it, so every connection attempt will fail ("Snowflake connection has no credentials"). This happens when a password could not be saved to the system credential store. Re-add the connection, or switch it to key-pair authentication.'
+            ? 'No password, key, token or single sign-on setting is saved for it, so every connection attempt will fail. This happens when a password could not be saved to the system credential store. Re-add the connection, or switch it to key-pair authentication.'
             : "It uses password sign-in, but no password was found in the saved connection or the system credential store, so every connection attempt will fail. Re-add the connection, or switch it to key-pair authentication.",
       })
     }
