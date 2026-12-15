@@ -1945,14 +1945,20 @@ The deterministic rules group into four families:
   on a column only the catalog lists is kept), else the columns the yml
   documents. The match ignores case and the key takes the listed spelling (`ID`
   resolves to `id`). The incremental `unique_key` and `LEFT JOIN` key checks
-  compare keys as written: a bare or quoted name is the column it names, and an
-  expression entry is compared as written (case and spacing aside), so it
-  matches only the same expression in `unique_key` and never covers a join on
-  columns. Both checks read model-level `unique` tests on a bare or quoted
-  column as well as column-level ones; a model-level `unique` test on an
-  expression is left out of both. A model-level `unique` test with a `where:`
-  filter is not used by these checks or by the missing-grain-test check, since
-  it holds only for the filtered rows.
+  compare keys as written. A bare or quoted name is the column it names (`"id"`
+  is `id`). An expression entry is compared as written: case and spacing are
+  ignored outside string literals and quoted identifiers, and kept inside them
+  (`'A'` is not `'a'`, `'a  b'` is not `'a b'`). An expression never equals a
+  column (`a-b` is not `"a-b"`), so it matches only the same expression in
+  `unique_key` and never covers a join on columns. A `unique_key` string splits
+  only on top-level commas (`date_trunc('day', started_at)` is one entry). Both
+  checks read model-level `unique` tests on a bare or quoted column as well as
+  column-level ones; a model-level `unique` test on an expression is left out
+  of both. A model-level `unique` test with a `where:` filter is not used by
+  these checks or by the missing-grain-test check, since it holds only for the
+  filtered rows. A column-level or combination test with `where:` is read as a
+  key: it is the usual SCD2 current-row key, and a join on it normally applies
+  the same filter (`and d.is_current`).
 - **Engine-dependent rules read an adapter table.** Where behavior differs by
   engine, a rule checks the project's adapter (from the manifest or `dialect`)
   instead of assuming one. Example: `int / int` (and `count(…) / count(…)`)

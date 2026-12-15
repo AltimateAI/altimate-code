@@ -69,7 +69,7 @@ import {
 import { listKey, listLabel, listMirrorsModel, type ConsumerColumnList, type ConsumerListLoad } from "./consumer-lists"
 import { detectUnitTestFixtures } from "./unit-tests"
 import { detectTestAdequacy, detectThresholdLoosening, testKeys } from "./test-adequacy"
-import { incrementalFindings, inlineConfig, snapshotFindings, snapshotYmlFindings } from "./incremental-semantics"
+import { incrementalFindings, inlineConfig, snapshotFindings, snapshotYmlFindings, topLevelSplit } from "./incremental-semantics"
 import {
   type AiContextFile,
   type AiLaneStatus,
@@ -2146,7 +2146,7 @@ async function joinKeyUniquenessLane(ctx: ModelContext, runner: ReviewRunner): P
     // Joined rows aggregated back to the left side's grain: the fan-out is the intent.
     if (t.aggregated || before.some((b) => sameJoin(b, t))) continue
     const keys = declaredKeys(await runner.declaredUniqueKeys(t.model, { comparable: true }))
-    if (!keys.length || keys.some((k) => k.entries.every((c) => t.keys.includes(c)))) continue
+    if (!keys.length || keys.some((k) => k.entries.every((e) => e.kind === "column" && t.keys.includes(e.text)))) continue
     const declared = keys.map((k) => k.shown)
     out.push(
       makeFinding({
@@ -2169,17 +2169,46 @@ async function joinKeyUniquenessLane(ctx: ModelContext, runner: ReviewRunner): P
   return out
 }
 
+/** A key entry as compared: a plain or quoted column name, or a SQL expression. */
+interface KeyEntry {
+  kind: "column" | "expression"
+  text: string
+}
+
 /** A declared uniqueness key: `shown` is each entry as printed, `entries` as compared. */
 interface DeclaredKey {
   shown: string[]
-  entries: string[]
+  entries: KeyEntry[]
 }
 
-/** A key entry as compared: a plain or quoted column name unquoted, an expression as
- *  written (whitespace collapsed); both lowercased. */
-function keyEntry(entry: string): string {
-  return (plainColumnName(entry) ?? entry.trim().replace(/\s+/g, " ")).toLowerCase()
+/** A key entry as compared: a plain or quoted column name unquoted and lowercased; an
+ *  expression as written, lowercased and with whitespace collapsed outside string
+ *  literals and quoted identifiers (`'a  b'`, `'A'`, `"Name"` stay as written). */
+function keyEntry(entry: string): KeyEntry {
+  const column = plainColumnName(entry)
+  if (column !== undefined) return { kind: "column", text: column.toLowerCase() }
+  let text = ""
+  const s = entry.trim()
+  for (let i = 0; i < s.length; ) {
+    const c = s[i]
+    if (c === "'" || c === '"' || c === "`") {
+      // A doubled quote inside the literal is an escaped quote, not its end.
+      let j = i + 1
+      while (j < s.length && (s[j] !== c || s[j + 1] === c)) j += s[j] === c ? 2 : 1
+      text += s.slice(i, j + 1)
+      i = j + 1
+    } else if (/\s/.test(c)) {
+      while (i < s.length && /\s/.test(s[i])) i++
+      text += " "
+    } else {
+      text += c.toLowerCase()
+      i++
+    }
+  }
+  return { kind: "expression", text }
 }
+
+const sameEntry = (a: KeyEntry, b: KeyEntry) => a.kind === b.kind && a.text === b.text
 
 /** Declared unique keys, compared as written: an expression entry never equals a column,
  *  so a key with one never matches a column merge key or covers a join on columns.
@@ -2260,38 +2289,42 @@ async function uniqueKeyMismatchLane(
   if (!configTouched && ctx.file.status !== "added" && !ownYmlChanged(model)) return []
   const cfg = await runner.modelConfig(model)
   if (cfg?.materialized !== "incremental" || !cfg.unique_key) return []
-  const uk = (Array.isArray(cfg.unique_key) ? cfg.unique_key : String(cfg.unique_key).split(","))
-    .map((c) => keyEntry(String(c)))
-    .filter(Boolean)
+  // A string key splits on top-level commas only: `date_trunc('day', started_at)` is one entry.
+  const uk = (Array.isArray(cfg.unique_key) ? cfg.unique_key : topLevelSplit(String(cfg.unique_key)))
+    .map(String)
+    .filter((c) => c.trim())
+    .map(keyEntry)
   const strategy = String(cfg.incremental_strategy ?? "").toLowerCase() || (uk.length ? capabilityFor(dialect)?.keyedDefaultStrategy : undefined)
   if (strategy !== "merge" && strategy !== "delete+insert") return []
   const keys = declaredKeys(await runner.declaredUniqueKeys(model, { comparable: true }))
   if (!uk.length || !keys.length) return []
-  const same = (k: string[]) => k.length === uk.length && k.every((c) => uk.includes(c))
+  const inUk = (e: KeyEntry) => uk.some((u) => sameEntry(u, e))
+  const same = (k: KeyEntry[]) => k.length === uk.length && k.every(inUk)
   if (keys.some((k) => same(k.entries))) return []
   // A merge key that is a declared key plus date/partition columns (`block_month`,
   // `effective_date`) is the common pruning pattern; those columns don't change which rows match.
-  const timeOnlyExtra = (k: string[]) =>
-    k.every((c) => uk.includes(c)) && uk.filter((c) => !k.includes(c)).every((c) => TIME_PARTITION_COLUMN.test(c))
+  const timeOnlyExtra = (k: KeyEntry[]) =>
+    k.every(inUk) && uk.filter((u) => !k.some((e) => sameEntry(u, e))).every((u) => TIME_PARTITION_COLUMN.test(u.text))
   if (keys.some((k) => timeOnlyExtra(k.entries))) return []
   // One hashed surrogate of a tested column set is that key in another form.
   const sql = ctx.newSql ?? ""
-  if (uk.length === 1 && keys.some((k) => hashedSurrogateOf(sql, uk[0], k.entries))) return []
+  if (uk.length === 1 && keys.some((k) => hashedSurrogateOf(sql, uk[0].text, k.entries.map((e) => e.text)))) return []
   const declared = keys.map((k) => k.shown)
   const tests = declared.map((k) => `[${ticks(k)}]`).join(", ")
+  const ukText = uk.map((e) => e.text)
   return [
     makeFinding({
       severity: "suggestion",
       category: "materialization",
       title: `${model}: incremental unique_key differs from the declared uniqueness test`,
       body:
-        `${inlineCode(model)} merges on \`unique_key\` [${ticks(uk)}], but its uniqueness test${declared.length > 1 ? "s declare" : " declares"} ${tests}. ` +
+        `${inlineCode(model)} merges on \`unique_key\` [${ticks(ukText)}], but its uniqueness test${declared.length > 1 ? "s declare" : " declares"} ${tests}. ` +
         `If the merge key is right the test fails as soon as two rows share the test key; if the test is right the merge collapses or duplicates rows. Check they describe the same grain.`,
       file: ctx.file.path,
       model,
       confidence: "medium",
       // Not engine evidence: the comparison is advice and never counts toward the verdict.
-      evidence: { tool: "dbt-project-rules", result: { rule: "unique-key-test-mismatch", unique_key: uk, declared, strategy } },
+      evidence: { tool: "dbt-project-rules", result: { rule: "unique-key-test-mismatch", unique_key: ukText, declared, strategy } },
       ruleKey: "materialization:unique-key-test-mismatch",
       rule: "dbt.manifest:unique-key-differs-from-test",
     }),

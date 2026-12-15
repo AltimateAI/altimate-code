@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test"
-import { writeFileSync } from "node:fs"
+import { mkdirSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import { createDispatcherRunner, isParseFailure } from "../../src/altimate/review/runner"
 import { Dispatcher } from "../../src/altimate/native"
@@ -857,7 +857,8 @@ describe("uniqueness-test keys that reach the engine as primary keys (real engin
 
   test("a uniqueness key with an expression entry never covers a LEFT JOIN on columns", async () => {
     await using tmp = await tmpdir()
-    expect(await rulesOf(joinedOn(tmp.path, combo("dim", ["id", "md5(email)"])), "models/fct.sql", joinSql("name"))).toContain(JOIN_KEY)
+    // `md5(email)` is what keeps the key unique: `id` alone may repeat.
+    expect(await rulesOf(joinedOn(tmp.path, combo("dim", ["id", "md5(email)"])), "models/fct.sql", joinSql("id"))).toContain(JOIN_KEY)
     // `unique` skips NULLs, so `nullif(email, '')` leaves blank emails free to repeat.
     const nullif = { ...uniqueTest("dim", { name: "unique", kwargs: { column_name: "nullif(email, '')" } }), column_name: "nullif(email, '')" }
     expect(await rulesOf(joinedOn(tmp.path, nullif), "models/fct.sql", joinSql("email"))).toContain(JOIN_KEY)
@@ -873,6 +874,76 @@ describe("uniqueness-test keys that reach the engine as primary keys (real engin
       "test.d.scd": combo("dim", ["id", "code"]),
     })
     expect(await rulesOf(manifestPath, "models/fct.sql", joinSql("id"))).toContain(JOIN_KEY)
+  })
+
+  // A column-level test: dbt sets the node's `column_name`.
+  const columnUnique = (owner: string, column_name: string, extra: Record<string, unknown> = {}) => ({
+    ...uniqueTest(owner, { name: "unique", kwargs: { column_name } }),
+    column_name,
+    ...extra,
+  })
+  const CURRENT = { config: { where: "is_current" } }
+
+  // A filtered test is the usual SCD2 current-row key, joined with the same filter.
+  test("a column-level `unique` with a `where:` filter is a key for the LEFT JOIN check, as on main", async () => {
+    await using tmp = await tmpdir()
+    const filtered = joinedOn(tmp.path, columnUnique("dim", "id", CURRENT))
+    const current = "select f.id, d.name\nfrom {{ ref('events') }} as f\nleft join {{ ref('dim') }} as d on d.id = f.id and d.is_current"
+    expect(await rulesOf(filtered, "models/fct.sql", current)).not.toContain(JOIN_KEY)
+    expect(await rulesOf(filtered, "models/fct.sql", joinSql("name"))).toContain(JOIN_KEY)
+  })
+
+  test("a `unique_combination_of_columns` with a `where:` filter is a key for the LEFT JOIN check, as on main", async () => {
+    await using tmp = await tmpdir()
+    const manifestPath = joinedOn(tmp.path, { ...combo("dim", ["id", "name"]), ...CURRENT })
+    const sql = "select f.id, d.email\nfrom {{ ref('events') }} as f\nleft join {{ ref('dim') }} as d on d.id = f.id and d.name = f.name"
+    expect(await rulesOf(manifestPath, "models/fct.sql", sql)).not.toContain(JOIN_KEY)
+  })
+
+  test("a uniqueness test with a `where:` filter is a key for the merge-key check, as on main", async () => {
+    await using tmp = await tmpdir()
+    const filtered = incremental(tmp.path, ["session_id", "user_id"], { ...combo("fct_sessions", ["session_id", "user_id"]), ...CURRENT })
+    expect(await rulesOf(filtered, "models/fct_sessions.sql", INCREMENTAL_SQL)).not.toContain(MISMATCH)
+  })
+
+  // Each manifest in its own directory: the manifest cache keys on path and mtime.
+  let manifests = 0
+  const incrementalOn = (dir: string, uniqueKey: unknown, test: Record<string, unknown>) =>
+    write(mkdirSync(path.join(dir, String(++manifests)), { recursive: true })!, {
+      "model.d.fct_sessions": model("fct_sessions", ["session_id", "started_at", "user_id"], {
+        config: { materialized: "incremental", unique_key: uniqueKey, incremental_strategy: "merge" },
+      }),
+      "test.d.u": test,
+    })
+  const mismatch = (manifestPath: string) => rulesOf(manifestPath, "models/fct_sessions.sql", INCREMENTAL_SQL)
+
+  test("a string merge key splits only on top-level commas", async () => {
+    await using tmp = await tmpdir()
+    const expr = "date_trunc('day', started_at)"
+    expect(await mismatch(incrementalOn(tmp.path, expr, columnUnique("fct_sessions", expr)))).not.toContain(MISMATCH)
+    expect(await mismatch(incrementalOn(tmp.path, "session_id, user_id", combo("fct_sessions", ["session_id", "user_id"])))).not.toContain(
+      MISMATCH,
+    )
+  })
+
+  test("string literals and quoted identifiers in an expression key are compared exactly", async () => {
+    await using tmp = await tmpdir()
+    const differs = async (uk: string, tested: string) =>
+      (await mismatch(incrementalOn(tmp.path, ["session_id", uk], combo("fct_sessions", ["session_id", tested])))).includes(MISMATCH)
+    expect(await differs("coalesce(user_id, 'a b')", "coalesce(user_id, 'a  b')")).toBe(true)
+    expect(await differs("iff(status = 'a', 1, 0)", "iff(status = 'A', 1, 0)")).toBe(true)
+    expect(await differs('lower("name")', 'lower("Name")')).toBe(true)
+    // Case and spacing outside them are ignored.
+    expect(await differs("COALESCE(user_id,  'a b')", "coalesce(user_id, 'a b')")).toBe(false)
+  })
+
+  test("an expression entry never equals a quoted column with the same text", async () => {
+    await using tmp = await tmpdir()
+    // `a-b` subtracts two columns; `"a-b"` is one column.
+    expect(await mismatch(incrementalOn(tmp.path, ["session_id", "a-b"], combo("fct_sessions", ["session_id", '"a-b"'])))).toContain(MISMATCH)
+    expect(await mismatch(incrementalOn(tmp.path, ["session_id", '"a-b"'], combo("fct_sessions", ["session_id", '"a-b"'])))).not.toContain(
+      MISMATCH,
+    )
   })
 
   test("a plain key on a column the model does not document is not passed to the engine", async () => {
