@@ -9,7 +9,7 @@
  * silently degrades multiple downstream tools.
  */
 
-import { describe, test, expect, beforeEach, afterEach } from "bun:test"
+import { describe, test, expect, beforeEach, afterEach, spyOn } from "bun:test"
 import * as fs from "fs"
 import * as path from "path"
 import * as os from "os"
@@ -385,6 +385,39 @@ describe("loadRawManifest", () => {
   test("a path that runs through a file is a missing manifest, not an error", async () => {
     fs.writeFileSync(path.join(tmpDir, "target"), "")
     expect(await loadSettledManifest(path.join(tmpDir, "target", "manifest.json"))).toBeNull()
+  })
+
+  test.each(["ENOENT", "EBUSY", "EPERM"])("a read that throws %s is retried and then succeeds", async (code) => {
+    const manifestPath = path.join(tmpDir, `retry-${code}.json`)
+    fs.writeFileSync(manifestPath, '{"v": 11}')
+    const realRead = fs.readFileSync
+    let reads = 0
+    const spy = spyOn(fs, "readFileSync").mockImplementation(((...args: any[]) => {
+      if (++reads <= 2) throw Object.assign(new Error(`${code}: induced`), { code })
+      return (realRead as any)(...args)
+    }) as any)
+    try {
+      expect(await loadSettledManifest(manifestPath)).toEqual({ v: 11 })
+      expect(reads).toBe(3)
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  test("a non-transient read error propagates at once without retries", async () => {
+    const manifestPath = path.join(tmpDir, "denied.json")
+    fs.writeFileSync(manifestPath, '{"v": 12}')
+    let reads = 0
+    const spy = spyOn(fs, "readFileSync").mockImplementation((() => {
+      reads++
+      throw Object.assign(new Error("EACCES: induced"), { code: "EACCES" })
+    }) as any)
+    try {
+      await expect(loadSettledManifest(manifestPath)).rejects.toThrow(/EACCES/)
+      expect(reads).toBe(1)
+    } finally {
+      spy.mockRestore()
+    }
   })
 
   test("a missing manifest is null without waiting", async () => {

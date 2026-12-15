@@ -577,8 +577,44 @@ describe("dbt_map_relations tool", () => {
     await inTempProject(null, async () => {
       const result = await run({ sql: "select * from t" })
       expect(result.metadata.success).toBe(false)
+      expect(result.metadata.reason).toBe("no_dbt_project")
       expect(result.output).toBe("No dbt project found here. Run from a dbt project or pass manifest_path.")
     })
+  })
+
+  test("a manifest that is still being written returns manifest_busy", async () => {
+    const path = manifestPath()
+    let text = '{"nodes": {"a": "unterminated'
+    writeFileSync(path, text)
+    const writer = setInterval(() => writeFileSync(path, (text += "x")), 40)
+    try {
+      const result = await run({ sql: "select * from payments", manifest_path: path })
+      expect(result.metadata.success).toBe(false)
+      expect(result.metadata.reason).toBe("manifest_busy")
+    } finally {
+      clearInterval(writer)
+    }
+  })
+
+  test("a damaged manifest that never changes fails with no reason", async () => {
+    const path = manifestPath()
+    writeFileSync(path, '{"nodes": {"a": "unterminated')
+    const result = await run({ sql: "select * from payments", manifest_path: path })
+    expect(result.metadata.success).toBe(false)
+    expect(result.metadata.reason).toBeUndefined()
+  })
+
+  test("a call cancelled while it waits for the manifest rejects with an abort", async () => {
+    const path = manifestPath()
+    writeFileSync(path, '{"nodes": {"a": "unterminated')
+    const call = new AbortController()
+    const timer = setTimeout(() => call.abort(), 30)
+    const tool = await initTool(DbtMapRelationsTool)
+    try {
+      await expect(tool.execute({ sql: "select * from payments", manifest_path: path }, { ...ctx, abort: call.signal })).rejects.toThrow(/abort/i)
+    } finally {
+      clearTimeout(timer)
+    }
   })
 
   test("with the real parser, a table a CTE shares its name with and a dot spaced out are both mapped", async () => {
