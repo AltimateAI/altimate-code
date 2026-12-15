@@ -198,6 +198,45 @@ describe("McpOAuthProvider.tokens refreshes an expiring token under a lock", () 
     expect((await run(store.get(name)))?.tokens?.refreshToken).toBe("r0")
   })
 
+  test("a token server that never answers gives the stored tokens after the deadline and frees the lock", async () => {
+    const fake = fakeServer({ beforeReply: () => new Promise<void>(() => {}) })
+    servers.push(fake)
+    const name = await seed(fake.mcpUrl, expired())
+    const before = McpOAuthProvider.refreshDeadlineMs
+    McpOAuthProvider.refreshDeadlineMs = 300
+    try {
+      const started = Date.now()
+      const outcome = await Promise.race([
+        provider(name, fake.mcpUrl).tokens(),
+        Bun.sleep(5_000).then(() => "still waiting" as const),
+      ])
+      expect(outcome).not.toBe("still waiting")
+      expect((outcome as { access_token?: string } | undefined)?.access_token).toBe("a0")
+      expect(Date.now() - started).toBeLessThan(5_000)
+      expect(fake.state.refreshCalls).toBe(1)
+      const free = await Promise.race([
+        run(store.withRefreshLock(name, async () => "free" as const)),
+        Bun.sleep(5_000).then(() => "held" as const),
+      ])
+      expect(free).toBe("free")
+      expect((await run(store.get(name)))?.tokens?.refreshToken).toBe("r0")
+    } finally {
+      McpOAuthProvider.refreshDeadlineMs = before
+    }
+  })
+
+  test("a token with a zero expiresAt is treated as having no expiry and is not refreshed", async () => {
+    const fake = fakeServer()
+    servers.push(fake)
+    const name = await seed(fake.mcpUrl, { accessToken: "a0", refreshToken: "r0", expiresAt: 0 })
+    const { auth, locks } = counted()
+    const tokens = await provider(name, fake.mcpUrl, auth).tokens()
+    expect(tokens?.access_token).toBe("a0")
+    expect(tokens?.expires_in).toBeUndefined()
+    expect(locks.count).toBe(0)
+    expect(fake.state.refreshCalls + fake.state.discoveryCalls).toBe(0)
+  })
+
   test("concurrent calls on one provider share one refresh and one lock", async () => {
     const fake = fakeServer({ delayMs: 100 })
     servers.push(fake)
@@ -220,6 +259,34 @@ describe("clearing tokens never clears tokens saved after the caller read", () =
     await run(store.updateTokens(name, { accessToken: "a1", refreshToken: "r1" }, url))
     await p.invalidateCredentials("tokens")
     expect((await run(store.get(name)))?.tokens?.accessToken).toBe("a1")
+  })
+
+  test("invalidateCredentials('tokens') keeps the same token strings saved with another scope", async () => {
+    const url = "https://mcp.example.test/mcp"
+    const expiresAt = Date.now() / 1000 + 600
+    const name = await seed(url, { accessToken: "a0", refreshToken: "r0", expiresAt, scope: "read" })
+    const p = provider(name, url)
+    await p.tokens()
+    await run(store.updateTokens(name, { accessToken: "a0", refreshToken: "r0", expiresAt, scope: "read write" }, url))
+    await p.invalidateCredentials("tokens")
+    expect((await run(store.get(name)))?.tokens?.scope).toBe("read write")
+  })
+
+  test("invalidateCredentials('tokens') keeps the same token strings saved with another expiry", async () => {
+    const url = "https://mcp.example.test/mcp"
+    const expiresAt = Date.now() / 1000 + 600
+    const name = await seed(url, { accessToken: "a0", refreshToken: "r0", expiresAt, scope: "read" })
+    const p = provider(name, url)
+    await p.tokens()
+    await run(
+      store.updateTokens(
+        name,
+        { accessToken: "a0", refreshToken: "r0", expiresAt: expiresAt + 900, scope: "read" },
+        url,
+      ),
+    )
+    await p.invalidateCredentials("tokens")
+    expect((await run(store.get(name)))?.tokens?.expiresAt).toBe(expiresAt + 900)
   })
 
   test("invalidateCredentials('tokens') clears the tokens this provider handed out", async () => {
@@ -271,6 +338,11 @@ describe("refresh across processes", () => {
       XDG_STATE_HOME: path.join(dir, "state"),
       XDG_CACHE_HOME: path.join(dir, "cache"),
       XDG_CONFIG_HOME: path.join(dir, "config"),
+      // The overrides the test preload sets, or global.ts honours, so an inherited one cannot send
+      // the auth file or its locks outside this folder
+      OPENCODE_TEST_HOME: path.join(dir, "home"),
+      OPENCODE_TEST_STATE_HOME: path.join(dir, "state", "altimate-code"),
+      OPENCODE_TEST_MANAGED_CONFIG_DIR: path.join(dir, "managed"),
     }
     const cwd = path.join(import.meta.dir, "../..")
     const spawn = (...args: string[]) =>
@@ -322,5 +394,7 @@ describe("refresh across processes", () => {
     expect(results).toEqual([{ access: "a1" }, { access: "a1" }])
     const [stored] = await finish(spawn("read", fake.mcpUrl))
     expect(JSON.parse(stored).refreshToken).toBe("r1")
+    // The refresh lock was taken inside this folder
+    expect(await fs.readdir(path.join(dir, "state", "altimate-code", "locks"))).toBeDefined()
   }, 60_000)
 })

@@ -120,6 +120,11 @@ export class McpOAuthProvider implements OAuthClientProvider {
   // process, before the request goes out. A server that rotates refresh tokens and revokes the
   // whole family when one is reused would otherwise sign out two processes that refresh at once.
   private refreshing?: Promise<OAuthTokens | undefined>
+  /**
+   * Milliseconds the network calls of one locked refresh may take in all. The lock is held for
+   * them, and must be released well within the lock's 60-second stale time.
+   */
+  static refreshDeadlineMs = 30_000
   /** The stored tokens this provider last handed out; see `invalidateCredentials`. */
   private lastSeen?: McpAuth.Tokens
 
@@ -152,16 +157,18 @@ export class McpOAuthProvider implements OAuthClientProvider {
   /**
    * Refreshes `read` holding the refresh lock. Another process that refreshed while this one waited
    * is seen on the re-read, and its tokens are used without a request. A refused refresh token is
-   * cleared only while it is still the stored one. Any other failure leaves the stored tokens as
-   * they are, for the SDK to handle on the 401.
+   * cleared only while it is still the stored one. Any other failure, the deadline included,
+   * leaves the stored tokens as they are, for the SDK to handle on the 401.
    */
   private async refreshLocked(read: McpAuth.Tokens): Promise<OAuthTokens | undefined> {
     const refresh = async () => {
       const current = await this.stored()
       const used = current?.refreshToken
       if (!current || !used || used !== read.refreshToken || !needsRefresh(current)) return current
+      const signal = AbortSignal.timeout(McpOAuthProvider.refreshDeadlineMs)
+      const fetchFn = (url: string | URL, init?: RequestInit) => fetch(url, { ...init, signal })
       try {
-        const discovery = this.discovery ?? (await discoverOAuthServerInfo(this.serverUrl))
+        const discovery = this.discovery ?? (await discoverOAuthServerInfo(this.serverUrl, { fetchFn }))
         this.discovery = discovery
         const clientInformation = await this.clientInformation()
         if (!clientInformation) return current
@@ -170,6 +177,7 @@ export class McpOAuthProvider implements OAuthClientProvider {
           clientInformation,
           refreshToken: used,
           resource: await selectResourceURL(this.serverUrl, this, discovery.resourceMetadata),
+          fetchFn,
         })
         await this.saveTokens(fresh)
       } catch (error) {
@@ -272,7 +280,9 @@ export class McpOAuthProvider implements OAuthClientProvider {
             (tokens) =>
               seen !== undefined &&
               tokens.accessToken === seen.accessToken &&
-              tokens.refreshToken === seen.refreshToken,
+              tokens.refreshToken === seen.refreshToken &&
+              tokens.expiresAt === seen.expiresAt &&
+              tokens.scope === seen.scope,
           ),
         )
         break
@@ -286,9 +296,9 @@ const OFFLINE_ACCESS = "offline_access"
 /** Seconds before expiry at which `tokens` refreshes instead of handing out the access token. */
 const REFRESH_SKEW_SECONDS = 60
 
-/** Whether stored tokens can be refreshed and expire within `REFRESH_SKEW_SECONDS`. */
+/** Whether stored tokens can be refreshed and expire within `REFRESH_SKEW_SECONDS`; a falsy `expiresAt` is unknown. */
 function needsRefresh(tokens: McpAuth.Tokens): boolean {
-  if (!tokens.refreshToken || tokens.expiresAt === undefined) return false
+  if (!tokens.refreshToken || !tokens.expiresAt) return false
   return tokens.expiresAt - Date.now() / 1000 < REFRESH_SKEW_SECONDS
 }
 
