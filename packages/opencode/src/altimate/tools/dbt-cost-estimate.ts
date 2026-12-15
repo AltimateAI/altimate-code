@@ -212,9 +212,9 @@ export const DbtCostEstimateTool = Tool.define("dbt_cost_estimate", {
     if (args.model && args.sql) return failure("ambiguous input", "Pass a model name or SQL, not both.")
     const access = await dbtAdapterFor(ctx)
     if (!access.adapter) return failure("not available", `No estimate: ${access.reason}.`, {
-        refusal: access.refusal,
-        ...(access.refusal === "no_project" ? { reason: "no_dbt_project" } : {}),
-      })
+      refusal: access.refusal,
+      ...(access.refusal === "no_project" ? { reason: "no_dbt_project" } : {}),
+    })
     const adapter = access.adapter
     const type: string | undefined = adapter.getAdapterType?.()
     // Every dbt integration refuses the dry run off BigQuery, so nothing is compiled for any other warehouse.

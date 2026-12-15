@@ -5,6 +5,7 @@
  */
 
 import * as fs from "fs"
+import { setTimeout as delay } from "timers/promises"
 import type { ModelColumn } from "../types"
 
 /**
@@ -21,41 +22,6 @@ import type { ModelColumn } from "../types"
  */
 let _manifestCache: { path: string; mtimeMs: number; data: any } | null = null
 
-/** Raised when the manifest is still being written (its JSON stays unparseable across retries). */
-export class ManifestBusyError extends Error {
-  constructor(manifestPath: string) {
-    super(
-      `The manifest at ${manifestPath} could not be parsed and may still be written by dbt. Wait for the dbt command to finish, then retry.`,
-    )
-    this.name = "ManifestBusyError"
-  }
-}
-
-const MANIFEST_RETRY_ATTEMPTS = 3
-const MANIFEST_RETRY_DELAY_MS = 200
-
-function sleepSync(ms: number) {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
-}
-
-/** Parse the manifest file; on a JSON syntax error (dbt mid-write) wait for size+mtime to settle and retry. */
-function readManifestJson(resolved: string): any {
-  for (let attempt = 0; attempt < MANIFEST_RETRY_ATTEMPTS; attempt++) {
-    const before = fs.statSync(resolved)
-    try {
-      return JSON.parse(fs.readFileSync(resolved, "utf-8"))
-    } catch (e) {
-      if (!(e instanceof SyntaxError)) throw e
-    }
-    if (attempt === MANIFEST_RETRY_ATTEMPTS - 1) break
-    sleepSync(MANIFEST_RETRY_DELAY_MS)
-    // A file that changed while waiting is still being written; give it one more interval to settle.
-    const after = fs.statSync(resolved)
-    if (after.size !== before.size || after.mtimeMs !== before.mtimeMs) sleepSync(MANIFEST_RETRY_DELAY_MS)
-  }
-  throw new ManifestBusyError(resolved)
-}
-
 export function loadRawManifest(manifestPath: string): any | null {
   if (!fs.existsSync(manifestPath)) return null
   const resolved = fs.realpathSync(manifestPath)
@@ -65,12 +31,51 @@ export function loadRawManifest(manifestPath: string): any | null {
     return _manifestCache.data
   }
 
-  const parsed = readManifestJson(resolved)
+  const raw = fs.readFileSync(resolved, "utf-8")
+  const parsed = JSON.parse(raw)
   if (typeof parsed !== "object" || parsed === null) {
     throw new Error("Manifest is not a JSON object")
   }
   _manifestCache = { path: resolved, mtimeMs, data: parsed }
   return parsed
+}
+
+/** Raised when the manifest kept changing, or vanished, while it was read: dbt is still writing it. */
+export class ManifestBusyError extends Error {
+  constructor(manifestPath: string) {
+    super(`The manifest at ${manifestPath} is still being written by dbt. Wait for the dbt command to finish, then retry.`)
+    this.name = "ManifestBusyError"
+  }
+}
+
+const MANIFEST_READ_ATTEMPTS = 4
+const MANIFEST_RETRY_DELAY_MS = 200
+
+const manifestStamp = (manifestPath: string) => {
+  const stat = fs.statSync(manifestPath, { throwIfNoEntry: false })
+  return stat && `${stat.size}:${stat.mtimeMs}`
+}
+
+/**
+ * `loadRawManifest` for tools that run beside dbt, which writes the manifest in place: a read that fails on
+ * half-written JSON, or on a file being replaced, is tried again for up to 600 ms without blocking the process.
+ * A file that never changed meanwhile is damaged, not busy, and its own error is thrown.
+ */
+export async function loadSettledManifest(manifestPath: string, signal?: AbortSignal): Promise<any | null> {
+  const first = manifestStamp(manifestPath)
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return loadRawManifest(manifestPath)
+    } catch (e) {
+      const transient = e instanceof SyntaxError || ["ENOENT", "EBUSY", "EPERM"].includes((e as NodeJS.ErrnoException)?.code ?? "")
+      if (!transient) throw e
+      if (attempt === MANIFEST_READ_ATTEMPTS) {
+        if (manifestStamp(manifestPath) !== first) throw new ManifestBusyError(manifestPath)
+        throw e
+      }
+    }
+    await delay(MANIFEST_RETRY_DELAY_MS, undefined, { signal })
+  }
 }
 
 /**

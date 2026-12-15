@@ -868,9 +868,25 @@ describe("manual-install hints are copy-pasteable", () => {
       },
     })
     expect(calls).toHaveLength(1)
-    expect(calls[0]).toContain("snowflake-sdk")
+    expect(calls[0]).toEqual(["add", "--trust", ...DRIVER_PACKAGES.snowflake])
     // The runtime reported success, so the install proceeds to confirming the package resolves.
     expect(result.error ?? "").not.toContain("npm is not available")
+  })
+
+  test("a runtime install that fails reports bun's own output, not a missing npm", async () => {
+    process.env["ALTIMATE_DRIVER_DIR"] = path.join(tmpRoot, "Failing Runtime Drivers")
+    const result = await installOptionalDriver("snowflake", {
+      force: true,
+      runNpm: async () => ({ code: 127, output: "npm: command not found" }),
+      runRuntime: async () => ({ code: 1, output: "registry unreachable" }),
+    })
+    expect(result.error).toContain("bun add failed (exit 1)")
+    expect(result.error).toContain("registry unreachable")
+  })
+
+  test("the runtime installer runs this process's executable as bun", async () => {
+    const result = await _testing.runRuntimeInstall(["--version"], tmpRoot, 60_000)
+    expect(result).toEqual({ code: 0, output: process.versions.bun! })
   })
 
   test("the manual instruction is given when the runtime cannot install either", async () => {
@@ -1309,6 +1325,20 @@ describe("runNpm when npm is missing on Windows", () => {
     child.emit("close", options.code)
     return { ...(await result), lookups }
   }
+
+  test("a program run in place of npm keeps its own exit code when npm is not on PATH", async () => {
+    const child = fakeChild()
+    const result = _testing.runNpm(["add", "mssql"], tmpRoot, 60_000, {
+      spawnProcess: (() => child as any) as typeof spawn,
+      platform: "win32",
+      npmOnPath: () => false,
+      command: "bun",
+    })
+    child.stderr.write("registry unreachable")
+    await new Promise((resolve) => setImmediate(resolve))
+    child.emit("close", 1)
+    expect(await result).toEqual({ code: 1, output: "registry unreachable" })
+  })
 
   test("cmd.exe's exit 1 with npm not on PATH is reported as a missing npm (127)", async () => {
     const result = await run({ platform: "win32", npmOnPath: false, stderr: NOT_RECOGNIZED, code: 1 })

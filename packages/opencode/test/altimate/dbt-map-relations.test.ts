@@ -5,7 +5,7 @@
  * qualified names: it keeps only the last name part (quotes removed, case kept) and merges tables
  * that share it, so the matching rules read the qualifiers back from the SQL text.
  */
-import { describe, test, expect, afterEach, beforeAll } from "bun:test"
+import { describe, test, expect, afterEach, beforeAll, spyOn } from "bun:test"
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "fs"
 import { tmpdir } from "os"
 import { join } from "path"
@@ -465,6 +465,39 @@ describe("dbt_map_relations tool", () => {
     expect(result.metadata.partial).toBe(true)
     expect((result.metadata.mappings as { raw: string }[]).map((r) => r.raw)).toEqual(["calendar_days", "events"])
     expect(result.output).toContain("could not be fully parsed")
+  })
+
+  test("tables the fallback scan finds are still matched to the manifest", async () => {
+    const sql = "select * from ( FROM payments |> WHERE amount > 0 )"
+    const result = await run({ sql, dialect: "bigquery", manifest_path: manifestPath() })
+    expect(result.metadata.partial).toBe(true)
+    const [row] = result.metadata.mappings as { raw: string; match: string; candidates: unknown[] }[]
+    expect(row.raw).toBe("payments")
+    expect(row.match).not.toBe("none")
+    expect(row.candidates.length).toBeGreaterThan(0)
+  })
+
+  test("SQL the parser rejects whose only reference is a CTE still fails", async () => {
+    const sql = "with c as (select 1 as day) select * from ( FROM c |> SELECT day )"
+    const result = await run({ sql, dialect: "bigquery", manifest_path: manifestPath() })
+    expect(result.metadata.success).toBe(false)
+    expect(result.metadata.error).toContain("Could not read the tables of the SQL")
+  })
+
+  test("an engine error that is not a parse failure is reported, not scanned around", async () => {
+    const call = spyOn(Dispatcher, "call").mockResolvedValue({ success: false, data: {}, error: "JSON Parse error: Unexpected token" } as any)
+    try {
+      const result = await run({ sql: "select * from payments", manifest_path: manifestPath() })
+      expect(result.metadata.success).toBe(false)
+      expect(result.metadata.error).toContain("JSON Parse error")
+    } finally {
+      call.mockRestore()
+    }
+  })
+
+  test("a missing manifest carries its reason", async () => {
+    const result = await run({ sql: "select 1", manifest_path: manifestPath() + ".absent" })
+    expect(result.metadata.reason).toBe("no_manifest")
   })
 
   test("fully parsed SQL is not marked partial", async () => {

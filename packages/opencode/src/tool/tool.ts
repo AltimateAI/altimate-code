@@ -293,7 +293,8 @@ function altimateTrackSuccess(
   }
 }
 
-/** `metadata.reason` values for a tool that could not run because something it needs is absent: not a failure of the tool. */
+/** `metadata.reason` values for a tool that could not run because something it needs is absent.
+ * Only telemetry reads them as a skip: the caller still gets an error result, since what it asked for was not answered. */
 export const TOOL_PRECONDITION_REASONS: ReadonlySet<string> = new Set([
   "not_compiled",
   "not_in_manifest",

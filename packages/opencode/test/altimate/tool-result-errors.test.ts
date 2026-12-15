@@ -67,7 +67,9 @@ describe("tool result failures", () => {
           events.push(event)
         }),
       )
-      await execute("dbt_docs_coverage", "needs a compile", { success: false, reason, error: "needs a compile" })
+      const result = await execute("dbt_docs_coverage", "needs a compile", { success: false, reason, error: "needs a compile" })
+      // Only telemetry skips it: the caller still learns that its question was not answered.
+      expect(result.status).toBe("error")
       expect(events.find((event) => event.type === "tool_call")).toMatchObject({ status: "skipped" })
       expect(events.some((event) => event.type === "core_failure")).toBe(false)
     },

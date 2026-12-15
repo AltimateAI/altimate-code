@@ -258,10 +258,25 @@ describe("dbt_docs_coverage tool", () => {
 
   test("a manifest that is still being written returns manifest_busy", async () => {
     const path = join(dir, "manifest.json")
+    let text = '{"nodes": {"model.shop.orders": {"name": "ord'
+    writeFileSync(path, text)
+    const writer = setInterval(() => writeFileSync(path, (text += "x")), 40)
+    try {
+      const tool = await initTool(DbtDocsCoverageTool)
+      const r = await tool.execute({ model: "orders", manifest_path: path }, ctx as any)
+      expect(r.metadata.success).toBe(false)
+      expect(r.metadata.reason).toBe("manifest_busy")
+    } finally {
+      clearInterval(writer)
+    }
+  })
+
+  test("a damaged manifest is an error with no precondition reason", async () => {
+    const path = join(dir, "manifest.json")
     writeFileSync(path, '{"nodes": {"model.shop.orders": {"name": "ord')
     const tool = await initTool(DbtDocsCoverageTool)
     const r = await tool.execute({ model: "orders", manifest_path: path }, ctx as any)
     expect(r.metadata.success).toBe(false)
-    expect(r.metadata.reason).toBe("manifest_busy")
+    expect(r.metadata.reason).toBeUndefined()
   })
 })

@@ -17,6 +17,8 @@ import { loadOptionalDriver, loadOptionalPackage } from "./resolve"
 const tokenCache = new Map<string, { token: string; expiresAt: number }>()
 const TOKEN_REFRESH_MARGIN_MS = 5 * 60 * 1000 // refresh 5 minutes before expiry
 const TOKEN_FALLBACK_TTL_MS = 50 * 60 * 1000 // used when JWT has no exp claim
+// Azure AD codes for a sign-in that expired or was revoked.
+const EXPIRED_SIGN_IN = /\b(AADSTS70043|AADSTS50173|AADSTS700082)\b/i
 
 /**
  * Parse the `exp` claim from a JWT access token (milliseconds since epoch).
@@ -155,6 +157,7 @@ export async function connect(config: ConnectionConfig): Promise<Connector> {
           let token: string | undefined
           let expiresAt: number | undefined
           let azureIdentityError: unknown = null
+          let signInExpired = false
           let azCliStderr = ""
 
           try {
@@ -227,7 +230,9 @@ export async function connect(config: ConnectionConfig): Promise<Connector> {
             } catch (err: any) {
               // Capture stderr so the final error message can hint at the root cause
               // (e.g. "Please run 'az login'", "subscription not found").
-              azCliStderr = String(err?.stderr ?? err?.message ?? "").slice(0, 200).trim()
+              const stderr = String(err?.stderr ?? err?.message ?? "")
+              signInExpired = EXPIRED_SIGN_IN.test(stderr) || /\b(invalid_grant|token_expired)\b/i.test(stderr)
+              azCliStderr = stderr.slice(0, 200).trim()
             }
           }
 
@@ -237,7 +242,7 @@ export async function connect(config: ConnectionConfig): Promise<Connector> {
             if (azCliStderr) hints.push(`az CLI: ${azCliStderr}`)
             const detail = hints.length > 0 ? ` (${hints.join("; ")})` : ""
             // An expired or revoked sign-in is fixed by signing in again; installing @azure/identity would not help.
-            if (/AADSTS70043|AADSTS50173|AADSTS700082|invalid_grant|token_expired/i.test(detail)) {
+            if (signInExpired || EXPIRED_SIGN_IN.test(String(azureIdentityError ?? ""))) {
               throw new Error(
                 `Azure AD token acquisition failed${detail}. The Azure sign-in has expired; run \`az login\` to sign in again.`,
               )

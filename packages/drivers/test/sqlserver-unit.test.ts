@@ -816,5 +816,16 @@ describe("SQL Server driver unit tests", () => {
         expect((error as Error).message).not.toContain("npm install @azure/identity")
       },
     )
+
+    test("an expiry code past the part of the az output that is shown is still recognised", async () => {
+      azureIdentityState.throwOnGetToken = true
+      cliState.throwError = { stderr: `ERROR: ${"x".repeat(300)} AADSTS70043: expired`, message: "failed" }
+      resetMocks()
+      const c = await connect({
+        host: "h.database.windows.net", database: "d",
+        authentication: "azure-active-directory-default",
+      })
+      await expect(c.connect()).rejects.toThrow("sign-in has expired")
+    })
   })
 })

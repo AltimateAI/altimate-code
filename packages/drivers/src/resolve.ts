@@ -803,7 +803,7 @@ export interface InstallOptions {
   /** Rebuild even when the package resolves — the caller knows it does not load. */
   force?: boolean
   runNpm?: NpmRunner
-  /** Installs with the runtime the process runs on when npm is missing; used only when `runNpm` is not given. */
+  /** Installs with the runtime the process runs on when npm is missing. With an injected `runNpm`, used only when given too. */
   runRuntime?: NpmRunner
 }
 
@@ -1106,7 +1106,7 @@ function runNpm(
       // language, so on Windows look npm up the way cmd.exe does instead.
       const platform = options.platform ?? process.platform
       const npmOnPath = options.npmOnPath ?? ((dir: string) => findOnWindowsPath("npm", dir) !== undefined)
-      if (code !== 0 && platform === "win32" && !npmOnPath(cwd)) {
+      if (code !== 0 && !options.command && platform === "win32" && !npmOnPath(cwd)) {
         finish(127)
         return
       }
@@ -1121,8 +1121,7 @@ function runNpm(
  */
 const runRuntimeInstall: NpmRunner = (args, cwd, timeoutMs) => {
   if (!process.versions.bun) return Promise.resolve({ code: 127, output: "not running on bun" })
-  const packages = args.filter((a) => !a.startsWith("-") && a !== "install")
-  return runNpm(["add", ...packages], cwd, timeoutMs, {
+  return runNpm(args, cwd, timeoutMs, {
     command: process.execPath,
     env: { ...process.env, BUN_BE_BUN: "1" },
   })
@@ -1130,6 +1129,7 @@ const runRuntimeInstall: NpmRunner = (args, cwd, timeoutMs) => {
 
 /** @internal — exported only for focused lifecycle and queue unit tests. */
 export const _testing = {
+  runRuntimeInstall,
   killTree,
   runNpm,
   runTaskkill,
@@ -1688,13 +1688,15 @@ async function performInstall(
   if (options.force) removeInstalledPackages(dir, packages)
 
   const npm = options.runNpm ?? runNpm
-  const installArgs = npmInstallArgs(packages)
-  let { code, output } = await npm(installArgs, dir, options.timeoutMs ?? 180_000)
+  let installer = "npm"
+  let { code, output } = await npm(npmInstallArgs(packages), dir, options.timeoutMs ?? 180_000)
 
   // Without npm on PATH the runtime the CLI runs on installs the package; the manual instruction below is the last resort.
   if (code === 127 && (options.runNpm === undefined || options.runRuntime !== undefined)) {
+    installer = "bun"
+    // Bun runs a package's install script only when it is trusted; npm runs them all, and duckdb fetches its binary in one.
     ;({ code, output } = await (options.runRuntime ?? runRuntimeInstall)(
-      installArgs,
+      ["add", "--trust", ...packages],
       dir,
       options.timeoutMs ?? 180_000,
     ))
@@ -1720,7 +1722,7 @@ async function performInstall(
       dir,
       installed: false,
       alreadyPresent: false,
-      error: `npm install failed (exit ${code}) for ${packages.join(", ")}: ${output || "no output"}`,
+      error: `${installer === "npm" ? "npm install" : "bun add"} failed (exit ${code}) for ${packages.join(", ")}: ${output || "no output"}`,
     }
   }
 
@@ -1734,7 +1736,7 @@ async function performInstall(
       dir,
       installed: false,
       alreadyPresent: false,
-      error: `npm reported success but ${packages.join(", ")} is still not resolvable from ${dir}.`,
+      error: `${installer} reported success but ${packages.join(", ")} is still not resolvable from ${dir}.`,
     }
   }
 

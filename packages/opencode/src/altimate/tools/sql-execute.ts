@@ -97,7 +97,7 @@ const parameters = z
     })
     .nullish()
     .describe(
-      "Fetch SQL internally instead of copying generated SQL through the conversation; requires an explicit target warehouse. Provide exactly one of query or query_from, never both",
+      "Fetch SQL internally instead of copying generated SQL through the conversation; requires an explicit target warehouse. Exactly one of query or query_from is required unless queries is used",
     ),
   warehouse: z.string().optional().describe("Warehouse connection name"),
   limit: z

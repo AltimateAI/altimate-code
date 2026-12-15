@@ -13,10 +13,10 @@ import { describe, test, expect, beforeEach, afterEach } from "bun:test"
 import * as fs from "fs"
 import * as path from "path"
 import * as os from "os"
-import { spawn } from "child_process"
 
 import {
   loadRawManifest,
+  loadSettledManifest,
   findModel,
   getUniqueId,
   detectDialect,
@@ -307,23 +307,50 @@ describe("loadRawManifest", () => {
     expect(() => loadRawManifest(manifestPath)).toThrow()
   })
 
-  test("a manifest that stays truncated raises ManifestBusyError", () => {
+  test("a damaged manifest fails at once with the parser's own error", () => {
     const manifestPath = path.join(tmpDir, "torn.json")
     fs.writeFileSync(manifestPath, '{"nodes": {"a": "unterminated')
-    expect(() => loadRawManifest(manifestPath)).toThrow(ManifestBusyError)
+    expect(() => loadRawManifest(manifestPath)).toThrow(SyntaxError)
   })
 
-  test("a manifest completed while waiting is read on retry", () => {
+  test("a manifest completed while waiting is read on retry, without blocking the process", async () => {
     const manifestPath = path.join(tmpDir, "finishing.json")
     fs.writeFileSync(manifestPath, '{"nodes": {"a": "unterminated')
-    const writer = spawn("sh", ["-c", `sleep 0.1; printf '%s' '{"v": 7}' > '${manifestPath}'`], {
-      stdio: "ignore",
-    })
+    // This timer can only fire if the wait yields to the event loop.
+    const writer = setTimeout(() => fs.writeFileSync(manifestPath, '{"v": 7}'), 50)
     try {
-      expect(loadRawManifest(manifestPath)).toEqual({ v: 7 })
+      expect(await loadSettledManifest(manifestPath)).toEqual({ v: 7 })
     } finally {
-      writer.kill()
+      clearTimeout(writer)
     }
+  })
+
+  test("a manifest that keeps changing is busy", async () => {
+    const manifestPath = path.join(tmpDir, "busy.json")
+    let text = '{"nodes": {"a": "unterminated'
+    fs.writeFileSync(manifestPath, text)
+    const writer = setInterval(() => fs.writeFileSync(manifestPath, (text += "x")), 40)
+    try {
+      await expect(loadSettledManifest(manifestPath)).rejects.toThrow(ManifestBusyError)
+    } finally {
+      clearInterval(writer)
+    }
+  })
+
+  test("a manifest that stays truncated and never changes is damaged, not busy", async () => {
+    const manifestPath = path.join(tmpDir, "damaged.json")
+    fs.writeFileSync(manifestPath, '{"nodes": {"a": "unterminated')
+    await expect(loadSettledManifest(manifestPath)).rejects.toThrow(SyntaxError)
+  })
+
+  test("an aborted call stops waiting", async () => {
+    const manifestPath = path.join(tmpDir, "aborted.json")
+    fs.writeFileSync(manifestPath, '{"nodes": {"a": "unterminated')
+    await expect(loadSettledManifest(manifestPath, AbortSignal.abort())).rejects.toThrow(/abort/i)
+  })
+
+  test("a missing manifest is null without waiting", async () => {
+    expect(await loadSettledManifest(path.join(tmpDir, "absent.json"))).toBeNull()
   })
 
   test("throws when manifest is a primitive (not an object)", () => {

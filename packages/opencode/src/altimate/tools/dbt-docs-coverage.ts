@@ -6,7 +6,8 @@
 import z from "zod"
 import * as core from "@altimateai/altimate-core"
 import { Tool } from "../../tool/tool"
-import { loadRawManifest, findModel, detectDialect, ManifestBusyError } from "../native/dbt/helpers"
+import { loadSettledManifest, findModel, detectDialect, ManifestBusyError } from "../native/dbt/helpers"
+import { isParseFailure } from "../native/parse-failure"
 
 export interface DocsCoverage {
   model: string
@@ -34,10 +35,6 @@ export class DocsCoverageError extends Error {
     this.name = "DocsCoverageError"
   }
 }
-
-// The engine reports SQL it cannot parse as "Parse error at line N ..."; a select list it parsed but cannot
-// name (a `*`, an unnamed expression, a UNION) fails with other messages.
-const isParseError = (e: unknown) => /parse error/i.test(e instanceof Error ? e.message : String(e))
 
 const hasText = (value: unknown) => typeof value === "string" && value.trim().length > 0
 
@@ -68,7 +65,8 @@ export function docsCoverage(node: any, dialect: string | undefined): DocsCovera
     try {
       outputs = core.extractOutputColumns(sql, dialect)
     } catch (e) {
-      unparseable = isParseError(e)
+      // A select list it parsed but cannot name (a `*`, an unnamed expression, a UNION) fails with other messages.
+      unparseable = isParseFailure(e instanceof Error ? e.message : String(e))
       source = "manifest_columns"
     }
   }
@@ -130,9 +128,9 @@ export const DbtDocsCoverageTool = Tool.define("dbt_docs_coverage", {
     model: z.string().describe("dbt model name or unique_id (e.g., 'stg_orders', 'model.shop.dim_customers')"),
     manifest_path: z.string().optional().default("target/manifest.json").describe("Path to dbt manifest.json file"),
   }),
-  async execute(args, _ctx) {
+  async execute(args, ctx) {
     try {
-      const manifest = loadRawManifest(args.manifest_path)
+      const manifest = await loadSettledManifest(args.manifest_path, ctx.abort)
       if (!manifest) {
         return {
           title: "Docs coverage: NO MANIFEST",

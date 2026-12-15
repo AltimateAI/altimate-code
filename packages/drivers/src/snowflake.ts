@@ -689,7 +689,9 @@ export async function connect(
       // ---------------------------------------------------------------
       } else {
         throw new Error(
-          "Snowflake connection has no credentials: set password, private_key_path, or authenticator (e.g. externalbrowser).",
+          authenticator
+            ? `Snowflake authenticator "${authenticator}" cannot sign in with the fields that are set: add a password, private_key_path, private_key or token, or use authenticator externalbrowser.`
+            : "Snowflake connection has no credentials: set password, private_key_path, private_key, token, or authenticator (e.g. externalbrowser).",
         )
       }
 
