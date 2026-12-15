@@ -359,6 +359,14 @@ export namespace Telemetry {
         error_name: string
         error_message: string
         context: string
+        // altimate_change start — grouping fields, set by the `cli_fatal` context (see cliFatalEvent)
+        /** Classification from classifyError() */
+        error_class?: string
+        /** hashError() of the masked message, as on error_fingerprint */
+        error_hash?: string
+        /** Top-level CLI command, e.g. "run", "serve" (same values as startup_ready) */
+        command?: string
+        // altimate_change end
       }
     | {
         type: "command"
@@ -1948,6 +1956,62 @@ export namespace Telemetry {
           reason: masked,
         }
       }
+    }
+  }
+  // altimate_change end
+
+  // altimate_change start — cli_fatal: the error that ended a CLI command, from the top-level catch
+  /** yargs usage failures: the YError name, and the message prefixes the CLI's `.fail` handler knows. */
+  const YARGS_USAGE_PREFIXES = ["Unknown argument", "Not enough non-option arguments", "Invalid values:"]
+  /** A CliError exit code that is not a failure: 130 is a user cancel (Ctrl-C, declined prompt). */
+  const CLI_NON_FAILURE_EXIT_CODES = new Set([0, 130])
+
+  function thrownName(error: unknown): string {
+    if (typeof error !== "object" || error === null) return `thrown_${error === null ? "null" : typeof error}`
+    const { _tag, name } = error as { _tag?: unknown; name?: unknown }
+    const ctor = (error as object).constructor?.name
+    const candidates = [
+      _tag,
+      name === "Error" ? undefined : name,
+      ctor === "Object" || ctor === "Error" ? undefined : ctor,
+      name,
+    ]
+    const found = candidates.find((c): c is string => typeof c === "string" && c.length > 0)
+    return (found ?? "object").slice(0, 100)
+  }
+
+  function thrownMessage(error: unknown): string {
+    if (typeof error === "string") return error
+    if (typeof error === "object" && error !== null) {
+      const message = (error as { message?: unknown }).message
+      return typeof message === "string" ? message : ""
+    }
+    return error === undefined ? "" : String(error)
+  }
+
+  /** Build the `error` event for an uncaught error that ended a CLI command, or undefined when the
+   *  error is not a crash: a yargs usage error, a user cancel, or a CliError whose own exit code is
+   *  not a failure. Pure apart from reading the process session id and command. */
+  export function cliFatalEvent(error: unknown): Extract<Event, { type: "error" }> | undefined {
+    const name = thrownName(error)
+    const raw = thrownMessage(error)
+    if (name === "YError" || YARGS_USAGE_PREFIXES.some((prefix) => raw.startsWith(prefix))) return undefined
+    if (name === "UICancelledError") return undefined
+    if (name === "CliError") {
+      const exitCode = (error as { exitCode?: unknown }).exitCode
+      if (typeof exitCode === "number" && CLI_NON_FAILURE_EXIT_CODES.has(exitCode)) return undefined
+    }
+    const masked = maskString(raw).slice(0, 500)
+    return {
+      type: "error",
+      timestamp: Date.now(),
+      session_id: sessionId,
+      error_name: name,
+      error_message: masked,
+      context: "cli_fatal",
+      error_class: raw ? classifyError(raw) : "unknown",
+      error_hash: hashError(masked),
+      command,
     }
   }
   // altimate_change end

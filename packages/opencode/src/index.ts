@@ -335,6 +335,15 @@ try {
     UI.error("Unexpected error" + EOL)
     process.stderr.write(errorMessage(e) + EOL)
   }
+  // altimate_change start — report the error that ended the command (usage errors and user cancels
+  // excluded by cliFatalEvent); telemetry must never change the exit path
+  try {
+    const event = Telemetry.cliFatalEvent(e)
+    if (event) Telemetry.track(event)
+  } catch {
+    // Telemetry failure must never change the exit code or output
+  }
+  // altimate_change end
 } finally {
   // altimate_change start - telemetry flush
   // Flush any buffered telemetry events before exiting.
