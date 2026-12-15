@@ -24,5 +24,6 @@ describe("mcp tool error with structuredContent", () => {
     expect(outcomes.refused).toEqual({ error: "Access denied.\n\nAsk an admin for access." })
     expect(outcomes.mismatched.error).toContain("Structured content does not match the tool's output schema")
     expect(outcomes.ok).toEqual({ ok: ['{"answer":"42"}'] })
+    expect(outcomes.legacyFalse.error).toContain("Structured content does not match the tool's output schema")
   })
 })

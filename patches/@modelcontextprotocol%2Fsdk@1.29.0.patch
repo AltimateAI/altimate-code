@@ -117,7 +117,7 @@ index 6ac1da14dc7f6211ae70f7711c124b76098816d8..adb5b7bd45514a406a0f7e40b64631c1
              }
              // Only validate structured content if present (not when there's an error)
 -            if (result.structuredContent) {
-+            if (result.structuredContent && !result.isError) {
++            if (result.structuredContent && result.isError !== true) {
                  try {
                      // Validate the structured content against the schema
                      const validationResult = validator(result.structuredContent);
@@ -323,7 +323,7 @@ index 49b12c6cd918c457420fef7ad5528a9443d1a191..2afe2e22e960f26c9d516ef135d89f8e
              }
              // Only validate structured content if present (not when there's an error)
 -            if (result.structuredContent) {
-+            if (result.structuredContent && !result.isError) {
++            if (result.structuredContent && result.isError !== true) {
                  try {
                      // Validate the structured content against the schema
                      const validationResult = validator(result.structuredContent);
