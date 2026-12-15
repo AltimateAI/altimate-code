@@ -212,11 +212,12 @@ function altimateTrackSuccess(
   result: ExecuteResult,
 ) {
   try {
-    const isSoftFailure = hasFailureSignals(id, result)
+    const isSkipped = isPreconditionSkip(result)
+    const isSoftFailure = !isSkipped && hasFailureSignals(id, result)
     const durationMs = Date.now() - startTime
     const toolCategory = Telemetry.categorizeToolName(id, "standard")
     // Skip success tool_call for high-volume/low-signal file tools; failures still tracked.
-    if (isSoftFailure || toolCategory !== "file") {
+    if (isSoftFailure || isSkipped || toolCategory !== "file") {
       Telemetry.track({
         type: "tool_call",
         timestamp: Date.now(),
@@ -226,7 +227,7 @@ function altimateTrackSuccess(
         tool_name: id,
         tool_type: "standard",
         tool_category: toolCategory,
-        status: isSoftFailure ? "error" : "success",
+        status: isSkipped ? "skipped" : isSoftFailure ? "error" : "success",
         duration_ms: durationMs,
         sequence_index: 0,
         previous_tool: null,
@@ -290,6 +291,20 @@ function altimateTrackSuccess(
   } catch {
     // Telemetry must never break tool execution
   }
+}
+
+/** `metadata.reason` values for a tool that could not run because something it needs is absent: not a failure of the tool. */
+export const TOOL_PRECONDITION_REASONS: ReadonlySet<string> = new Set([
+  "not_compiled",
+  "not_in_manifest",
+  "no_manifest",
+  "manifest_busy",
+  "no_dbt_project",
+])
+
+function isPreconditionSkip(result: ExecuteResult) {
+  const reason = result.metadata?.reason
+  return result.metadata?.success === false && typeof reason === "string" && TOOL_PRECONDITION_REASONS.has(reason)
 }
 
 function hasFailureSignals(id: string, result: ExecuteResult) {

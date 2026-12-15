@@ -332,7 +332,8 @@ export namespace Telemetry {
         tool_name: string
         tool_type: "standard" | "mcp"
         tool_category: string
-        status: "success" | "error"
+        // altimate_change — "skipped": the tool reported an unmet precondition (see TOOL_PRECONDITION_REASONS)
+        status: "success" | "error" | "skipped"
         duration_ms: number
         sequence_index: number
         previous_tool: string | null

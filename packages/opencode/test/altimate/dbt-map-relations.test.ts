@@ -450,6 +450,29 @@ describe("dbt_map_relations tool", () => {
     return tool.execute(args, ctx)
   }
 
+  test("BigQuery SQL with a dataset-qualified function call maps its tables", async () => {
+    const sql =
+      "select persistent_functions_temp.date_diff_function( LEAST(CURRENT_DATE(), a.d), b.d) from ds.t1 a join ds.t2 b on a.id=b.id"
+    const result = await run({ sql, dialect: "bigquery", manifest_path: manifestPath() })
+    expect(result.metadata.success).toBe(true)
+    expect((result.metadata.mappings as { raw: string }[]).map((r) => r.raw)).toEqual(["ds.t1", "ds.t2"])
+  })
+
+  test("BigQuery pipe syntax the parser rejects falls back to the scanned tables, marked partial", async () => {
+    const sql = "select * from ( FROM calendar_days |> LEFT JOIN events USING (day) )"
+    const result = await run({ sql, dialect: "bigquery", manifest_path: manifestPath() })
+    expect(result.metadata.success).toBe(true)
+    expect(result.metadata.partial).toBe(true)
+    expect((result.metadata.mappings as { raw: string }[]).map((r) => r.raw)).toEqual(["calendar_days", "events"])
+    expect(result.output).toContain("could not be fully parsed")
+  })
+
+  test("fully parsed SQL is not marked partial", async () => {
+    const result = await run({ sql: "select * from payments", manifest_path: manifestPath() })
+    expect(result.metadata.partial).toBeUndefined()
+    expect(result.output).not.toContain("could not be fully parsed")
+  })
+
   test("maps every table, takes the dialect from the manifest, returns rows in metadata", async () => {
     const result = await run({
       sql: 'select * from raw.jaffle.customers c join "ANALYTICS"."STAGING"."STG_ORDERS" o on 1=1 join legacy.thing t on 1=1 join payments p on 1=1',

@@ -6,7 +6,7 @@
 import z from "zod"
 import * as core from "@altimateai/altimate-core"
 import { Tool } from "../../tool/tool"
-import { loadRawManifest, findModel, detectDialect } from "../native/dbt/helpers"
+import { loadRawManifest, findModel, detectDialect, ManifestBusyError } from "../native/dbt/helpers"
 
 export interface DocsCoverage {
   model: string
@@ -24,9 +24,24 @@ export interface DocsCoverage {
   source: "compiled_sql" | "manifest_columns"
 }
 
+/** A coverage request that cannot be answered, with a machine-readable reason. */
+export class DocsCoverageError extends Error {
+  constructor(
+    message: string,
+    readonly reason: "not_compiled" | "unparseable" | "columns_unknown",
+  ) {
+    super(message)
+    this.name = "DocsCoverageError"
+  }
+}
+
+// The engine reports SQL it cannot parse as "Parse error at line N ..."; a select list it parsed but cannot
+// name (a `*`, an unnamed expression, a UNION) fails with other messages.
+const isParseError = (e: unknown) => /parse error/i.test(e instanceof Error ? e.message : String(e))
+
 const hasText = (value: unknown) => typeof value === "string" && value.trim().length > 0
 
-/** Coverage of one manifest model node. Throws when the node has no compiled SQL, or when its select list cannot be read as column names and the manifest lists no columns; with manifest columns, those are counted instead (`source: "manifest_columns"`). */
+/** Coverage of one manifest model node. Without compiled SQL, or when its select list cannot be read as column names, the manifest's columns are counted instead (`source: "manifest_columns"`); throws a `DocsCoverageError` when the manifest lists none either. */
 export function docsCoverage(node: any, dialect: string | undefined): DocsCoverage {
   const yamlColumns: Record<string, any> = node.columns ?? {}
   const described = new Set<string>()
@@ -38,27 +53,41 @@ export function docsCoverage(node: any, dialect: string | undefined): DocsCovera
   }
 
   const sql: string = node.compiled_code || node.compiled_sql || ""
-  if (!sql.trim()) {
-    throw new Error(`Model "${node.name}" has no compiled SQL in the manifest. Run \`dbt compile\` first.`)
-  }
-  let outputs: string[]
+  let outputs: string[] = []
   let source: DocsCoverage["source"] = "compiled_sql"
-  try {
-    outputs = core.extractOutputColumns(sql, dialect)
-  } catch {
-    // A select list the engine cannot turn into names (a `*`, an expression with no alias, a UNION) has
-    // no column list to count, so the manifest's own columns are the best list there is. The engine's
-    // message is its own debug text and is not passed on.
-    outputs = []
+  let unparseable = false
+  if (!sql.trim()) {
+    if (listed.size === 0) {
+      throw new DocsCoverageError(
+        `Model "${node.name}" has no compiled SQL in the manifest and the manifest lists no columns for it. Run \`dbt compile\` first.`,
+        "not_compiled",
+      )
+    }
     source = "manifest_columns"
+  } else {
+    try {
+      outputs = core.extractOutputColumns(sql, dialect)
+    } catch (e) {
+      unparseable = isParseError(e)
+      source = "manifest_columns"
+    }
   }
   if (source === "manifest_columns") {
+    // With no readable select list the manifest's own columns are the best list there is. The engine's
+    // message is its own debug text and is not passed on.
     outputs = Object.entries<any>(yamlColumns).map(([key, col]) => String(col?.name || key))
   }
 
   if (source === "manifest_columns" && outputs.length === 0) {
-    throw new Error(
+    if (unparseable) {
+      throw new DocsCoverageError(
+        `Model "${node.name}" has SQL that could not be parsed and the manifest lists no columns for it, so its columns are not known. List them in its YAML or run \`dbt docs generate\`.`,
+        "unparseable",
+      )
+    }
+    throw new DocsCoverageError(
       `Model "${node.name}" has a select list that cannot be read as column names (a \`*\`, an expression with no alias or a UNION) and the manifest lists no columns for it, so its columns are not known. List them in its YAML or run \`dbt docs generate\`.`,
+      "columns_unknown",
     )
   }
 
@@ -107,7 +136,7 @@ export const DbtDocsCoverageTool = Tool.define("dbt_docs_coverage", {
       if (!manifest) {
         return {
           title: "Docs coverage: NO MANIFEST",
-          metadata: { success: false, error: `No manifest at ${args.manifest_path}` },
+          metadata: { success: false, reason: "no_manifest", error: `No manifest at ${args.manifest_path}` },
           output: `No manifest at ${args.manifest_path}. Run \`dbt compile\` first to generate it.`,
         }
       }
@@ -115,7 +144,7 @@ export const DbtDocsCoverageTool = Tool.define("dbt_docs_coverage", {
       if (!node) {
         return {
           title: "Docs coverage: MODEL NOT FOUND",
-          metadata: { success: false, error: `Model "${args.model}" not found` },
+          metadata: { success: false, reason: "not_in_manifest", error: `Model "${args.model}" not found` },
           output: `Model "${args.model}" not found in the manifest at ${args.manifest_path}.`,
         }
       }
@@ -127,7 +156,9 @@ export const DbtDocsCoverageTool = Tool.define("dbt_docs_coverage", {
       if (result.missing.length > 0) lines.push(`Missing descriptions: ${result.missing.join(", ")}`)
       if (result.source === "manifest_columns")
         lines.push(
-          "The model's select list cannot be read as column names (a `*`, an expression with no alias or a UNION), so only the columns the manifest lists are counted; a column the SQL adds beside them is not.",
+          (node.compiled_code || node.compiled_sql || "").trim()
+            ? "The model's select list cannot be read as column names (a `*`, an expression with no alias or a UNION, or SQL that could not be parsed), so only the columns the manifest lists are counted; a column the SQL adds beside them is not."
+            : "The model has no compiled SQL in the manifest, so only the columns the manifest lists are counted; run `dbt compile` to count the columns the SQL adds.",
         )
       return {
         title: `Docs coverage: ${result.model} ${result.percent}%`,
@@ -136,9 +167,10 @@ export const DbtDocsCoverageTool = Tool.define("dbt_docs_coverage", {
       }
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e)
+      const reason = e instanceof DocsCoverageError ? e.reason : e instanceof ManifestBusyError ? "manifest_busy" : undefined
       return {
         title: "Docs coverage: ERROR",
-        metadata: { success: false, error: msg },
+        metadata: { success: false, ...(reason ? { reason } : {}), error: msg },
         output: `Failed to read docs coverage: ${msg}`,
       }
     }

@@ -13,6 +13,7 @@ import { describe, test, expect, beforeEach, afterEach } from "bun:test"
 import * as fs from "fs"
 import * as path from "path"
 import * as os from "os"
+import { spawn } from "child_process"
 
 import {
   loadRawManifest,
@@ -22,6 +23,7 @@ import {
   buildSchemaContext,
   extractColumns,
   listModelNames,
+  ManifestBusyError,
 } from "../../src/altimate/native/dbt/helpers"
 
 // ---------- findModel ----------
@@ -303,6 +305,25 @@ describe("loadRawManifest", () => {
     const manifestPath = path.join(tmpDir, "bad.json")
     fs.writeFileSync(manifestPath, "not json {{{")
     expect(() => loadRawManifest(manifestPath)).toThrow()
+  })
+
+  test("a manifest that stays truncated raises ManifestBusyError", () => {
+    const manifestPath = path.join(tmpDir, "torn.json")
+    fs.writeFileSync(manifestPath, '{"nodes": {"a": "unterminated')
+    expect(() => loadRawManifest(manifestPath)).toThrow(ManifestBusyError)
+  })
+
+  test("a manifest completed while waiting is read on retry", () => {
+    const manifestPath = path.join(tmpDir, "finishing.json")
+    fs.writeFileSync(manifestPath, '{"nodes": {"a": "unterminated')
+    const writer = spawn("sh", ["-c", `sleep 0.1; printf '%s' '{"v": 7}' > '${manifestPath}'`], {
+      stdio: "ignore",
+    })
+    try {
+      expect(loadRawManifest(manifestPath)).toEqual({ v: 7 })
+    } finally {
+      writer.kill()
+    }
   })
 
   test("throws when manifest is a primitive (not an object)", () => {

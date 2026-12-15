@@ -699,6 +699,8 @@ type MapRelationsMetadata = {
   error?: string
   dialect?: string
   manifest_path?: string
+  /** True when the SQL could not be fully parsed and the tables come from a text scan. */
+  partial?: boolean
 }
 
 export const DbtMapRelationsTool = Tool.define("dbt_map_relations", {
@@ -731,16 +733,23 @@ export const DbtMapRelationsTool = Tool.define("dbt_map_relations", {
       const result = await Dispatcher.call("altimate_core.metadata", { sql: args.sql, dialect })
       const data = (result.data ?? {}) as Record<string, any>
       const error = result.error ?? data.error
-      if (!result.success || error) return fail(`Could not read the tables of the SQL: ${error ?? "parse failed"}`)
-      const tables: string[] = Array.isArray(data.tables)
-        ? data.tables.filter((t: unknown) => typeof t === "string")
-        : []
+      // SQL the parser rejects (dataset-qualified UDF calls, pipe syntax) still has FROM/JOIN references the text scan can read.
+      const partial = !result.success || !!error
+      const tables: string[] = partial
+        ? scanTableReferences(args.sql, dialect).refs.map((r) => r.parts.join("."))
+        : Array.isArray(data.tables)
+          ? data.tables.filter((t: unknown) => typeof t === "string")
+          : []
+      if (partial && tables.length === 0)
+        return fail(`Could not read the tables of the SQL: ${error ?? "parse failed"}`)
       const mappings = mapRelations(tables, args.sql, manifestRelations(manifest, dialect), dialect)
       const count = (m: RelationMatch) => mappings.filter((r) => r.match === m).length
       return {
         title: `dbt Map Relations: ${mappings.length} tables, ${count("none")} unmatched`,
-        metadata: { success: true, dialect, manifest_path: manifestPath, mappings },
-        output: formatMapping(mappings),
+        metadata: { success: true, dialect, manifest_path: manifestPath, mappings, ...(partial ? { partial } : {}) },
+        output: partial
+          ? `${formatMapping(mappings)}\nThe SQL could not be fully parsed, so these tables were found by a scan of the text and may be incomplete.`
+          : formatMapping(mappings),
       }
     } catch (e) {
       return fail(e instanceof Error ? e.message : String(e))
