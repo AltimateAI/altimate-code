@@ -132,8 +132,9 @@ async function ensureDbtAdapter(): Promise<any | null> {
       // it with compiled SQL for only the nodes that command compiled.
       // Only in the modes whose dbt-integration reads the artifacts back from where dbt wrote them. The others
       // read <project>/target, so dbt is told to write there: an inherited DBT_TARGET_PATH would leave them
-      // reading a manifest this parse didn't write. Absolute either way: dbt runs in the project, so a relative
-      // path would land inside it a second time.
+      // reading a manifest this parse didn't write. That rewrites the user's own target/manifest.json in those
+      // modes, as before this folder existed: the integration has no other place to read it from. Absolute
+      // either way: dbt runs in the project, so a relative path would land inside it a second time.
       const create = dbtAdapterInternals.create ?? (await import("../../../../../dbt-tools/src/adapter")).create
       const options = {
         targetPath: SEPARATE_TARGET_MODES.has(dbtConfig.dbtIntegration || "core")
