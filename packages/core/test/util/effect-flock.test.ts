@@ -394,8 +394,9 @@ describe("util.effect-flock", () => {
           yield* TestClock.adjust("20 seconds")
           seen = yield* settled(before, 100)
         }
-        expect(yield* mtime()).toBeGreaterThanOrEqual(before - 1)
-        return yield* mtime()
+        const after = yield* mtime()
+        expect(after).toBeGreaterThanOrEqual(before - 1)
+        return after
       })
 
       yield* Effect.scoped(
@@ -410,6 +411,8 @@ describe("util.effect-flock", () => {
         }),
       )
     }),
+    // The bounded waits add up to about 12s at worst, past Bun's 5s default
+    30_000,
   )
 
   it.live(
