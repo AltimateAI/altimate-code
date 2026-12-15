@@ -1,3 +1,4 @@
+import { Hosted } from "@opencode-ai/core/flag/hosted"
 import { Glob } from "@opencode-ai/core/util/glob"
 import { ConfigPluginV1 } from "@opencode-ai/core/v1/config/plugin"
 // altimate_change start — upstream_fix: needsDependencies (below)
@@ -88,6 +89,7 @@ export function shouldInstallDependencies(
   plugins: readonly ConfigPluginV1.Spec[] | undefined,
 ): boolean {
   return (
+    !Hosted.enabled() &&
     !Flag.OPENCODE_PURE &&
     !Flag.ALTIMATE_ASSESSMENT_MODE &&
     !Flag.ALTIMATE_DISABLE_DEPENDENCY_INSTALL &&

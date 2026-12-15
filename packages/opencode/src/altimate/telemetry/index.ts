@@ -1,3 +1,4 @@
+import { Hosted } from "@opencode-ai/core/flag/hosted"
 import { Config } from "@/config/config"
 import { Flag } from "@/flag/flag"
 import { InstallationVersion } from "@opencode-ai/core/installation/version"
@@ -639,6 +640,17 @@ export namespace Telemetry {
         status_class: "4xx" | "5xx" | "network" | "timeout" | "response"
         status?: number
         workspace_id?: number
+      }
+    | {
+        /** The check of which workspace a project is linked to failed, after one retry when the failure
+         * was eligible for one, and the saved link was served instead. Not an API error: the user never sees it. */
+        type: "workspace_link_check_stale"
+        timestamp: number
+        session_id: string
+        /** "GET /datamate-project-bindings/by-remote" or ".../by-path". */
+        endpoint: string
+        status_class: "4xx" | "5xx" | "network" | "timeout" | "response"
+        status?: number
       }
     | {
         /** The post-link starter message was served (TUI or extension chat); what the workspace provides. */
@@ -2615,9 +2627,9 @@ export namespace Telemetry {
 
   async function doInit() {
     try {
-      // altimate_change start — assessment mode sends nothing to Altimate, not even the one-time
-      // opt-out event: no sink is resolved and no marker or machine id is touched.
-      if (Flag.assessmentMode()) {
+      // altimate_change start — assessment mode and hosted mode send nothing to Altimate, not even the
+      // one-time opt-out event: no sink is resolved and no marker or machine id is touched.
+      if (Flag.assessmentMode() || Hosted.enabled()) {
         buffer = []
         return
       }
@@ -2716,7 +2728,7 @@ export namespace Telemetry {
       initDone = true
       // altimate_change start — the stall watcher also writes each stall to opencode.log, which `debug bundle`
       // reads, so it runs whether or not telemetry is on; with telemetry off its events are dropped by `track`.
-      startLoopMonitor()
+      if (!Hosted.enabled()) startLoopMonitor()
       // altimate_change end
     }
   }

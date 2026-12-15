@@ -25,6 +25,7 @@ import { renderContextCard, type ModelCard } from "../../src/altimate/review/ai-
 import { defaultPromptInput } from "./fixtures/review-ai-prompt-input"
 import { inlineComments, renderSummary } from "../../src/altimate/review/format"
 import { makeFinding } from "../../src/altimate/review/finding"
+import { buildEnvelope, type VerdictEnvelope } from "../../src/altimate/review/verdict"
 import { emitReviewRun } from "../../src/altimate/review/telemetry"
 import { Telemetry } from "../../src/altimate/telemetry"
 import { createDispatcherRunner } from "../../src/altimate/review/runner"
@@ -531,6 +532,45 @@ describe("token and cost accounting", () => {
       ai_cost: 0.0123,
       ai_calls: 2,
     })
+  })
+})
+
+describe("footer token count", () => {
+  const usage = (inputTotal: number, output: number) => ({ input: inputTotal, inputTotal, output, reasoning: 0, cacheRead: 0 })
+  const withAi = (ai: NonNullable<VerdictEnvelope["ai"]>) => ({
+    ...buildEnvelope({ findings: [], tier: "full", mode: "comment" }),
+    ai,
+  })
+  const footer = (env: VerdictEnvelope) => renderSummary(env, { allowSilent: false }).split("\n").find((l) => l.includes("verdict `"))!
+
+  test("the total counts the verifier and the rule verifier, with a breakdown", () => {
+    const env = withAi({
+      state: "ok",
+      tokens: usage(4_107, 505),
+      verifier: { state: "ok", tokens: usage(7_118, 688) },
+      ruleVerifier: { state: "ok", tokens: usage(900, 100), turns: 1, toolCalls: 1, candidates: 1, sent: 1, reviewed: 1, withheld: 0 },
+    })
+    expect(footer(env)).toContain("· tokens 13,418 (finder 4,612 · verifier 7,806 · rule verifier 1,000)</sub>")
+  })
+
+  test("one part alone: no breakdown that repeats the total", () => {
+    expect(footer(withAi({ state: "ok", tokens: usage(1_500, 300) }))).toContain("· tokens 1,800</sub>")
+    // Only the verifier spent tokens (the finder reported none).
+    expect(footer(withAi({ state: "ok", verifier: { state: "ok", tokens: usage(7_118, 688) } }))).toContain("· tokens 7,806</sub>")
+    const rv = { state: "ok" as const, tokens: usage(900, 100), turns: 1, toolCalls: 1, candidates: 1, sent: 1, reviewed: 1, withheld: 0 }
+    expect(footer(withAi({ state: "ok", ruleVerifier: rv }))).toContain("· tokens 1,000</sub>")
+  })
+
+  test("two parts: broken down", () => {
+    const env = withAi({ state: "ok", verifier: { state: "ok", tokens: usage(7_118, 688) }, tokens: usage(1_500, 300) })
+    expect(footer(env)).toContain("· tokens 9,606 (finder 1,800 · verifier 7,806)</sub>")
+  })
+
+  test("a replayed run counts only this run's verifier tokens and names the replayed finder", () => {
+    const env = withAi({ state: "ok", replayed: true, tokens: usage(4_107, 505), verifier: { state: "ok", tokens: usage(7_118, 688) } })
+    expect(footer(env)).toContain("· tokens 7,806 (finder replayed · verifier 7,806)</sub>")
+    // A replay that spent nothing shows no count, not the earlier run's.
+    expect(footer(withAi({ state: "ok", replayed: true, tokens: usage(4_107, 505) }))).not.toContain("tokens")
   })
 })
 

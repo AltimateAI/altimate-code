@@ -1,3 +1,4 @@
+import { Hosted } from "@opencode-ai/core/flag/hosted"
 /**
  * dbt CLI wrapper — spawn dbt commands as subprocesses.
  *
@@ -42,7 +43,7 @@ export function runDbt(params: DbtRunParams): Promise<DbtRunResult> {
       args.push("--project-dir", params.project_dir)
     }
 
-    execFile("dbt", args, { timeout: 300_000 }, (error, stdout, stderr) => {
+    execFile("dbt", args, { timeout: 300_000, env: Hosted.toolEnv() }, (error, stdout, stderr) => {
       if (error) {
         if ((error as any).code === "ENOENT") {
           resolve({

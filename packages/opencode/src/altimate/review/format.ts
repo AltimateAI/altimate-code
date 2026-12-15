@@ -1,4 +1,4 @@
-import { workflowInert } from "./failure"
+import { aiFailureMessage, workflowInert } from "./failure"
 import { type Confidence, type Finding, type Severity, CODE_SPAN, SEVERITY_ORDER, blankNames, findingOrigin, verifierDemoted } from "./finding"
 import {
   type PostingPolicy,
@@ -14,7 +14,75 @@ import {
  * (GitHub/GitLab/TUI) share one renderer.
  */
 
+/** The bare summary marker. Releases before per-project summaries wrote it for every project;
+ *  this release's dbt PR review never writes it (the GitLab merge-request review still does, on
+ *  GitLab), so a GitHub summary that starts with it is an older release's. */
 export const REVIEW_MARKER = "<!-- altimate-code-review -->"
+
+/** Summary marker of the repository-root project, and of a multi-project run. `/` cannot be the
+ *  encoding of a subproject: every segment of one is non-empty. */
+export const ROOT_SUMMARY_MARKER = "<!-- altimate-code-review project=/ -->"
+
+/** What `markerProject` returns for the bare marker: an older release's summary, project unknown. */
+export const LEGACY_SUMMARY: unique symbol = Symbol("legacy summary")
+
+/** A summary marker at the very start of a comment, where `renderSummary` writes it: the bare one,
+ *  or one keyed on a project (`summaryMarker`). Group 1 is the encoded project. Anchored, so a
+ *  marker inside the body (a file path in a code span) never counts. The value charset leaves no
+ *  way to end the HTML comment early. */
+const SUMMARY_MARKER_RE = /^<!-- altimate-code-review(?: project=([A-Za-z0-9%._/]+))? -->/
+
+/** A project root relative to the repository root, with forward slashes and no leading `./`
+ *  or trailing slash; `""` for the repository root. A `\` counts as a separator, as everywhere
+ *  else in the review: roots come from `repoRelative` in run.ts, which already turns `\` into `/`. */
+export function normalizeProjectRoot(root: string | undefined): string {
+  return (root ?? "")
+    .replace(/\\/g, "/")
+    .split("/")
+    .filter((s) => s !== "" && s !== ".")
+    .join("/")
+}
+
+/** Percent-encode one path segment down to `[A-Za-z0-9._]`, so `-`, `>` and spaces cannot appear. */
+function encodeSegment(s: string): string {
+  let out = ""
+  for (const b of new TextEncoder().encode(s)) {
+    const c = String.fromCharCode(b)
+    out += /[A-Za-z0-9._]/.test(c) ? c : "%" + b.toString(16).toUpperCase().padStart(2, "0")
+  }
+  return out
+}
+
+/** The summary marker for a project: `ROOT_SUMMARY_MARKER` for the repository root, otherwise
+ *  `<!-- altimate-code-review project=<root> -->` with each segment percent-encoded. */
+export function summaryMarker(projectRoot: string | undefined): string {
+  const root = normalizeProjectRoot(projectRoot)
+  if (!root) return ROOT_SUMMARY_MARKER
+  return `<!-- altimate-code-review project=${root.split("/").map(encodeSegment).join("/")} -->`
+}
+
+/** The project a comment's leading summary marker names (`""` for the repository root),
+ *  `LEGACY_SUMMARY` for the bare marker, or `undefined` when the comment does not start with a
+ *  marker, its value does not decode, or it is not the exact marker `summaryMarker` writes for
+ *  that project (`project=.`, `project=a//b`). */
+export function markerProject(body: string | null | undefined): string | typeof LEGACY_SUMMARY | undefined {
+  const m = SUMMARY_MARKER_RE.exec(body ?? "")
+  if (!m) return undefined
+  if (m[1] === undefined) return LEGACY_SUMMARY
+  let project: string
+  try {
+    project = decodeURIComponent(m[1])
+  } catch {
+    return undefined
+  }
+  return summaryMarker(project) === m[0] ? normalizeProjectRoot(project) : undefined
+}
+
+/** The project a review's summary is keyed on: the reviewed project's root, or the repository
+ *  root for a multi-project run (`scope.projects` set), which keeps one combined summary. */
+export function summaryProject(env: Pick<VerdictEnvelope, "scope">): string {
+  return env.scope?.projects ? "" : normalizeProjectRoot(env.scope?.projectRoot)
+}
 
 const SEVERITY_EMOJI: Record<Severity, string> = {
   critical: "🛑",
@@ -63,6 +131,30 @@ function unverifiedFiles(env: VerdictEnvelope): number {
   return new Set(counted.map((u) => u.path)).size
 }
 
+type AiTokens = NonNullable<NonNullable<VerdictEnvelope["ai"]>["tokens"]>
+const tokenCount = (t: AiTokens | undefined) => (t ? t.inputTotal + t.output : 0)
+const fmtTokens = (n: number) => n.toLocaleString("en-US")
+
+/** The footer's token count: finder, verifier and rule verifier together, broken down when more
+ *  than one part is named. A replayed run's finder tokens were spent by the earlier run: they are
+ *  named, not counted. */
+function tokenFooter(env: VerdictEnvelope): string {
+  const ai = env.ai
+  if (!ai) return ""
+  const finder = ai.replayed ? 0 : tokenCount(ai.tokens)
+  const verifier = tokenCount(ai.verifier?.tokens)
+  const ruleVerifier = tokenCount(ai.ruleVerifier?.tokens)
+  const total = finder + verifier + ruleVerifier
+  if (!total) return ""
+  const parts = [
+    ...(ai.replayed && ai.tokens ? ["finder replayed"] : finder ? [`finder ${fmtTokens(finder)}`] : []),
+    ...(verifier ? [`verifier ${fmtTokens(verifier)}`] : []),
+    ...(ruleVerifier ? [`rule verifier ${fmtTokens(ruleVerifier)}`] : []),
+  ]
+  const breakdown = parts.length > 1 ? ` (${parts.join(" · ")})` : ""
+  return ` · tokens ${fmtTokens(total)}${breakdown}`
+}
+
 const isBaseCompileGap = (u: { kind?: string; side?: string }) => u.kind === "not_compiled" && u.side === "base"
 
 /** Default size budget for the posted PR comment (characters). */
@@ -98,6 +190,19 @@ export interface RenderOptions {
   /** A sentence about the earlier blocking review this run leaves standing
    *  (see post-github.ts), shown under the headline. */
   priorBlockNote?: string
+  /** Lead findings posted as a reply in an earlier comment's thread (see `aiThreadTargets`) mapped
+   *  to the thread's lines (see `pointerLine`); they stay pointers whatever their own line.
+   *  Only leads: a finding folded into a lead keeps its own location, which may be on another file. */
+  threadRange?: Map<string, ThreadRange>
+  /** A sentence about an older summary this run leaves standing (see post-github.ts), shown under the headline. */
+  olderSummaryNote?: string
+}
+
+/** The lines a review thread shows on the diff, as GitHub reports its comments: `start` is
+ *  `start_line` (a multi-line comment) or else `line`. */
+export interface ThreadRange {
+  start: number
+  line: number
 }
 
 /**
@@ -158,8 +263,9 @@ function findingText(f: Pick<Finding, "evidence" | "origin">, text: string, line
 function renderSummaryWith(env: VerdictEnvelope, opts: RenderOptions): string {
   const maxChars = opts.maxChars ?? SUMMARY_BUDGET_CHARS
   if (opts.allowSilent !== false && isSilentClean(env)) return ""
-  const lines: string[] = [REVIEW_MARKER, "", `## ${verdictHeadline(env)}`, ""]
+  const lines: string[] = [summaryMarker(summaryProject(env)), "", `## ${verdictHeadline(env)}`, ""]
   if (opts.priorBlockNote) lines.push(`> ℹ️ ${opts.priorBlockNote}`, "")
+  if (opts.olderSummaryNote) lines.push(`> ℹ️ ${opts.olderSummaryNote}`, "")
   const projects = env.scope?.projects ?? []
   lines.push(...projectLines(projects))
   // In a multi-project review the banner names the lint-only projects when not every project is.
@@ -212,7 +318,7 @@ function renderSummaryWith(env: VerdictEnvelope, opts: RenderOptions): string {
       (env.manifestHash ? ` · manifest \`${env.manifestHash.slice(0, 10)}\`` : "") +
       (env.scope?.baseRef ? ` · base ${codeSpan(env.scope.baseRef)}` : "") +
       (env.ai?.state === "ok" && env.ai.model ? ` · AI ${codeSpan(env.ai.model)}` : "") +
-      (env.ai?.tokens ? ` · tokens ${(env.ai.tokens.inputTotal + env.ai.tokens.output).toLocaleString("en-US")}` : "") +
+      tokenFooter(env) +
       "</sub>",
   )
 
@@ -250,7 +356,7 @@ function renderSummaryWith(env: VerdictEnvelope, opts: RenderOptions): string {
     opts.inline === false
       ? []
       : (opts.onPr
-          ? eligibleInOrder(env, opts.commentable).filter((f) => opts.onPr!.has(f.id))
+          ? onPrPointers(env, opts.onPr, opts.commentable, opts.threadRange)
           : inlinePointers(env, opts.alreadyPosted ?? new Set(), opts.commentable, opts.outdated)
         ).filter((f) => !foldedWithOwnText(f, env.findings))
   const inlineIds = new Set(inline.map((f) => f.id))
@@ -260,7 +366,9 @@ function renderSummaryWith(env: VerdictEnvelope, opts: RenderOptions): string {
     lines.push(
       `### Inline (${inline.length})`,
       "",
-      ...inline.map((f) => `- ${codeSpan(`${ledgerPath(f.file)}:${f.startLine}`)} — ${titleLine(f, f.title, BULLET_TITLE_MAX)}`),
+      ...inline.map(
+        (f) => `- ${codeSpan(`${ledgerPath(f.file)}:${pointerLine(f, opts.threadRange?.get(f.id))}`)} — ${titleLine(f, f.title, BULLET_TITLE_MAX)}`,
+      ),
       "",
     )
   }
@@ -960,26 +1068,62 @@ export interface InlineComment {
   body: string
 }
 
+/** The replay's verifier skip when no verifier model resolves (ai-replay.ts), alone or behind a
+ *  multi-project `<project>: ` prefix. */
+const NO_VERIFIER_MODEL = aiFailureMessage("model")
+const isNoModel = (reason: string | undefined) => reason === NO_VERIFIER_MODEL || !!reason?.endsWith(`: ${NO_VERIFIER_MODEL}`)
+
+/** Whether an AI finding went through the verifier: every finding `runAiVerify` returns, kept or
+ *  moved to the summary (also one left without a verdict), carries `evidence.result.verification`. */
+const verifierChecked = (f: Finding) =>
+  !!(f.evidence?.result as { verification?: unknown } | undefined)?.verification
+
 /**
- * What the AI verifier did, from `ai.verifier`: its state and counts,
- * fixed wording only. Silent when it had nothing to verify. A fail-closed
- * timeout that discards findings is visible here.
+ * What the AI verifier did, from `ai.verifier`: its state and counts, fixed wording only (never
+ * the stored reason). Silent when it had nothing to verify. A finding with no verdict is moved to
+ * the summary (fail-open) or discarded (fail-closed), so `unreviewed` is a part of `discarded` +
+ * `summary` and is said as "of these", not as a third group. A fail-closed timeout that discards
+ * findings is visible here.
+ *
+ * Whether AI findings were checked is decided per finding, not from the record: with
+ * `--all-projects` one project can have the verifier off while another's record is merged in.
+ * With no verifier line and every AI finding unchecked, the note says the verifier is off; when
+ * only some are unchecked, it counts them after the verifier line.
  */
-export function aiVerifierNote(env: Pick<VerdictEnvelope, "ai">): string | undefined {
-  const v = env.ai?.verifier
+export function aiVerifierNote(env: Pick<VerdictEnvelope, "ai"> & Partial<Pick<VerdictEnvelope, "findings">>): string | undefined {
+  const ai = (env.findings ?? []).filter((f) => findingOrigin(f) === "ai")
+  const unchecked = ai.filter((f) => !verifierChecked(f)).length
+  const line = verifierLine(env.ai?.verifier)
+  if (!unchecked) return line
+  if (!line && unchecked === ai.length) return "Advisory AI findings were not checked by the verifier (it is off)."
+  const some = `${unchecked} AI finding(s) ${unchecked === 1 ? "was" : "were"} not checked by the verifier (it is off for their project).`
+  return line ? `${line} ${some}` : some
+}
+
+/** The verifier record's line; undefined without a record or when it had nothing to verify. */
+function verifierLine(v: NonNullable<VerdictEnvelope["ai"]>["verifier"]): string | undefined {
   if (!v || (v.state === "skipped" && !v.unreviewed)) return undefined
   const what = {
-    ok: "checked the AI findings",
+    // `ok` with findings left without a verdict: some batches failed (a partial failure).
+    ok: v.unreviewed ? "checked part of the AI findings" : "checked the AI findings",
     budget: "stopped early at its budget",
     timeout: "timed out",
     error: "failed",
-    skipped: "was skipped",
+    skipped: isNoModel(v.reason) ? "was skipped (no usable model)" : "was skipped",
   }[v.state]
-  const n = (k: number | undefined) => k ?? 0
-  return (
-    `Advisory AI verifier ${what}: ${n(v.discarded)} AI finding(s) discarded, ` +
-    `${n(v.summary)} moved to the summary, ${n(v.unreviewed)} not reviewed.`
-  )
+  const discarded = v.discarded ?? 0
+  const summary = v.summary ?? 0
+  const unreviewed = v.unreviewed ?? 0
+  const decided = discarded + summary
+  // Counts where `unreviewed` is not a part of the two groups (a hand-built envelope) are said apart.
+  const notReviewed = !unreviewed
+    ? ""
+    : unreviewed > decided
+      ? `; ${unreviewed} not reviewed`
+      : unreviewed === decided
+        ? "; none of these were reviewed"
+        : `; ${unreviewed} of these ${decided} ${unreviewed === 1 ? "was" : "were"} not reviewed`
+  return `Advisory AI verifier ${what}: ${discarded} AI finding(s) discarded, ${summary} moved to the summary${notReviewed}.`
 }
 
 type WithheldEntry = NonNullable<VerdictEnvelope["withheld"]>[number]
@@ -1350,6 +1494,76 @@ export function postedFindingIds(bodies: Array<string | null | undefined>): Set<
   return out
 }
 
+/** Hidden marker on an AI finding's inline comment, just before its finding markers: the
+ *  finding's category, so a rerun can reply in that comment's thread (see `aiThreadTargets`). */
+function aiFindingMarker(category: string): string {
+  return `<!-- altimate-ai:${category} -->`
+}
+
+/** Most lines from an AI finding an earlier AI comment of the same category may sit and still
+ *  take the finding as a reply in its thread. */
+const AI_MATCH_WINDOW = 3
+
+/** One of this tool's own inline comments on the PR, as GitHub lists it. */
+interface OwnInlineComment {
+  id?: number
+  path?: string
+  line?: number | null
+  start_line?: number | null
+  body?: string | null
+  in_reply_to_id?: number
+}
+
+/** The lines a review comment shows on (see `ThreadRange`); undefined when it has no `line`. */
+export function commentRange(c: { line?: number | null; start_line?: number | null }): ThreadRange | undefined {
+  if (typeof c.line !== "number") return undefined
+  return { start: typeof c.start_line === "number" ? c.start_line : c.line, line: c.line }
+}
+
+/** The category an AI finding's inline comment carries, read only from the marker right before
+ *  its trailing finding markers. Undefined for rule findings and for comments from earlier releases. */
+function aiCommentCategory(body: string | null | undefined): string | undefined {
+  return /<!-- altimate-ai:([\w-]+) -->\s*(?:<!-- altimate-finding:[\w-]+ -->\s*)+$/.exec(body ?? "")?.[1]
+}
+
+/** The line a finding's inline comment sits on: a suggestion's last line (GitHub applies it to
+ *  the comment's range), else the finding's start line. */
+export const commentLine = (f: Finding) => f.suggestion?.endLine ?? f.startLine!
+
+/**
+ * The thread each of this run's AI findings is posted into as a reply instead of a new comment: the
+ * model reworded or moved a finding (so its id changed), or found another problem of the same kind
+ * next to an earlier one. Only the AI findings this run posts inline take part (`planned`: the
+ * `posted` list of `inlineComments`). A thread qualifies when it starts with one of this tool's AI inline comments
+ * (`comments`: GitHub still shows it on the diff; replies cannot be replied to) on the same file, of
+ * the same category, within AI_MATCH_WINDOW lines, whose own finding is not in this run. The nearest
+ * thread wins; ties go to the lower line, then the lower comment id. Several findings may share one
+ * thread. Nothing is suppressed: every finding is still posted, only where changes.
+ */
+export function aiThreadTargets(
+  env: VerdictEnvelope,
+  comments: OwnInlineComment[],
+  planned: Finding[],
+): Map<string, { commentId: number } & ThreadRange> {
+  const known = new Set(env.findings.map((f) => f.id))
+  const threads = comments.flatMap((c) => {
+    const category = aiCommentCategory(c.body)
+    if (!category || !c.path || typeof c.line !== "number" || typeof c.id !== "number" || c.in_reply_to_id) return []
+    if ([...postedFindingIds([c.body])].some((id) => known.has(id))) return []
+    return [{ id: c.id, path: c.path, line: c.line, start: commentRange(c)!.start, category }]
+  })
+  const out = new Map<string, { commentId: number } & ThreadRange>()
+  for (const f of planned) {
+    if (!isAi(f)) continue
+    const line = commentLine(f)
+    const [t] = threads
+      .filter((c) => c.path === f.file && c.category === f.category && Math.abs(c.line - line) <= AI_MATCH_WINDOW)
+      .sort((a, b) => Math.abs(a.line - line) - Math.abs(b.line - line) || a.line - b.line || a.id - b.id)
+    if (t) out.set(f.id, { commentId: t.id, start: t.start, line: t.line })
+  }
+  return out
+}
+
 /** Line numbers on the head side of a unified diff that GitHub accepts for an
  *  inline comment: added lines and context lines inside a hunk. */
 export function commentableLines(diff: string | undefined): Set<number> {
@@ -1445,6 +1659,35 @@ function inlinePointers(
   )
 }
 
+/** The pointers for findings on the PR as an inline comment or a reply (`onPr`): those
+ *  inline-eligible on the diff, and, whatever their own line, those posted as a reply (in
+ *  `threadRange`: shown through the thread) and those folded into a lead on the PR. */
+function onPrPointers(
+  env: VerdictEnvelope,
+  onPr: Set<string>,
+  commentable?: Map<string, Set<number> | undefined>,
+  threadRange?: Map<string, ThreadRange>,
+): Finding[] {
+  const posting = postingPolicy(env)
+  return eligibleInOrder(env).filter(
+    (f) =>
+      onPr.has(f.id) &&
+      (inlineEligible(f, posting, commentable) || !!threadRange?.has(f.id) || (!!f.groupedInto && onPr.has(f.groupedInto))),
+  )
+}
+
+/** The lines a finding's own inline comment would span: its suggestion's lines when it has one
+ *  (see `inlineComments`), else its start line through `commentLine`. */
+const findingRange = (f: Finding): ThreadRange => ({ start: f.suggestion?.startLine ?? f.startLine!, line: commentLine(f) })
+
+const sameRange = (a: ThreadRange, b: ThreadRange) => a.start === b.start && a.line === b.line
+
+/** The line a pointer names: the finding's start line, or for a reply (`thread`: its thread's
+ *  lines) whose finding would span other lines, the thread's line, where the reply shows. */
+function pointerLine(f: Finding, thread?: ThreadRange): number {
+  return thread && !sameRange(thread, findingRange(f)) ? thread.line : f.startLine!
+}
+
 /** A finding folded into a lead (`groupedInto`) whose own body differs from the lead's (other
  *  names, a merged repeat): the lead lists only its location, so the summary shows it in full. */
 function foldedWithOwnText(f: Finding, findings: Finding[]): boolean {
@@ -1471,17 +1714,33 @@ function sameAppliesLine(folded: Finding[]): string {
 /** One inline comment body. Titles and bodies go through `safeText` (model text through
  *  `plainText`), so PR text or model output can neither ping, inject HTML, nor forge the
  *  marker appended last. The flagged source line is never quoted: the comment sits on it. */
-function inlineBody(f: Finding, folded: Finding[] = []): string {
+function inlineBody(f: Finding, folded: Finding[] = [], thread?: ThreadRange): string {
+  const reply = thread !== undefined
   const ai = findingOrigin(f) === "ai"
   const title = ai ? plainText(clip(oneLine(f.title), INLINE_TITLE_MAX), true) : clipTitle(safeText(oneLine(f.title)), INLINE_TITLE_MAX)
   const parts = [`${SEVERITY_EMOJI[f.severity]} **${title}**`]
+  // A reply shows on its thread's lines: when the finding's own lines differ, it names them.
+  const own = findingRange(f)
+  if (thread && !sameRange(thread, own)) {
+    const lines = own.start === own.line ? `${own.start}` : `${own.start}–${own.line}`
+    parts.unshift(`Also at ${codeSpan(`${ledgerPath(f.file)}:${lines}`)}, next to this comment:`)
+  }
   parts.push(ai ? plainText(clampBody(f.body)) : safeText(clampBody(f.body)))
   // The folded findings' locations are their own part, after the clamp, so a long body cannot cut them.
   if (folded.length) parts.push(sameAppliesLine(folded))
-  if (f.suggestion) parts.push(suggestionBlock(f.suggestion.replacement))
+  // GitHub applies a suggestion in a reply to the thread's lines, so a reply shows it as plain code.
+  if (f.suggestion) parts.push(reply ? codeBlock("", f.suggestion.replacement) : suggestionBlock(f.suggestion.replacement))
   // The lead's marker, then one per folded finding: the trailing run counts them as posted.
-  parts.push([f, ...folded].map((x) => findingMarker(x.id)).join("\n"))
+  // An AI finding's comment carries its category first (see `aiThreadTargets`).
+  parts.push([...(ai ? [aiFindingMarker(f.category)] : []), ...[f, ...folded].map((x) => findingMarker(x.id))].join("\n"))
   return parts.join("\n\n")
+}
+
+/** The body of a reply posting `f` (and the findings folded into it) in the thread of an earlier
+ *  comment on `thread`'s lines (see `aiThreadTargets`): the inline comment's text and markers, after
+ *  a line naming the finding's own lines when they differ from the thread's. */
+export function replyBody(f: Finding, thread: ThreadRange, folded: Finding[] = []): string {
+  return inlineBody(f, folded, thread)
 }
 
 /**
@@ -1542,10 +1801,10 @@ export function inlineComments(
     const s = f.suggestion
     // GitHub applies a suggestion to the comment's line range, so the
     // comment spans exactly the replaced lines.
-    if (!s) return { path: f.file, line: f.startLine!, side: "RIGHT", body }
+    if (!s) return { path: f.file, line: commentLine(f), side: "RIGHT", body }
     return {
       path: f.file,
-      line: s.endLine,
+      line: commentLine(f),
       side: "RIGHT",
       ...(s.startLine !== s.endLine ? { start_line: s.startLine, start_side: "RIGHT" as const } : {}),
       body,

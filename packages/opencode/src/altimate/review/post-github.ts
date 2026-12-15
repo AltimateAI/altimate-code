@@ -5,17 +5,23 @@ import {
   commentableLines,
   inlineComments,
   inlineEligible,
+  aiThreadTargets,
+  commentRange,
+  LEGACY_SUMMARY,
+  markerProject,
   postedFindingIds,
   postingPolicy,
   renderSummary,
-  REVIEW_MARKER,
+  replyBody,
+  summaryProject,
+  type ThreadRange,
   verdictHeadline,
 } from "./format"
 import { reportFailure } from "./failure"
 
 /**
  * Post a verdict envelope to a GitHub pull request: an upserted summary comment
- * (deduped by the review marker, so re-reviews update in place) plus a single
+ * (deduped by the review marker, one per dbt project, so re-reviews update in place) plus a single
  * batched review with inline comments. The review event is never a formal
  * GitHub APPROVE (a bot approval could satisfy branch protection): an APPROVE
  * verdict posts COMMENT. In `comment` mode REQUEST_CHANGES is softened to
@@ -76,6 +82,8 @@ export interface PostResult {
   summaryCommentId?: number
   /** True when a summary comment was created or updated by this run. */
   summaryWritten?: boolean
+  /** True when this run created the summary comment rather than updating an existing one. */
+  summaryCreated?: boolean
   reviewId?: number
   /** The review event posted. */
   event?: "COMMENT" | "REQUEST_CHANGES"
@@ -91,12 +99,15 @@ export interface PostResult {
   postError?: string
   /** Inline comments not re-posted because the same finding is already on the PR. */
   inlineSkippedAsPosted?: number
+  /** Inline findings posted as a reply in the thread of an earlier AI comment next to them. */
+  inlineReplied?: number
   /** True when no review was submitted: nothing new inline, the verdict is not
    *  blocking, and this bot's latest review already carries the same headline
    *  (the summary comment was updated). */
   reviewSkipped?: boolean
   /** True when a clean run under `silentWhenClean` posted no review (and no
-   *  summary, unless one from an earlier run needed replacing). Implies `reviewSkipped`. */
+   *  summary, unless one from an earlier run needed replacing, or the run created its project's
+   *  first summary next to an older release's bare-marker summary). Implies `reviewSkipped`. */
   silent?: boolean
   /** True when this tool's own latest decisive review on the PR requested
    *  changes, so that request still stands; the summary says so. */
@@ -149,17 +160,43 @@ async function authenticatedLogin(octo: Octokit): Promise<string | undefined> {
 }
 
 type ListedReview = { id: number; body?: string | null; state?: string; user?: { login?: string } | null }
-type ListedComment = { body?: string | null; user?: { login?: string } | null; line?: number | null }
+type ListedComment = {
+  id?: number
+  body?: string | null
+  user?: { login?: string } | null
+  line?: number | null
+  start_line?: number | null
+  path?: string
+  in_reply_to_id?: number
+}
 
-/** What this tool already has on the PR, read from content its own account posted. */
+/** What this tool already has on the PR, read from content its own account posted (its inline
+ *  comments and its replies in their threads; `shown`: those GitHub still shows on the diff). */
 function ownState(login: string | undefined, reviewComments: ListedComment[], reviews: ListedReview[]) {
-  if (!login) return { posted: new Set<string>(), outdated: new Set<string>(), lastHeadline: undefined, blockStands: false }
+  if (!login)
+    return {
+      posted: new Set<string>(),
+      outdated: new Set<string>(),
+      shown: [],
+      ranges: new Map<string, ThreadRange>(),
+      lastHeadline: undefined,
+      blockStands: false,
+    }
   // Only this bot's own comments count: a marker anyone else posts (or quotes)
   // must not suppress a finding. An outdated comment (GitHub reports no `line` once a later
   // commit moved or removed it) no longer shows on the diff: its finding is posted again.
-  const posted = postedFindingIds(
-    reviewComments.filter((c) => c.user?.login === login && c.line !== null).map((c) => c.body),
-  )
+  const shown = reviewComments.filter((c) => c.user?.login === login && c.line !== null)
+  const posted = postedFindingIds(shown.map((c) => c.body))
+  // The thread lines each reply's lead finding shows on (a reply reports its thread's), for the
+  // summary pointers. Only replies: a new comment's pointer is its finding's own line (GitHub
+  // reports a multi-line suggestion's comment on its last line). Only the lead (its marker comes
+  // first): a folded finding keeps its own location, which may be on another file.
+  const ranges = new Map<string, ThreadRange>()
+  for (const c of shown) {
+    const [lead] = postedFindingIds([c.body])
+    const range = commentRange(c)
+    if (lead && range && c.in_reply_to_id) ranges.set(lead, range)
+  }
   // Still on the PR, so still counted toward the inline budget.
   const outdated = postedFindingIds(
     reviewComments.filter((c) => c.user?.login === login && c.line === null).map((c) => c.body),
@@ -172,9 +209,78 @@ function ownState(login: string | undefined, reviewComments: ListedComment[], re
   return {
     posted,
     outdated,
+    shown,
+    ranges,
     lastHeadline: mine.at(-1)?.body?.trim(),
     blockStands: decisive.at(-1)?.state === "CHANGES_REQUESTED",
   }
+}
+
+/** Each review thread on the PR, whether resolved, and the database id of its first comment. */
+const REVIEW_THREADS_QUERY = `query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) {
+      reviewThreads(first: 100, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes { isResolved comments(first: 1) { nodes { databaseId } } }
+      }
+    }
+  }
+}`
+
+type ThreadPage = {
+  repository?: {
+    pullRequest?: {
+      reviewThreads?: {
+        pageInfo?: { hasNextPage?: boolean; endCursor?: string | null }
+        nodes?: Array<{ isResolved?: boolean; comments?: { nodes?: Array<{ databaseId?: number | null } | null> } } | null>
+      }
+    }
+  }
+}
+
+/** Most pages of review threads read (100 threads each). */
+export const MAX_THREAD_PAGES = 50
+
+/** The ids of the comments that start a review thread no one resolved. REST does not report
+ *  resolution, so this reads GraphQL. Undefined when the threads cannot be read. Past
+ *  MAX_THREAD_PAGES, or when a page repeats its cursor, reading stops: the threads not read are
+ *  left out, so they take no reply. */
+async function unresolvedThreadRoots(
+  octo: Octokit,
+  owner: string,
+  repo: string,
+  number: number,
+): Promise<Set<number> | undefined> {
+  const out = new Set<number>()
+  const seen = new Set<string>()
+  try {
+    let cursor: string | null = null
+    for (let pages = 0; ; pages++) {
+      if (pages === MAX_THREAD_PAGES) {
+        postFailure("graphql.reviewThreads", new Error(`stopped after ${MAX_THREAD_PAGES} pages of review threads`))
+        break
+      }
+      const page: ThreadPage = await octo.graphql<ThreadPage>(REVIEW_THREADS_QUERY, { owner, repo, number, cursor })
+      const threads = page.repository?.pullRequest?.reviewThreads
+      if (!threads) throw new Error("no review threads in the response")
+      for (const t of threads.nodes ?? []) {
+        const id = t?.comments?.nodes?.[0]?.databaseId
+        if (t && t.isResolved === false && typeof id === "number") out.add(id)
+      }
+      cursor = threads.pageInfo?.hasNextPage ? (threads.pageInfo.endCursor ?? null) : null
+      if (!cursor) break
+      if (seen.has(cursor)) {
+        postFailure("graphql.reviewThreads", new Error("review thread cursor repeated"))
+        break
+      }
+      seen.add(cursor)
+    }
+  } catch (e) {
+    postFailure("graphql.reviewThreads", e)
+    return undefined
+  }
+  return out
 }
 
 const BLOCK_STANDS =
@@ -186,6 +292,8 @@ const BLOCK_MAY_STAND =
   "A request for changes carrying this tool's marker, from an account this run cannot confirm as its own, is in place on this pull request; " +
   "if this tool posted it, it still stands. This tool never dismisses or replaces a review. " +
   "Set `ALTIMATE_REVIEW_BOT_LOGIN` to the account this tool posts as; a maintainer can dismiss the request once the findings are resolved."
+export const OLDER_SUMMARY_NOTE =
+  "A summary above from a previous version of this tool may be outdated for this project; it can be deleted once each project has posted its own summary."
 const REVIEWS_UNREAD =
   "Earlier reviews on this PR could not be read, so an earlier request for changes from this tool may still be in place. " +
   "A maintainer can dismiss it once the findings are resolved."
@@ -243,7 +351,14 @@ export async function postGitHubReview(
   // then names the account. With no marker comment at all there is no summary
   // to adopt, so `/user` is not read and the account is learned from the
   // summary this run writes.
-  const markers = existing.filter((c) => c.body?.includes(REVIEW_MARKER))
+  // Every summary of this tool counts toward learning the account; only one keyed on this
+  // run's project is adopted and updated, so each dbt project reviewed on its own keeps its own
+  // summary. A root or `--all-projects` run falls back to an older release's bare summary, which
+  // its first write rekeys; a subproject run never takes one over.
+  const project = summaryProject(env)
+  const markers = existing.filter((c) => markerProject(c.body) !== undefined)
+  const legacy = markers.filter((c) => markerProject(c.body) === LEGACY_SUMMARY)
+  const sameProject = [...markers.filter((c) => markerProject(c.body) === project), ...(project === "" ? legacy : [])]
   let selfLogin = target.botLogin
   // The Actions fallback is a guess: an app token in Actions posts as the app, not as
   // `github-actions[bot]`.
@@ -277,6 +392,10 @@ export async function postGitHubReview(
         : blockMayStand && VCS_EVENT[env.verdict] !== "REQUEST_CHANGES"
           ? BLOCK_MAY_STAND
           : undefined
+  // Lead findings this run posted as a reply in an earlier comment's thread, mapped to that thread's lines.
+  const threadRange = new Map<string, ThreadRange>()
+  // Set below, once the run's own summaries are known; `render(true)` is "" either way.
+  let olderSummary = false
   const render = (
     allowSilent: boolean,
     extra: { commentable?: typeof commentable; inline?: boolean; onPr?: Set<string> } = {},
@@ -289,18 +408,34 @@ export async function postGitHubReview(
       onPr: extra.onPr,
       allowSilent,
       priorBlockNote: priorBlockNote(),
+      threadRange: new Map([...own.ranges, ...threadRange]),
+      olderSummaryNote: olderSummary ? OLDER_SUMMARY_NOTE : undefined,
     })
   // Silent only when nothing of ours can be standing: with an unknown account
   // and a marked review on the PR, the run posts so the account becomes known.
   const ownUnknown = !selfLogin && reviews.some((r) => BOT_REVIEW_RE.test(r.body ?? ""))
   // 3. Upsert the summary comment. A silent clean run still overwrites an
   //    earlier summary so it does not keep showing findings that are gone.
-  const candidates = selfLogin ? markers.filter((c) => c.user?.login === selfLogin) : []
+  const candidates = selfLogin ? sameProject.filter((c) => c.user?.login === selfLogin) : []
   // A guessed account that owns none of the marked summaries: one of them may be this tool's
   // under its real account, so a clean run writes a new summary instead of leaving it standing.
-  const guessMissed = loginGuessed && markers.length > 0 && candidates.length === 0
+  // For a subproject an older release's bare summary from another account counts too, though
+  // it is never adopted.
+  const mayBeOurs = project === "" ? sameProject : [...sameProject, ...legacy.filter((c) => c.user?.login !== selfLogin)]
+  const guessMissed = loginGuessed && mayBeOurs.length > 0 && candidates.length === 0
   const silent =
     render(true) === "" && !own.blockStands && !ownUnknown && !reviewsUnread && !blockMayStand && !guessMissed
+  // Earlier versions wrote every summary under the bare marker, which this one never writes: a
+  // bare summary is an older release's, maybe for this subproject, and is not adopted here. A
+  // subproject run that creates its first summary next to one says the older summary may be
+  // stale; a clean run writes that summary (no review) for the note alone. The older one is not
+  // touched: another project may own it. Under a guessed account any bare summary may be this
+  // tool's under its real account.
+  olderSummary =
+    project !== "" &&
+    candidates.length === 0 &&
+    !!selfLogin &&
+    legacy.some((c) => loginGuessed || c.user?.login === selfLogin)
   // Until this run's inline comments have landed, the summary carries their findings in full:
   // pointers only for comments already on the PR. Switched to pointers once the review lands.
   const firstPass = () => render(false, { onPr: new Set(own.posted) })
@@ -323,7 +458,10 @@ export async function postGitHubReview(
             if (status !== 403 && status !== 404) throw e
           }
         }
-        upserted ??= await octo.rest.issues.createComment({ owner, repo, issue_number: prNumber, body })
+        if (!upserted) {
+          upserted = await octo.rest.issues.createComment({ owner, repo, issue_number: prNumber, body })
+          result.summaryCreated = true
+        }
       }
     } catch (e) {
       throw new Error(postFailure("issues.upsertComment", e))
@@ -333,12 +471,15 @@ export async function postGitHubReview(
     // An unknown or guessed account is replaced by the author of the summary this run wrote.
     if (!selfLogin || loginGuessed) botLogin = upserted.data.user?.login ?? botLogin
   }
-  if (!silent || candidates.length) await writeSummary(summary)
+  if (!silent || candidates.length || olderSummary) await writeSummary(summary)
   if (botLogin && botLogin !== selfLogin) {
     // The account became known (or the guess was corrected) from the comment this run wrote:
     // read what it already has on the PR, and re-render the summary if that changes it. That
     // second write failing does not stop the review: the first summary stands.
     own = ownState(botLogin, reviewComments, reviews)
+    // An account unknown until now may own an older bare summary: the same rule as above.
+    if (!selfLogin)
+      olderSummary = project !== "" && candidates.length === 0 && legacy.some((c) => c.user?.login === botLogin)
     const again = firstPass()
     if (again !== summary) {
       try {
@@ -365,11 +506,72 @@ export async function postGitHubReview(
   if (own.blockStands) result.ownBlockStands = true
   if (reviewsUnread) result.reviewsUnread = true
 
-  const { comments, posted: postedNow, folded: foldedNow } = inlineComments(env, own.posted, commentable, own.outdated)
+  const plan = inlineComments(env, own.posted, commentable, own.outdated)
+  const foldedNow = plan.folded
+  const withFolded = (f: (typeof plan.posted)[number]) => [f, ...foldedNow.filter((x) => x.groupedInto === f.id)]
   const posting = postingPolicy(env)
   result.inlineSkippedAsPosted = env.findings.filter(
     (f) => inlineEligible(f, posting, commentable) && own.posted.has(f.id),
   ).length
+
+  // Rewrite the summary after inline comments landed or were dropped, so every finding
+  // that is not on the PR as a comment is listed there in full.
+  // A failed rewrite is reported (`postError`); the summary then still lists every finding of
+  // this run in full, so none loses its text.
+  const rewriteSummary = async (extra: Parameters<typeof render>[1]) => {
+    if (result.summaryCommentId === undefined) return
+    const body = render(false, extra)
+    if (body === summary) return
+    try {
+      await writeSummary(body)
+      summary = body
+    } catch (e) {
+      result.postError ??= e instanceof Error ? e.message : String(e)
+    }
+  }
+
+  // An AI finding next to an earlier AI comment of the same category (reworded, moved, or a
+  // related problem) is posted as a reply in that comment's thread, not as a new thread. A reply
+  // counts toward the inline budget like a comment. A reply that fails is posted as a normal
+  // inline comment instead. A thread a maintainer resolved takes no reply; when the threads'
+  // state cannot be read, none does.
+  let threads = aiThreadTargets(env, own.shown, plan.posted)
+  if (threads.size) {
+    const open = await unresolvedThreadRoots(octo, owner, repo, prNumber)
+    const shownOpen = own.shown.filter((c) => typeof c.id === "number" && open?.has(c.id))
+    threads = open ? aiThreadTargets(env, shownOpen, plan.posted) : new Map()
+  }
+  // What is on the PR as a comment or a reply: the summary's pointers are built from it, never
+  // from a new plan, so a finding that did not land is listed in full.
+  const landed = new Set(own.posted)
+  const comments: typeof plan.comments = []
+  const postedNow: typeof plan.posted = []
+  for (const [i, f] of plan.posted.entries()) {
+    const thread = threads.get(f.id)
+    if (thread) {
+      const members = withFolded(f)
+      try {
+        await octo.rest.pulls.createReplyForReviewComment({
+          owner,
+          repo,
+          pull_number: prNumber,
+          comment_id: thread.commentId,
+          body: replyBody(f, thread, members.slice(1)),
+        })
+        for (const x of members) landed.add(x.id)
+        threadRange.set(f.id, { start: thread.start, line: thread.line })
+        result.inlineReplied = (result.inlineReplied ?? 0) + 1
+        continue
+      } catch (e) {
+        postFailure("pulls.createReplyForReviewComment", e)
+      }
+    }
+    comments.push(plan.comments[i])
+    postedNow.push(f)
+  }
+  /** `landed` plus the given new comments' findings and the findings folded into them. */
+  const landedWith = (posted: typeof plan.posted) =>
+    new Set([...landed, ...posted.flatMap(withFolded).map((x) => x.id)])
 
   // Nothing new inline, not blocking, and this bot's latest review already says
   // the same thing: the updated summary comment covers it; another identical
@@ -377,6 +579,8 @@ export async function postGitHubReview(
   // changed headline (e.g. after "Changes requested") posts a new review.
   if (!comments.length && event === "COMMENT" && own.lastHeadline === reviewBody) {
     result.reviewSkipped = true
+    // Replies landed: their findings become pointers in the summary.
+    if (threadRange.size) await rewriteSummary({ onPr: landed })
     return result
   }
 
@@ -400,28 +604,12 @@ export async function postGitHubReview(
       body: reviewBody,
       comments: withComments?.length ? withComments : undefined,
     })
-  // Rewrite the summary after inline comments were dropped, so every finding
-  // that is not on the PR as a comment is listed there in full.
-  // A failed rewrite is reported (`postError`); the summary then still lists every finding of
-  // this run in full, so none loses its text.
-  const rewriteSummary = async (extra: Parameters<typeof render>[1]) => {
-    if (result.summaryCommentId === undefined) return
-    const body = render(false, extra)
-    if (body === summary) return
-    try {
-      await writeSummary(body)
-      summary = body
-    } catch (e) {
-      result.postError ??= e instanceof Error ? e.message : String(e)
-    }
-  }
-
   try {
     const r = await create(event, comments)
     result.reviewId = r.data.id
     result.event = event
     // The inline comments landed: their findings become pointers in the summary.
-    if (comments.length) await rewriteSummary({})
+    if (comments.length || threadRange.size) await rewriteSummary({ onPr: landedWith(postedNow) })
     return result
   } catch (e: any) {
     const isPositioning = isPositioningError(e)
@@ -443,16 +631,10 @@ export async function postGitHubReview(
         result.event = event
         result.inlineFellBack = false
         result.inlineDropped = comments.length - verified.length
-        // Only the comments that landed (and earlier ones) are pointers; every
-        // dropped finding renders in full in the summary.
-        const onPr = new Set(own.posted)
-        // A landed lead carries the findings folded into it: they are on the PR too.
-        comments.forEach((c, i) => {
-          if (!commentable!.get(c.path)) return
-          onPr.add(postedNow[i].id)
-          for (const f of foldedNow) if (f.groupedInto === postedNow[i].id) onPr.add(f.id)
-        })
-        await rewriteSummary({ onPr })
+        // Only the comments that landed (with the findings folded into them), the replies and
+        // earlier comments are pointers; every dropped finding renders in full in the summary.
+        const landedNow = postedNow.filter((_, i) => commentable!.get(comments[i].path))
+        await rewriteSummary({ onPr: landedWith(landedNow) })
         return result
       } catch (e3: any) {
         // Another positioning 422 falls through to the event-only review; any
@@ -461,9 +643,9 @@ export async function postGitHubReview(
         else result.postError = postFailure("pulls.createReview", e3)
       }
     }
-    // The summary listed inline findings as one-line pointers; with the inline
-    // comments gone, rewrite it with every finding in full so none loses its body.
-    if (comments.length) await rewriteSummary({ inline: false })
+    // With this run's inline comments gone, only the replies that landed and earlier comments
+    // are pointers; every other finding renders in full so none loses its body.
+    if (comments.length || threadRange.size) await rewriteSummary({ onPr: landed })
     try {
       const r = await create(event)
       result.reviewId = r.data.id

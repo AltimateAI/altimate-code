@@ -1,3 +1,4 @@
+import { Hosted } from "@opencode-ai/core/flag/hosted"
 import { createHash, randomBytes } from "node:crypto"
 import fs from "node:fs/promises"
 import path from "node:path"
@@ -523,7 +524,7 @@ export type AutoRegisterResult =
 
 function autoRegisterDisabledByEnv(): boolean {
   const raw = process.env["ALTIMATE_BASE_AUTO_REGISTER"]?.trim().toLowerCase()
-  return raw === "0" || raw === "false"
+  return Hosted.enabled() || raw === "0" || raw === "false"
 }
 
 // altimate_change start — Codex review finding: every entrypoint calls autoRegisterWithin() at

@@ -5,6 +5,8 @@ description: "Hand data engineering work from Claude Code to Altimate Code with 
 
 # Using altimate with Claude Code
 
+For installation and interactive dbt helpers, see the dedicated [Claude Plugin](../../claude-plugin/index.md) section and [Claude mods guide](../../claude-plugin/mods.md).
+
 altimate can work alongside Claude Code. While Claude Code handles general coding tasks, altimate provides specialized data engineering capabilities that Claude Code doesn't have.
 
 ## How it works
@@ -86,7 +88,7 @@ altimate:
 
 ### The Altimate Code plugin (recommended)
 
-1. Install Altimate Code (Node.js 20 or later): `npm install -g altimate-code`. The plugin needs version 0.12.11 or later, and the commands under [Lineage, cost, health and more](#lineage-cost-health-and-more) need 0.12.12; `altimate-code --version` shows what you have.
+1. Install Altimate Code (Node.js 20 or later): `npm install -g @altimateai/altimate-code`. The plugin needs version 0.12.12 or later; `altimate-code --version` shows what you have.
 2. Add Altimate's marketplace and install the plugin from it:
 
     ```bash
@@ -94,68 +96,15 @@ altimate:
     claude plugin install altimate-code@altimate-claude-plugin
     ```
 
-    Anthropic's plugin directory also lists the plugin (`claude plugin install altimate-code` with no marketplace), but it serves a reviewed, pinned copy that is several versions behind: it hands tasks to Altimate Code and has none of the panes and helpers below. If you installed that copy, remove it first (see [dbt helpers beside the chat](#dbt-helpers-beside-the-chat)).
+    Anthropic's plugin directory also lists the plugin (`claude plugin install altimate-code` with no marketplace), but it serves a reviewed, pinned copy that is several versions behind: it hands tasks to Altimate Code and has none of the [Claude mods](../../claude-plugin/mods.md). If you installed that copy, remove it first (see [Install the Claude Plugin](../../claude-plugin/setup.md)).
 
 3. Start a new Claude Code session in your project. Ask for dbt or warehouse work as usual, or start a request with `/altimate-code:altimate` to hand it over yourself. (Claude Code names plugin commands `<plugin>:<command>`; the bare `/altimate` below comes from `/configure-claude`.)
 
-The plugin runs `altimate-code run` in your project for each task, with the model provider Altimate Code is set up with. If you have not set one up, run `altimate-code` once and choose a provider, or sign in to Altimate (below).
+The plugin can call data tools directly through MCP or the CLI without a second model. Longer tasks delegated to the Altimate Code agent run with its configured model provider. For that delegation workflow, run `altimate-code` once and choose a provider, or sign in to Altimate (below).
 
-#### dbt helpers beside the chat
+#### Claude mods
 
-Plugin 1.8.0 or later brings five dbt Power User helpers into the Claude Code session when you work in a dbt project; they run the project's own dbt. The plugin also has a lineage pane and more dbt Power User commands that call Altimate Code's dbt tools instead (see [Lineage, cost, health and more](#lineage-cost-health-and-more)). The five helpers are on by default; to turn them off, set the plugin's `dbt_mods` option to false in `/config`. Anthropic's plugin directory serves a reviewed, pinned version of the plugin that does not yet include these helpers, so `claude plugin update altimate-code` will not bring them. Install from Altimate's marketplace instead, remove the other copy, then start a new session. Run `claude plugin list` to see which copy you have: the directory's copy is `altimate-code@anthropic-plugin-directory` (or `altimate-code@claude-plugins-official` when you added Anthropic's catalog from GitHub), and the uninstall below names it.
-
-```bash
-claude plugin uninstall altimate-code@anthropic-plugin-directory   # or the ID `claude plugin list` shows
-claude plugin marketplace add AltimateAI/altimate-claude-plugin
-claude plugin install altimate-code@altimate-claude-plugin
-```
-
-If you already installed from Altimate's marketplace, update it with `claude plugin marketplace update altimate-claude-plugin`, then `claude plugin update altimate-code@altimate-claude-plugin`.
-
-The helpers run the project's own dbt (from a `.venv` or `venv` in the project folder when there is one, else `dbt` on `PATH`) for `dbt show` and `dbt ls` after a model edit, `dbt --version` at session start, `dbt parse` when you press **Run dbt parse** or after **Run dbt deps**, `dbt deps` when you press **Run dbt deps**, and `dbt debug` only when you run `/dbt-doctor` or press **Test connection**. **Fix with Altimate Code** asks Altimate Code to fix the failed nodes and then run the failed command again on your warehouse. The doctor reads `profiles.yml` through the project's Python to find the adapter. Model context reads the project's `manifest.json` (through the project's Python when it is over 4 MiB), and Explain and Fix read the output of the failed run and the project's `run_results.json`. If dbt cannot be started, the check says "dbt could not be run here". The helpers make no model-provider call on their own (only **Explain** and **Fix with Altimate Code**, when you press them, hand a failure to Claude or Altimate Code). What they add to Claude's context (dbt errors, column names, facts from the manifest, the doctor's checks) is part of the conversation and reaches your model provider. Secret values from the `profiles.yml` a dbt command reads (the one its `--profiles-dir` or `DBT_PROFILES_DIR` names, else the one in the folder it ran in, the project's, or `~/.dbt`'s: the string fields of its outputs, and the env vars it names with their defaults) are removed from dbt's messages (errors, logs, the doctor's details, the failure band, Explain and Fix, and the error text kept in the query history) that the helpers show, save or send, and dbt's errors about a `profiles.yml` it cannot read, validate or render are replaced with a fixed message. Identifiers such as schema, database, dataset, project, catalog, warehouse, role and user are not treated as secrets, nor are values under 6 characters or the `type`, `threads`, `method` and `port` fields; query results and manifest facts are shown as they are. The plugin reads those values locally and keeps them in memory only. Redaction is best effort, not a guarantee about every text dbt prints: it matches those values as written, JSON-escaped and in Python's string and byte forms, including values set for the command (`NAME=value dbt …`, `env`, `export`); it cannot catch a value dbt or an adapter prints in another form (encoded, transformed or split), or one the profile builds other than through `env_var`. Other dbt errors (a missing target or profile name, a model's own missing `env_var`) are kept, since they carry no secret. A dbt command Claude runs itself shows its output to Claude unchanged.
-
-- **Compile and validate**
-    - *When it runs:* after Claude edits or writes a model's `.sql` file. It checks the model again after Claude's next command when the model's file or its `schema.yml` changed, and after Claude edits another `.yml` or `.sql` file in the project (such as a macro). A macro changed by a command is not noticed. A model whose path has a space is skipped.
-    - *What you see:* a line above the prompt: the model compiled and ran (`dbt show`, one row), with the columns `schema.yml` documents but the query did not return, and those it returned undocumented. When the query returns no row or `schema.yml` documents no columns, it says the columns were not compared. A problem opens the **dbt check** pane with every column, or dbt's error details.
-    - *What Claude is told:* with the result of its edit when the check finishes within 30 seconds (otherwise with Claude's next Bash, Read or edit tool result), dbt's own error when the model does not compile or run, or the column differences. It is also told when the model was not checked or its columns were not compared, with the reason, and that the model compiled and ran with N columns. A recheck updates the line, a toast and the pane, but does not tell Claude.
-- **Explain and Fix**
-    - *When it runs:* after a `dbt run`, `test`, `build`, `seed`, `snapshot` or `retry` that Claude ran fails.
-    - *What you see:* the failed nodes with **Explain** (asks Claude to explain the failures without changing files) and **Fix with Altimate Code** (runs `/altimate-code:altimate` on the failures).
-    - *What Claude is told:* when you press a button, up to five failures, each cut to six lines and 600 characters, read from the project's `run_results.json` (the one the command wrote, unless it put its artifacts elsewhere) together with the errors dbt printed.
-    - *When it clears:* a newer failing run replaces it. Pressing **Explain** or **Fix with Altimate Code** keeps it. **Dismiss** and `/clear` clear it. A passing run of the same kind (or a build) clears it when it matches the failed one: the same selection or the whole project, the same flags (target, vars, `--full-refresh`, …), the same folder and the same environment variables set in the command. Flags that change only the output or the concurrency, such as `--log-format` or `--threads`, are ignored (a passing `dbt retry` never clears it; a compound command is cleared only by the same command or a whole-project build, and a killed run or output that cannot be split per command, such as output piped through `tail` with its headers cut off, clears nothing). A band that vanished does not mean the run was fixed.
-- **Query results pane**
-    - *When it runs:* after Claude runs `dbt show`, or when you run `/dbt-show <model>` or `/dbt-show select …`.
-    - *What you see:* the rows as a table beside the chat, resizable with **Min / Default / Max** (Default is the widest dock beside the chat; Min is a quarter of the terminal width; Max is as wide as Default and taller above the prompt; a size you drag yourself wins), with **Re-run** (Claude's own command with the same query and flags, with JSON output, the same folder and the dbt executable Claude ran when it named a path that still exists (a bare `dbt` runs as the project's own), unless it depended on its shell, such as a variable or `~`; or your query), **Bookmark**, **Clear history**, the history and your bookmarks (kept on this machine across sessions: the last 20 queries and at most 50 bookmarks, each with up to 50 rows and cells cut at 200 characters; **Clear history** keeps bookmarks and their rows). Several different `dbt show`s in one command save no preview.
-    - *What Claude is told:* nothing beyond the output of Claude's own `dbt show`, which is already in the conversation. Rows from `/dbt-show` stay out of the conversation.
-- **Model context**
-    - *When it runs:* when Claude reads a model's `.sql` file.
-    - *What you see:* a toast with the counts.
-    - *What Claude is told:* the model's materialization, columns with their types, descriptions and tests, its parents and children, and how deep it sits upstream and downstream, from the project's `manifest.json`, for the first 40 columns (a wider model gets a count of the rest).
-- **Environment doctor**
-    - *When it runs:* at the start of an interactive session (not under `claude -p` or the SDK), and with `/dbt-doctor`.
-    - *What you see:* a toast at session start, also when every check passes. A line above the prompt when something is wrong: dbt, Python, the profile's adapter, `dbt deps`, and a manifest older than the files it was built from, with **Run dbt parse** or **Run dbt deps**. `/dbt-doctor` opens a dbt doctor pane.
-    - *What Claude is told:* the checks, with the first prompt after they finish.
-
-Compile and validate runs one query on your warehouse after each model edit (a `dbt ls`, which runs no query, comes first when the manifest does not name the model; a second `dbt show` runs only when the first showed nothing and the manifest names the model differently). Rechecks run it again. That costs money on a warehouse that bills by bytes scanned or wakes a suspended one.
-
-The helpers read `manifest.json` and `run_results.json` from the `target-path` that `dbt_project.yml` names (`target/` by default). A path set by `DBT_TARGET_PATH`, a command's `--target-path` or a Jinja `target-path` is not followed.
-
-#### Lineage, cost, health and more
-
-The rest of the plugin's panes and commands call Altimate Code's tools through `altimate tool run`, and make no model-provider call of their own. The dbt Power User ones need altimate-code 0.12.12 or later, the release with the [dbt Power User tools](../tools/dbt-tools.md#dbt-power-user-tools); with an older one most say so where their answer would be, while `/runs` records nothing and `/defer` adds no flags. Cost, health, the SQL graph and CTE timing start the project's dbt adapter, so the plugin runs them with `altimate tool run --allow-write` itself, without asking. The commands are listed by the bare names the plugin registers.
-
-- **Lineage pane** (`/lineage <model>[.column]`). The dbt model Claude reads or edits, with every model upstream and downstream, its exposures (dashboards and other consumers), each output column's sources and, for a picked column, the downstream models and dashboards that read it, from `dbt_lineage` and `impact_analysis` on `target/manifest.json`. When a task changed a model, a band above the prompt sums up each changed column's downstream reach, and **Open report** or `/lineage-report` builds an offline HTML report of it. Claude Code opens the pane on its own only in a terminal at least 144 columns wide; `/lineage` opens it at any width.
-- **Scan cost check** (`/scan-cost <model>`, `/allow-scan`). Before a `dbt run`, `build` or `show` that Claude runs names one model or an inline query, `dbt_cost_estimate` says what it would scan from a BigQuery dry run, which is free and sends no `INFORMATION_SCHEMA` query. Over the plugin's `maxScanBytes` setting (10 GiB by default; 0 never holds) the command is refused with the estimate until you run `/allow-scan`, which lets that same command through once. A query with no estimate runs, with a line saying why. The check works on BigQuery only: on Snowflake and Databricks no scan limit applies, so use the warehouse's own guards, such as a resource monitor or a statement timeout. What a model's earlier runs cost is read only when `dbt_cost_estimate` is called with `history: true`, which runs billed `INFORMATION_SCHEMA.JOBS` queries; see [dbt_cost_estimate](../tools/dbt-tools.md#dbt_cost_estimate).
-- **Project health** (`/health`). At session start `dbt_health` (DataPilot) records the project's existing insights; after a turn in which Claude changed model files, the check runs again and the new issues on those models show in a band. With `healthBlocksPush` on, `git push` is refused while the check of your latest changes is not in or finds new issues. `healthConfigPath` names a DataPilot config file by a path inside the dbt project. A check can take minutes, and it needs the `altimate-datapilot-cli` package in the project's Python.
-- **Team comments** (`/comments`). The open comment threads on dbt docs your team shared through Altimate, fetched at session start and, in an interactive session, every `commentsPollSeconds` (15 minutes by default). When Claude reads or edits a model that has open threads, they are added to its context as quoted data (`commentsInContext`), so it sees the review before it changes the model. Reply and resolve are buttons you press in the pane; Claude has no way to post. Needs an Altimate sign-in.
-- **dbt runs** (`/runs`). The dbt commands Claude ran that wrote `run_results.json`, with their per-node results from `dbt_run_results`, up to 50 runs per project, kept on this machine across sessions. From the pane a run can be opened, run again, or its failures run again through the prompt.
-- **Profile CTEs** (`/profile-ctes [model]`). Times each CTE of a model with one `COUNT(*)` warehouse query per CTE (`dbt_cte_profile`), slowest first, in a pane that fills as the queries finish. It runs only when asked, never on an edit, since every CTE is a warehouse query. Without a model it profiles the model last read or edited.
-- **SQL graph** (`/sql-graph [model]`). A model's CTEs, joins and filters as a graph beside the chat (`dbt_sql_graph`). It compiles the model and reads the parents' column metadata from the warehouse.
-- **Raw SQL to a dbt model** (`/to-model <name> [path/to/query.sql]`). `dbt_map_relations` maps each table in the SQL (a file, or the text you selected) to a `ref()` or `source()` call; the pane lists the tables that need a decision first, and then asks Claude to write the model with exactly those replacements.
-- **Defer and target** (`/defer [status|on|off|reset]`, `/target [<name>|reset]`). Adds `--defer --state <dir>` (and `--favor-state`) and `--target <name>` to the dbt commands Claude runs that do not set them, from the dbt Power User defer setting (`dbt_defer_state`) or your choice for the session. The target shows in the status line, and Claude's result says what the command ran as.
-- **Docs coverage and propagation** (`/propagate`). After Claude edits a model's SQL, the model's documentation coverage (`dbt_docs_coverage`) is shown. After Claude writes a column description in a model's YAML, the downstream columns that carry the same value, as is or renamed, are offered as copies: tick the columns you want and press **Apply**.
-
-The settings named above are the plugin's options in `/config`. The plugin's [README](https://github.com/AltimateAI/altimate-claude-plugin/blob/main/plugins/altimate-code/README.md) describes each pane in full.
+The plugin also brings dbt Power User features into the Claude Code session: a lineage pane, checks after each model edit, query results, run history, defer and target, and more. See [Claude mods](../../claude-plugin/mods.md) for a guide to each one, its requirements and its settings.
 
 ### The `/altimate` command, without the plugin
 

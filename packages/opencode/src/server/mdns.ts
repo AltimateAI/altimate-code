@@ -1,10 +1,11 @@
+import { Hosted } from "@opencode-ai/core/flag/hosted"
 import { Bonjour } from "bonjour-service"
 
 let bonjour: Bonjour | undefined
 let currentPort: number | undefined
 
 export function publish(port: number, domain?: string) {
-  if (currentPort === port) return
+  if (Hosted.enabled() || currentPort === port) return
   if (bonjour) unpublish()
 
   try {

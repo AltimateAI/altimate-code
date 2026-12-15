@@ -217,6 +217,7 @@ describe("getCredentials", () => {
       expect(thrown).toBeInstanceOf(AltimateApi.IncompleteCredentials)
       expect(thrown.fields).toEqual(["altimateInstanceName"])
       expect(error).toContain("sign in again")
+      expect(error).toContain("altimate-code auth login -p altimate-backend")
       expect(error).not.toContain('"code"')
     } finally {
       delete process.env.TEST_EMPTY_VAR

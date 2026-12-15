@@ -5,7 +5,7 @@
 // link the person opens in their browser) and `disconnect_connector`. This client never sees a
 // vendor token; it only relays the link and the refusals Dippr returns.
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
+import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
 import { UnauthorizedError } from "@modelcontextprotocol/sdk/client/auth.js"
 import { Effect } from "effect"
 import path from "path"
@@ -273,7 +273,8 @@ async function fromFile(): Promise<{ url?: string; key?: string }> {
   }
   let raw: unknown
   try {
-    raw = AltimateApi.resolveEnvVars(JSON.parse(text))
+    // Windows editors and PowerShell 5.1 often save UTF-8 with a byte-order mark, which JSON.parse refuses.
+    raw = AltimateApi.resolveEnvVars(JSON.parse(text.replace(/^\uFEFF/, "")))
   } catch (e) {
     if (e instanceof AltimateApi.MissingEnvVar) throw new Error(`${FILE_LABEL}: ${e.message}`)
     throw new Error(`${FILE_LABEL} is not valid JSON.`)
@@ -372,7 +373,28 @@ export class AppsClient {
         throw new Error(
           `Your Dippr sign-in has expired. Run \`altimate-code mcp auth ${cfg.signIn.server}\` to sign in again.`,
         )
-      throw e
+      // Dippr answered with an HTTP error: the network is fine, so point at the sign-in, the key or the URL instead.
+      if (e instanceof StreamableHTTPError && typeof e.code === "number" && e.code >= 400) {
+        const at = `Dippr at ${url.origin} (${cfg.source})`
+        if (e.code === 429 || e.code >= 500)
+          throw new Error(`${at} answered with an error (HTTP ${e.code}). Try again later.`, { cause: e })
+        const check =
+          e.code !== 401 && e.code !== 403
+            ? "Check the MCP URL."
+            : cfg.signIn
+              ? `Sign in again with \`altimate-code mcp auth ${cfg.signIn.server}\`.`
+              : "Check DIPPR_API_KEY or the key in ~/.altimate/dippr.json, or sign in with `altimate-code mcp auth`."
+        throw new Error(`${at} refused the connection (HTTP ${e.code}). ${check}`, { cause: e })
+      }
+      // A bare "fetch failed" names neither Dippr nor the URL; say where the connection went and what to check.
+      const reason = (e instanceof Error ? e.message : String(e)).trim()
+      // Runtime messages may already end a sentence ("…access the url?"); add a full stop only when they don't.
+      const sentence = /[.?!]$/.test(reason) ? reason : `${reason}.`
+      throw new Error(
+        `Could not connect to Dippr at ${url.origin} (${cfg.source}): ${sentence} ` +
+          "Check your network and the MCP URL; behind a proxy that inspects HTTPS, set NODE_EXTRA_CA_CERTS to its CA certificate.",
+        { cause: e },
+      )
     }
     return new AppsClient(client, url)
   }
