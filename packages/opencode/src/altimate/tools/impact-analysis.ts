@@ -16,6 +16,7 @@ export const ImpactAnalysisTool = Tool.define("impact_analysis", {
     "Combines dbt manifest parsing with column-level lineage to show all affected",
     "models, tests, exposures, and sources. Use before making breaking changes to",
     "understand blast radius.",
+    "While the dbt integration is running and its last parse had errors, an answer from the manifest that parse wrote starts with a note naming the files that failed to parse: dbt Fusion leaves them out of the manifest, so the graph is missing parts. A read-only or plan-mode call carries no such note.",
     "",
     "Examples:",
     '- impact_analysis({ model: "stg_orders", change_type: "remove" })',

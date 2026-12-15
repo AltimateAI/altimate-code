@@ -107,3 +107,5 @@ impact_analysis({ model: "fct_orders", column: "revenue", change_type: "modify",
 | `dialect` | Optional SQL dialect; read from the manifest when left out |
 
 The report lists the directly and transitively affected models, their tests, and the exposures (dashboards) on them. With a column, it also traces each model's compiled SQL hop by hop and adds a column answer: the columns that carry the value, in which models, how many hops, and where it ends. A model the trace cannot settle (for example a `select *`, a natural join, or SQL the engine cannot read) counts as one that *may carry* it rather than being dropped. The report gives the counts; each model, with its reason, is in the tool's `metadata.column_answer`. If the column answer cannot be built, the report says why, and the model-level impact still stands.
+
+With dbt Fusion, a parse with errors leaves what failed out of `manifest.json`. While the dbt adapter is running, a report read from the manifest that parse wrote starts with a note naming the files that failed. See [Tool CLI](../../usage/tool.md) for its limits.

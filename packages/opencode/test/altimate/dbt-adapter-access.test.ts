@@ -343,14 +343,23 @@ describe("dbtAdapterFor", () => {
       seen.push(given)
       return { isInitialized: () => true, dispose: async () => {} }
     }
-    for (const dbtIntegration of ["fusion", "cloud", "core", ""]) {
-      resetDbtAdapter()
-      dbtAdapterInternals.readConfig = async () => ({ projectRoot: project, pythonPath: "python3", dbtIntegration, queryLimit: 500 })
-      await dbtAdapterFor(ctx)
+    const created = async () => {
+      for (const dbtIntegration of ["fusion", "cloud", "core", ""]) {
+        resetDbtAdapter()
+        dbtAdapterInternals.readConfig = async () => ({ projectRoot: project, pythonPath: "python3", dbtIntegration, queryLimit: 500 })
+        await dbtAdapterFor(ctx)
+      }
+      return seen.splice(0)
     }
+    const read = { targetPath: path.join(project, "target") }
     const own = { targetPath: path.join(project, "target", DBT_TOOL_TARGET_DIR) }
     // An unset mode is dbt-integration's default, core.
-    expect(seen).toEqual([{}, {}, own, own])
+    expect(await created()).toEqual([read, read, own, own])
+
+    // Also with DBT_TARGET_PATH set: dbt would write there, and Fusion would read an older manifest.
+    process.env.DBT_TARGET_PATH = path.join(project, "build")
+    const moved = { targetPath: path.join(project, "build", DBT_TOOL_TARGET_DIR) }
+    expect(await created()).toEqual([read, read, moved, moved])
   })
 
   test("the tools' target folder follows the project's own target-path and DBT_TARGET_PATH", async () => {

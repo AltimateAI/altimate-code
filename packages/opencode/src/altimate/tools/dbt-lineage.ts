@@ -93,42 +93,47 @@ export const DbtLineageTool = Tool.define("dbt_lineage", {
     const notUsed = viaAdapter.reason ? `dbt integration not used: ${viaAdapter.reason}` : undefined
     const manifestPath = args.manifest_path ?? (await defaultManifestPath(session))
     ctx.abort.throwIfAborted()
-    try {
-      const result = await Dispatcher.call("dbt.lineage", {
-        manifest_path: manifestPath,
-        model: args.model,
-        dialect: args.dialect,
-        include_graph: args.include_graph,
-      })
-      if (notUsed) result.confidence_factors.push(notUsed)
-      if (args.column) {
-        result.confidence_factors.push(`tracing ${args.column} needs the dbt integration; this is the whole model's lineage`)
+    const answer = await (async () => {
+      try {
+        const result = await Dispatcher.call("dbt.lineage", {
+          manifest_path: manifestPath,
+          model: args.model,
+          dialect: args.dialect,
+          include_graph: args.include_graph,
+        })
+        if (notUsed) result.confidence_factors.push(notUsed)
+        if (args.column) {
+          result.confidence_factors.push(`tracing ${args.column} needs the dbt integration; this is the whole model's lineage`)
+        }
+        const lineage = result.raw_lineage as { column_dict?: Record<string, unknown>; column_lineage?: unknown[] }
+        return withPartialNote(ctx, manifestPath, {
+          title: `dbt Lineage: ${result.model_name} [${result.confidence}]`,
+          // The same lineage as the text, as data: callers (the MCP server's structured result, the
+          // Claude Code plugin's lineage pane) read it here instead of parsing the text.
+          metadata: {
+            model_name: result.model_name,
+            model_unique_id: result.model_unique_id ?? null,
+            confidence: result.confidence,
+            confidence_factors: result.confidence_factors,
+            upstream: result.upstream ?? [],
+            columns: lineage?.column_dict ?? {},
+            edges: Array.isArray(lineage?.column_lineage) ? lineage.column_lineage : [],
+            ...(result.graph && { graph: result.graph }),
+          },
+          output: formatDbtLineage(result),
+        })
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e)
+        return withPartialNote(ctx, manifestPath, {
+          title: "dbt Lineage: ERROR",
+          metadata: { model_name: args.model, confidence: "unknown", error: msg },
+          output: `Failed: ${msg}${notUsed ? `\n(${notUsed})` : ""}`,
+        })
       }
-      const lineage = result.raw_lineage as { column_dict?: Record<string, unknown>; column_lineage?: unknown[] }
-      return withPartialNote(ctx, manifestPath, {
-        title: `dbt Lineage: ${result.model_name} [${result.confidence}]`,
-        // The same lineage as the text, as data: callers (the MCP server's structured result, the
-        // Claude Code plugin's lineage pane) read it here instead of parsing the text.
-        metadata: {
-          model_name: result.model_name,
-          model_unique_id: result.model_unique_id ?? null,
-          confidence: result.confidence,
-          confidence_factors: result.confidence_factors,
-          upstream: result.upstream ?? [],
-          columns: lineage?.column_dict ?? {},
-          edges: Array.isArray(lineage?.column_lineage) ? lineage.column_lineage : [],
-          ...(result.graph && { graph: result.graph }),
-        },
-        output: formatDbtLineage(result),
-      })
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e)
-      return withPartialNote(ctx, manifestPath, {
-        title: "dbt Lineage: ERROR",
-        metadata: { model_name: args.model, confidence: "unknown", error: msg },
-        output: `Failed: ${msg}${notUsed ? `\n(${notUsed})` : ""}`,
-      })
-    }
+    })()
+    // A call cancelled while the note was read doesn't answer.
+    ctx.abort.throwIfAborted()
+    return answer
   },
 })
 

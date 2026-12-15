@@ -130,11 +130,15 @@ async function ensureDbtAdapter(): Promise<any | null> {
       // Create the adapter. Its dbt commands write their artifacts to a folder of their own: the project's
       // target/manifest.json is the user's (and other tools'), and a tool's compile or show would rewrite
       // it with compiled SQL for only the nodes that command compiled.
-      // Only in the modes whose dbt-integration reads the artifacts back from where dbt wrote them.
+      // Only in the modes whose dbt-integration reads the artifacts back from where dbt wrote them. The others
+      // read <project>/target, so dbt is told to write there: an inherited DBT_TARGET_PATH would leave them
+      // reading a manifest this parse didn't write.
       const create = dbtAdapterInternals.create ?? (await import("../../../../../dbt-tools/src/adapter")).create
-      const options = SEPARATE_TARGET_MODES.has(dbtConfig.dbtIntegration || "core")
-        ? { targetPath: await dbtToolTargetPath(dbtConfig.projectRoot) }
-        : {}
+      const options = {
+        targetPath: SEPARATE_TARGET_MODES.has(dbtConfig.dbtIntegration || "core")
+          ? await dbtToolTargetPath(dbtConfig.projectRoot)
+          : path.join(dbtConfig.projectRoot, "target"),
+      }
       return publish(await create(dbtConfig, options), dbtConfig.projectRoot)
     } catch {
       // dbt-tools not available or config invalid — fall back to native
@@ -150,7 +154,8 @@ async function ensureDbtAdapter(): Promise<any | null> {
 /**
  * The dbt-integration modes (dbt.json's `dbtIntegration`, `core` when unset) that read the manifest back from the
  * target path dbt itself reports, DBT_TARGET_PATH included. Fusion and dbt Cloud read `<project>/target` whatever
- * dbt was told, so they keep writing there: a separate folder would leave them reading a manifest nothing updates.
+ * dbt was told, so dbt writes there for them: a separate folder, or an inherited DBT_TARGET_PATH, would leave them
+ * reading a manifest nothing updates.
  */
 export const SEPARATE_TARGET_MODES: ReadonlySet<string> = new Set(["core", "corecommand"])
 

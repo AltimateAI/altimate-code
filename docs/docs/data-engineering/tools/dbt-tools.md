@@ -256,6 +256,8 @@ Some of them start the project's dbt integration (the dbt adapter), which runs `
 | `dbt_map_relations` | For each table in a raw SQL query, the `ref()` or `source()` call that replaces it, how it matched (`exact`, `case_insensitive`, `partial`, `none`) and the candidates. | `sql`, `dialect`, `manifest_path`, `project_dir` |
 | `dbt_defer_state` | The dbt Power User defer setting (`dbt.deferConfigPerProject`) and the profile's default target and target names. It reads only the workspace's `.vscode/settings.json`, not user settings or a `.code-workspace` file. | `project_dir`, `workspace_dir` |
 
+With `--allow-write`, `dbt_map_relations` starts its answer with a note when it comes from a manifest that a dbt Fusion parse with errors wrote, which is missing what failed to parse. See [Tool CLI](../../usage/tool.md).
+
 ### Shared-docs comments
 
 `docs_share_comments` works on comment threads on dbt docs shared through Altimate. It needs you to be signed in.

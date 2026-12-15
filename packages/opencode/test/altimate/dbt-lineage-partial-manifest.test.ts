@@ -198,6 +198,25 @@ describe("dbt_lineage with the dbt adapter running", () => {
     await expect(lineage({}, { ...ctx, abort: cancel.signal })).rejects.toThrow()
   })
 
+  test("a cancel while the note is read stops the manifest's answer", async () => {
+    const adapter = await runningAdapter(false)
+    const cancel = new AbortController()
+    const error = {
+      get filePath() {
+        cancel.abort()
+        return path.join(project, "models", "customers.sql")
+      },
+      message: MISSING_REF,
+    }
+    recordPartialManifest(adapter, { partial: { errors: [error] } } as any)
+    const call = manifestOnly()
+    try {
+      await expect(lineage({}, { ...ctx, abort: cancel.signal })).rejects.toThrow()
+    } finally {
+      call.mockRestore()
+    }
+  })
+
   test("the note goes after a clean parse", async () => {
     const adapter = await runningAdapter(true)
     recordPartialManifest(adapter, {} as any)
