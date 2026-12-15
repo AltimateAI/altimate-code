@@ -76,9 +76,10 @@ export function stripAggFilter(sql: string): string {
 // A quoted name ("a--b", `c/*d`, [e--f]) is kept whole, so comment marks inside it start no comment.
 const LITERALS = /"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[(?:[^\]]|\]\])*\]|'(?:[^']|'')*'|\$([A-Za-z_]\w*)?\$[\s\S]*?\$\1\$|--[^\r\n]*|\/\*[\s\S]*?\*\//g
 // Postgres's escape string (E'it\'s') ends at an unescaped quote, not at a backslash-escaped one. Its `E` starts a
-// token of its own, so it follows no letter, mark or digit in any script: `ée'…'` is the name `ée` and a string.
+// token of its own. As in Postgres's scanner, every non-ASCII character continues a name, so `ée'…'` and `€e'…'` are a
+// name and a string. The class reads one UTF-16 unit at a time, so a character outside the BMP counts too.
 const LITERALS_AND_ESCAPE_STRINGS =
-  /"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[(?:[^\]]|\]\])*\]|(?<![\p{L}\p{M}\p{N}_$])[eE]'(?:[^'\\]|\\[\s\S]|'')*'|'(?:[^']|'')*'|\$([A-Za-z_]\w*)?\$[\s\S]*?\$\1\$|--[^\r\n]*|\/\*[\s\S]*?\*\//gu
+  /"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[(?:[^\]]|\]\])*\]|(?<![\w$\u0080-\uffff])[eE]'(?:[^'\\]|\\[\s\S]|'')*'|'(?:[^']|'')*'|\$([A-Za-z_]\w*)?\$[\s\S]*?\$\1\$|--[^\r\n]*|\/\*[\s\S]*?\*\//g
 /** The dialects with escape strings (DuckDB reads them as Postgres does); in the rest, `e'x'` is the column `e` and a string. */
 const ESCAPE_STRING_DIALECTS = new Set(["postgres", "redshift", "duckdb"])
 

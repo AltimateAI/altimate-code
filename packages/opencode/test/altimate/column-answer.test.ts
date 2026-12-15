@@ -1400,15 +1400,17 @@ describe("both tools: names at the edges", () => {
     expect(castColumn(`${"(".repeat(20)}amount${")".repeat(20)}::int`)).toBe("amount")
   })
 
-  test("an E glued to a quote ends a name in any script, so it starts no escape string", () => {
+  test("an E glued to a quote ends a name, so it starts no escape string", () => {
     // `ée'a\'` is the name `ée` and the plain string 'a\'; the items after it stay where they are.
     const sql = "select ée'a\\', c::int, 'b', b::int from t"
     expect(selectItems(stripSql(sql, "postgres"))).toEqual(["ée''", "c::int", "''", "b::int"])
     const casts = [{ source: "m|c", to: "_col_1" }, { source: "m|b", to: "_col_3" }]
     expect(warehouseNames(casts, stripSql(sql, "postgres"), "postgres")).toEqual(["c", "b"])
-    // A name outside the BMP, and one that ends in a combining mark, end the same way.
-    expect(selectItems(stripSql("select 𐐨e'a\\', c from t", "postgres"))).toEqual(["𐐨e''", "c"])
-    expect(selectItems(stripSql("select xée'a\\', c from t", "postgres"))).toEqual(["xée''", "c"])
+    // Every non-ASCII character continues a name, as in Postgres's scanner: a letter outside the BMP, a combining mark,
+    // a currency sign, an emoji, a middle dot.
+    for (const name of ["𐐨e", "xe\u0301e", "€e", "😀e", "x·e"]) {
+      expect(selectItems(stripSql(`select ${name}'a\\', c::int, 'b', b::int from t`, "postgres"))).toEqual([`${name}''`, "c::int", "''", "b::int"])
+    }
     // An E that starts its own token is still an escape string.
     expect(stripSql("select E'it\\'s, x', (E'a\\'b') as c from t", "postgres")).toBe("select '', ('') as c from t")
   })
