@@ -362,6 +362,18 @@ describe("dbtAdapterFor", () => {
     expect(await created()).toEqual([read, read, moved, moved])
   })
 
+  test("Fusion's target folder is absolute when dbt.json names the project by a relative path", async () => {
+    let options: { targetPath?: string } | undefined
+    dbtAdapterInternals.create = async (_config, given) => {
+      options = given
+      return { isInitialized: () => true, dispose: async () => {} }
+    }
+    const relative = path.relative(process.cwd(), project)
+    dbtAdapterInternals.readConfig = async () => ({ projectRoot: relative, pythonPath: "python3", dbtIntegration: "fusion", queryLimit: 500 })
+    await dbtAdapterFor(ctx)
+    expect(options).toEqual({ targetPath: path.join(project, "target") })
+  })
+
   test("the tools' target folder follows the project's own target-path and DBT_TARGET_PATH", async () => {
     const yml = path.join(project, "dbt_project.yml")
     const saved = readFileSync(yml, "utf8")

@@ -137,7 +137,8 @@ async function ensureDbtAdapter(): Promise<any | null> {
       const options = {
         targetPath: SEPARATE_TARGET_MODES.has(dbtConfig.dbtIntegration || "core")
           ? await dbtToolTargetPath(dbtConfig.projectRoot)
-          : path.join(dbtConfig.projectRoot, "target"),
+          : // Absolute: dbt runs in the project, so a relative path would land inside it a second time.
+            path.resolve(dbtConfig.projectRoot, "target"),
       }
       return publish(await create(dbtConfig, options), dbtConfig.projectRoot)
     } catch {
