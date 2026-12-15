@@ -188,6 +188,38 @@ describe("McpOAuthProvider.tokens refreshes an expiring token under a lock", () 
     expect((await run(store.get(name)))?.tokens?.refreshToken).toBe("r7")
   })
 
+  test("a refused refresh token is not cleared once another process saved newer tokens with the same refresh token", async () => {
+    let name = ""
+    let url = ""
+    const fake = fakeServer({
+      current: "not-r0",
+      beforeReply: () =>
+        run(
+          store.updateTokens(
+            name,
+            { accessToken: "newer", refreshToken: "r0", expiresAt: Date.now() / 1000 + 900 },
+            url,
+          ),
+        ),
+    })
+    servers.push(fake)
+    url = fake.mcpUrl
+    name = await seed(fake.mcpUrl, expired())
+    const tokens = await provider(name, fake.mcpUrl).tokens()
+    expect(tokens?.access_token).toBe("newer")
+    expect((await run(store.get(name)))?.tokens?.accessToken).toBe("newer")
+  })
+
+  test("a refresh response without a scope keeps the stored scope", async () => {
+    const fake = fakeServer()
+    servers.push(fake)
+    const name = await seed(fake.mcpUrl, { ...expired(), scope: "read offline_access" })
+    const tokens = await provider(name, fake.mcpUrl).tokens()
+    expect(tokens?.access_token).toBe("a1")
+    expect(tokens?.scope).toBe("read offline_access")
+    expect((await run(store.get(name)))?.tokens?.scope).toBe("read offline_access")
+  })
+
   test("a server error leaves the stored tokens as they are", async () => {
     const fake = fakeServer({ fail: 500 })
     servers.push(fake)

@@ -27,7 +27,15 @@ if (mode === "seed") {
 } else if (mode === "refresh") {
   const provider = new McpOAuthProvider(NAME, serverUrl, {}, { onRedirect: () => {} }, auth)
   process.stdout.write("ready\n")
-  while (!existsSync(goFile)) await Bun.sleep(2)
+  // Bounded, so a parent that fails before writing <go> doesn't leave this process running
+  const deadline = Date.now() + 30_000
+  while (!existsSync(goFile)) {
+    if (Date.now() > deadline) {
+      process.stderr.write("no go signal within 30s\n")
+      process.exit(1)
+    }
+    await Bun.sleep(10)
+  }
   const tokens = await provider.tokens()
   process.stdout.write(JSON.stringify({ access: tokens?.access_token ?? null }) + "\n")
 } else if (mode === "read") {

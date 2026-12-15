@@ -179,10 +179,11 @@ export class McpOAuthProvider implements OAuthClientProvider {
           resource: await selectResourceURL(this.serverUrl, this, discovery.resourceMetadata),
           fetchFn,
         })
-        await this.saveTokens(fresh)
+        // A response without `scope` grants the scope already held (RFC 6749 section 5.1)
+        await this.saveTokens({ ...fresh, scope: fresh.scope ?? current.scope })
       } catch (error) {
         if (!(error instanceof InvalidGrantError)) return current
-        await Effect.runPromise(this.auth.clearTokens(this.mcpName, (tokens) => tokens.refreshToken === used))
+        await Effect.runPromise(this.auth.clearTokens(this.mcpName, (tokens) => sameTokens(tokens, current)))
       }
       return this.stored()
     }
@@ -275,15 +276,7 @@ export class McpOAuthProvider implements OAuthClientProvider {
       case "tokens": {
         const seen = this.lastSeen
         await Effect.runPromise(
-          this.auth.clearTokens(
-            this.mcpName,
-            (tokens) =>
-              seen !== undefined &&
-              tokens.accessToken === seen.accessToken &&
-              tokens.refreshToken === seen.refreshToken &&
-              tokens.expiresAt === seen.expiresAt &&
-              tokens.scope === seen.scope,
-          ),
+          this.auth.clearTokens(this.mcpName, (tokens) => seen !== undefined && sameTokens(tokens, seen)),
         )
         break
       }
@@ -300,6 +293,16 @@ const REFRESH_SKEW_SECONDS = 60
 function needsRefresh(tokens: McpAuth.Tokens): boolean {
   if (!tokens.refreshToken || !tokens.expiresAt) return false
   return tokens.expiresAt - Date.now() / 1000 < REFRESH_SKEW_SECONDS
+}
+
+/** Whether two stored token sets are the same: tokens, expiry and scope. */
+function sameTokens(a: McpAuth.Tokens, b: McpAuth.Tokens): boolean {
+  return (
+    a.accessToken === b.accessToken &&
+    a.refreshToken === b.refreshToken &&
+    a.expiresAt === b.expiresAt &&
+    a.scope === b.scope
+  )
 }
 
 /**
