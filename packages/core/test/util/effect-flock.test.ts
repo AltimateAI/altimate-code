@@ -362,36 +362,53 @@ describe("util.effect-flock", () => {
     Effect.gen(function* () {
       const flock = yield* EffectFlock.Service
       const tmp = yield* Effect.promise(() => fs.mkdtemp(path.join(os.tmpdir(), "eflock-heartbeat-")))
+      yield* Effect.addFinalizer(() => Effect.promise(() => fs.rm(tmp, { recursive: true, force: true })))
       const dir = path.join(tmp, "locks")
       const heartbeat = path.join(lock(dir, "eflock:heartbeat"), "heartbeat")
       const backdated = new Date(Date.now() - 600_000)
       const mtime = () => Effect.promise(async () => (await fs.stat(heartbeat)).mtimeMs)
+      // Millisecond dates against a filesystem mtime: allow the truncated millisecond
+      const current = (since: number) => Effect.map(mtime(), (m) => m >= since - 1)
 
-      /** Backdates the file, advances the test clock one heartbeat, and waits for the write. */
+      /** Polls up to `ms` of real time for an mtime written at or after `since`. */
+      const settled = Effect.fnUntraced(function* (since: number, ms: number) {
+        for (let waited = 0; waited < ms; waited += 10) {
+          if (yield* current(since)) return true
+          yield* Effect.promise(() => sleep(10))
+        }
+        return yield* current(since)
+      })
+
+      /**
+       * Backdates the file, then advances the test clock one heartbeat at a time until the file
+       * holds a time taken after the backdate, for about 5s of real time at most. Adjusting again
+       * covers a repeat whose sleep was not scheduled yet when the clock moved.
+       */
       const tick = Effect.fnUntraced(function* () {
         // Real time passes, so a fresh date differs from any taken earlier
         yield* Effect.promise(() => sleep(50))
         const before = Date.now()
         yield* Effect.promise(() => fs.utimes(heartbeat, backdated, backdated))
-        yield* TestClock.adjust("20 seconds")
-        for (let i = 0; i < 200 && (yield* mtime()) === backdated.getTime(); i++) {
-          yield* Effect.promise(() => sleep(10))
+        let seen = false
+        for (let attempt = 0; attempt < 50 && !seen; attempt++) {
+          yield* TestClock.adjust("20 seconds")
+          seen = yield* settled(before, 100)
         }
-        const after = yield* mtime()
-        // Millisecond dates against a filesystem mtime: allow the truncated millisecond
-        expect(after).toBeGreaterThanOrEqual(before - 1)
-        return after
+        expect(yield* mtime()).toBeGreaterThanOrEqual(before - 1)
+        return yield* mtime()
       })
 
       yield* Effect.scoped(
         Effect.gen(function* () {
+          const start = Date.now()
           yield* flock.acquire("eflock:heartbeat", dir)
+          // The fiber's first write runs right away; let it land before any backdate
+          expect(yield* settled(start, 2_000)).toBe(true)
           const first = yield* tick()
           const second = yield* tick()
           expect(second).toBeGreaterThan(first)
         }),
       )
-      yield* Effect.promise(() => fs.rm(tmp, { recursive: true, force: true }))
     }),
   )
 
