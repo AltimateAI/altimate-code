@@ -1,3 +1,4 @@
+import { Hosted } from "@opencode-ai/core/flag/hosted"
 export * as ClaudeAgent from "./index"
 
 import { Effect, Exit, Scope, SubscriptionRef } from "effect"
@@ -43,7 +44,7 @@ const registry = ClaudeSessions.registry()
 // list current without a separate check.
 async function saveCatalog(state: ClaudeStatus.State, connection: Readonly<Record<string, string>>) {
   if (state.type !== "ready") return
-  const baseURL = connection.ANTHROPIC_BASE_URL ?? io.env().ANTHROPIC_BASE_URL
+  const baseURL = connection.ANTHROPIC_BASE_URL ?? Hosted.toolEnv(io.env()).ANTHROPIC_BASE_URL
   await ClaudeAgentCatalog.update(state.probe, baseURL, connection).catch((error) =>
     log.warn("failed to save Claude Agent models", { error }),
   )

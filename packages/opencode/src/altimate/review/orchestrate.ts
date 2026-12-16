@@ -69,7 +69,7 @@ import {
 import { listKey, listLabel, listMirrorsModel, type ConsumerColumnList, type ConsumerListLoad } from "./consumer-lists"
 import { detectUnitTestFixtures } from "./unit-tests"
 import { detectTestAdequacy, detectThresholdLoosening, testKeys } from "./test-adequacy"
-import { incrementalFindings, inlineConfig, snapshotFindings, snapshotYmlFindings } from "./incremental-semantics"
+import { incrementalFindings, inlineConfig, snapshotFindings, snapshotYmlFindings, topLevelSplit } from "./incremental-semantics"
 import {
   type AiContextFile,
   type AiLaneStatus,
@@ -129,6 +129,7 @@ import { isAiOtherFile, isCiOrEnvFile } from "./ai-other-files"
 import { AI_PYTHON_KIND, isAiPythonFile } from "./ai-python-files"
 import { type Convention, type ConventionRecord, conventionTexts, isConventionFile } from "./conventions"
 import type { ColumnReach } from "../native/dbt/column-reach"
+import { plainColumnName } from "../native/dbt/manifest"
 
 const AI_SUPPORTING_KINDS = new Set(["macro", "test", "snapshot", "schema_yml", "source_yml", "seed", "project_config"])
 
@@ -307,8 +308,11 @@ export interface ReviewRunner {
   /** A macro's callers and adapter variants: a macro defined in `path` in this project
    *  (the one named `name` first), else by name (this project first). Never throws. */
   macroCard?(name: string, opts?: { path?: string; changedModels?: string[] }): Promise<MacroCard | undefined>
-  /** Column sets the model's `unique` / `unique_combination_of_columns` tests declare unique. */
-  declaredUniqueKeys?(model: string): Promise<string[][]>
+  /** Keys the model's `unique` / `unique_combination_of_columns` tests declare unique, as
+   *  written: entries can be quoted names or SQL expressions (see `declaredKeys`).
+   *  `comparable` leaves out a model-level `unique` on an expression: its column is
+   *  only in the test's arguments, and the key lanes compare column-level tests. */
+  declaredUniqueKeys?(model: string, opts?: { comparable?: boolean }): Promise<string[][]>
   /** Column-lineage edges for a query: source `"table"."col"` → target output column. */
   columnLineage?(sql: string, dialect: string): Promise<Array<{ source: string; target: string }>>
   /** Classify a set of column names as PII (Email/SSN/…) with confidence + masking. */
@@ -1765,6 +1769,9 @@ async function missingGrainTestLane(ctx: ModelContext, runner: ReviewRunner): Pr
   if (!grainBearing) return []
   const pk = await runner.declaredPrimaryKey(model)
   if (pk && pk.length) return [] // grain is asserted — good
+  // A uniqueness test the schema carries no key for (an expression entry, a column
+  // the yml doesn't document) still asserts the grain.
+  if ((await runner.declaredUniqueKeys?.(model))?.some((k) => k.length)) return []
   return [
     makeFinding({
       severity: clampSeverity("test_coverage", "suggestion", "medium"),
@@ -2153,8 +2160,9 @@ async function joinKeyUniquenessLane(ctx: ModelContext, runner: ReviewRunner): P
     if (!t.left || !(await runner.modelConfig(t.model))) continue
     // Joined rows aggregated back to the left side's grain: the fan-out is the intent.
     if (t.aggregated || before.some((b) => sameJoin(b, t))) continue
-    const declared = (await runner.declaredUniqueKeys(t.model)).filter((k) => k.length)
-    if (!declared.length || declared.some((k) => k.every((c) => t.keys.includes(c.toLowerCase())))) continue
+    const keys = declaredKeys(await runner.declaredUniqueKeys(t.model, { comparable: true }))
+    if (!keys.length || keys.some((k) => k.entries.every((e) => e.kind === "column" && t.keys.includes(e.text)))) continue
+    const declared = keys.map((k) => k.shown)
     out.push(
       makeFinding({
         severity: "suggestion",
@@ -2174,6 +2182,57 @@ async function joinKeyUniquenessLane(ctx: ModelContext, runner: ReviewRunner): P
     )
   }
   return out
+}
+
+/** A key entry as compared: a plain or quoted column name, or a SQL expression. */
+interface KeyEntry {
+  kind: "column" | "expression"
+  text: string
+}
+
+/** A declared uniqueness key: `shown` is each entry as printed, `entries` as compared. */
+interface DeclaredKey {
+  shown: string[]
+  entries: KeyEntry[]
+}
+
+/** A key entry as compared: a plain or quoted column name unquoted and lowercased; an
+ *  expression as written, lowercased and with whitespace collapsed outside string
+ *  literals and quoted identifiers (`'a  b'`, `'A'`, `"Name"` stay as written). */
+function keyEntry(entry: string): KeyEntry {
+  const column = plainColumnName(entry)
+  if (column !== undefined) return { kind: "column", text: column.toLowerCase() }
+  let text = ""
+  const s = entry.trim()
+  for (let i = 0; i < s.length; ) {
+    const c = s[i]
+    if (c === "'" || c === '"' || c === "`") {
+      // A doubled quote inside the literal is an escaped quote, not its end.
+      let j = i + 1
+      while (j < s.length && (s[j] !== c || s[j + 1] === c)) j += s[j] === c ? 2 : 1
+      text += s.slice(i, j + 1)
+      i = j + 1
+    } else if (/\s/.test(c)) {
+      while (i < s.length && /\s/.test(s[i])) i++
+      text += " "
+    } else {
+      text += c.toLowerCase()
+      i++
+    }
+  }
+  return { kind: "expression", text }
+}
+
+const sameEntry = (a: KeyEntry, b: KeyEntry) => a.kind === b.kind && a.text === b.text
+
+/** Declared unique keys, compared as written: an expression entry never equals a column,
+ *  so a key with one never matches a column merge key or covers a join on columns.
+ *  `unique(nullif(email, ''))` says nothing about blank emails, so reading the
+ *  expression's columns as the key would hide real fan-out. */
+function declaredKeys(keys: string[][]): DeclaredKey[] {
+  return keys
+    .filter((k) => k.length > 0)
+    .map((k) => ({ shown: k.map((e) => plainColumnName(e) ?? e.trim()), entries: k.map(keyEntry) }))
 }
 
 const TIME_PARTITION_COLUMN = /(^|_)(date|day|week|month|quarter|year|period|hour|ts|time|timestamp)(_|$)|_at$/i
@@ -2245,39 +2304,42 @@ async function uniqueKeyMismatchLane(
   if (!configTouched && ctx.file.status !== "added" && !ownYmlChanged(model)) return []
   const cfg = await runner.modelConfig(model)
   if (cfg?.materialized !== "incremental" || !cfg.unique_key) return []
-  const uk = (Array.isArray(cfg.unique_key) ? cfg.unique_key : String(cfg.unique_key).split(","))
-    .map((c) => String(c).trim().toLowerCase())
-    .filter(Boolean)
+  // A string key splits on top-level commas only: `date_trunc('day', started_at)` is one entry.
+  const uk = (Array.isArray(cfg.unique_key) ? cfg.unique_key : topLevelSplit(String(cfg.unique_key)))
+    .map(String)
+    .filter((c) => c.trim())
+    .map(keyEntry)
   const strategy = String(cfg.incremental_strategy ?? "").toLowerCase() || (uk.length ? capabilityFor(dialect)?.keyedDefaultStrategy : undefined)
   if (strategy !== "merge" && strategy !== "delete+insert") return []
-  const declared = await runner.declaredUniqueKeys(model)
-  if (!uk.length || !declared.length) return []
-  const same = (k: string[]) => k.length === uk.length && k.every((c) => uk.includes(c.toLowerCase()))
-  if (declared.some(same)) return []
+  const keys = declaredKeys(await runner.declaredUniqueKeys(model, { comparable: true }))
+  if (!uk.length || !keys.length) return []
+  const inUk = (e: KeyEntry) => uk.some((u) => sameEntry(u, e))
+  const same = (k: KeyEntry[]) => k.length === uk.length && k.every(inUk)
+  if (keys.some((k) => same(k.entries))) return []
   // A merge key that is a declared key plus date/partition columns (`block_month`,
   // `effective_date`) is the common pruning pattern; those columns don't change which rows match.
-  const timeOnlyExtra = (k: string[]) => {
-    const lk = k.map((c) => c.toLowerCase())
-    return lk.every((c) => uk.includes(c)) && uk.filter((c) => !lk.includes(c)).every((c) => TIME_PARTITION_COLUMN.test(c))
-  }
-  if (declared.some(timeOnlyExtra)) return []
+  const timeOnlyExtra = (k: KeyEntry[]) =>
+    k.every(inUk) && uk.filter((u) => !k.some((e) => sameEntry(u, e))).every((u) => TIME_PARTITION_COLUMN.test(u.text))
+  if (keys.some((k) => timeOnlyExtra(k.entries))) return []
   // One hashed surrogate of a tested column set is that key in another form.
   const sql = ctx.newSql ?? ""
-  if (uk.length === 1 && declared.some((k) => hashedSurrogateOf(sql, uk[0], k))) return []
+  if (uk.length === 1 && keys.some((k) => hashedSurrogateOf(sql, uk[0].text, k.entries.map((e) => e.text)))) return []
+  const declared = keys.map((k) => k.shown)
   const tests = declared.map((k) => `[${ticks(k)}]`).join(", ")
+  const ukText = uk.map((e) => e.text)
   return [
     makeFinding({
       severity: "suggestion",
       category: "materialization",
       title: `${model}: incremental unique_key differs from the declared uniqueness test`,
       body:
-        `${inlineCode(model)} merges on \`unique_key\` [${ticks(uk)}], but its uniqueness test${declared.length > 1 ? "s declare" : " declares"} ${tests}. ` +
+        `${inlineCode(model)} merges on \`unique_key\` [${ticks(ukText)}], but its uniqueness test${declared.length > 1 ? "s declare" : " declares"} ${tests}. ` +
         `If the merge key is right the test fails as soon as two rows share the test key; if the test is right the merge collapses or duplicates rows. Check they describe the same grain.`,
       file: ctx.file.path,
       model,
       confidence: "medium",
       // Not engine evidence: the comparison is advice and never counts toward the verdict.
-      evidence: { tool: "dbt-project-rules", result: { rule: "unique-key-test-mismatch", unique_key: uk, declared, strategy } },
+      evidence: { tool: "dbt-project-rules", result: { rule: "unique-key-test-mismatch", unique_key: ukText, declared, strategy } },
       ruleKey: "materialization:unique-key-test-mismatch",
       rule: "dbt.manifest:unique-key-differs-from-test",
     }),
@@ -2742,9 +2804,9 @@ function publicRuleVerifier(rv: RuleVerifierStatus, candidates: number, engineFa
   const reason = {
     ok: rv?.reason === ANSWERED_EARLY ? ANSWERED_EARLY : undefined,
     budget: rv?.reason === ANSWERED_EARLY_PARTIAL ? ANSWERED_EARLY_PARTIAL : NO_TOOL_ROUND,
-    timeout: rv?.reason === RULE_VERIFIER_DEADLINE ? RULE_VERIFIER_DEADLINE : "the rule verifier timed out; rule findings are shown unverified",
-    error: "the rule verifier failed; rule findings are shown unverified. See the job log.",
-    skipped: "the rule verifier did not run; rule findings are shown unverified",
+    timeout: rv?.reason === RULE_VERIFIER_DEADLINE ? RULE_VERIFIER_DEADLINE : RULE_VERIFIER_TIMED_OUT,
+    error: RULE_VERIFIER_FAILED,
+    skipped: RULE_VERIFIER_SKIPPED,
   }[state]
   const verdicts = Array.isArray(rv?.verdicts)
     ? rv.verdicts.map((v) => ({
@@ -2782,6 +2844,10 @@ function publicRuleVerifier(rv: RuleVerifierStatus, candidates: number, engineFa
 export const RULE_VERIFIER_NOT_RUN = "the AI review did not answer, so the rule verifier did not run"
 /** Why the rule verifier stopped at the lane deadline (fixed text). */
 export const RULE_VERIFIER_DEADLINE = "the rule verifier ran out of time at the AI review's deadline"
+/** The envelope's rule-verifier reason for its own timeout, any failure, and any skip (fixed text). */
+export const RULE_VERIFIER_TIMED_OUT = "the rule verifier timed out; rule findings are shown unverified"
+export const RULE_VERIFIER_FAILED = "the rule verifier failed; rule findings are shown unverified. See the job log."
+export const RULE_VERIFIER_SKIPPED = "the rule verifier did not run; rule findings are shown unverified"
 
 export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelope> {
   const { reviewable, dropped } = partitionChangedFiles(

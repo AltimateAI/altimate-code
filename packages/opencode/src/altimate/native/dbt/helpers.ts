@@ -5,6 +5,7 @@
  */
 
 import * as fs from "fs"
+import { setTimeout as delay } from "timers/promises"
 import type { ModelColumn } from "../types"
 
 /**
@@ -37,6 +38,52 @@ export function loadRawManifest(manifestPath: string): any | null {
   }
   _manifestCache = { path: resolved, mtimeMs, data: parsed }
   return parsed
+}
+
+/** Raised when the manifest kept changing while it was read: dbt is still writing it. */
+export class ManifestBusyError extends Error {
+  constructor(manifestPath: string) {
+    super(`The manifest at ${manifestPath} is still being written by dbt. Wait for the dbt command to finish, then retry.`)
+    this.name = "ManifestBusyError"
+  }
+}
+
+const MANIFEST_READ_ATTEMPTS = 4
+const MANIFEST_RETRY_DELAY_MS = 200
+
+const manifestStamp = (manifestPath: string) => {
+  try {
+    const stat = fs.statSync(manifestPath)
+    return `${stat.size}:${stat.mtimeMs}`
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * `loadRawManifest` for tools that run beside dbt, which writes the manifest in place: a read that fails on
+ * half-written JSON, or on a file being replaced, is tried again for up to 600 ms without blocking the process.
+ * A file that never changed meanwhile is damaged, not busy, and its own error is thrown.
+ */
+export async function loadSettledManifest(manifestPath: string, signal?: AbortSignal): Promise<any | null> {
+  const first = manifestStamp(manifestPath)
+  for (let attempt = 1; ; attempt++) {
+    let failure: unknown
+    try {
+      const manifest = loadRawManifest(manifestPath)
+      // Absent from the start is the answer; gone after a failed read means dbt is replacing it.
+      if (manifest !== null || attempt === 1) return manifest
+    } catch (e) {
+      const transient = e instanceof SyntaxError || ["ENOENT", "EBUSY", "EPERM"].includes((e as NodeJS.ErrnoException)?.code ?? "")
+      if (!transient) throw e
+      failure = e
+    }
+    if (attempt === MANIFEST_READ_ATTEMPTS) {
+      if (failure && manifestStamp(manifestPath) === first) throw failure
+      throw new ManifestBusyError(manifestPath)
+    }
+    await delay(MANIFEST_RETRY_DELAY_MS, undefined, { signal })
+  }
 }
 
 /**

@@ -24,7 +24,8 @@ import {
 import { type AiReviewFile, runAiReview } from "../../src/altimate/review/ai-review"
 import { makeFinding, type Finding } from "../../src/altimate/review/finding"
 import { aiVerifierNote, inlineComments, renderSummary } from "../../src/altimate/review/format"
-import { buildEnvelope } from "../../src/altimate/review/verdict"
+import { buildEnvelope, signEnvelope } from "../../src/altimate/review/verdict"
+import { mergeProjectEnvelopes } from "../../src/altimate/review/multi-project"
 import { runReview, type ReviewRunner } from "../../src/altimate/review/orchestrate"
 import { DEFAULT_REVIEW_CONFIG } from "../../src/altimate/review/config"
 import { DEFAULT_RUBRIC } from "../../src/altimate/review/rubric"
@@ -694,38 +695,195 @@ describe("duplicate_of_engine: only against what the reader sees", () => {
 })
 
 describe("the comment says what the verifier did", () => {
-  test("one note line with counts, including a fail-closed timeout that discarded findings", () => {
-    const v = (o: Record<string, unknown>) => ({
-      ai: {
-        state: "ok" as const,
-        verifier: {
-          state: "ok" as const,
-          durationMs: 1,
-          turns: 1,
-          toolCalls: 0,
-          reviewed: 0,
-          kept: 0,
-          discarded: 0,
-          summary: 0,
-          unreviewed: 0,
-          ...o,
-        },
-      },
-    })
-    expect(aiVerifierNote(v({ state: "timeout", discarded: 2, unreviewed: 2 }))).toBe(
-      "Advisory AI verifier timed out: 2 AI finding(s) discarded, 0 moved to the summary, 2 not reviewed.",
+  // Every {AI lane} × {verifier} × {fail mode} combination and the note it gets. A finding with no
+  // verdict is counted in `unreviewed` and also in `summary` (open) or `discarded` (closed), as
+  // `triage` and the failure paths do; the note never repeats it as a third group. A stored
+  // reason is model or error text as far as the note is concerned: only fixed text is shown.
+  const MODEL_TEXT = "raw provider text from the verifier"
+  const NO_MODEL = "no usable model. See the job log for details."
+  type Mode = "open" | "closed"
+  type VerifierCase =
+    | "off"
+    | "skipped_nothing"
+    | "skipped_no_model"
+    | "skipped_no_model_project"
+    | "skipped_other"
+    | "ok"
+    | "ok_partial"
+    | "budget"
+    | "timeout"
+    | "error"
+  const AI_FINDINGS = 3
+  // What the verifier decided with a verdict, and how many findings got none.
+  const RUNS: Record<Exclude<VerifierCase, "off">, { state: string; reason?: string; discarded: number; summary: number; kept: number; unreviewed: number }> = {
+    skipped_nothing: { state: "skipped", reason: "no AI findings to verify", discarded: 0, summary: 0, kept: 0, unreviewed: 0 },
+    skipped_no_model: { state: "skipped", reason: NO_MODEL, discarded: 0, summary: 0, kept: 0, unreviewed: AI_FINDINGS },
+    skipped_no_model_project: { state: "skipped", reason: `\`dbt_a\`: ${NO_MODEL}`, discarded: 0, summary: 0, kept: 0, unreviewed: AI_FINDINGS },
+    skipped_other: { state: "skipped", reason: MODEL_TEXT, discarded: 0, summary: 0, kept: 0, unreviewed: AI_FINDINGS },
+    ok: { state: "ok", reason: MODEL_TEXT, discarded: 1, summary: 1, kept: 1, unreviewed: 0 },
+    // One batch answered, another failed: the state stays `ok` and its findings have no verdict.
+    ok_partial: { state: "ok", reason: MODEL_TEXT, discarded: 0, summary: 0, kept: 1, unreviewed: 2 },
+    budget: { state: "budget", reason: MODEL_TEXT, discarded: 1, summary: 0, kept: 0, unreviewed: 2 },
+    timeout: { state: "timeout", reason: MODEL_TEXT, discarded: 0, summary: 0, kept: 0, unreviewed: AI_FINDINGS },
+    error: { state: "error", reason: MODEL_TEXT, discarded: 0, summary: 0, kept: 0, unreviewed: AI_FINDINGS },
+  }
+  const verifierOf = (c: Exclude<VerifierCase, "off">, mode: Mode) => {
+    const r = RUNS[c]
+    return {
+      state: r.state as "ok",
+      ...(r.reason ? { reason: r.reason } : {}),
+      durationMs: 1,
+      turns: 1,
+      toolCalls: 0,
+      reviewed: r.discarded + r.summary + r.kept,
+      kept: r.kept,
+      discarded: r.discarded + (mode === "closed" ? r.unreviewed : 0),
+      summary: r.summary + (mode === "open" ? r.unreviewed : 0),
+      unreviewed: r.unreviewed,
+    }
+  }
+  const NOTE = "Advisory AI verifier"
+  const OFF = "Advisory AI findings were not checked by the verifier (it is off)."
+  const SOME = (k: number) => `${k} AI finding(s) ${k === 1 ? "was" : "were"} not checked by the verifier (it is off for their project).`
+  // The lane: did not run; failed; answered with no AI finding; produced AI findings (all of them
+  // went to the verifier when one ran); or produced findings 2 of which never reached a verifier
+  // (`--all-projects` with `verify` off in one project) — also under a failed merged lane state.
+  type Lane = "off" | "failed" | "no_findings" | "findings" | "mixed" | "mixed_failed"
+  type Row = [lane: Lane, verifier: VerifierCase, mode: Mode, note: string | undefined]
+  const rows: Row[] = []
+  for (const mode of ["open", "closed"] as Mode[]) {
+    const nr = (open: string, closed: string) => (mode === "open" ? open : closed)
+    // The verifier record's line, per case (undefined: nothing to say).
+    const line: Record<VerifierCase, string | undefined> = {
+      off: undefined,
+      skipped_nothing: undefined,
+      skipped_no_model: `${NOTE} was skipped (no usable model): ${nr("0 AI finding(s) discarded, 3 moved", "3 AI finding(s) discarded, 0 moved")} to the summary; none of these were reviewed.`,
+      skipped_no_model_project: `${NOTE} was skipped (no usable model): ${nr("0 AI finding(s) discarded, 3 moved", "3 AI finding(s) discarded, 0 moved")} to the summary; none of these were reviewed.`,
+      skipped_other: `${NOTE} was skipped: ${nr("0 AI finding(s) discarded, 3 moved", "3 AI finding(s) discarded, 0 moved")} to the summary; none of these were reviewed.`,
+      ok: `${NOTE} checked the AI findings: 1 AI finding(s) discarded, 1 moved to the summary.`,
+      ok_partial: `${NOTE} checked part of the AI findings: ${nr("0 AI finding(s) discarded, 2 moved", "2 AI finding(s) discarded, 0 moved")} to the summary; none of these were reviewed.`,
+      budget: `${NOTE} stopped early at its budget: ${nr("1 AI finding(s) discarded, 2 moved", "3 AI finding(s) discarded, 0 moved")} to the summary; 2 of these 3 were not reviewed.`,
+      timeout: `${NOTE} timed out: ${nr("0 AI finding(s) discarded, 3 moved", "3 AI finding(s) discarded, 0 moved")} to the summary; none of these were reviewed.`,
+      error: `${NOTE} failed: ${nr("0 AI finding(s) discarded, 3 moved", "3 AI finding(s) discarded, 0 moved")} to the summary; none of these were reviewed.`,
+    }
+    for (const verifier of Object.keys(line) as VerifierCase[]) {
+      const l = line[verifier]
+      // No AI finding: a lane that did not run or failed has no record; otherwise only a record
+      // that verified something speaks.
+      if (verifier === "off") rows.push(["off", verifier, mode, undefined], ["failed", verifier, mode, undefined])
+      rows.push(["no_findings", verifier, mode, l])
+      // Every AI finding the envelope holds went through the verifier when one ran. A verifier
+      // with nothing to verify beside AI findings means they never reached one (`--all-projects`).
+      rows.push(["findings", verifier, mode, verifier === "off" || verifier === "skipped_nothing" ? OFF : l])
+      // Some AI findings never reached a verifier: the off line when no record speaks, else counted.
+      const mixed = l ? `${l} ${SOME(2)}` : OFF
+      rows.push(["mixed", verifier, mode, mixed], ["mixed_failed", verifier, mode, mixed])
+    }
+  }
+  const engineFinding = makeFinding({
+    severity: "warning",
+    category: "sql_correctness",
+    title: "fct: engine finding",
+    body: "b",
+    file: "models/fct.sql",
+    evidence: { tool: "altimate_core.check", result: { rule: "x" } },
+  })
+  // What `runAiVerify` returns carries a verification record (here, one moved to the summary).
+  const checked = (id: string) =>
+    aiFinding({ id, evidence: { tool: "ai-review", result: { confidence: "medium", verification: { decision: "summary", rule: "unreviewed" } } } })
+  const unchecked = (id: string) => aiFinding({ id, file: "b/models/fct.sql" })
+
+  test.each(rows)("lane %s, verifier %s, fail mode %s", (lane, verifier, mode, note) => {
+    const record = verifier === "off" ? {} : { verifier: verifierOf(verifier, mode) }
+    const ai =
+      lane === "off"
+        ? undefined
+        : lane === "failed" || lane === "mixed_failed"
+          ? { state: "error" as const, reason: MODEL_TEXT, ...(lane === "mixed_failed" ? record : {}) }
+          : { state: "ok" as const, ...record }
+    // A verifier's output survives in open mode, or when it kept one; without one, all is shown.
+    const verified = verifier !== "off" && verifier !== "skipped_nothing" && (mode === "open" || RUNS[verifier].kept > 0)
+    const findings: Finding[] = [engineFinding]
+    if (lane === "findings" && (verifier === "off" || verifier === "skipped_nothing")) findings.push(unchecked("u1"))
+    if (lane === "findings" && verified) findings.push(checked("c1"))
+    if (lane === "mixed" || lane === "mixed_failed") findings.push(...(verified ? [checked("c1")] : []), unchecked("u1"), unchecked("u2"))
+    const out = aiVerifierNote({ ai, findings })
+    expect(out).toBe(note)
+    expect(out ?? "").not.toContain(MODEL_TEXT)
+    expect(out ?? "").not.toContain("job log")
+  })
+
+  test("one finding without a verdict, and one unchecked finding, are said in the singular", () => {
+    const v = { ...verifierOf("budget", "open"), discarded: 1, summary: 1, unreviewed: 1 }
+    expect(aiVerifierNote({ ai: { state: "ok", verifier: v }, findings: [checked("c1"), unchecked("u1")] })).toBe(
+      `${NOTE} stopped early at its budget: 1 AI finding(s) discarded, 1 moved to the summary; 1 of these 2 was not reviewed. ${SOME(1)}`,
     )
-    expect(aiVerifierNote(v({ discarded: 1, summary: 2, reviewed: 3 }))).toBe(
-      "Advisory AI verifier checked the AI findings: 1 AI finding(s) discarded, 2 moved to the summary, 0 not reviewed.",
-    )
-    expect(aiVerifierNote(v({ state: "skipped", reason: "no AI findings to verify" }))).toBeUndefined()
-    const env = buildEnvelope({
-      findings: [],
-      tier: "lite",
-      mode: "comment",
-      ...v({ state: "timeout", discarded: 2, unreviewed: 2 }),
+    expect(SOME(1)).toBe("1 AI finding(s) was not checked by the verifier (it is off for their project).")
+  })
+
+  // `--all-projects`: each project's policy sets `verify`; the merged record must not hide another
+  // project's unchecked findings, nor a failed lane in another project.
+  describe("--all-projects with the verifier off in one project", () => {
+    const envOf = (findings: Finding[], ai: Parameters<typeof buildEnvelope>[0]["ai"]) =>
+      signEnvelope(buildEnvelope({ findings, tier: "full", mode: "comment", ai }))
+    const inA = (id: string) => aiFinding({ id, file: "a/models/m.sql" })
+    const inB = (id: string, result: Record<string, unknown> = {}) =>
+      aiFinding({ id, file: "b/models/n.sql", evidence: { tool: "ai-review", result: { confidence: "medium", ...result } } })
+    const merge = (a: ReturnType<typeof envOf>, b: ReturnType<typeof envOf>, order: "ab" | "ba" = "ab") => {
+      const runs = [
+        { root: "a", paths: ["a/models/m.sql"], env: a },
+        { root: "b", paths: ["b/models/n.sql"], env: b },
+      ]
+      return mergeProjectEnvelopes(order === "ab" ? runs : runs.reverse())
+    }
+
+    test("B had nothing to verify: A's unchecked finding gets the off line", () => {
+      const a = envOf([inA("a1")], { state: "ok", calls: 1 })
+      const b = envOf([], { state: "ok", calls: 1, verifier: { ...verifierOf("skipped_nothing", "open") } })
+      expect(aiVerifierNote(merge(a, b))).toBe(OFF)
     })
-    expect(renderSummary(env)).toContain("Advisory AI verifier timed out: 2 AI finding(s) discarded")
+
+    test("B verified its finding: A's two unchecked findings are counted after B's line", () => {
+      const a = envOf([inA("a1"), inA("a2")], { state: "ok", calls: 1 })
+      const v = { ...verifierOf("ok", "open"), reviewed: 1, kept: 1, discarded: 0, summary: 0 }
+      const b = envOf([inB("b1", { verification: { decision: "keep", rule: "verified" } })], { state: "ok", calls: 1, verifier: v })
+      expect(aiVerifierNote(merge(a, b))).toBe(
+        `${NOTE} checked the AI findings: 0 AI finding(s) discarded, 0 moved to the summary. ${SOME(2)}`,
+      )
+    })
+
+    test("B's AI lane failed: the merged lane state does not hide A's unchecked finding", () => {
+      const a = envOf([inA("a1")], { state: "ok", calls: 1 })
+      const b = envOf([], { state: "error", reason: MODEL_TEXT, calls: 1 })
+      const merged = merge(a, b)
+      expect(merged.ai?.state).toBe("error")
+      expect(aiVerifierNote(merged)).toBe(OFF)
+    })
+
+    test("the merged skip names the reason of the project that left findings unreviewed, in either order", () => {
+      const noModel = { ...verifierOf("skipped_no_model", "open"), unreviewed: 1, summary: 1 }
+      const a = envOf([inA("a1")], { state: "ok", calls: 1, verifier: noModel })
+      const b = envOf([], { state: "ok", calls: 1, verifier: verifierOf("skipped_nothing", "open") })
+      for (const merged of [merge(a, b), merge(a, b, "ba")])
+        expect(aiVerifierNote(merged)).toStartWith(`${NOTE} was skipped (no usable model):`)
+    })
+  })
+
+  test("counts where the unreviewed findings are in neither group (a hand-built envelope) are said apart", () => {
+    const v = { ...verifierOf("timeout", "open"), summary: 0 }
+    expect(aiVerifierNote({ ai: { state: "ok", verifier: v } })).toBe(
+      "Advisory AI verifier timed out: 0 AI finding(s) discarded, 0 moved to the summary; 3 not reviewed.",
+    )
+  })
+
+  test("the note reaches the rendered comment, the off line included", () => {
+    const v = verifierOf("timeout", "closed")
+    const timedOut = buildEnvelope({ findings: [], tier: "lite", mode: "comment", ai: { state: "ok", verifier: v } })
+    expect(renderSummary(timedOut)).toContain(
+      "Advisory AI verifier timed out: 3 AI finding(s) discarded, 0 moved to the summary; none of these were reviewed.",
+    )
+    const off = buildEnvelope({ findings: [aiFinding()], tier: "lite", mode: "comment", ai: { state: "ok" } })
+    expect(renderSummary(off)).toContain(OFF)
   })
 })
 

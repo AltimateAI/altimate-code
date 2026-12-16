@@ -1,3 +1,4 @@
+import { Hosted } from "@opencode-ai/core/flag/hosted"
 // altimate_change start — dbt tests-pass validator (harness-side enforcement)
 /**
  * dbt tests-pass validator.
@@ -138,7 +139,7 @@ async function runDbtTest(model: string, cwd: string): Promise<TestRunOutput | n
   return new Promise((resolve) => {
     const child = spawn("altimate-dbt", ["test", "--model", model], {
       cwd,
-      env: process.env,
+      env: Hosted.toolEnv(),
       stdio: ["ignore", "pipe", "pipe"],
     })
     const timer = setTimeout(() => {

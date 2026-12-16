@@ -1,8 +1,9 @@
 import { AsyncLocalStorage } from "node:async_hooks"
 import { Dispatcher } from "../native"
 import { EngineCoerce } from "../native/engine-coerce"
-import { parseManifest } from "../native/dbt/manifest"
+import { parseManifest, plainColumnName } from "../native/dbt/manifest"
 import { findModel, loadRawManifest } from "../native/dbt/helpers"
+import { isParseFailure } from "../native/parse-failure"
 import { columnReach } from "../native/dbt/column-reach"
 import { isRootPackage } from "../native/dbt/graph"
 import { isExistenceError } from "../native/existence-error"
@@ -16,7 +17,7 @@ import {
   type ImpactResult,
   type ReviewRunner,
 } from "./orchestrate"
-import { buildReviewSchemaContext, type SchemaContext, type SchemaNode } from "./schema-context"
+import { buildReviewSchemaContext, resolvePrimaryKey, type SchemaContext, type SchemaNode } from "./schema-context"
 import type { DbtModelInfo } from "../native/types"
 import { logDetail, reportFailure, type FailureFacts } from "./failure"
 import type { MacroCard, ModelCard } from "./ai-context-card"
@@ -272,21 +273,26 @@ function cardConfigText(v: unknown): string | undefined {
 }
 
 /**
- * Copy `primary_key` from `source` (manifest, which has dbt contract PKs) onto
- * matching tables in `target` (catalog, which has complete columns but no PK).
- * Non-destructive: only fills a PK where `target` lacks one. Enables fan-out
- * detection (L037) on the catalog-preferred path.
+ * `target` with each table's primary key resolved against that table's own
+ * columns: its own key if it has one, else the manifest's (`source`) for the same
+ * relation. A key is kept only when every entry names a listed column (spelled as
+ * listed) — the engine rejects the whole schema otherwise. On the catalog path
+ * this copies manifest keys onto catalog tables, which have complete columns but
+ * no PK, so fan-out detection (L037) can fire there too.
  */
 function mergePrimaryKeys(
   target: Record<string, any> | undefined,
   source: Record<string, any> | undefined,
 ): Record<string, any> | undefined {
-  if (!target?.tables || !source?.tables) return target
+  if (!target?.tables) return target
   const out = { ...target, tables: { ...target.tables } }
   for (const [key, t] of Object.entries<any>(out.tables)) {
-    if (t?.primary_key?.length) continue
-    const pk = source.tables[key]?.primary_key
-    if (Array.isArray(pk) && pk.length) out.tables[key] = { ...t, primary_key: pk }
+    if (!t || typeof t !== "object") continue
+    const own = t.primary_key
+    const declared = Array.isArray(own) && own.length ? own : source?.tables?.[key]?.primary_key
+    const pk = Array.isArray(declared) ? resolvePrimaryKey(declared, asArray<{ name: string }>(t.columns)) : undefined
+    const { primary_key: _, ...rest } = t
+    out.tables[key] = pk ? { ...rest, primary_key: pk } : rest
   }
   return out
 }
@@ -332,18 +338,7 @@ function lintCategory(rule: string, code: string): string | undefined {
   return undefined // → sql_quality default downstream
 }
 
-/** Core's own SQL parser errors (altimate-core 0.9): `sql parser error: Expected: …`,
- *  `Parse error at line 1, column 11: …`, `Syntax error: …` / `Syntax error at line …`,
- *  `Failed to parse query …` / `Failed to parse MERGE statement`, `Unsupported statement …`,
- *  `Tokenization error at line …` (an unterminated string or escape the dialect lacks).
- *  Generic phrases (`expected 2 arguments, got 1`, `JSON Parse error: Unexpected token`)
- *  are engine faults, not abstentions. */
-const PARSE_FAILURE_RE =
-  /\bsql parser error\b|\b(parse|syntax) error at line \d|\bsyntax error:|\bparser error:|\bfailed to parse (query\b|ddl\b|template sql\b|[a-z][a-z _/]* statement\b)|\bunsupported statement\b|\btokenization error\b/i
-
-export function isParseFailure(message: string): boolean {
-  return PARSE_FAILURE_RE.test(message)
-}
+export { isParseFailure }
 
 /** The engine could not parse the SQL: the check abstains on it. */
 class CoreParseError extends Error {}
@@ -503,12 +498,15 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
   let mergedSchema: Record<string, any> | undefined
   let mergedSchemaDone = false
   async function resolveSchema(): Promise<Record<string, any> | undefined> {
-    if (!opts.schemaContext) return (await loadManifest()).schemaContext
-    // The catalog schema has complete warehouse columns but no PRIMARY KEY concept;
-    // enrich it with PKs from the manifest (dbt contract constraints) so fan-out
-    // detection (L037) can fire. Memoized so the merge happens at most once.
+    // Manifest keys are resolved against the columns the schema actually sends:
+    // the documented yml columns here, the catalog's columns in `mergePrimaryKeys`.
+    // The engine rejects a schema whose key names any other column. Memoized so
+    // the resolve / merge happens at most once.
     if (!mergedSchemaDone) {
-      mergedSchema = mergePrimaryKeys(opts.schemaContext, (await loadManifest()).schemaContext)
+      const manifestSchema = (await loadManifest()).schemaContext
+      // The catalog schema has complete warehouse columns but no PRIMARY KEY concept;
+      // enrich it with the manifest's keys so fan-out detection (L037) can fire.
+      mergedSchema = mergePrimaryKeys(opts.schemaContext ?? manifestSchema, manifestSchema)
       mergedSchemaDone = true
     }
     return mergedSchema
@@ -921,7 +919,7 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
       }
     },
 
-    async declaredUniqueKeys(model: string): Promise<string[][]> {
+    async declaredUniqueKeys(model: string, select?: { comparable?: boolean }): Promise<string[][]> {
       try {
         const raw = loadRawManifest(opts.manifestPath)
         if (!raw) return []
@@ -933,7 +931,16 @@ export function createDispatcherRunner(opts: DispatcherRunnerOptions): ReviewRun
           if (n?.resource_type !== "test" || n.attached_node !== uid) continue
           const name = String(n.test_metadata?.name ?? "")
           const kw = n.test_metadata?.kwargs ?? {}
-          if (name === "unique" && n.column_name) keys.push([String(n.column_name)])
+          // A model-level `unique` keeps its column (or expression) only in the kwargs;
+          // dbt 1.10 nests test arguments under `arguments`.
+          const column = n.column_name || kw.column_name || kw.arguments?.column_name
+          // A model-level `unique` with a `where:` filter asserts uniqueness only among the
+          // filtered rows (an SCD2 `is_current`), so it is no key. With `comparable`, a
+          // model-level `unique` on an expression also stays out of the key lanes.
+          const modelLevel = !n.column_name
+          const filtered = modelLevel && Boolean(n.config?.where)
+          const expression = modelLevel && column && plainColumnName(String(column)) === undefined
+          if (name === "unique" && column && !filtered && !(select?.comparable && expression)) keys.push([String(column)])
           const combo = kw.combination_of_columns ?? kw.arguments?.combination_of_columns
           if (name === "unique_combination_of_columns" && Array.isArray(combo)) keys.push(combo.map(String))
         }

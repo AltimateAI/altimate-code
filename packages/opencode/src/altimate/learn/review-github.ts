@@ -1,3 +1,4 @@
+import { Hosted } from "@opencode-ai/core/flag/hosted"
 // altimate_change - new file
 // GitHub reads only. Every subprocess is argv-based and replaceable in tests.
 export interface ReviewRepo { host: string; owner: string; name: string }
@@ -6,7 +7,7 @@ export type ReviewExecutor = (args: string[], options?: { cwd?: string }) => Pro
 }>
 
 export const reviewExecutor: ReviewExecutor = async (args, options) => {
-  const child = Bun.spawn(args, { cwd: options?.cwd, stdout: "pipe", stderr: "pipe", stdin: "ignore" })
+  const child = Bun.spawn(args, { env: Hosted.toolEnv(), cwd: options?.cwd, stdout: "pipe", stderr: "pipe", stdin: "ignore" })
   const [exitCode, stdout, stderr] = await Promise.all([
     child.exited, new Response(child.stdout).text(), new Response(child.stderr).text(),
   ])

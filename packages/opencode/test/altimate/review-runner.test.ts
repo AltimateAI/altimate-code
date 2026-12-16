@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test"
-import { writeFileSync } from "node:fs"
+import { mkdirSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import { createDispatcherRunner, isParseFailure } from "../../src/altimate/review/runner"
 import { Dispatcher } from "../../src/altimate/native"
@@ -541,5 +541,429 @@ describe("advisory AI work and engine failures", () => {
       call.mockRestore()
       stderr.mockRestore()
     }
+  })
+})
+
+// dbt allows SQL expressions in uniqueness-test keys; the engine rejects the
+// whole schema when a primary key names anything but one of the table's columns.
+describe("uniqueness-test keys that reach the engine as primary keys (real engine)", () => {
+  const model = (name: string, columns: string[], extra: Record<string, unknown> = {}) => ({
+    resource_type: "model",
+    name,
+    schema: "marts",
+    database: "analytics",
+    original_file_path: `models/${name}.sql`,
+    config: { materialized: "table" },
+    depends_on: { nodes: [] },
+    columns: Object.fromEntries(columns.map((c) => [c, { name: c, data_type: "int" }])),
+    ...extra,
+  })
+  const uniqueTest = (owner: string, test_metadata: Record<string, unknown>) => ({
+    resource_type: "test",
+    name: `unique_${owner}`,
+    attached_node: `model.d.${owner}`,
+    depends_on: { nodes: [`model.d.${owner}`] },
+    test_metadata,
+  })
+  const write = (dir: string, nodes: Record<string, unknown>) => {
+    const manifestPath = path.join(dir, "manifest.json")
+    writeFileSync(manifestPath, JSON.stringify({ metadata: { adapter_type: "snowflake" }, nodes, sources: {} }))
+    return manifestPath
+  }
+  // The reported shape: a model the PR does not touch carries the expression key.
+  const reported = (dir: string) =>
+    write(dir, {
+      "model.d.fct_sessions": model("fct_sessions", ["session_id", "started_at", "user_id"]),
+      "test.d.uc": uniqueTest("fct_sessions", {
+        name: "unique_combination_of_columns",
+        kwargs: { combination_of_columns: ["session_id", "date_trunc('day', started_at)"] },
+      }),
+      "model.d.stg_orders": model("stg_orders", ["id", "amount"]),
+    })
+  const fanOut = (dir: string, key: string[]) =>
+    write(dir, {
+      "model.d.fact": model("fact", ["k", "amt", "uid"]),
+      "model.d.events": model("events", ["event_id", "user_id"]),
+      "test.d.uc": uniqueTest("events", { name: "unique_combination_of_columns", kwargs: { combination_of_columns: key } }),
+    })
+  const FAN_OUT_SQL = "select f.k, sum(f.amt) as s from fact f join events e on e.user_id = f.uid group by f.k"
+  const lintCodes = (res: { issues?: Array<{ rule: string; message: string }> }) => (res.issues ?? []).map((i) => i.rule)
+
+  test("an expression key on an untouched model: check and column lineage of another model run, no engine error", async () => {
+    await using tmp = await tmpdir()
+    const runner = createDispatcherRunner({ manifestPath: reported(tmp.path) })
+    const res = await runner.check("select id, amount from stg_orders", "snowflake")
+    expect(res.ran).toBe(true)
+    expect(res.faulted).toBeUndefined()
+    expect(await runner.columnLineage!("select id, amount from analytics.marts.stg_orders", "snowflake")).not.toEqual([])
+    expect(await runner.declaredPrimaryKey!("fct_sessions")).toBeUndefined()
+    expect(runner.failures!()).toEqual([])
+  })
+
+  test("the review of a PR touching another model completes with no engine error", async () => {
+    const { runReview } = await import("../../src/altimate/review/orchestrate")
+    const { DEFAULT_REVIEW_CONFIG } = await import("../../src/altimate/review/config")
+    const { DEFAULT_RUBRIC } = await import("../../src/altimate/review/rubric")
+    await using tmp = await tmpdir()
+    const sql = "select id, amount from analytics.marts.raw_orders"
+    const result = await runReview({
+      changedFiles: [{ path: "models/stg_orders.sql", status: "modified", diff: "@@ -1 +1,2 @@\n+-- orders\n " + sql }],
+      config: { ...DEFAULT_REVIEW_CONFIG, dialect: "snowflake" },
+      rubric: DEFAULT_RUBRIC,
+      mode: "gate",
+      runner: createDispatcherRunner({ manifestPath: reported(tmp.path) }),
+      getContent: async (_f: string, side: "old" | "new") => (side === "old" ? sql : "-- orders\n" + sql),
+    } as any)
+    expect(result.engineErrors ?? []).toEqual([])
+  })
+
+  test("a new model whose only uniqueness test has an expression key is not reported as untested", async () => {
+    const { runReview } = await import("../../src/altimate/review/orchestrate")
+    const { DEFAULT_REVIEW_CONFIG } = await import("../../src/altimate/review/config")
+    const { DEFAULT_RUBRIC } = await import("../../src/altimate/review/rubric")
+    const sql = "select session_id, started_at from analytics.marts.raw_sessions"
+    const titles = async (uniqueKeys: string[][]) =>
+      (
+        await runReview({
+          changedFiles: [{ path: "models/marts/fct_sessions.sql", status: "added", diff: "@@ -0,0 +1 @@\n+" + sql }],
+          config: { ...DEFAULT_REVIEW_CONFIG, dialect: "snowflake" },
+          rubric: DEFAULT_RUBRIC,
+          mode: "gate",
+          runner: {
+            grade: async () => ({ score: 1, issues: [] }),
+            check: async () => ({ ran: true, piiColumns: [], issues: [] }),
+            equivalence: async () => ({ decided: true, equivalent: true }),
+            impact: async () => ({ hasManifest: true, severity: "SAFE", directCount: 0, transitiveCount: 0, testCount: 0 }),
+            detectPii: async () => ({ columns: [] }),
+            declaredPrimaryKey: async () => undefined,
+            declaredUniqueKeys: async () => uniqueKeys,
+          } as any,
+          getContent: async (_f: string, side: "old" | "new") => (side === "old" ? undefined : sql),
+        } as any)
+      ).findings.map((f) => f.title)
+    const untested = "fct_sessions: new model has no uniqueness/grain test"
+    expect(await titles([["session_id", "date_trunc('day', started_at)"]])).not.toContain(untested)
+    expect(await titles([])).toContain(untested)
+  })
+
+  test("the same with catalog columns: no expression key is merged onto the catalog table", async () => {
+    await using tmp = await tmpdir()
+    const runner = createDispatcherRunner({
+      manifestPath: reported(tmp.path),
+      schemaContext: {
+        tables: {
+          fct_sessions: { columns: ["SESSION_ID", "STARTED_AT", "USER_ID"].map((name) => ({ name, type: "varchar" })) },
+          stg_orders: { columns: ["ID", "AMOUNT"].map((name) => ({ name, type: "varchar" })) },
+        },
+        version: "1",
+      },
+    })
+    expect((await runner.check("select id, amount from stg_orders", "snowflake")).ran).toBe(true)
+    expect(await runner.columnLineage!("select id, amount from stg_orders", "snowflake")).not.toEqual([])
+    expect(await runner.declaredPrimaryKey!("fct_sessions")).toBeUndefined()
+    expect(runner.failures!()).toEqual([])
+  })
+
+  test("a unique test on an expression column_name never reaches the engine", async () => {
+    await using tmp = await tmpdir()
+    const manifestPath = write(tmp.path, {
+      "model.d.fct_sessions": model("fct_sessions", ["session_id", "started_at"]),
+      "test.d.u": uniqueTest("fct_sessions", { name: "unique", kwargs: { column_name: "session_id || '-' || started_at" } }),
+      "model.d.stg_orders": model("stg_orders", ["id", "amount"]),
+    })
+    const runner = createDispatcherRunner({ manifestPath })
+    expect((await runner.check("select id from stg_orders", "snowflake")).ran).toBe(true)
+    expect(runner.failures!()).toEqual([])
+  })
+
+  test("a plain multi-column key is the primary key and the fan-out lint still fires", async () => {
+    await using tmp = await tmpdir()
+    const runner = createDispatcherRunner({ manifestPath: fanOut(tmp.path, ["event_id", "user_id"]) })
+    expect(await runner.declaredPrimaryKey!("events")).toEqual(["event_id", "user_id"])
+    expect(lintCodes(await runner.check(FAN_OUT_SQL, "snowflake"))).toContain("join_fan_out")
+    expect(runner.failures!()).toEqual([])
+  })
+
+  test("a quoted identifier key is the listed column, and the fan-out lint fires on it", async () => {
+    await using tmp = await tmpdir()
+    const runner = createDispatcherRunner({ manifestPath: fanOut(tmp.path, ['"event_id"']) })
+    expect(await runner.declaredPrimaryKey!("events")).toEqual(["event_id"])
+    expect(lintCodes(await runner.check(FAN_OUT_SQL, "snowflake"))).toContain("join_fan_out")
+    expect(runner.failures!()).toEqual([])
+  })
+
+  test("a key on catalog columns is spelled as the catalog lists them", async () => {
+    await using tmp = await tmpdir()
+    const runner = createDispatcherRunner({
+      manifestPath: fanOut(tmp.path, ["event_id"]),
+      schemaContext: {
+        tables: {
+          fact: { columns: ["K", "AMT", "UID"].map((name) => ({ name, type: "int" })) },
+          events: { columns: ["EVENT_ID", "USER_ID"].map((name) => ({ name, type: "int" })) },
+        },
+        version: "1",
+      },
+    })
+    expect(await runner.declaredPrimaryKey!("events")).toEqual(["EVENT_ID"])
+    expect(lintCodes(await runner.check(FAN_OUT_SQL, "snowflake"))).toContain("join_fan_out")
+    expect(runner.failures!()).toEqual([])
+  })
+
+  test("a key on a column only the catalog lists is kept on the catalog path, and the fan-out lint fires", async () => {
+    await using tmp = await tmpdir()
+    // The yml documents only `user_id`; the `unique` test is on `event_id`.
+    const manifestPath = write(tmp.path, {
+      "model.d.fact": model("fact", ["k", "amt", "uid"]),
+      "model.d.events": model("events", ["user_id"]),
+      "test.d.u": uniqueTest("events", { name: "unique", kwargs: { column_name: "event_id" } }),
+    })
+    for (const upper of [false, true]) {
+      const cols = (names: string[]) => names.map((name) => ({ name: upper ? name.toUpperCase() : name, type: "int" }))
+      const runner = createDispatcherRunner({
+        manifestPath,
+        schemaContext: { tables: { fact: { columns: cols(["k", "amt", "uid"]) }, events: { columns: cols(["event_id", "user_id"]) } }, version: "1" },
+      })
+      expect(await runner.declaredPrimaryKey!("events")).toEqual([upper ? "EVENT_ID" : "event_id"])
+      expect(lintCodes(await runner.check(FAN_OUT_SQL, "snowflake"))).toContain("join_fan_out")
+      expect(runner.failures!()).toEqual([])
+    }
+  })
+
+  test("a quoted column name with a space becomes the key end to end, and the fan-out lint fires", async () => {
+    await using tmp = await tmpdir()
+    const runner = createDispatcherRunner({
+      manifestPath: write(tmp.path, {
+        "model.d.fact": model("fact", ["k", "amt", "uid"]),
+        "model.d.events": model("events", ["order id", "user_id"]),
+        "test.d.u": uniqueTest("events", { name: "unique", kwargs: { column_name: '"order id"' } }),
+      }),
+    })
+    expect(await runner.declaredPrimaryKey!("events")).toEqual(["order id"])
+    expect(lintCodes(await runner.check(FAN_OUT_SQL, "snowflake"))).toContain("join_fan_out")
+    expect(runner.failures!()).toEqual([])
+  })
+
+  test("a new model whose only uniqueness test is a model-level expression `unique` is not reported as untested", async () => {
+    const { runReview } = await import("../../src/altimate/review/orchestrate")
+    const { DEFAULT_REVIEW_CONFIG } = await import("../../src/altimate/review/config")
+    const { DEFAULT_RUBRIC } = await import("../../src/altimate/review/rubric")
+    const sql = "select session_id, started_at from analytics.marts.raw_sessions"
+    const expr = "session_id || '-' || started_at"
+    // dbt stores a model-level test's column only in the kwargs (1.10: under `arguments`).
+    for (const kwargs of [{ column_name: expr }, { arguments: { column_name: expr } }]) {
+      await using tmp = await tmpdir()
+      const runner = createDispatcherRunner({
+        manifestPath: write(tmp.path, {
+          "model.d.fct_sessions": model("fct_sessions", ["session_id", "started_at"]),
+          "test.d.u": { ...uniqueTest("fct_sessions", { name: "unique", kwargs }), column_name: null },
+        }),
+      })
+      expect(await runner.declaredUniqueKeys!("fct_sessions")).toEqual([[expr]])
+      const result = await runReview({
+        changedFiles: [{ path: "models/marts/fct_sessions.sql", status: "added", diff: "@@ -0,0 +1 @@\n+" + sql }],
+        config: { ...DEFAULT_REVIEW_CONFIG, dialect: "snowflake" },
+        rubric: DEFAULT_RUBRIC,
+        mode: "gate",
+        runner,
+        getContent: async (_f: string, side: "old" | "new") => (side === "old" ? undefined : sql),
+      } as any)
+      expect(result.findings.map((f) => f.title)).not.toContain("fct_sessions: new model has no uniqueness/grain test")
+    }
+  })
+
+  // The incremental unique_key lane and the LEFT JOIN key lane compare column sets.
+  const rulesOf = async (manifestPath: string, path: string, sql: string) => {
+    const { runReview } = await import("../../src/altimate/review/orchestrate")
+    const { DEFAULT_REVIEW_CONFIG } = await import("../../src/altimate/review/config")
+    const { DEFAULT_RUBRIC } = await import("../../src/altimate/review/rubric")
+    const env = await runReview({
+      changedFiles: [{ path, status: "added", diff: "@@ -0,0 +1 @@\n" + sql.split("\n").map((l) => "+" + l).join("\n") }],
+      config: { ...DEFAULT_REVIEW_CONFIG, dialect: "snowflake", reviewers: ["dbt_patterns"] },
+      rubric: DEFAULT_RUBRIC,
+      mode: "comment",
+      runner: createDispatcherRunner({ manifestPath }),
+      getContent: async (_f: string, side: "old" | "new") => (side === "old" ? undefined : sql),
+    } as any)
+    return env.findings.map((f) => f.rule)
+  }
+  const MISMATCH = "dbt.manifest:unique-key-differs-from-test"
+  const JOIN_KEY = "dbt.manifest:left-join-key-not-unique"
+  // A model-level `unique` test: dbt keeps its column (or expression) only in the kwargs.
+  const modelLevelUnique = (owner: string, column_name: string) => ({
+    ...uniqueTest(owner, { name: "unique", kwargs: { column_name } }),
+    column_name: null,
+  })
+  const incremental = (dir: string, uniqueKey: string[], test: Record<string, unknown>) =>
+    write(dir, {
+      "model.d.fct_sessions": model("fct_sessions", ["session_id", "started_at", "user_id"], {
+        config: { materialized: "incremental", unique_key: uniqueKey, incremental_strategy: "merge" },
+      }),
+      "test.d.u": test,
+    })
+  const INCREMENTAL_SQL = "{{ config(materialized='incremental', unique_key=['session_id', 'user_id'], incremental_strategy='merge') }}\nselect session_id, started_at, user_id from raw_sessions"
+
+  const combo = (owner: string, columns: string[]) =>
+    uniqueTest(owner, { name: "unique_combination_of_columns", kwargs: { combination_of_columns: columns } })
+
+  test("a model-level expression `unique` is not compared with an incremental merge key", async () => {
+    await using tmp = await tmpdir()
+    const manifestPath = incremental(tmp.path, ["session_id", "user_id"], modelLevelUnique("fct_sessions", "session_id || '-' || user_id"))
+    expect(await rulesOf(manifestPath, "models/fct_sessions.sql", INCREMENTAL_SQL)).not.toContain(MISMATCH)
+  })
+
+  test("a combination key with an expression entry is compared as written with the merge key", async () => {
+    await using tmp = await tmpdir()
+    const key = ["session_id", "date_trunc('day', started_at)"]
+    // The test says session_id repeats across days, so merging on session_id alone collapses rows.
+    const narrower = incremental(tmp.path, ["session_id"], combo("fct_sessions", key))
+    expect(await rulesOf(narrower, "models/fct_sessions.sql", INCREMENTAL_SQL)).toContain(MISMATCH)
+    // A merge key holding the same expression is the same key.
+    const same = incremental(tmp.path, ["session_id", "date_trunc('day',  started_at)"], combo("fct_sessions", key))
+    expect(await rulesOf(same, "models/fct_sessions.sql", INCREMENTAL_SQL)).not.toContain(MISMATCH)
+  })
+
+  test("a plain uniqueness key still drives the incremental merge-key comparison", async () => {
+    await using tmp = await tmpdir()
+    const differs = incremental(tmp.path, ["session_id", "user_id"], modelLevelUnique("fct_sessions", "session_id"))
+    expect(await rulesOf(differs, "models/fct_sessions.sql", INCREMENTAL_SQL)).toContain(MISMATCH)
+    const same = incremental(tmp.path, ["session_id", "user_id"], uniqueTest("fct_sessions", {
+      name: "unique_combination_of_columns",
+      kwargs: { combination_of_columns: ['"session_id"', "user_id"] },
+    }))
+    expect(await rulesOf(same, "models/fct_sessions.sql", INCREMENTAL_SQL)).not.toContain(MISMATCH)
+  })
+
+  test("a quoted incremental merge key matches the same quoted uniqueness key", async () => {
+    await using tmp = await tmpdir()
+    const quoted = incremental(tmp.path, ['"session_id"', "user_id"], uniqueTest("fct_sessions", {
+      name: "unique_combination_of_columns",
+      kwargs: { combination_of_columns: ['"session_id"', "user_id"] },
+    }))
+    expect(await rulesOf(quoted, "models/fct_sessions.sql", INCREMENTAL_SQL)).not.toContain(MISMATCH)
+  })
+
+  const joined = (dir: string, column_name: string) =>
+    write(dir, {
+      "model.d.events": model("events", ["id", "name"]),
+      "model.d.dim": model("dim", ["id", "name"]),
+      "test.d.u": modelLevelUnique("dim", column_name),
+    })
+  const joinSql = (key: string) => `select f.id, d.name\nfrom {{ ref('events') }} as f\nleft join {{ ref('dim') }} as d on d.${key} = f.${key}`
+
+  test("a quoted uniqueness key is the column it names when compared with a LEFT JOIN key", async () => {
+    await using tmp = await tmpdir()
+    expect(await rulesOf(joined(tmp.path, '"id"'), "models/fct.sql", joinSql("id"))).not.toContain(JOIN_KEY)
+  })
+
+  test("a plain uniqueness key still drives the LEFT JOIN key check", async () => {
+    await using tmp = await tmpdir()
+    expect(await rulesOf(joined(tmp.path, "id"), "models/fct.sql", joinSql("name"))).toContain(JOIN_KEY)
+    expect(await rulesOf(joined(tmp.path, "id"), "models/fct.sql", joinSql("id"))).not.toContain(JOIN_KEY)
+  })
+
+  const joinedOn = (dir: string, test: Record<string, unknown>) =>
+    write(dir, {
+      "model.d.events": model("events", ["id", "name"]),
+      "model.d.dim": model("dim", ["id", "name", "email"]),
+      "test.d.u": test,
+    })
+
+  test("a uniqueness key with an expression entry never covers a LEFT JOIN on columns", async () => {
+    await using tmp = await tmpdir()
+    // `md5(email)` is what keeps the key unique: `id` alone may repeat.
+    expect(await rulesOf(joinedOn(tmp.path, combo("dim", ["id", "md5(email)"])), "models/fct.sql", joinSql("id"))).toContain(JOIN_KEY)
+    // `unique` skips NULLs, so `nullif(email, '')` leaves blank emails free to repeat.
+    const nullif = { ...uniqueTest("dim", { name: "unique", kwargs: { column_name: "nullif(email, '')" } }), column_name: "nullif(email, '')" }
+    expect(await rulesOf(joinedOn(tmp.path, nullif), "models/fct.sql", joinSql("email"))).toContain(JOIN_KEY)
+  })
+
+  test("a model-level `unique` with a `where:` filter is not a key for the LEFT JOIN check", async () => {
+    await using tmp = await tmpdir()
+    // SCD2: `id` is unique only among current rows; the full key is [id, code].
+    const manifestPath = write(tmp.path, {
+      "model.d.events": model("events", ["id", "name"]),
+      "model.d.dim": model("dim", ["id", "code"]),
+      "test.d.current": { ...modelLevelUnique("dim", "id"), config: { where: "is_current" } },
+      "test.d.scd": combo("dim", ["id", "code"]),
+    })
+    expect(await rulesOf(manifestPath, "models/fct.sql", joinSql("id"))).toContain(JOIN_KEY)
+  })
+
+  // A column-level test: dbt sets the node's `column_name`.
+  const columnUnique = (owner: string, column_name: string, extra: Record<string, unknown> = {}) => ({
+    ...uniqueTest(owner, { name: "unique", kwargs: { column_name } }),
+    column_name,
+    ...extra,
+  })
+  const CURRENT = { config: { where: "is_current" } }
+
+  // A filtered test is the usual SCD2 current-row key, joined with the same filter.
+  test("a column-level `unique` with a `where:` filter is a key for the LEFT JOIN check, as on main", async () => {
+    await using tmp = await tmpdir()
+    const filtered = joinedOn(tmp.path, columnUnique("dim", "id", CURRENT))
+    const current = "select f.id, d.name\nfrom {{ ref('events') }} as f\nleft join {{ ref('dim') }} as d on d.id = f.id and d.is_current"
+    expect(await rulesOf(filtered, "models/fct.sql", current)).not.toContain(JOIN_KEY)
+    expect(await rulesOf(filtered, "models/fct.sql", joinSql("name"))).toContain(JOIN_KEY)
+  })
+
+  test("a `unique_combination_of_columns` with a `where:` filter is a key for the LEFT JOIN check, as on main", async () => {
+    await using tmp = await tmpdir()
+    const manifestPath = joinedOn(tmp.path, { ...combo("dim", ["id", "name"]), ...CURRENT })
+    const sql = "select f.id, d.email\nfrom {{ ref('events') }} as f\nleft join {{ ref('dim') }} as d on d.id = f.id and d.name = f.name"
+    expect(await rulesOf(manifestPath, "models/fct.sql", sql)).not.toContain(JOIN_KEY)
+  })
+
+  test("a uniqueness test with a `where:` filter is a key for the merge-key check, as on main", async () => {
+    await using tmp = await tmpdir()
+    const filtered = incremental(tmp.path, ["session_id", "user_id"], { ...combo("fct_sessions", ["session_id", "user_id"]), ...CURRENT })
+    expect(await rulesOf(filtered, "models/fct_sessions.sql", INCREMENTAL_SQL)).not.toContain(MISMATCH)
+  })
+
+  // Each manifest in its own directory: the manifest cache keys on path and mtime.
+  let manifests = 0
+  const incrementalOn = (dir: string, uniqueKey: unknown, test: Record<string, unknown>) =>
+    write(mkdirSync(path.join(dir, String(++manifests)), { recursive: true })!, {
+      "model.d.fct_sessions": model("fct_sessions", ["session_id", "started_at", "user_id"], {
+        config: { materialized: "incremental", unique_key: uniqueKey, incremental_strategy: "merge" },
+      }),
+      "test.d.u": test,
+    })
+  const mismatch = (manifestPath: string) => rulesOf(manifestPath, "models/fct_sessions.sql", INCREMENTAL_SQL)
+
+  test("a string merge key splits only on top-level commas", async () => {
+    await using tmp = await tmpdir()
+    const expr = "date_trunc('day', started_at)"
+    expect(await mismatch(incrementalOn(tmp.path, expr, columnUnique("fct_sessions", expr)))).not.toContain(MISMATCH)
+    expect(await mismatch(incrementalOn(tmp.path, "session_id, user_id", combo("fct_sessions", ["session_id", "user_id"])))).not.toContain(
+      MISMATCH,
+    )
+  })
+
+  test("string literals and quoted identifiers in an expression key are compared exactly", async () => {
+    await using tmp = await tmpdir()
+    const differs = async (uk: string, tested: string) =>
+      (await mismatch(incrementalOn(tmp.path, ["session_id", uk], combo("fct_sessions", ["session_id", tested])))).includes(MISMATCH)
+    expect(await differs("coalesce(user_id, 'a b')", "coalesce(user_id, 'a  b')")).toBe(true)
+    expect(await differs("iff(status = 'a', 1, 0)", "iff(status = 'A', 1, 0)")).toBe(true)
+    expect(await differs('lower("name")', 'lower("Name")')).toBe(true)
+    // Case and spacing outside them are ignored.
+    expect(await differs("COALESCE(user_id,  'a b')", "coalesce(user_id, 'a b')")).toBe(false)
+  })
+
+  test("an expression entry never equals a quoted column with the same text", async () => {
+    await using tmp = await tmpdir()
+    // `a-b` subtracts two columns; `"a-b"` is one column.
+    expect(await mismatch(incrementalOn(tmp.path, ["session_id", "a-b"], combo("fct_sessions", ["session_id", '"a-b"'])))).toContain(MISMATCH)
+    expect(await mismatch(incrementalOn(tmp.path, ["session_id", '"a-b"'], combo("fct_sessions", ["session_id", '"a-b"'])))).not.toContain(
+      MISMATCH,
+    )
+  })
+
+  test("a plain key on a column the model does not document is not passed to the engine", async () => {
+    await using tmp = await tmpdir()
+    const runner = createDispatcherRunner({ manifestPath: fanOut(tmp.path, ["event_id", "session_id"]) })
+    expect(await runner.declaredPrimaryKey!("events")).toBeUndefined()
+    expect((await runner.check(FAN_OUT_SQL, "snowflake")).ran).toBe(true)
+    expect(runner.failures!()).toEqual([])
   })
 })

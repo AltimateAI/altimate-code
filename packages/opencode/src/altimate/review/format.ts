@@ -1,4 +1,4 @@
-import { workflowInert } from "./failure"
+import { aiFailureMessage, workflowInert } from "./failure"
 import { type Confidence, type Finding, type Severity, CODE_SPAN, SEVERITY_ORDER, blankNames, findingOrigin, verifierDemoted } from "./finding"
 import {
   type PostingPolicy,
@@ -1068,26 +1068,62 @@ export interface InlineComment {
   body: string
 }
 
+/** The replay's verifier skip when no verifier model resolves (ai-replay.ts), alone or behind a
+ *  multi-project `<project>: ` prefix. */
+const NO_VERIFIER_MODEL = aiFailureMessage("model")
+const isNoModel = (reason: string | undefined) => reason === NO_VERIFIER_MODEL || !!reason?.endsWith(`: ${NO_VERIFIER_MODEL}`)
+
+/** Whether an AI finding went through the verifier: every finding `runAiVerify` returns, kept or
+ *  moved to the summary (also one left without a verdict), carries `evidence.result.verification`. */
+const verifierChecked = (f: Finding) =>
+  !!(f.evidence?.result as { verification?: unknown } | undefined)?.verification
+
 /**
- * What the AI verifier did, from `ai.verifier`: its state and counts,
- * fixed wording only. Silent when it had nothing to verify. A fail-closed
- * timeout that discards findings is visible here.
+ * What the AI verifier did, from `ai.verifier`: its state and counts, fixed wording only (never
+ * the stored reason). Silent when it had nothing to verify. A finding with no verdict is moved to
+ * the summary (fail-open) or discarded (fail-closed), so `unreviewed` is a part of `discarded` +
+ * `summary` and is said as "of these", not as a third group. A fail-closed timeout that discards
+ * findings is visible here.
+ *
+ * Whether AI findings were checked is decided per finding, not from the record: with
+ * `--all-projects` one project can have the verifier off while another's record is merged in.
+ * With no verifier line and every AI finding unchecked, the note says the verifier is off; when
+ * only some are unchecked, it counts them after the verifier line.
  */
-export function aiVerifierNote(env: Pick<VerdictEnvelope, "ai">): string | undefined {
-  const v = env.ai?.verifier
+export function aiVerifierNote(env: Pick<VerdictEnvelope, "ai"> & Partial<Pick<VerdictEnvelope, "findings">>): string | undefined {
+  const ai = (env.findings ?? []).filter((f) => findingOrigin(f) === "ai")
+  const unchecked = ai.filter((f) => !verifierChecked(f)).length
+  const line = verifierLine(env.ai?.verifier)
+  if (!unchecked) return line
+  if (!line && unchecked === ai.length) return "Advisory AI findings were not checked by the verifier (it is off)."
+  const some = `${unchecked} AI finding(s) ${unchecked === 1 ? "was" : "were"} not checked by the verifier (it is off for their project).`
+  return line ? `${line} ${some}` : some
+}
+
+/** The verifier record's line; undefined without a record or when it had nothing to verify. */
+function verifierLine(v: NonNullable<VerdictEnvelope["ai"]>["verifier"]): string | undefined {
   if (!v || (v.state === "skipped" && !v.unreviewed)) return undefined
   const what = {
-    ok: "checked the AI findings",
+    // `ok` with findings left without a verdict: some batches failed (a partial failure).
+    ok: v.unreviewed ? "checked part of the AI findings" : "checked the AI findings",
     budget: "stopped early at its budget",
     timeout: "timed out",
     error: "failed",
-    skipped: "was skipped",
+    skipped: isNoModel(v.reason) ? "was skipped (no usable model)" : "was skipped",
   }[v.state]
-  const n = (k: number | undefined) => k ?? 0
-  return (
-    `Advisory AI verifier ${what}: ${n(v.discarded)} AI finding(s) discarded, ` +
-    `${n(v.summary)} moved to the summary, ${n(v.unreviewed)} not reviewed.`
-  )
+  const discarded = v.discarded ?? 0
+  const summary = v.summary ?? 0
+  const unreviewed = v.unreviewed ?? 0
+  const decided = discarded + summary
+  // Counts where `unreviewed` is not a part of the two groups (a hand-built envelope) are said apart.
+  const notReviewed = !unreviewed
+    ? ""
+    : unreviewed > decided
+      ? `; ${unreviewed} not reviewed`
+      : unreviewed === decided
+        ? "; none of these were reviewed"
+        : `; ${unreviewed} of these ${decided} ${unreviewed === 1 ? "was" : "were"} not reviewed`
+  return `Advisory AI verifier ${what}: ${discarded} AI finding(s) discarded, ${summary} moved to the summary${notReviewed}.`
 }
 
 type WithheldEntry = NonNullable<VerdictEnvelope["withheld"]>[number]

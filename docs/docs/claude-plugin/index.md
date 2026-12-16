@@ -11,6 +11,8 @@ Claude can call Altimate's tools directly through the plugin's MCP server or thr
 
 ## Get started
 
+Want to see it in action first? Watch the [Plugin demos](demos.md).
+
 1. [Install the plugin and configure Altimate Code](setup.md).
 2. Open Claude Code in your dbt project.
 3. [Use Claude mods](mods.md) to inspect the work as you go.

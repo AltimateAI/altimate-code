@@ -58,6 +58,35 @@ describe("tool result failures", () => {
     expect(() => Tool.assertSuccess(result)).toThrow(output)
   })
 
+  test.each(["not_compiled", "not_in_manifest", "no_manifest", "manifest_busy", "no_dbt_project"])(
+    "an unmet precondition (%s) is a skipped tool_call with no core_failure",
+    async (reason) => {
+      const events: Telemetry.Event[] = []
+      spies.push(
+        spyOn(Telemetry, "track").mockImplementation((event) => {
+          events.push(event)
+        }),
+      )
+      const result = await execute("dbt_docs_coverage", "needs a compile", { success: false, reason, error: "needs a compile" })
+      // Only telemetry skips it: the caller still learns that its question was not answered.
+      expect(result.status).toBe("error")
+      expect(events.find((event) => event.type === "tool_call")).toMatchObject({ status: "skipped" })
+      expect(events.some((event) => event.type === "core_failure")).toBe(false)
+    },
+  )
+
+  test("a failure with another reason is still an error with a core_failure", async () => {
+    const events: Telemetry.Event[] = []
+    spies.push(
+      spyOn(Telemetry, "track").mockImplementation((event) => {
+        events.push(event)
+      }),
+    )
+    await execute("dbt_docs_coverage", "boom", { success: false, reason: "unparseable", error: "boom" })
+    expect(events.find((event) => event.type === "tool_call")).toMatchObject({ status: "error" })
+    expect(events.some((event) => event.type === "core_failure")).toBe(true)
+  })
+
   test("ordinary bash nonzero exits do not produce failure signals or an SDK error", async () => {
     const events: Telemetry.Event[] = []
     spies.push(

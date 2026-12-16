@@ -52,7 +52,7 @@ const PROPERTY_DESCRIPTIONS: Record<string, Record<string, string | null | typeo
     values: "Include the value profile (default true)",
   },
   sql_execute: {
-    query: "SQL, or a MongoDB JSON command",
+    query: "SQL, or a MongoDB JSON command; give only one of query, query_from and queries",
     queries: "Up to 8 queries, run in order, one labeled result each",
     "queries[].label": null,
     "queries[].query": null,

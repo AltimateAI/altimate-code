@@ -612,9 +612,20 @@ never a clean result. The whole AI lane (finder and verifier) has one deadline,
 `ALTIMATE_REVIEW_AI_LANE_TIMEOUT_MS` (default 15 minutes). Past it the files the
 AI did not review are named in the comment's AI line and the review continues. The PR comment carries
 one line on what the verifier did, for example *Advisory AI verifier timed out: 0
-AI finding(s) discarded, 2 moved to the summary, 2 not reviewed.* (with
-`ALTIMATE_REVIEW_AI_VERIFY_FAIL=closed`: *2 discarded, 0 moved to the summary*).
-Error details go to the job log only.
+AI finding(s) discarded, 2 moved to the summary; none of these were reviewed.* (with
+`ALTIMATE_REVIEW_AI_VERIFY_FAIL=closed`: *2 AI finding(s) discarded, 0 moved to the summary;
+none of these were reviewed.*). The findings without a verdict are a part of those two
+counts, not a third group. When only some verifier batches failed, the line says
+*checked part of the AI findings* instead of *checked the AI findings*.
+A replay (`ALTIMATE_REVIEW_AI_REPLAY`) that cannot resolve a verifier model says
+*was skipped (no usable model)*. Whether an AI finding was checked is decided per
+finding: every finding the verifier returns carries its verification record, one
+without a verdict included. When the AI lane produced findings and none of them was
+checked (the verifier is off), the line is *Advisory AI findings were not checked by the
+verifier (it is off).* With `--all-projects`, where `verify` can be off in one project
+only, the findings that never reached a verifier are counted after the verifier's line
+when there is one: *2 AI finding(s) were not checked by the verifier (it is off for their
+project).* The line is fixed text; error details go to the job log only.
 
 ### Fewer low-value rule comments
 
@@ -771,7 +782,16 @@ cut, whether it had a card, and how many seed rows were left out.
 | `ALTIMATE_REVIEW_AI_FOCUS_MIN_FILES` | `7` | Focused: split only when at least this many files are sent |
 | `ALTIMATE_REVIEW_AI_FOCUS_BATCH_FILES` | `5` | Focused: files per call |
 | `ALTIMATE_REVIEW_AI_FOCUS_MAX_BATCHES` | `4` | Focused: most calls |
-| `ALTIMATE_REVIEW_AI_TEST_GAP=1` | off | Asks the model to flag a changed macro, materialization or generic test whose new behaviour no test in the PR runs, and appends the PR's other changed paths to each call |
+| `ALTIMATE_REVIEW_AI_TEST_GAP=1` | off | Asks the model to check each changed macro, materialization or generic test for a test in the PR that runs its new behaviour, and appends the PR's other changed paths to each call |
+
+The test-gap instruction follows the core prompt's missing-test rule; it does not
+override it. When no test in the PR runs a changed definition's new behaviour, the
+model reports a `test_coverage` comment only if it can name a specific defect in
+the PR that such a test would have caught, and the comment names that defect and
+the case to test. An untested change with no named defect gets no comment. The
+instruction carries this condition itself, so it also holds when
+`ALTIMATE_REVIEW_AI_SYSTEM_PROMPT_FILE` replaces the core prompt and the
+instruction is appended to that file's prompt.
 
 Focused mode groups the files that are sent (the 20-file cap, or the quotas under
 coverage) by what links them: a macro with its adapter variants and the files
@@ -1928,7 +1948,30 @@ The deterministic rules group into four families:
   functions in a filter (non-idempotent), cast in a join key, `FULL OUTER`/
   cartesian (`JOIN` without a condition), `NOT IN (… NULL)`, sum-of-a-ratio,
   non-portable dialect functions, integer-multiplication overflow, PK-aware
-  join fan-out, timezone-in-hash-key.
+  join fan-out, timezone-in-hash-key. Fan-out takes a model's key from its
+  contract primary key, else from its `unique` /
+  `unique_combination_of_columns` tests when, ignoring keys with an expression
+  entry (`date_trunc('day', started_at)`), they declare exactly one key
+  (`unique(id)` next to `unique(coalesce(name, ''))` gives `id`). The key is
+  used only when every entry is a column name, bare or quoted, that the schema
+  sent to the engine lists: catalog.json's columns when there is one (so a key
+  on a column only the catalog lists is kept), else the columns the yml
+  documents. The match ignores case and the key takes the listed spelling (`ID`
+  resolves to `id`). The incremental `unique_key` and `LEFT JOIN` key checks
+  compare keys as written. A bare or quoted name is the column it names (`"id"`
+  is `id`). An expression entry is compared as written: case and spacing are
+  ignored outside string literals and quoted identifiers, and kept inside them
+  (`'A'` is not `'a'`, `'a  b'` is not `'a b'`). An expression never equals a
+  column (`a-b` is not `"a-b"`), so it matches only the same expression in
+  `unique_key` and never covers a join on columns. A `unique_key` string splits
+  only on top-level commas (`date_trunc('day', started_at)` is one entry). Both
+  checks read model-level `unique` tests on a bare or quoted column as well as
+  column-level ones; a model-level `unique` test on an expression is left out
+  of both. A model-level `unique` test with a `where:` filter is not used by
+  these checks or by the missing-grain-test check, since it holds only for the
+  filtered rows. A column-level or combination test with `where:` is read as a
+  key: it is the usual SCD2 current-row key, and a join on it normally applies
+  the same filter (`and d.is_current`).
 - **Engine-dependent rules read an adapter table.** Where behavior differs by
   engine, a rule checks the project's adapter (from the manifest or `dialect`)
   instead of assuming one. Example: `int / int` (and `count(…) / count(…)`)

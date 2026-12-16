@@ -80,7 +80,7 @@ function closing(s: string, open: number): number {
 }
 
 /** Split on commas at nesting depth 0, outside quotes. */
-function topLevelSplit(s: string): string[] {
+export function topLevelSplit(s: string): string[] {
   const out: string[] = []
   let depth = 0
   let quote: string | null = null
