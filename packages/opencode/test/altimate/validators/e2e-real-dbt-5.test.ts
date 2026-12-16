@@ -86,6 +86,13 @@ describe("E2E wave 5: assert STRICTER validator behaviour", () => {
     if (dir) await teardown()
   })
 
+  test("altimate-dbt init writes its config under the test's home", async () => {
+    if (!ENABLE_E2E) return
+    await setupProject()
+    spawnSync(ALTIMATE_DBT_BIN, ["init"], { cwd: dir, env: process.env, encoding: "utf8", timeout: 30_000 })
+    expect(existsSync(join(dir, "home", ".altimate-code", "dbt.json"))).toBe(true)
+  }, E2E_TIMEOUT)
+
   test.skip("BUG: schema-verify result includes per-model verdict in details", async () => {
     if (!ENABLE_E2E) return
     await setupProject()

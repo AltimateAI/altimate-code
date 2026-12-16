@@ -166,8 +166,36 @@ describe("docsCoverage", () => {
     }
   })
 
-  test("a model without compiled SQL is an error, not full coverage", () => {
-    expect(() => docsCoverage({ ...orders, compiled_code: "" }, "snowflake")).toThrow("no compiled SQL")
+  test("a model without compiled SQL and without manifest columns raises not_compiled", () => {
+    expect(() => docsCoverage({ ...orders, columns: {}, compiled_code: "" }, "snowflake")).toThrow("no compiled SQL")
+  })
+
+  test("a model without compiled SQL is answered from the manifest's columns", () => {
+    const r = docsCoverage({ ...orders, compiled_code: "" }, "snowflake")
+    expect(r.source).toBe("manifest_columns")
+    expect(r.output_columns).toEqual(["id", "customer_id", "status"])
+  })
+
+  test("SQL the engine cannot parse is reported as unparseable, not as an unnamed select list", () => {
+    let error: any
+    try {
+      docsCoverage({ ...orders, columns: {}, compiled_code: "select 1 as a,, from" }, "snowflake")
+    } catch (e) {
+      error = e
+    }
+    expect(error.reason).toBe("unparseable")
+    expect(error.message).toContain("could not be parsed")
+    expect(error.message).not.toContain("expression with no alias")
+  })
+
+  test("an unnamed select list keeps the select-list wording and columns_unknown", () => {
+    let error: any
+    try {
+      docsCoverage({ ...orders, columns: {}, compiled_code: "select count(*) from t" }, "snowflake")
+    } catch (e) {
+      error = e
+    }
+    expect(error.reason).toBe("columns_unknown")
   })
 })
 
@@ -196,6 +224,7 @@ describe("dbt_docs_coverage tool", () => {
     const tool = await initTool(DbtDocsCoverageTool)
     const r = await tool.execute({ model: "nope", manifest_path: path }, ctx as any)
     expect(r.metadata.success).toBe(false)
+    expect(r.metadata.reason).toBe("not_in_manifest")
     expect(r.metadata.error).toContain('Model "nope" not found')
     expect(r.output).toContain("not found")
   })
@@ -204,7 +233,63 @@ describe("dbt_docs_coverage tool", () => {
     const tool = await initTool(DbtDocsCoverageTool)
     const r = await tool.execute({ model: "orders", manifest_path: join(dir, "absent.json") }, ctx as any)
     expect(r.metadata.success).toBe(false)
+    expect(r.metadata.reason).toBe("no_manifest")
     expect(r.metadata.error).toContain("No manifest")
     expect(r.output).toContain("dbt compile")
+  })
+
+  test("a model without compiled SQL returns not_compiled instead of throwing", async () => {
+    const path = join(dir, "manifest.json")
+    writeFileSync(path, JSON.stringify(manifest({ [orders.unique_id]: { ...orders, columns: {}, compiled_code: "" } })))
+    const tool = await initTool(DbtDocsCoverageTool)
+    const r = await tool.execute({ model: "orders", manifest_path: path }, ctx as any)
+    expect(r.metadata.success).toBe(false)
+    expect(r.metadata.reason).toBe("not_compiled")
+  })
+
+  test("a model without compiled SQL but with manifest columns succeeds from them", async () => {
+    const path = join(dir, "manifest.json")
+    writeFileSync(path, JSON.stringify(manifest({ [orders.unique_id]: { ...orders, compiled_code: "" } })))
+    const tool = await initTool(DbtDocsCoverageTool)
+    const r = await tool.execute({ model: "orders", manifest_path: path }, ctx as any)
+    expect(r.metadata.success).toBe(true)
+    expect(r.metadata.source).toBe("manifest_columns")
+  })
+
+  test("a manifest that is still being written returns manifest_busy", async () => {
+    const path = join(dir, "manifest.json")
+    let text = '{"nodes": {"model.shop.orders": {"name": "ord'
+    writeFileSync(path, text)
+    const writer = setInterval(() => writeFileSync(path, (text += "x")), 40)
+    try {
+      const tool = await initTool(DbtDocsCoverageTool)
+      const r = await tool.execute({ model: "orders", manifest_path: path }, ctx as any)
+      expect(r.metadata.success).toBe(false)
+      expect(r.metadata.reason).toBe("manifest_busy")
+    } finally {
+      clearInterval(writer)
+    }
+  })
+
+  test("a damaged manifest is an error with no precondition reason", async () => {
+    const path = join(dir, "manifest.json")
+    writeFileSync(path, '{"nodes": {"model.shop.orders": {"name": "ord')
+    const tool = await initTool(DbtDocsCoverageTool)
+    const r = await tool.execute({ model: "orders", manifest_path: path }, ctx as any)
+    expect(r.metadata.success).toBe(false)
+    expect(r.metadata.reason).toBeUndefined()
+  })
+
+  test("a call cancelled while it waits for the manifest is cancelled, not a failed answer", async () => {
+    const path = join(dir, "manifest.json")
+    writeFileSync(path, '{"nodes": {"model.shop.orders": {"name": "ord')
+    const call = new AbortController()
+    const timer = setTimeout(() => call.abort(), 30)
+    const tool = await initTool(DbtDocsCoverageTool)
+    try {
+      await expect(tool.execute({ model: "orders", manifest_path: path }, { ...(ctx as any), abort: call.signal })).rejects.toThrow(/abort/i)
+    } finally {
+      clearTimeout(timer)
+    }
   })
 })

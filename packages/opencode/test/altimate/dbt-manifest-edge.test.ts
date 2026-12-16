@@ -154,6 +154,66 @@ describe("dbt manifest parser: edge cases", () => {
     expect(r.models[0].primary_key).toBeUndefined()
   })
 
+  // dbt allows SQL expressions as uniqueness-test keys; they are not columns.
+  const keyedBy = (...tests: Array<{ name: string; kwargs: Record<string, unknown> }>) => ({
+    nodes: {
+      "model.p.fct_sessions": {
+        resource_type: "model",
+        name: "fct_sessions",
+        columns: { session_id: { name: "session_id" }, started_at: { name: "started_at" } },
+      },
+      ...Object.fromEntries(
+        tests.map((t, i) => [
+          `test.p.t${i}`,
+          { resource_type: "test", name: `t${i}`, attached_node: "model.p.fct_sessions", depends_on: { nodes: ["model.p.fct_sessions"] }, test_metadata: t },
+        ]),
+      ),
+    },
+    sources: {},
+  })
+  const pkOf = async (manifest: unknown) =>
+    (await parseManifest({ path: writeTmpManifest(JSON.stringify(manifest)) })).models[0].primary_key
+
+  test("a unique_combination_of_columns key with an expression entry is not a primary key", async () => {
+    const combo = { combination_of_columns: ["session_id", "date_trunc('day', started_at)"] }
+    expect(await pkOf(keyedBy({ name: "unique_combination_of_columns", kwargs: combo }))).toBeUndefined()
+  })
+
+  test("a unique test on an expression column_name is not a primary key", async () => {
+    for (const column_name of ["session_id || '-' || started_at", "started_at::date", "coalesce(session_id, 0)", "session_id, started_at"]) {
+      expect(await pkOf(keyedBy({ name: "unique", kwargs: { column_name } }))).toBeUndefined()
+    }
+  })
+
+  test("an expression key does not make a plain uniqueness key ambiguous", async () => {
+    const manifest = keyedBy(
+      { name: "unique_combination_of_columns", kwargs: { combination_of_columns: ["session_id", "date_trunc('day', started_at)"] } },
+      { name: "unique", kwargs: { column_name: "session_id" } },
+    )
+    expect(await pkOf(manifest)).toEqual(["session_id"])
+  })
+
+  test("a quoted identifier key is the column it names, unquoted", async () => {
+    expect(await pkOf(keyedBy({ name: "unique", kwargs: { column_name: '"session_id"' } }))).toEqual(["session_id"])
+    const combo = { combination_of_columns: ["`session_id`", "[started_at]"] }
+    expect(await pkOf(keyedBy({ name: "unique_combination_of_columns", kwargs: combo }))).toEqual(["session_id", "started_at"])
+  })
+
+  test("dbt 1.10 test arguments nested under `arguments` are read", async () => {
+    const combo = { arguments: { combination_of_columns: ["session_id", "started_at"] } }
+    expect(await pkOf(keyedBy({ name: "unique_combination_of_columns", kwargs: combo }))).toEqual(["session_id", "started_at"])
+    expect(await pkOf(keyedBy({ name: "unique", kwargs: { arguments: { column_name: "session_id" } } }))).toEqual(["session_id"])
+  })
+
+  test("a non-ASCII plain name and quoted names with spaces are columns; quoted pieces of an expression are not", async () => {
+    const pk = (column_name: string) => pkOf(keyedBy({ name: "unique", kwargs: { column_name } }))
+    expect(await pk("Zählung")).toEqual(["Zählung"])
+    expect(await pk('"order id"')).toEqual(["order id"])
+    expect(await pk("`order id`")).toEqual(["order id"])
+    expect(await pk("[order id]")).toEqual(["order id"])
+    for (const expr of ['"a" || "b"', "`a` + `b`", "[a] + [b]", '"s"."session_id"']) expect(await pk(expr)).toBeUndefined()
+  })
+
   test("extracts source columns with type fallback", async () => {
     const manifest = {
       nodes: {},

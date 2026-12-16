@@ -1729,6 +1729,8 @@ describe("telemetry.classifyError", () => {
     // altimate_change start — expanded connection patterns
     expect(Telemetry.classifyError("SASL: SCRAM-SERVER-FIRST-MESSAGE: client password must be a string")).toBe("connection")
     expect(Telemetry.classifyError("password must be a string")).toBe("connection")
+    expect(Telemetry.classifyError("Snowflake connection has no credentials: set password, private_key_path, private_key, token, or authenticator (e.g. externalbrowser).")).toBe("connection")
+    expect(Telemetry.classifyError('Snowflake authenticator "snowflake" cannot sign in with the fields that are set: add a password, private_key_path, private_key or token, or use authenticator externalbrowser.')).toBe("connection")
     expect(Telemetry.classifyError("Connection reset by peer")).toBe("connection")
     expect(Telemetry.classifyError("Connection closed unexpectedly")).toBe("connection")
     // altimate_change end

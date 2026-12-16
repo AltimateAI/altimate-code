@@ -1,7 +1,7 @@
 import { describe, test, expect, afterEach } from "bun:test"
 import { resolveGitHubTarget } from "../../src/altimate/review/post-github"
 import { ReviewCommand } from "../../src/cli/cmd/review"
-import { buildReviewSchemaContext } from "../../src/altimate/review/schema-context"
+import { buildReviewSchemaContext, resolvePrimaryKey } from "../../src/altimate/review/schema-context"
 
 const ENV_KEYS = [
   "GITHUB_TOKEN",
@@ -167,5 +167,19 @@ describe("buildReviewSchemaContext", () => {
   test("omits primary_key when none is declared (L037 then stays silent)", () => {
     const ctx = buildReviewSchemaContext([{ name: "t", columns: [{ name: "a" }, { name: "b" }] }])
     expect(ctx!.tables["t"].primary_key).toBeUndefined()
+  })
+
+  test("resolvePrimaryKey keeps a key only when every entry names a listed column, spelled as listed", () => {
+    const cols = ["Zählung", "order id", "EVENT_ID"].map((name) => ({ name }))
+    expect(resolvePrimaryKey(["Zählung"], cols)).toEqual(["Zählung"])
+    expect(resolvePrimaryKey(['"order id"'], cols)).toEqual(["order id"])
+    // The manifest hands over quoted names already unquoted.
+    expect(resolvePrimaryKey(["order id"], cols)).toEqual(["order id"])
+    expect(resolvePrimaryKey(["`order id`"], cols)).toEqual(["order id"])
+    expect(resolvePrimaryKey(["[order id]"], cols)).toEqual(["order id"])
+    expect(resolvePrimaryKey(["event_id"], cols)).toEqual(["EVENT_ID"])
+    expect(resolvePrimaryKey(["event_id", "missing"], cols)).toBeUndefined()
+    expect(resolvePrimaryKey(['"missing col"'], cols)).toBeUndefined()
+    expect(resolvePrimaryKey(["date_trunc('day', EVENT_ID)"], cols)).toBeUndefined()
   })
 })
