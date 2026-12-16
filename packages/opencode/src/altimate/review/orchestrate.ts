@@ -2727,9 +2727,9 @@ function publicRuleVerifier(rv: RuleVerifierStatus, candidates: number, engineFa
   const reason = {
     ok: rv?.reason === ANSWERED_EARLY ? ANSWERED_EARLY : undefined,
     budget: rv?.reason === ANSWERED_EARLY_PARTIAL ? ANSWERED_EARLY_PARTIAL : NO_TOOL_ROUND,
-    timeout: rv?.reason === RULE_VERIFIER_DEADLINE ? RULE_VERIFIER_DEADLINE : "the rule verifier timed out; rule findings are shown unverified",
-    error: "the rule verifier failed; rule findings are shown unverified. See the job log.",
-    skipped: "the rule verifier did not run; rule findings are shown unverified",
+    timeout: rv?.reason === RULE_VERIFIER_DEADLINE ? RULE_VERIFIER_DEADLINE : RULE_VERIFIER_TIMED_OUT,
+    error: RULE_VERIFIER_FAILED,
+    skipped: RULE_VERIFIER_SKIPPED,
   }[state]
   const verdicts = Array.isArray(rv?.verdicts)
     ? rv.verdicts.map((v) => ({
@@ -2767,6 +2767,10 @@ function publicRuleVerifier(rv: RuleVerifierStatus, candidates: number, engineFa
 export const RULE_VERIFIER_NOT_RUN = "the AI review did not answer, so the rule verifier did not run"
 /** Why the rule verifier stopped at the lane deadline (fixed text). */
 export const RULE_VERIFIER_DEADLINE = "the rule verifier ran out of time at the AI review's deadline"
+/** The envelope's rule-verifier reason for its own timeout, any failure, and any skip (fixed text). */
+export const RULE_VERIFIER_TIMED_OUT = "the rule verifier timed out; rule findings are shown unverified"
+export const RULE_VERIFIER_FAILED = "the rule verifier failed; rule findings are shown unverified. See the job log."
+export const RULE_VERIFIER_SKIPPED = "the rule verifier did not run; rule findings are shown unverified"
 
 export async function runReview(input: OrchestrateInput): Promise<VerdictEnvelope> {
   const { reviewable, dropped } = partitionChangedFiles(
