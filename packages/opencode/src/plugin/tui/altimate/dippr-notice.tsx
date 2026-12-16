@@ -2,12 +2,13 @@ import type { TuiPlugin, TuiPluginApi } from "@opencode-ai/plugin/tui"
 import type { BuiltinTuiPlugin } from "@opencode-ai/tui/builtins"
 import { createSignal, Show } from "solid-js"
 import open from "open"
+import path from "path"
 import { dismissDipprNotice, loadDipprNotice, type DipprNotice } from "@/altimate/workspace/dippr-notice"
 import type { ActAs } from "@/altimate/workspace/api-client"
 
 const KV_READY_POLL_MS = 25
 
-type NoticeApi = Pick<TuiPluginApi, "kv" | "event" | "lifecycle" | "keymap">
+type NoticeApi = Pick<TuiPluginApi, "kv" | "event" | "lifecycle" | "keymap" | "state">
 
 const defaults = {
   credentials: async (): Promise<ActAs | null> =>
@@ -23,7 +24,8 @@ const accountOf = (credentials: ActAs | null) =>
 /**
  * The notice's state, apart from its view. A root session refreshes it; child sessions do not. A refresh for the
  * signed-in account keeps the notice up until its answer lands, and overlapping refreshes share one lookup. A
- * different account, a sign-out or an instance disposal hides it and drops any answer still in flight.
+ * different account or a sign-out hides it and drops any answer still in flight. Only this directory's sessions and
+ * instance disposals count; a disposal looks again, which keeps the notice for the same account.
  */
 export function createDipprNotice(api: NoticeApi, overrides: Partial<typeof defaults> = {}) {
   const deps = { ...defaults, ...overrides }
@@ -106,8 +108,10 @@ export function createDipprNotice(api: NoticeApi, overrides: Partial<typeof defa
     if (aborted()) return
     // Dismissals live in the kv store, which fills in after launch: hold the refresh until it has.
     if (!api.kv.ready) return whenKvReady()
+    const before = generation
     const credentials = await deps.credentials()
-    if (aborted()) return
+    // A newer refresh, dismissal or reset ran meanwhile, so this read may be about an earlier account.
+    if (aborted() || before !== generation) return
     const next = accountOf(credentials)
     if (next !== account) {
       reset()
@@ -133,14 +137,22 @@ export function createDipprNotice(api: NoticeApi, overrides: Partial<typeof defa
     }
   }
 
+  const here = (directory: string | undefined) => {
+    const current = api.state.path.directory
+    return !current || !directory || path.resolve(current) === path.resolve(directory)
+  }
   const offs = [
     api.event.on("session.created", (event) => {
       // Subagent sessions carry a parent; only a session the person started looks again.
-      if (event.properties.info.parentID) return
+      if (event.properties.info.parentID || !here(event.properties.info.directory)) return
       void refresh().catch(() => reset())
     }),
-    // Sign-out and account switches dispose the instance.
-    api.event.on("server.instance.disposed", () => reset()),
+    // Sign-out and account switches dispose the instance, as do config reloads: look again, and the account
+    // comparison in refresh() decides whether the notice goes.
+    api.event.on("server.instance.disposed", (event) => {
+      if (!here(event.properties.directory)) return
+      void refresh().catch(() => reset())
+    }),
   ]
   api.lifecycle.onDispose(() => {
     for (const off of offs) off()

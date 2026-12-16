@@ -45,6 +45,7 @@ function harness(options: { ready?: boolean } = {}) {
   }
   const api = {
     kv,
+    state: { path: { directory: "/repo" } },
     event: {
       on: (type: string, handler: (event: unknown) => void) => {
         const set = handlers.get(type) ?? new Set()
@@ -71,15 +72,18 @@ function harness(options: { ready?: boolean } = {}) {
     },
   }
   let account: ActAs | null = ACME
+  let readCredentials = async () => account
   const loads: ReturnType<typeof deferred<DipprNotice | undefined>>[] = []
+  const loadWaiters: (() => void)[] = []
   const load = mock(async () => {
     const next = deferred<DipprNotice | undefined>()
     loads.push(next)
+    for (const wake of loadWaiters.splice(0)) wake()
     return next.promise
   })
   const open = mock(async (_url: string) => {})
   const state = createDipprNotice(api as never, {
-    credentials: async () => account,
+    credentials: () => readCredentials(),
     load: load as never,
     open,
     kvPollMs: 1,
@@ -96,9 +100,21 @@ function harness(options: { ready?: boolean } = {}) {
     open,
     handlers,
     setAccount: (next: ActAs | null) => (account = next),
-    root: () => emit("session.created", { info: { id: "ses_root" } }),
-    child: () => emit("session.created", { info: { id: "ses_child", parentID: "ses_root" } }),
-    disposeInstance: () => emit("server.instance.disposed", { directory: "/repo" }),
+    /** The next credential read waits for the returned resolver. */
+    holdNextCredentialRead: () => {
+      const held = deferred<ActAs | null>()
+      const normal = readCredentials
+      readCredentials = () => {
+        readCredentials = normal
+        return held.promise
+      }
+      return held.resolve
+    },
+    /** Resolves once `load` has been called. */
+    nextLoad: () => new Promise<void>((resolve) => loadWaiters.push(resolve)),
+    root: (directory = "/repo") => emit("session.created", { info: { id: "ses_root", directory } }),
+    child: () => emit("session.created", { info: { id: "ses_child", parentID: "ses_root", directory: "/repo" } }),
+    disposeInstance: (directory = "/repo") => emit("server.instance.disposed", { directory }),
     commands: () => layers.filter((l) => l.live).flatMap((l) => l.commands),
     dispose: () => {
       controller.abort()
@@ -194,12 +210,63 @@ describe("Dippr notice plugin", () => {
     await flush()
     h.root()
     await flush()
+    h.setAccount(null)
     h.disposeInstance()
+    await flush()
     expect(h.state.notice()).toBeUndefined()
     expect(h.commands()).toEqual([])
     h.loads[1].resolve(offer)
     await flush()
     expect(h.state.notice()).toBeUndefined()
+  })
+
+  test("an instance disposal for the same account keeps the notice and looks again", async () => {
+    const h = harness()
+    h.root()
+    await flush()
+    h.loads[0].resolve(offer)
+    await flush()
+    h.disposeInstance()
+    await flush()
+    expect(h.state.notice()).toEqual(offer)
+    expect(h.load).toHaveBeenCalledTimes(2)
+    h.loads[1].resolve(moved)
+    await flush()
+    expect(h.state.notice()?.message).toBe(moved.message)
+  })
+
+  test("another directory's sessions and disposals are ignored", async () => {
+    const h = harness()
+    h.root()
+    await flush()
+    h.loads[0].resolve(offer)
+    await flush()
+    h.setAccount(null)
+    h.root("/elsewhere")
+    h.disposeInstance("/elsewhere")
+    await flush()
+    expect(h.load).toHaveBeenCalledTimes(1)
+    expect(h.state.notice()).toEqual(offer)
+    expect(h.commands()).toHaveLength(2)
+  })
+
+  test("a stale credential read cannot clear a newer account's notice", async () => {
+    const h = harness()
+    const finishRead = h.holdNextCredentialRead()
+    h.root() // reads account A, slowly
+    await flush()
+    const B = { ...ACME, apiKey: "k2" }
+    h.setAccount(B)
+    h.root() // reads B, and publishes B's notice
+    await flush()
+    h.loads[0].resolve(moved)
+    await flush()
+    expect(h.state.notice()?.message).toBe(moved.message)
+    finishRead(ACME) // A's read lands late
+    await flush()
+    expect(h.state.notice()?.message).toBe(moved.message)
+    expect(h.commands().map((c) => c.title)).toEqual(["View Dippr workspaces", "Hide the Dippr notice"])
+    expect(h.load).toHaveBeenCalledTimes(1)
   })
 
   test("Not now stores the dismissal and removes the notice and its commands", async () => {
@@ -242,10 +309,12 @@ describe("Dippr notice plugin", () => {
     const h = harness({ ready: false })
     h.root()
     h.root()
-    await Bun.sleep(5)
+    await flush()
     expect(h.load).not.toHaveBeenCalled()
+    const loaded = h.nextLoad()
     h.kv.ready = true
-    await Bun.sleep(10)
+    await loaded
+    await flush()
     expect(h.load).toHaveBeenCalledTimes(1)
     h.loads[0].resolve(offer)
     await flush()
