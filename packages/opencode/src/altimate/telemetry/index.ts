@@ -2425,8 +2425,10 @@ export namespace Telemetry {
     configDirectory = directory
   }
   // altimate_change — whether an org sign-in ("wellknown" auth) brings a remote config, which the
-  // config read in init cannot see without an Instance. Hosted launches never fetch one. When the
-  // sign-ins can't be read, assume there may be one.
+  // config read in init cannot see without an Instance. Read through the same `Auth.all()` Config
+  // uses to find them: a store it can't parse gives Config no sign-ins either, so no remote config
+  // is fetched and there is no opt-out to miss. Hosted launches never fetch one. If the read itself
+  // fails, assume there may be one.
   async function hasOrgRemoteConfig(): Promise<boolean> {
     if (Hosted.enabled()) return false
     try {
