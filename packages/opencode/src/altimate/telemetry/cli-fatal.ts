@@ -4,8 +4,6 @@ import { isCancelledError } from "@/cli/error"
 import { templateErrorMessage } from "./error-detail"
 import { Telemetry } from "./index"
 
-/** yargs usage failures: the YError name, and the message prefixes the CLI's `.fail` handler knows. */
-const YARGS_USAGE_PREFIXES = ["Unknown argument", "Not enough non-option arguments", "Invalid values:"]
 /** Exit codes that are not a failure: 130 is a user cancel (Ctrl-C, declined prompt). */
 const NON_FAILURE_EXIT_CODES = new Set([0, 130])
 /** A name that is safe to send as is. Anything else (an email, a path, free text) is not sent. */
@@ -41,7 +39,9 @@ export function cliFatalEvent(
 ): Extract<Telemetry.Event, { type: "error" }> | undefined {
   const raw = thrownMessage(error)
   const realName = typeof error === "object" && error !== null ? (error as { name?: unknown }).name : undefined
-  if (realName === "YError" || YARGS_USAGE_PREFIXES.some((prefix) => raw.startsWith(prefix))) return undefined
+  // A yargs usage error. Usage errors without an error object exit inside the CLI's `.fail`
+  // handler and never reach the catch, so a message alone does not mark one.
+  if (realName === "YError") return undefined
   if (isCancelledError(error)) return undefined
   if (NON_FAILURE_EXIT_CODES.has(Number(exitCode ?? 1))) return undefined
   // The first line in the fixed error vocabulary: known words kept, every other run becomes `<x>`.

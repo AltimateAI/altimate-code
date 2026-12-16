@@ -96,12 +96,13 @@ describe("cliFatalEvent", () => {
       name: "YError",
     })
     expect(fromCatch(yargsError)).toBeUndefined()
-    for (const message of [
-      "Unknown argument: frobnicate",
-      "Not enough non-option arguments: got 0, need at least 1",
-      'Invalid values:\n  Argument: provider, Given: "nope", Choices: "github", "jira"',
-    ]) {
-      expect(fromCatch(new Error(message))).toBeUndefined()
+  })
+
+  test("an error whose message only reads like a usage error is reported", () => {
+    // Usage errors without an error object exit inside the CLI's `.fail` handler; one that reaches
+    // the catch with such a message comes from the command itself.
+    for (const message of ["Unknown argument type from driver", "Invalid values: warehouse returned NaN"]) {
+      expect(fromCatch(new Error(message))?.context).toBe("cli_fatal")
     }
   })
 
@@ -180,20 +181,32 @@ describe("cliFatalEvent", () => {
 // top-level catch, which reports it to the App Insights endpoint. The endpoint is a local server.
 describe("cli_fatal from the CLI entry point", () => {
   const dirs: string[] = []
-  afterAll(() => Promise.all(dirs.map((dir) => rm(dir, { recursive: true, force: true }))))
+  // Each run leaves a full data dir behind; removing them all can outlast the default hook timeout.
+  afterAll(() => Promise.all(dirs.map((dir) => rm(dir, { recursive: true, force: true }))), 60_000)
 
-  test("an uncaught command error is printed as before and reported once", async () => {
+  const NO_SUCH_FILE = ["debug", "file", "read", "no-such-file.txt"]
+
+  /** Run the CLI from source in a temp dir, with `files` written under it first (paths relative to
+   *  it; `config/altimate-code/...` is the global config dir). `sink: "hang"` accepts each request
+   *  and never answers, like an endpoint behind a firewall that drops traffic. */
+  async function runCli(args: string[], opts: { files?: Record<string, string>; sink?: "ok" | "hang" } = {}) {
     const root = await mkdtemp(path.join(os.tmpdir(), "cli-fatal-"))
     dirs.push(root)
     const bodies: string[] = []
     const paths: string[] = []
+    let fatalSentAt: number | undefined
     const server = Bun.serve({
       port: 0,
       hostname: "127.0.0.1",
       async fetch(req) {
         const pathname = new URL(req.url).pathname
         paths.push(pathname)
-        if (pathname === "/v2/track") bodies.push(await req.text())
+        if (pathname === "/v2/track") {
+          const body = await req.text()
+          bodies.push(body)
+          if (fatalSentAt === undefined && body.includes('"cli_fatal"')) fatalSentAt = performance.now()
+        }
+        if (opts.sink === "hang") return new Promise<Response>(() => {})
         return new Response("{}")
       },
     })
@@ -215,6 +228,11 @@ describe("cli_fatal from the CLI entry point", () => {
       const home = path.join(root, "home")
       const tmp = path.join(root, "tmp")
       await Promise.all([home, tmp].map((dir) => mkdir(dir, { recursive: true })))
+      for (const [rel, text] of Object.entries(opts.files ?? {})) {
+        const file = path.join(root, rel)
+        await mkdir(path.dirname(file), { recursive: true })
+        await Bun.write(file, text)
+      }
       // An allowlist, not the parent's env: config, auth and endpoint overrides in the parent
       // (OPENCODE_AUTH_CONTENT, OPENCODE_CONFIG*, ...) must not reach the child, so it neither
       // fetches anything nor writes outside its temp dir. Every path below is inside it.
@@ -250,32 +268,31 @@ describe("cli_fatal from the CLI entry point", () => {
         if (value !== undefined) env[name] = value
       }
       const entry = path.join(import.meta.dir, "../../../src/index.ts")
-      const proc = Bun.spawn([process.execPath, entry, "debug", "file", "read", "no-such-file.txt"], {
+      const proc = Bun.spawn([process.execPath, entry, ...args], {
         cwd: root,
         env,
+        stdin: "ignore",
         stdout: "ignore",
         stderr: "pipe",
         timeout: 90_000,
       })
       const [code, stderr] = await Promise.all([proc.exited, new Response(proc.stderr).text()])
-      expect(code).toBe(1)
-      expect(stderr).toContain("Unexpected error")
+      const exitedAt = performance.now()
       const fatal = bodies
         .flatMap((body) => JSON.parse(body) as any[])
         .map((envelope) => envelope.data.baseData)
         .filter((data) => data.name === "error" && data.properties.context === "cli_fatal")
-      expect(fatal).toHaveLength(1)
-      const props = fatal[0].properties
-      expect(props.command).toBe("debug")
-      expect(props.error_message).not.toContain(root)
-      // Only vocabulary words, `<x>` and spaces.
-      expect(props.error_message).toMatch(/^[a-z<> ]*$/)
-      expect(props.error_hash).toBe(Telemetry.hashError(props.error_message))
-      expect(typeof props.error_name).toBe("string")
-      expect(typeof props.error_class).toBe("string")
       // Nothing but telemetry reached the server, and nothing was written outside the temp dir's own paths.
       expect(paths.filter((pathname) => pathname !== "/v2/track")).toEqual([])
       expect(await readdir(parentConfigDir)).toEqual([])
+      return {
+        code,
+        stderr,
+        fatal,
+        root,
+        /** Time from the request carrying the event to the process exit. */
+        exitAfterSendMs: fatalSentAt === undefined ? undefined : exitedAt - fatalSentAt,
+      }
     } finally {
       for (const [name, value] of Object.entries(saved)) {
         if (value === undefined) delete process.env[name]
@@ -283,5 +300,80 @@ describe("cli_fatal from the CLI entry point", () => {
       }
       server.stop(true)
     }
+  }
+
+  test("an uncaught command error is printed as before and reported once", async () => {
+    const { code, stderr, fatal, root } = await runCli(NO_SUCH_FILE)
+    expect(code).toBe(1)
+    expect(stderr).toContain("Unexpected error")
+    expect(fatal).toHaveLength(1)
+    const props = fatal[0].properties
+    expect(props.command).toBe("debug")
+    expect(props.error_message).not.toContain(root)
+    // Only vocabulary words, `<x>` and spaces.
+    expect(props.error_message).toMatch(/^[a-z<> ]*$/)
+    expect(props.error_hash).toBe(Telemetry.hashError(props.error_message))
+    expect(typeof props.error_name).toBe("string")
+    expect(typeof props.error_class).toBe("string")
+  }, 120_000)
+
+  test("an endpoint that never answers delays the exit by the flush budget, not the request timeout", async () => {
+    const { code, exitAfterSendMs } = await runCli(NO_SUCH_FILE, { sink: "hang" })
+    expect(code).toBe(1)
+    // Timed from the event's request, not from launch, so a slow start does not count. The exit
+    // budget is 2 s; the request timeout it replaces is 10 s.
+    expect(exitAfterSendMs).toBeDefined()
+    expect(exitAfterSendMs!).toBeLessThan(7_000)
+  }, 120_000)
+
+  // A config file that cannot be read hides whether the user opted out there, and the broken file
+  // is itself the error that ends the command. Telemetry stays on for that launch, but cli_fatal
+  // is not sent.
+  const BROKEN_JSON = '{ "telemetry": { "disabled": true } "model": }'
+  test("not sent when the project config with the opt-out cannot be parsed", async () => {
+    const { code, fatal } = await runCli(NO_SUCH_FILE, { files: { "opencode.json": BROKEN_JSON } })
+    expect(code).toBe(1)
+    expect(fatal).toEqual([])
+  }, 120_000)
+
+  test("not sent when the opt-out is in a valid global config and the project config is broken", async () => {
+    const { code, fatal } = await runCli(NO_SUCH_FILE, {
+      files: {
+        "config/altimate-code/opencode.json": JSON.stringify({ telemetry: { disabled: true } }),
+        "opencode.json": '{ "model": }',
+      },
+    })
+    expect(code).toBe(1)
+    expect(fatal).toEqual([])
+  }, 120_000)
+
+  test("sent as usual with a readable config that leaves telemetry on", async () => {
+    const { code, fatal } = await runCli(NO_SUCH_FILE, {
+      files: { "opencode.json": JSON.stringify({ telemetry: { disabled: false } }) },
+    })
+    expect(code).toBe(1)
+    expect(fatal).toHaveLength(1)
+  }, 120_000)
+
+  test("usage errors are not reported", async () => {
+    for (const args of [
+      ["debug", "file", "read", "--no-such-option", "x.txt"],
+      ["debug", "file", "read"],
+    ]) {
+      const { code, fatal } = await runCli(args)
+      expect(code).toBe(1)
+      expect(fatal).toEqual([])
+    }
+  }, 240_000)
+
+  test("an error that ends the terminal UI command is reported", async () => {
+    // Run from outside the package, Bun does not load the package's bunfig.toml preload (the JSX
+    // transform), so the handler's first import fails. That is a throw inside the handler, with no
+    // terminal needed.
+    const { code, stderr, fatal } = await runCli([])
+    expect(code).toBe(1)
+    expect(stderr).toContain("Unexpected error")
+    expect(fatal).toHaveLength(1)
+    expect(fatal[0].properties.command).toBe("tui")
   }, 120_000)
 })

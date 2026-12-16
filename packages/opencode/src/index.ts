@@ -353,8 +353,9 @@ try {
   // This is critical for non-session commands (auth, upgrade, mcp, etc.)
   // that track events but don't go through the session prompt shutdown path.
   // shutdown() is idempotent — safe even if session prompt already called it.
+  // Bounded, so an endpoint that never answers cannot hold the shell past the exit budget.
   try {
-    await Telemetry.shutdown()
+    await Telemetry.shutdown({ timeoutMs: Telemetry.EXIT_FLUSH_BUDGET_MS })
   } catch {
     // Telemetry failure must never prevent shutdown
   }

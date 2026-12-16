@@ -3126,7 +3126,13 @@ export namespace Telemetry {
     // altimate_change end
     if (!enabled || buffer.length === 0 || !appInsights) return
 
-    const events = buffer.splice(0, buffer.length)
+    // altimate_change start — cli_fatal is only sent once the opt-out is known not to apply. With an
+    // unreadable config the broken file is itself the usual fatal error, and the user may have
+    // opted out there. Filtered here, not in track(): the CLI's catch can run before init settles.
+    const events = buffer
+      .splice(0, buffer.length)
+      .filter((e) => identityAllowed || e.type !== "error" || e.context !== "cli_fatal")
+    // altimate_change end
 
     if (droppedEvents > 0) {
       events.push({
