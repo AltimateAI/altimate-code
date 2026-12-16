@@ -139,7 +139,8 @@ describe("detectDialect", () => {
   test("returns an adapter type that isn't a string as text", () => {
     expect(detectDialect({ metadata: { adapter_type: 42 } })).toBe("42")
     expect(detectDialect({ metadata: { adapter_type: true } })).toBe("true")
-    expect(typeof detectDialect({ metadata: { adapter_type: {} } })).toBe("string")
+    expect(detectDialect({ metadata: { adapter_type: {} } })).toBe("{}")
+    expect(detectDialect({ metadata: { adapter_type: { toString: null } } })).toBe('{"toString":null}')
   })
 
   test("returns an adapter type named like an Object method verbatim", () => {

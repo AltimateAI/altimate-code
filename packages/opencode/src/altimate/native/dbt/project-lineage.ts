@@ -92,7 +92,7 @@ const LITERALS = lexer()
  * others, `e'x'` is the column `e` and a string.
  */
 const ESCAPE_STRING_LEXERS = new Map([
-  ...["postgres", "postgresql", "redshift", "materialize", "cockroachdb", "risingwave"].map(
+  ...["postgres", "postgresql", "redshift", "materialize", "cockroachdb", "risingwave", "datafusion"].map(
     (name) => [name, lexer(POSTGRES_NAME_CHAR)] as const,
   ),
   ["duckdb", lexer(DUCKDB_NAME_CHAR)],

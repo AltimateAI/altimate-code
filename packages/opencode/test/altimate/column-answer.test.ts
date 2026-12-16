@@ -1417,7 +1417,7 @@ describe("both tools: names at the edges", () => {
 
   test("only the Postgres family reads E'…' as an escape string; elsewhere e is a column", () => {
     // A dialect named in any case, or as `postgresql`, is the same dialect.
-    for (const dialect of ["postgres", "redshift", "duckdb", "materialize", "cockroachdb", "risingwave", "Postgres", "POSTGRES", "postgresql", "PostgreSQL", "Redshift", "DuckDB", "Materialize"]) {
+    for (const dialect of ["postgres", "redshift", "duckdb", "materialize", "cockroachdb", "risingwave", "datafusion", "Postgres", "POSTGRES", "postgresql", "PostgreSQL", "Redshift", "DuckDB", "Materialize"]) {
       expect(stripSql("select e'label' from t", dialect)).toBe("select '' from t")
       expect(stripSql("select E'it\\'s, x', c from t", dialect)).toBe("select '', c from t")
       expect(namesColumn("select e'label' from t", "e", dialect)).toBe(false)
@@ -1445,7 +1445,7 @@ describe("both tools: names at the edges", () => {
     const reach = columnReach(mysql, "f", "e")
     expect([...reach.models, ...reach.uncertain].map((one) => one.name)).toEqual(["r"])
     // Materialize: an escape string hides no column after it, so `val` in the WHERE keeps `r` a possible reader.
-    for (const dialect of ["materialize", "cockroachdb", "risingwave"]) {
+    for (const dialect of ["materialize", "cockroachdb", "risingwave", "datafusion"]) {
       const path = write(nodes(dialect, [
         model("f", [], "select 1 as id, 2 as val, 'x' as note", ["id", "val", "note"]),
         model("r", ["f"], `select id from ${T("f")} where note <> E'it\\'s' and val > 0 and note <> 'b'`),
