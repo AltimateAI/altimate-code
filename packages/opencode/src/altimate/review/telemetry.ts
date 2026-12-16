@@ -113,16 +113,19 @@ const VERIFIER_REASONS = [
 ] as const satisfies ReasonTable<string>
 
 /** The rule verifier's fixed reasons as the envelope keeps them: `publicRuleVerifier`'s, and the
- *  skip orchestrate.ts records without it when the AI lane's state is not `ok`. */
-const RULE_VERIFIER_REASONS = [
-  [RULE_VERIFIER_NOT_RUN, "lane_not_ok"],
-  [NO_TOOL_ROUND, "budget_no_tool_round"],
-  [ANSWERED_EARLY_PARTIAL, "answered_early_partial"],
-  [RULE_VERIFIER_DEADLINE, "lane_deadline"],
-  [RULE_VERIFIER_TIMED_OUT, "deadline"],
-  [RULE_VERIFIER_FAILED, "call_failed"],
-  [RULE_VERIFIER_SKIPPED, "not_run"],
-] as const satisfies ReasonTable<string>
+ *  skip orchestrate.ts records without it when the AI lane's state is not `ok`. Built on use, since
+ *  orchestrate.ts and this module import each other through the runner and its exports may not be
+ *  initialised when this module loads. */
+const ruleVerifierReasons = () =>
+  [
+    [RULE_VERIFIER_NOT_RUN, "lane_not_ok"],
+    [NO_TOOL_ROUND, "budget_no_tool_round"],
+    [ANSWERED_EARLY_PARTIAL, "answered_early_partial"],
+    [RULE_VERIFIER_DEADLINE, "lane_deadline"],
+    [RULE_VERIFIER_TIMED_OUT, "deadline"],
+    [RULE_VERIFIER_FAILED, "call_failed"],
+    [RULE_VERIFIER_SKIPPED, "not_run"],
+  ] as const satisfies ReasonTable<string>
 
 /**
  * Classify a verifier's reason against its fixed texts; absent for an `ok` or absent verifier.
@@ -228,7 +231,7 @@ export function emitReviewRun(input: {
       ai_rule_verify_reason: classifyVerifyReason(
         env.ai?.ruleVerifier?.state,
         env.ai?.ruleVerifier?.reason,
-        RULE_VERIFIER_REASONS,
+        ruleVerifierReasons(),
       ),
       ai_rule_verify_tokens_total: env.ai?.ruleVerifier?.tokens
         ? env.ai.ruleVerifier.tokens.inputTotal + env.ai.ruleVerifier.tokens.output
