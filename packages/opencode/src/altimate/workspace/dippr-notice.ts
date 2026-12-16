@@ -1,4 +1,5 @@
 import type { TuiKV } from "@opencode-ai/plugin/tui"
+import { createHash } from "crypto"
 import type { ActAs } from "./api-client"
 
 export const DISMISS_MS = 7 * 24 * 60 * 60 * 1000
@@ -74,17 +75,24 @@ export async function loadDipprNotice(
     if (status !== "migrated" && info.dipprMigration !== "offered") return undefined
     const url = migrateToDipprUrl(info.frontendUrl)
     if (!url) return undefined
-    const key = `dippr-notice:${JSON.stringify([credentials.url, credentials.instance, status])}`
-    const dismissed = kv.get(key)
+    const scope = [credentials.url, credentials.instance, status]
     if (status === "migrated") {
+      // Shown once per person, so its marker carries the signed-in user; only a hash of the id is stored.
+      const user = await deps.user(credentials)
+      const id = record(user) ? user.id : undefined
+      if ((typeof id !== "number" || !Number.isFinite(id)) && (typeof id !== "string" || !id)) return undefined
+      const person = createHash("sha256").update(String(id)).digest("hex").slice(0, 16)
+      const key = `dippr-notice:${JSON.stringify([...scope, person])}`
       return {
         key,
         message: "This workspace has moved to Dippr",
         action: { label: "View Dippr workspaces", url },
         once: true,
-        seen: dismissed !== undefined,
+        seen: kv.get(key) !== undefined,
       }
     }
+    const key = `dippr-notice:${JSON.stringify(scope)}`
+    const dismissed = kv.get(key)
     if (typeof dismissed === "number" && Number.isFinite(dismissed) && deps.now() - dismissed < DISMISS_MS)
       return undefined
     const user = await deps.user(credentials)

@@ -20,7 +20,7 @@ function fixture(info: unknown = offered, role_title: unknown = "Owner") {
   const deps = {
     credentials: async () => ({ url: "https://api.myaltimate.com", instance: "acme", apiKey: "test" }),
     tenant: mock(async (): Promise<unknown> => info),
-    user: mock(async (): Promise<unknown> => ({ role_title })),
+    user: mock(async (): Promise<unknown> => ({ id: 7, role_title })),
     now: () => 1_000_000_000,
   }
   return { kv, deps, load: () => loadDipprNotice(kv, deps) }
@@ -78,7 +78,40 @@ describe("Dippr migration notice", () => {
       message: "This workspace has moved to Dippr",
       action: { label: "View Dippr workspaces", url: "https://acme.app.myaltimate.com/settings/migrate-to-dippr" },
     })
-    expect(f.deps.user).not.toHaveBeenCalled()
+    // Asked only for the user's id, which scopes the moved notice's seen marker.
+    expect(f.deps.user).toHaveBeenCalledTimes(1)
+  })
+
+  test("the moved notice's seen marker is per user, keyed by a hash of the id", async () => {
+    const f = fixture({ ...offered, dipprMigrationStatus: "migrated" })
+    const first = (await f.load())!
+    dismissDipprNotice(f.kv, first, f.deps.now())
+    expect(await f.load()).toMatchObject({ seen: true })
+    f.deps.user.mockImplementation(async () => ({ id: 8, role_title: "Owner" }))
+    const second = (await f.load())!
+    expect(second).toMatchObject({ seen: false })
+    expect(second.key).not.toBe(first.key)
+    for (const notice of [first, second]) {
+      expect(notice.key).not.toContain("test") // the API key
+      expect(notice.key).toMatch(/,"[0-9a-f]{16}"\]$/) // a hash, not the raw id
+    }
+  })
+
+  test.each([null, {}, [], { id: null }, { id: "" }, { id: {} }, { id: Number.NaN }])(
+    "a moved tenant without a readable user id shows nothing: %j",
+    async (payload) => {
+      const f = fixture({ ...offered, dipprMigrationStatus: "migrated" })
+      f.deps.user.mockImplementation(async () => payload)
+      expect(await f.load()).toBeUndefined()
+    },
+  )
+
+  test("a failed users/me shows no moved notice", async () => {
+    const f = fixture({ ...offered, dipprMigrationStatus: "migrated" })
+    f.deps.user.mockImplementation(async () => {
+      throw new Error("offline")
+    })
+    expect(await f.load()).toBeUndefined()
   })
 
   test.each([
