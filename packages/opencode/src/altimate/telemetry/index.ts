@@ -11,6 +11,8 @@ import { PLUGIN_ACTIONS } from "@/altimate/tool-cli/report-event"
 import { TelemetryIdentity } from "./identity"
 import { OptOutMarker } from "./opt-out"
 import { TelemetryConfig } from "./config-state"
+// altimate_change — org sign-ins, whose remote config can carry the telemetry opt-out
+import { Auth } from "@/auth"
 import { createHash, randomUUID } from "crypto"
 // altimate_change — first-run health: the event-loop stall monitor labels which thread stalled
 import { isMainThread } from "node:worker_threads"
@@ -2412,11 +2414,26 @@ export namespace Telemetry {
   // altimate_change — false when this init could not read the user config: an opted-out user may be
   // behind it, so no identity is resolved (at init, at a flush or on refresh) until an init that can.
   let identityAllowed = true
+  // altimate_change — false when this init could not rule out an opt-out: an unreadable config, or an
+  // org sign-in whose remote config (which can carry the opt-out) init did not read. No `cli_fatal`
+  // leaves the process then (see doFlush).
+  let fatalReportAllowed = true
   // altimate_change — the project the command will run in, for reading the config without an
   // Instance: the CLI initialises telemetry before a command changes into its `--dir` or project.
   let configDirectory: string | undefined
   export function setConfigDirectory(directory: string | undefined) {
     configDirectory = directory
+  }
+  // altimate_change — whether an org sign-in ("wellknown" auth) brings a remote config, which the
+  // config read in init cannot see without an Instance. Hosted launches never fetch one. When the
+  // sign-ins can't be read, assume there may be one.
+  async function hasOrgRemoteConfig(): Promise<boolean> {
+    if (Hosted.enabled()) return false
+    try {
+      return Object.values(await Auth.all()).some((info) => info.type === "wellknown")
+    } catch {
+      return true
+    }
   }
   let machineId = ""
   let sessionId = ""
@@ -2658,6 +2675,7 @@ export namespace Telemetry {
       // config files directly, and when even that fails, skip what an opt-out forbids (clearing the
       // opt-out marker, resolving the account) while ordinary rows keep flowing.
       let configUnreadable = false
+      let remoteConfigUnread = false
       try {
         const userConfig = (await Config.get()) as any
         if (userConfig.telemetry?.disabled) {
@@ -2673,6 +2691,8 @@ export namespace Telemetry {
           return
         }
         configUnreadable = state === "unreadable"
+        // The files above are local only; an org sign-in's remote config was not fetched.
+        remoteConfigUnread = await hasOrgRemoteConfig()
       }
       // altimate_change end
       // App Insights: env var overrides default (for dev/testing), otherwise use the baked-in key.
@@ -2695,6 +2715,7 @@ export namespace Telemetry {
       }
       appInsights = cfg
       identityAllowed = !configUnreadable
+      fatalReportAllowed = !configUnreadable && !remoteConfigUnread
       // altimate_change start — identity for the funnel join: the backend user uuid and tenant from
       // the stored Altimate credential, cached per credential so this costs no network unless the
       // credential changed. Replaces the hashed account email. Not awaited: events flushed before it
@@ -3128,10 +3149,11 @@ export namespace Telemetry {
 
     // altimate_change start — cli_fatal is only sent once the opt-out is known not to apply. With an
     // unreadable config the broken file is itself the usual fatal error, and the user may have
-    // opted out there. Filtered here, not in track(): the CLI's catch can run before init settles.
+    // opted out there; an org's remote config can hold the opt-out too, and init does not fetch it.
+    // Filtered here, not in track(): the CLI's catch can run before init settles.
     const events = buffer
       .splice(0, buffer.length)
-      .filter((e) => identityAllowed || e.type !== "error" || e.context !== "cli_fatal")
+      .filter((e) => fatalReportAllowed || e.type !== "error" || e.context !== "cli_fatal")
     // altimate_change end
 
     if (droppedEvents > 0) {

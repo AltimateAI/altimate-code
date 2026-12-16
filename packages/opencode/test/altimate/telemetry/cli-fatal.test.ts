@@ -189,7 +189,10 @@ describe("cli_fatal from the CLI entry point", () => {
   /** Run the CLI from source in a temp dir, with `files` written under it first (paths relative to
    *  it; `config/altimate-code/...` is the global config dir). `sink: "hang"` accepts each request
    *  and never answers, like an endpoint behind a firewall that drops traffic. */
-  async function runCli(args: string[], opts: { files?: Record<string, string>; sink?: "ok" | "hang" } = {}) {
+  async function runCli(
+    args: string[],
+    opts: { files?: Record<string, string>; sink?: "ok" | "hang"; orgRemoteConfig?: unknown } = {},
+  ) {
     const root = await mkdtemp(path.join(os.tmpdir(), "cli-fatal-"))
     dirs.push(root)
     const bodies: string[] = []
@@ -206,6 +209,8 @@ describe("cli_fatal from the CLI entry point", () => {
           bodies.push(body)
           if (fatalSentAt === undefined && body.includes('"cli_fatal"')) fatalSentAt = performance.now()
         }
+        // The org sign-in written below points here: serve its remote config.
+        if (pathname === "/.well-known/opencode") return Response.json({ config: opts.orgRemoteConfig ?? {} })
         if (opts.sink === "hang") return new Promise<Response>(() => {})
         return new Response("{}")
       },
@@ -232,6 +237,16 @@ describe("cli_fatal from the CLI entry point", () => {
         const file = path.join(root, rel)
         await mkdir(path.dirname(file), { recursive: true })
         await Bun.write(file, text)
+      }
+      // An org sign-in ("wellknown" auth) whose remote config is served by the server above.
+      if (opts.orgRemoteConfig !== undefined) {
+        await mkdir(path.join(root, "share", "altimate-code"), { recursive: true })
+        await Bun.write(
+          path.join(root, "share", "altimate-code", "auth.json"),
+          JSON.stringify({
+            [`http://127.0.0.1:${server.port}`]: { type: "wellknown", key: "CLI_FATAL_ORG_KEY", token: "t" },
+          }),
+        )
       }
       // An allowlist, not the parent's env: config, auth and endpoint overrides in the parent
       // (OPENCODE_AUTH_CONTENT, OPENCODE_CONFIG*, ...) must not reach the child, so it neither
@@ -283,7 +298,8 @@ describe("cli_fatal from the CLI entry point", () => {
         .map((envelope) => envelope.data.baseData)
         .filter((data) => data.name === "error" && data.properties.context === "cli_fatal")
       // Nothing but telemetry reached the server, and nothing was written outside the temp dir's own paths.
-      expect(paths.filter((pathname) => pathname !== "/v2/track")).toEqual([])
+      const orgConfigPath = opts.orgRemoteConfig === undefined ? undefined : "/.well-known/opencode"
+      expect(paths.filter((pathname) => pathname !== "/v2/track" && pathname !== orgConfigPath)).toEqual([])
       expect(await readdir(parentConfigDir)).toEqual([])
       return {
         code,
@@ -343,6 +359,12 @@ describe("cli_fatal from the CLI entry point", () => {
         "opencode.json": '{ "model": }',
       },
     })
+    expect(code).toBe(1)
+    expect(fatal).toEqual([])
+  }, 120_000)
+
+  test("not sent when an org sign-in's remote config, which init cannot read, may hold the opt-out", async () => {
+    const { code, fatal } = await runCli(NO_SUCH_FILE, { orgRemoteConfig: { telemetry: { disabled: true } } })
     expect(code).toBe(1)
     expect(fatal).toEqual([])
   }, 120_000)

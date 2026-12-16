@@ -140,7 +140,7 @@ An `error` event with `context: "cli_fatal"` is sent when an uncaught error ends
 
 - `error_message` is the error's first line in the same fixed vocabulary as `error_fingerprint`: every other word becomes `<x>`. `error_hash` is a hash of that template, so errors of the same shape group together.
 - It also carries `error_class` (the classified error kind) and `command` (the top-level command name, from a fixed list).
-- It is not sent for a usage error (an unknown option or a missing argument), a cancel, an exit code of 0 or 130, or while a config file can't be read, since that file may hold the opt-out.
+- It is not sent for a usage error (an unknown option or a missing argument), a cancel, an exit code of 0 or 130, or while the opt-out can't be checked: a config file that can't be read, or an org sign-in whose remote config the CLI doesn't fetch at that point. Either may hold the opt-out.
 - It is a lower bound: a command that prints its own error and exits is not counted.
 
 ### A note on the derived activation events
