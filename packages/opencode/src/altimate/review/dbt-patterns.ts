@@ -261,6 +261,8 @@ function argsUseAColumn(args: string, from: SimpleFrom): boolean {
     prev = unquoted
     unquoted = unquoted.replace(/\b(?:array|struct|map|row)\s*<[^<>]*>/gi, " array ")
   }
+  // A qualified quoted column (`x."arr"`, now `x.''`) has a qualifier that cannot be checked.
+  if (/[A-Za-z_][\w$]*\.''/.test(unquoted)) return false
   if (/[<>]/.test(unquoted.replace(/[<>]=|<>|->|=>/g, ""))) return false
   unquoted = unquoted.replace(/(?:\bas|::)\s*[A-Za-z_][\w$]*\s*\((?:[^()]|\([^()]*\))*\)/gi, " ")
   const typeStarts = new Set(
@@ -275,9 +277,9 @@ function argsUseAColumn(args: string, from: SimpleFrom): boolean {
       if (!NOT_A_COLUMN.has(m[1].toLowerCase())) found = true
       continue
     }
-    // The qualifier is any leading part of the name: `orders.arr` or `public.orders.arr` for `from public.orders`.
-    const parts = m[0].toLowerCase().split(".")
-    if (!parts.slice(1).some((_, k) => from.qualifiers.has(parts.slice(0, k + 1).join(".")))) return false
+    // The qualifier is a leading part of the name: `orders.arr` or `public.orders.arr` for `from public.orders`.
+    const name = m[0].toLowerCase()
+    if (![...from.qualifiers].some((q) => name.startsWith(q + "."))) return false
     found = true
   }
   return found

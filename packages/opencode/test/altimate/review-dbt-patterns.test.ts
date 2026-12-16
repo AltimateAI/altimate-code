@@ -1925,6 +1925,9 @@ describe("cross join: a row expansion of the current row is not a cartesian prod
     ["`o . \"arr\"` with a quoted column, from an outer query", "select t.id\nfrom items t\ncross join unnest(o . \"arr\") u"],
     ["`t . \"arr\"` with a quoted column", "select t.id\nfrom items t\ncross join unnest(t . \"arr\") u"],
     ["a schema that is not the relation's", "select 1\nfrom analytics.orders\ncross join unnest(staging.orders.arr) as u"],
+    ["a qualified quoted column beside a valid one", "select 1\nfrom analytics.orders\ncross join unnest(analytics.orders.arr, analytics.orders.\"more\") u(a, b)"],
+    ["a quoted column of another relation beside a valid one", "select t.id\nfrom orders t\ncross join unnest(t.arr, x.\"more\") u(a, b)"],
+    ["the table name when the relation has an alias", "select 1\nfrom analytics.orders o\ncross join unnest(orders.arr) as u"],
     ["an extract date part over a constant", head + "cross join generate_series(1, extract(century from date '2024-01-01')::int) g(n)"],
     ["a block comment line between `cross join` and the call", head + "cross join\n/* note */\nunnest(t.arr) u"],
     ["a line over 20,000 characters between `cross join` and the call", head + "cross join\n" + " ".repeat(20_001) + "x\nunnest(t.arr) u"],
@@ -2059,6 +2062,13 @@ describe("cross join: a row expansion of the current row is not a cartesian prod
     expect(crossJoin(runBare(sql))).toEqual([])
     expect(performance.now() - t0).toBeLessThan(5 * baseline)
   }, 120_000)
+
+  test("a long dotted argument stays linear", () => {
+    const sql = head + "cross join unnest(t." + Array.from({ length: 3000 }, (_, k) => "a" + k).join(".") + ") u"
+    const t0 = performance.now()
+    expect(crossJoin(run(sql))).toEqual([])
+    expect(performance.now() - t0).toBeLessThan(2000)
+  })
 
   test("a line over 20,000 characters is not analysed and stays critical", () => {
     const sql = head + "cross join unnest(t.arr) as u" + " ".repeat(20_001)
