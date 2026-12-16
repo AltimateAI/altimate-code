@@ -771,6 +771,37 @@ describe("uniqueness-test keys that reach the engine as primary keys (real engin
     }
   })
 
+  test("a model-level `unique` with a `where:` filter is no primary key, and the new model is reported as untested", async () => {
+    const { runReview } = await import("../../src/altimate/review/orchestrate")
+    const { DEFAULT_REVIEW_CONFIG } = await import("../../src/altimate/review/config")
+    const { DEFAULT_RUBRIC } = await import("../../src/altimate/review/rubric")
+    const sql = "select session_id, started_at from analytics.marts.raw_sessions"
+    const review = async (test: Record<string, unknown>) => {
+      await using tmp = await tmpdir()
+      const runner = createDispatcherRunner({
+        manifestPath: write(tmp.path, { "model.d.fct_sessions": model("fct_sessions", ["session_id", "started_at"]), "test.d.u": test }),
+      })
+      const result = await runReview({
+        changedFiles: [{ path: "models/marts/fct_sessions.sql", status: "added", diff: "@@ -0,0 +1 @@\n+" + sql }],
+        config: { ...DEFAULT_REVIEW_CONFIG, dialect: "snowflake" },
+        rubric: DEFAULT_RUBRIC,
+        mode: "gate",
+        runner,
+        getContent: async (_f: string, side: "old" | "new") => (side === "old" ? undefined : sql),
+      } as any)
+      return { pk: await runner.declaredPrimaryKey!("fct_sessions"), titles: result.findings.map((f) => f.title) }
+    }
+    const untested = "fct_sessions: new model has no uniqueness/grain test"
+    const unique = uniqueTest("fct_sessions", { name: "unique", kwargs: { column_name: "session_id" } })
+    const filtered = await review({ ...unique, column_name: null, config: { where: "is_current" } })
+    expect(filtered.pk).toBeUndefined()
+    expect(filtered.titles).toContain(untested)
+    // A column-level test with the same filter is a key, as the docs say.
+    const columnLevel = await review({ ...unique, column_name: "session_id", config: { where: "is_current" } })
+    expect(columnLevel.pk).toEqual(["session_id"])
+    expect(columnLevel.titles).not.toContain(untested)
+  })
+
   // The incremental unique_key lane and the LEFT JOIN key lane compare column sets.
   const rulesOf = async (manifestPath: string, path: string, sql: string) => {
     const { runReview } = await import("../../src/altimate/review/orchestrate")
@@ -840,6 +871,21 @@ describe("uniqueness-test keys that reach the engine as primary keys (real engin
       kwargs: { combination_of_columns: ['"session_id"', "user_id"] },
     }))
     expect(await rulesOf(quoted, "models/fct_sessions.sql", INCREMENTAL_SQL)).not.toContain(MISMATCH)
+  })
+
+  test("a quoted mixed-case uniqueness key keeps its case when compared with a merge key", async () => {
+    await using tmp = await tmpdir()
+    const key = (first: string) =>
+      uniqueTest("fct_sessions", { name: "unique_combination_of_columns", kwargs: { combination_of_columns: [first, "user_id"] } })
+    // `"Session_Id"` is another column than `session_id`.
+    expect(await mismatch(incrementalOn(tmp.path, ["session_id", "user_id"], key('"Session_Id"')))).toContain(
+      MISMATCH,
+    )
+    // Unquoted, or quoted in all upper case, it is the same column.
+    for (const first of ["Session_Id", '"SESSION_ID"'])
+      expect(await mismatch(incrementalOn(tmp.path, ["session_id", "user_id"], key(first)))).not.toContain(
+        MISMATCH,
+      )
   })
 
   const joined = (dir: string, column_name: string) =>

@@ -182,4 +182,14 @@ describe("buildReviewSchemaContext", () => {
     expect(resolvePrimaryKey(['"missing col"'], cols)).toBeUndefined()
     expect(resolvePrimaryKey(["date_trunc('day', EVENT_ID)"], cols)).toBeUndefined()
   })
+
+  test("resolvePrimaryKey never resolves a name to a different mixed-case column", () => {
+    // `id` and `"Id"` are two columns on PostgreSQL; the yml documents only `"Id"`.
+    expect(resolvePrimaryKey(["id"], [{ name: "Id" }])).toBeUndefined()
+    expect(resolvePrimaryKey(["Id"], [{ name: "id" }])).toBeUndefined()
+    expect(resolvePrimaryKey(["Id"], [{ name: "Id" }])).toEqual(["Id"])
+    // An all-uppercase name is the stored form of an unquoted one.
+    expect(resolvePrimaryKey(["ID"], [{ name: "id" }])).toEqual(["id"])
+    expect(resolvePrimaryKey(["id"], [{ name: "ID" }])).toEqual(["ID"])
+  })
 })
