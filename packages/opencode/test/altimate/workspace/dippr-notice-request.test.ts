@@ -80,9 +80,9 @@ describe("Dippr notice requests", () => {
     expect(trackSpy).not.toHaveBeenCalled()
   })
 
-  test("each lookup gives up after its own five-second budget", async () => {
+  test.each(["/auth/tenant-info", "/users/me"])("%s gives up after its own five-second budget", async (path) => {
     expect(NOTICE_TIMEOUT_MS).toBe(5000)
-    replies["/auth/tenant-info"] = { hang: true }
+    replies[path] = { hang: true }
     const delays: number[] = []
     // Fire the request budget at once, so the hanging lookup aborts without a real five-second wait.
     globalThis.setTimeout = ((fn: () => void, ms?: number, ...rest: unknown[]) => {
@@ -90,8 +90,10 @@ describe("Dippr notice requests", () => {
       return ORIGINAL_SET_TIMEOUT(fn, ms === NOTICE_TIMEOUT_MS ? 0 : ms, ...rest)
     }) as typeof globalThis.setTimeout
     expect(await loadDipprNotice(kv, { credentials: async () => credentials })).toBeUndefined()
-    expect(delays).toContain(NOTICE_TIMEOUT_MS)
-    expect(requests).toHaveLength(1)
+    expect(delays.filter((ms) => ms === NOTICE_TIMEOUT_MS)).toHaveLength(path === "/auth/tenant-info" ? 1 : 2)
+    expect(requests.map((r) => new URL(r.url).pathname)).toEqual(
+      path === "/auth/tenant-info" ? ["/auth/tenant-info"] : ["/auth/tenant-info", "/users/me"],
+    )
     expect(trackSpy).not.toHaveBeenCalled()
   })
 })
