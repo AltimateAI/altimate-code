@@ -164,6 +164,14 @@ export const GATE_PAIRS: GatePair[] = [
     main: "REQUEST_CHANGES",
     branch: "REQUEST_CHANGES",
   },
+  {
+    id: "column typo, upstream fully documented but `select *` over a source",
+    base: { ...common, "models/staging/stg_orders.sql": "select * from {{ source('shop', 'orders') }}\n", "models/marts/r0.sql": MART(0) },
+    head: { "models/marts/r0.sql": MART(0).replace("max(status)", "max(statsu)") },
+    main: "COMMENT",
+    branch: "APPROVE",
+    why: "without catalog.json, yml alone is not a complete column list and `select *` names none: column references are listed as not checked",
+  },
 ]
 
 /** dbt-like compile of the pairs' Jinja (refs and sources to Snowflake relations). */
@@ -207,6 +215,9 @@ function manifest(files: Record<string, string>): unknown {
         macros: [],
       },
       columns: columnsOf(name),
+      // As `dbt compile` writes them: the review reads upstream output columns from these.
+      raw_code: sql,
+      compiled_code: compile(sql),
     }
     for (const m of sql.matchAll(/source\('(\w+)', '(\w+)'\)/g))
       sources[`source.demo.${m[1]}.${m[2]}`] = { resource_type: "source", name: m[2], source_name: m[1], schema: `raw_${m[1]}`, database: "analytics", columns: {} }

@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process"
 import path from "node:path"
 import { createDispatcherRunner } from "../../src/altimate/review/runner"
 import { Dispatcher } from "../../src/altimate/native"
-import { buildEnvelope, errorReason, signEnvelope } from "../../src/altimate/review/verdict"
+import { buildEnvelope, errorReason, maskErrorText, signEnvelope } from "../../src/altimate/review/verdict"
 import { renderSummary } from "../../src/altimate/review/format"
 import { reviewPullRequest } from "../../src/altimate/review/run"
 import { resolveHeadRef, resolveReviewBase } from "../../src/altimate/review/git"
@@ -107,6 +107,28 @@ describe("engine error reasons carry no credentials", () => {
     expect(errorReason("odbc: PWD={fake}}tail};Server=db")).toBe("odbc: PWD=[REDACTED];Server=db")
     expect(errorReason("odbc: PWD={fake};Server=db")).toBe("odbc: PWD=[REDACTED];Server=db")
   })
+  test("errorReason trims a value's trailing punctuation in linear time, with the same result", () => {
+    // A long run of punctuation that is not at the end made an end-anchored regex retry from each of its characters.
+    const started = performance.now()
+    expect(errorReason(new Error("Bearer " + "!".repeat(64_000) + "x"), 200)).toBe("Bearer [REDACTED]")
+    expect(errorReason(new Error("password=" + "!".repeat(64_000) + "x"), 200)).toBe("password=[REDACTED]")
+    expect(performance.now() - started).toBeLessThan(2_000)
+    // Built at run time so secret scanners don't read a synthetic token as a real one.
+    const value = ["abcDEF123", "ghiJKL456", "mnoPQR789"].join("")
+    for (const c of ["Bearer token.", "Bearer realm=", 'WWW-Authenticate: Bearer realm="api"', "PWD=/home/runner."])
+      expect(errorReason(c)).toBe(c)
+    expect(errorReason(`Bearer token is ${value}.)`)).toBe("Bearer token is [REDACTED].)")
+    expect(errorReason(`password=${value}.`)).toBe("password=[REDACTED]")
+  })
+
+  test("maskErrorText masks as errorReason does but keeps the lines, the spacing and the length", () => {
+    const text = "load failed\n  password=fake-secret-value  \n\tconnect postgresql://fake-user:fake-pass@db/x"
+    expect(maskErrorText(text)).toBe("load failed\n  password=[REDACTED]  \n\tconnect postgresql://[REDACTED]@db/x")
+    expect(errorReason(text)).toBe("load failed password=[REDACTED] connect postgresql://[REDACTED]@db/x")
+    const long = "word ".repeat(100) + "password=fake-secret-value"
+    expect(maskErrorText(long)).toBe("word ".repeat(100) + "password=[REDACTED]")
+  })
+
   test("only the shell's own PWD/OLDPWD keep a directory value", () => {
     for (const c of [
       "Driver={x};Server=h;UID=svc;PWD=/Placeholder9;Database=d",

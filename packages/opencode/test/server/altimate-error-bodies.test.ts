@@ -40,6 +40,9 @@ function capturingLog() {
 }
 
 describe("clientMessage", () => {
+  // What replaces the rest of a line after a masked value.
+  const WITHHELD = " (rest withheld after a masked value)"
+
   test("drops stack-frame lines and keeps the rest", () => {
     const err = new Error(
       "failed to load\n    at fetch (/srv/app/src/x.ts:10:5)\n    at <anonymous> (native:7:39)\nat least one model is required",
@@ -65,6 +68,230 @@ describe("clientMessage", () => {
   test("falls back to the fixed message when nothing is left", () => {
     expect(clientMessage(new Error(""))).toBe(UNEXPECTED)
     expect(clientMessage("    at fn (/a.js:1:2)")).toBe(UNEXPECTED)
+  })
+
+  test("masks a connection string and a URL's userinfo on a later line", () => {
+    const err = new Error(
+      "connection failed\nDSN: Driver={ODBC};Server=db.internal;UID=svc;PWD=fake-pw-123;Database=x\n" +
+        "retry with postgres://fake-user:fake-pass@db.internal:5432/app failed",
+    )
+    const msg = clientMessage(err)
+    expect(msg).toBe(`connection failed\nDSN: Driver={ODBC};Server=db.internal;UID=svc;PWD=[REDACTED]${WITHHELD}`)
+    // Without the first, the URL's userinfo on the later line is masked.
+    expect(clientMessage(new Error("connection failed\nretry with postgres://fake-user:fake-pass@db.internal/app"))).toBe(
+      `connection failed\nretry with postgres://[REDACTED]${WITHHELD}`,
+    )
+    expect(msg).not.toContain("fake-pw-123")
+    expect(msg).not.toContain("fake-pass")
+  })
+
+  test("masks absolute paths on any line, quoted ones whole", () => {
+    const err = new Error(
+      "failed to read config\nENOENT: no such file or directory, open '/home/alice/My Project/profiles.yml'\n" +
+        "also tried C:\\Users\\alice\\p.yml, ~/secrets/p.yml and file:///etc/p.yml",
+    )
+    expect(clientMessage(err)).toBe(
+      "failed to read config\nENOENT: no such file or directory, open '[path]'\n" +
+        "also tried [path], [path] and [path]",
+    )
+    // A model id, `and/or` and a URL's own path are not file paths.
+    const plain = "anthropic/claude-x refused: and/or HTTP/1.1 https://api.example.com/v1/messages 401"
+    expect(clientMessage(new Error(plain))).toBe(plain)
+  })
+
+  test("masks a bearer token and an API key", () => {
+    // Built at run time so secret scanners don't read a synthetic token as a real one.
+    const token = ["abcDEF123", "ghiJKL456", "mnoPQR789"].join("")
+    const err = new NamedError.Unknown({
+      message: `request failed: Authorization: Bearer ${token}\napi_key=fake-key-0123456789 rejected\nkey sk-fakefakefake1234 is invalid`,
+    })
+    const msg = clientMessage(err)
+    expect(msg).toBe(`request failed: Authorization: [REDACTED]${WITHHELD}`)
+    for (const line of msg.split("\n")) expect(line).not.toMatch(/fake-key|fakefake|ghiJKL/)
+  })
+
+  test("caps the lines and characters, after masking", () => {
+    const many = Array.from({ length: 30 }, (_, i) => `line ${i}`).join("\n")
+    expect(clientMessage(new Error(many))).toBe(Array.from({ length: 10 }, (_, i) => `line ${i}`).join("\n") + "…")
+    const long = clientMessage(new Error("word ".repeat(400)))
+    expect(long.length).toBeLessThanOrEqual(1_001)
+    expect(long.endsWith("word…")).toBe(true)
+    // A secret past the cut is masked, not split: nothing of it reaches the client.
+    const tail = clientMessage(new Error("x".repeat(990) + " password=fake-secret-value"))
+    expect(tail).not.toContain("fake-s")
+    // A message too long to scan is cut at a line break before masking; a first line that long is not shown.
+    const huge = clientMessage(new Error(("word ".repeat(200) + "\n").repeat(2000) + "password=fake-secret-value"))
+    expect(huge.length).toBeLessThanOrEqual(1_001)
+    expect(clientMessage(new Error("e".repeat(1_000_000)))).toBe(UNEXPECTED)
+  })
+
+  // Built at run time so secret scanners don't read a synthetic value as a real one.
+  const demo = (...parts: string[]) => parts.join("")
+
+  test("masks credentials before paths, so a one-letter URL scheme is not read as a drive", () => {
+    const pw = demo("demo-", "pass", "word")
+    const msg = clientMessage(new Error(`connect a://demo:;${pw}@db.invalid failed`))
+    expect(msg).toBe(`connect a://[REDACTED]${WITHHELD}`)
+    expect(msg).not.toContain(pw)
+  })
+
+  test("reads a run of more than 16 spaces or tabs as one space, so a wide gap does not hide a credential", () => {
+    const value = demo("demo-", "value")
+    expect(clientMessage(new Error(`Authorization:${" ".repeat(17)}Token ${value}`))).toBe("Authorization: [REDACTED]")
+    expect(clientMessage(new Error(`Basic${" ".repeat(17)}${demo("dT", "pw")}`))).toBe("Basic [REDACTED]")
+    // Shorter gaps are the message's own spacing and stay.
+    expect(clientMessage(new Error("failed  to load"))).toBe("failed  to load")
+    expect(clientMessage(new Error("failed\t\t\twith  two\u00a0 gaps"))).toBe("failed\t\t\twith  two\u00a0 gaps")
+  })
+
+  test("masks a path glued to a colon, and one whose segment starts with `@`", () => {
+    expect(clientMessage(new Error("ENOENT:/etc/dbt/profiles.yml"))).toBe("ENOENT:[path]")
+    expect(clientMessage(new Error("open /@ops/config.yml failed"))).toBe("open [path] failed")
+    // A URL's `://` and the path after its host or port are not file paths.
+    const urls = "GET https://api.example.com/v1/x and db.internal:5432/app failed"
+    expect(clientMessage(new Error(urls))).toBe(urls)
+  })
+
+  test("reads a message that is not a string as text, and never throws", () => {
+    expect(clientMessage(Object.assign(new Error(), { message: 23 }))).toBe("23")
+    expect(clientMessage(Object.create(null))).toBe(UNEXPECTED)
+    const getterThrows = Object.defineProperty(new Error(), "message", {
+      get() {
+        throw new Error("no message")
+      },
+    })
+    expect(clientMessage(getterThrows)).toBe(UNEXPECTED)
+  })
+
+  test("cuts a message too long to scan at a line break, never inside a quoted value", () => {
+    const pw = demo("demo", "\\ ")
+    // One line longer than the scan: nothing of it is shown.
+    expect(clientMessage(new Error(`password=" ${pw}${"x".repeat(16_000)}"`))).toBe(UNEXPECTED)
+    // A short first line is kept, and the cut falls at a line break.
+    const msg = clientMessage(new Error(`load failed\npassword=" ${pw}${"x".repeat(16_000)}"`))
+    expect(msg).toBe("load failed…")
+  })
+
+  test("masks paths in any script, quoted ones to their matching quote, and FILE: URLs in any case", () => {
+    expect(clientMessage(new Error("open /配置.yml failed"))).toBe("open [path] failed")
+    expect(clientMessage(new Error(`open "/配置's dir/p.yml" failed`))).toBe(`open "[path]" failed`)
+    expect(clientMessage(new Error("File FILE:///etc/dbt/profiles.yml missing"))).toBe("File [path] missing")
+    // A word in another script before a slash is not a path.
+    expect(clientMessage(new Error("配置/x failed"))).toBe("配置/x failed")
+  })
+
+  test("ends lines at CR, LF or CR LF for the line cap", () => {
+    for (const eol of ["\r", "\n", "\r\n"]) {
+      const msg = clientMessage(new Error(Array(11).fill("line").join(eol)))
+      expect(msg).toBe(Array(10).fill("line").join("\n") + "…")
+    }
+  })
+
+  test("keeps blank lines inside the message and trims them at its ends", () => {
+    expect(clientMessage(new Error("\n\nfailed to load\n\nat least one model is required\n\n"))).toBe(
+      "failed to load\n\nat least one model is required",
+    )
+  })
+
+  test("masks the credential shapes the shared masker does not know", () => {
+    const pw = demo("demo-", "pw-", "9876")
+    const value = demo("demo", "Value", "0123")
+    const google = demo("AI", "za", "SyDEMO", "0123456789", "abcdefghij", "KLMNOPQ")
+    const cases: [string, string][] = [
+      [`API key not valid: ${google}`, "API key not valid: AIza[REDACTED]"],
+      [`Cookie: session=${value}; theme=dark`, "Cookie: [REDACTED]"],
+      [`Set-Cookie: sid=${value}; Path=/; HttpOnly`, "Set-Cookie: [REDACTED]"],
+      [`{"Authorization": "Token ${value}", "x": 1}`, `{"Authorization": "[REDACTED]`],
+      [`SNOWFLAKE_PASSWORD_DEV=${pw}`, "SNOWFLAKE_PASSWORD_DEV=[REDACTED]"],
+      [`login refused: password "${pw}"`, "login refused: password [REDACTED]"],
+      [`machine api.example.com login bot password ${pw}`, "machine api.example.com login bot password [REDACTED]"],
+      [`mysql -u root -p${pw}`, "mysql -u root -p[REDACTED]"],
+      [`stripe: ${demo("sk", "_live_")}${value}`, `stripe: ${demo("sk", "_live_")}[REDACTED]`],
+      [`aws: ${demo("AK", "IA")}DEMO0123456789AB`, "aws: [REDACTED]"],
+      [`connect demo-user:${pw}@db.internal`, `connect demo-user:[REDACTED]${WITHHELD}`],
+      [`connect scott/${pw}@orcl`, `connect scott/[REDACTED]${WITHHELD}`],
+      [`GET https://api.example.com/v1?api%5Fkey=${value}`, "GET https://api.example.com/v1?api_key=[REDACTED]"],
+    ]
+    for (const [input, masked] of cases) {
+      const msg = clientMessage(new Error(input))
+      expect(msg).toBe(masked)
+      for (const secret of [pw, value, google.slice(4)]) expect(msg).not.toContain(secret)
+    }
+    // A model version, an npm scope, a URL without userinfo and a time are not credentials.
+    const plain = "vertex/claude-x@20250514 and @scope/pkg@1.2.3 at 10:30 from https://api.example.com:443/v1"
+    expect(clientMessage(new Error(plain))).toBe(plain)
+    expect(clientMessage(new Error("Unexpected token 'vertex/claude-x@latest' at line 1"))).toBe(
+      "Unexpected token 'vertex/claude-x@latest' at line 1",
+    )
+    expect(clientMessage(new Error('open "/home/alice/tool@latest/out.log" failed'))).toBe('open "[path]" failed')
+    // The same shapes with a value that starts with `-`, a quoted part or a trailing `_`.
+    const edges: [string, string][] = [
+      [`mysql -u root -p-${pw}`, "mysql -u root -p[REDACTED]"],
+      [`connect scott/"${pw} x"@orcl`, `connect scott/[REDACTED]${WITHHELD}`],
+      [`Invalid option -p${pw} for sql/mysql@orcl`, `Invalid option -p[REDACTED]${WITHHELD}`],
+      [`machine db.example.com login "build bot" password ${pw}`, 'machine db.example.com login "build bot" password [REDACTED]'],
+      [`SNOWFLAKE_PASSWORD_DEV_=${pw}`, "SNOWFLAKE_PASSWORD_DEV_=[REDACTED]"],
+      [`SNOWFLAKE_PASSWORD_DEV="${pw}\n${value}"`, "SNOWFLAKE_PASSWORD_DEV=[REDACTED]"],
+      [`password "${pw}\n${value}"`, "password [REDACTED]"],
+      [`password "${pw}\\" ${value}"`, "password [REDACTED]"],
+      [`password "${pw}\\`, "password [REDACTED]"],
+      [`SNOWFLAKE_PASSWORD_DEV="${pw}\\\n${value}\\`, "SNOWFLAKE_PASSWORD_DEV=[REDACTED]"],
+      [`connect scott/"${pw}\\"x"@orcl`, `connect scott/[REDACTED]${WITHHELD}`],
+      [`machine db login "build \\"ops\\"" password ${pw}`, 'machine db login "build \\"ops\\"" password [REDACTED]'],
+    ]
+    for (const [input, masked] of edges) {
+      const msg = clientMessage(new Error(input))
+      expect(msg).toBe(masked)
+      for (const secret of [pw, value]) expect(msg).not.toContain(secret)
+    }
+    // The shared masker runs first, so no client shape breaks a PEM key, a URL's userinfo, a JWT or a quoted encoded key.
+    const pem = ["-----BEGIN PRIVATE ", "KEY-----\n", "c2FtcGxlLWtleS1ieXRlcw==\n", "-----END PRIVATE ", "KEY-----"].join("")
+    const jwt = [demo("eyJhbGciOiJIUzI1NiJ9"), demo("eyJzdWIiOiJhbGljZSJ9"), demo("AK", "IA", "ABCDEFGHIJKLMNOP-", "A".repeat(22))]
+    const ordered: [string, string][] = [
+      [`SNOWFLAKE_PRIVATE_KEY_DEV="${pem}"`, "SNOWFLAKE_PRIVATE_KEY_DEV=[REDACTED]"],
+      [`postgres://user:${pw}!cookie=${value}@db.example`, `postgres://[REDACTED]${WITHHELD}`],
+      [jwt.join("."), "[REDACTED]"],
+      [`{"api%5Fkey":"${value}"}`, `{"api_key":[REDACTED]${WITHHELD}`],
+    ]
+    for (const [input, masked] of ordered) {
+      const msg = clientMessage(new Error(input))
+      expect(msg).toBe(masked)
+      for (const secret of [pw, value, "c2FtcGxl", "eyJzdWIi"]) expect(msg).not.toContain(secret)
+    }
+    // Nor is the word after `password` in a sentence, a secret's name, or an error code before a `:`.
+    for (const c of ["Login failed: password is incorrect", 'unable to read secret "db-creds"', "TOKEN_EXPIRED: sign in"])
+      expect(clientMessage(new Error(c))).toBe(c)
+  })
+
+  test("withholds the rest of the message after a masked value, whose end the masker can misjudge", () => {
+    const [head, tail] = [demo("demo", "Head"), demo("demo", "Tail")]
+    // A bare value followed by a quoted part with a space: the masker ends the value at the space.
+    const msg = clientMessage(new Error(`password=${head}"x ${tail}" rejected\nnext step failed`))
+    expect(msg).toBe(`password=[REDACTED]${WITHHELD}`)
+    // A bare value that swallows the next field's opening quote: the quoted rest is on the following line.
+    const next = clientMessage(new Error(`password=first;SNOWFLAKE_PASSWORD_DEV="${head}\n${tail}"`))
+    expect(next).toBe(`password=[REDACTED]${WITHHELD}`)
+    // Lines before the masked value stay.
+    expect(clientMessage(new Error(`load failed\npassword=${head}`))).toBe("load failed\npassword=[REDACTED]")
+    expect(msg).not.toContain(tail)
+    // A `user:password@host` password holding `@`: what follows its first `@` is withheld.
+    const at = clientMessage(new Error(`connect demo:${head}@${tail}@db.internal failed`))
+    expect(at).toBe(`connect demo:[REDACTED]${WITHHELD}`)
+  })
+
+  test("masks a token cut by the 1,000-character cap, since masking comes first", () => {
+    // Cut first, the token would keep 7 characters: too short to read as a provider key.
+    const msg = clientMessage(new Error("word ".repeat(198) + "sk-" + demo("demo", "Token", "123456")))
+    expect(msg.length).toBeLessThanOrEqual(1_001)
+    expect(msg).not.toContain("demoTok")
+  })
+
+  test("masks a backtick-quoted path and a `~user/` path", () => {
+    expect(clientMessage(new Error("open `/home/alice/x.yml` failed"))).toBe("open `[path]` failed")
+    expect(clientMessage(new Error("open ~alice/dbt/profiles.yml failed"))).toBe("open [path] failed")
+    expect(clientMessage(new Error("open ~alice/ failed"))).toBe("open [path] failed")
+    // A `~` before a number is not a home directory.
+    expect(clientMessage(new Error("about ~5/10 failed"))).toBe("about ~5/10 failed")
   })
 })
 

@@ -73,6 +73,7 @@ const azureIdentityState = {
   lastScope: "" as string,
   tokenOverride: null as null | { token: string; expiresOnTimestamp?: number },
   throwOnGetToken: false as boolean,
+  errorMessage: "mock identity failure" as string,
 }
 mock.module("@azure/identity", () => ({
   DefaultAzureCredential: class {
@@ -80,7 +81,7 @@ mock.module("@azure/identity", () => ({
     constructor(opts?: any) { this._opts = opts }
     async getToken(scope: string) {
       azureIdentityState.lastScope = scope
-      if (azureIdentityState.throwOnGetToken) throw new Error("mock identity failure")
+      if (azureIdentityState.throwOnGetToken) throw new Error(azureIdentityState.errorMessage)
       if (azureIdentityState.tokenOverride) return azureIdentityState.tokenOverride
       return { token: "mock-azure-token-12345", expiresOnTimestamp: Date.now() + 3600000 }
     }
@@ -596,6 +597,7 @@ describe("SQL Server driver unit tests", () => {
     beforeEach(() => {
       _resetTokenCacheForTests()
       azureIdentityState.throwOnGetToken = false
+      azureIdentityState.errorMessage = "mock identity failure"
       azureIdentityState.tokenOverride = null
       cliState.throwError = null
       cliState.output = "mock-cli-token-fallback\n"
@@ -704,6 +706,7 @@ describe("SQL Server driver unit tests", () => {
     beforeEach(() => {
       _resetTokenCacheForTests()
       azureIdentityState.throwOnGetToken = false
+      azureIdentityState.errorMessage = "mock identity failure"
       azureIdentityState.tokenOverride = null
       cliState.throwError = null
     })
@@ -784,6 +787,7 @@ describe("SQL Server driver unit tests", () => {
     beforeEach(() => {
       _resetTokenCacheForTests()
       azureIdentityState.throwOnGetToken = false
+      azureIdentityState.errorMessage = "mock identity failure"
       azureIdentityState.tokenOverride = null
       cliState.throwError = null
     })
@@ -798,6 +802,52 @@ describe("SQL Server driver unit tests", () => {
       })
       await expect(c.connect()).rejects.toThrow(/Azure AD token acquisition failed/)
       await expect(c.connect()).rejects.toThrow(/az CLI:.*az login/)
+    })
+
+    test.each(["AADSTS70043", "AADSTS50173", "AADSTS700082", "invalid_grant", "token_expired"])(
+      "an expired sign-in (%s) says to run az login without suggesting @azure/identity",
+      async (code) => {
+        azureIdentityState.throwOnGetToken = true
+        cliState.throwError = { stderr: `ERROR: ${code}: The refresh token has expired`, message: "failed" }
+        resetMocks()
+        const c = await connect({
+          host: "h.database.windows.net", database: "d",
+          authentication: "azure-active-directory-default",
+        })
+        const error = await c.connect().catch((e: Error) => e)
+        expect((error as Error).message).toContain("sign-in has expired")
+        expect((error as Error).message).toContain("az login")
+        expect((error as Error).message).not.toContain("npm install @azure/identity")
+      },
+    )
+
+    test.each(["AADSTS70043", "AADSTS50173", "AADSTS700082"])(
+      "an expiry code (%s) reported only by @azure/identity, with an unrelated az failure, says to sign in again",
+      async (code) => {
+        azureIdentityState.throwOnGetToken = true
+        azureIdentityState.errorMessage = `${code}: The refresh token has expired`
+        cliState.throwError = { stderr: "ERROR: az: command not found", message: "failed" }
+        resetMocks()
+        const c = await connect({
+          host: "h.database.windows.net", database: "d",
+          authentication: "azure-active-directory-default",
+        })
+        const error = await c.connect().catch((e: Error) => e)
+        expect((error as Error).message).toContain("sign-in has expired")
+        expect((error as Error).message).toContain("az login")
+        expect((error as Error).message).not.toContain("npm install @azure/identity")
+      },
+    )
+
+    test("an expiry code past the part of the az output that is shown is still recognised", async () => {
+      azureIdentityState.throwOnGetToken = true
+      cliState.throwError = { stderr: `ERROR: ${"x".repeat(300)} AADSTS70043: expired`, message: "failed" }
+      resetMocks()
+      const c = await connect({
+        host: "h.database.windows.net", database: "d",
+        authentication: "azure-active-directory-default",
+      })
+      await expect(c.connect()).rejects.toThrow("sign-in has expired")
     })
   })
 })

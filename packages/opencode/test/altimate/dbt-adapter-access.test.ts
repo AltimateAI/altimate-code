@@ -76,6 +76,13 @@ afterEach(() => {
   delete dbtAdapterInternals.create
 })
 
+test("dbt_cost_estimate outside a dbt project gives the no_dbt_project reason", async () => {
+  dbtAdapterInternals.readConfig = async () => null
+  const tool = await initTool(EXPOSED["dbt_cost_estimate"] as any)
+  const result = await tool.execute({ model: "orders" }, ctx)
+  expect(result.metadata).toMatchObject({ success: false, reason: "no_dbt_project" })
+})
+
 describe("feature tools in the allow-list", () => {
   test("all nine are exposed, in the map's alphabetical order, and none is a write tool", () => {
     const ids = Object.keys(EXPOSED)

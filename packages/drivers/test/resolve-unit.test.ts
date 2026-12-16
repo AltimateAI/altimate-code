@@ -856,6 +856,58 @@ describe("manual-install hints are copy-pasteable", () => {
     expect(prefix!.startsWith("'") || prefix!.startsWith('"')).toBe(true)
   })
 
+  test("a missing npm is reported, and nothing else is run in its place", async () => {
+    process.env["ALTIMATE_DRIVER_DIR"] = path.join(tmpRoot, "No Npm Drivers")
+    const result = await installOptionalDriver("snowflake", {
+      force: true,
+      runNpm: async () => ({ code: 127, output: "/bin/sh: npm: command not found" }),
+      runRuntime: async () => {
+        throw new Error("bun must not run unless asked for")
+      },
+    })
+    expect(result.npmMissing).toBe(true)
+    expect(result.error).toContain("npm is not available on PATH")
+  })
+
+  test.each([
+    ["plain", "npm error code 127\nnpm error command sh -c missing-tool"],
+    ["coloured", "\u001b[1mnpm\u001b[22m \u001b[31merror\u001b[39m \u001b[94mcode\u001b[39m 127\nmissing-tool"],
+    ["custom heading", "foo error code 127\nfoo error command sh -c missing-tool"],
+  ])("an install script's own exit 127 is npm's failure, not a missing npm (%s)", async (_name, output) => {
+    process.env["ALTIMATE_DRIVER_DIR"] = path.join(tmpRoot, "Script Failure Drivers")
+    const result = await installOptionalDriver("snowflake", {
+      force: true,
+      runNpm: async () => ({ code: 127, output }),
+    })
+    expect(result.npmMissing).toBeUndefined()
+    expect(result.error).toContain("npm install failed (exit 127)")
+    expect(result.error).toContain("missing-tool")
+  })
+
+  test("installer bun runs bun add, and its failure carries bun's own output", async () => {
+    process.env["ALTIMATE_DRIVER_DIR"] = path.join(tmpRoot, "Runtime Drivers")
+    const calls: string[][] = []
+    const result = await installOptionalDriver("snowflake", {
+      force: true,
+      installer: "bun",
+      runNpm: async () => {
+        throw new Error("npm must not run")
+      },
+      runRuntime: async (args) => {
+        calls.push(args)
+        return { code: 1, output: "registry unreachable" }
+      },
+    })
+    expect(calls).toEqual([["add", "--trust", ...DRIVER_PACKAGES.snowflake]])
+    expect(result.error).toContain("bun add failed (exit 1)")
+    expect(result.error).toContain("registry unreachable")
+  })
+
+  test("the runtime installer runs this process's executable as bun", async () => {
+    const result = await _testing.runRuntimeInstall(["--version"], tmpRoot, 60_000)
+    expect(result).toEqual({ code: 0, output: process.versions.bun! })
+  })
+
   test("DriverNotInstalledError quotes the directory", () => {
     process.env["ALTIMATE_DRIVER_DIR"] = "/Users/John Doe/Library/drivers"
 
@@ -1281,6 +1333,20 @@ describe("runNpm when npm is missing on Windows", () => {
     child.emit("close", options.code)
     return { ...(await result), lookups }
   }
+
+  test("a program run in place of npm keeps its own exit code when npm is not on PATH", async () => {
+    const child = fakeChild()
+    const result = _testing.runNpm(["add", "mssql"], tmpRoot, 60_000, {
+      spawnProcess: (() => child as any) as typeof spawn,
+      platform: "win32",
+      npmOnPath: () => false,
+      command: "bun",
+    })
+    child.stderr.write("registry unreachable")
+    await new Promise((resolve) => setImmediate(resolve))
+    child.emit("close", 1)
+    expect(await result).toEqual({ code: 1, output: "registry unreachable" })
+  })
 
   test("cmd.exe's exit 1 with npm not on PATH is reported as a missing npm (127)", async () => {
     const result = await run({ platform: "win32", npmOnPath: false, stderr: NOT_RECOGNIZED, code: 1 })
