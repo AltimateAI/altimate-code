@@ -332,7 +332,8 @@ export namespace Telemetry {
         tool_name: string
         tool_type: "standard" | "mcp"
         tool_category: string
-        status: "success" | "error"
+        // altimate_change — "skipped": the tool reported an unmet precondition (see TOOL_PRECONDITION_REASONS)
+        status: "success" | "error" | "skipped"
         duration_ms: number
         sequence_index: number
         previous_tool: string | null
@@ -1975,6 +1976,8 @@ export namespace Telemetry {
         "sasl",
         "scram",
         "password must be",
+        "connection has no credentials",
+        "cannot sign in with the fields",
       ],
     },
     // altimate_change start — split not_configured out of connection for clearer triage

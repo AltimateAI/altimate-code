@@ -3,7 +3,8 @@ import fs from "fs"
 import path from "path"
 import { Tool } from "../../tool/tool"
 import { Dispatcher } from "../native"
-import { loadRawManifest, detectDialect } from "../native/dbt/helpers"
+import { loadSettledManifest, detectDialect, ManifestBusyError } from "../native/dbt/helpers"
+import { isParseFailure } from "../native/parse-failure"
 import { projectRoot } from "../native/connections/registry"
 
 export type RelationMatch = "exact" | "case_insensitive" | "partial" | "none"
@@ -697,13 +698,17 @@ type MapRelationsMetadata = {
   success: boolean
   mappings: RelationMapping[]
   error?: string
+  /** Why there is no mapping, when something the tool needs is absent. */
+  reason?: "no_dbt_project" | "no_manifest" | "manifest_busy"
   dialect?: string
   manifest_path?: string
+  /** True when the SQL could not be fully parsed and the tables come from a text scan. */
+  partial?: boolean
 }
 
 export const DbtMapRelationsTool = Tool.define("dbt_map_relations", {
   description:
-    "Map the tables in a SQL query to dbt ref() and source() calls, from the project's manifest: each table is matched to the relation_name of a model, snapshot, seed or source. Returns, per table, the replacement, how it matched (exact, case_insensitive, partial, none) and the candidates. Read-only.",
+    "Map the tables in a SQL query to dbt ref() and source() calls, from the project's manifest: each table is matched to the relation_name of a model, snapshot, seed or source. Returns, per table, the replacement, how it matched (exact, case_insensitive, partial, none) and the candidates. SQL that cannot be fully parsed is scanned as text instead, and the answer says so. Read-only.",
   parameters: z.object({
     sql: z.string().describe("The raw SQL to map"),
     dialect: z.string().optional().describe("SQL dialect (default: the manifest's adapter)"),
@@ -716,34 +721,43 @@ export const DbtMapRelationsTool = Tool.define("dbt_map_relations", {
       .optional()
       .describe("dbt project folder whose manifest to use, found as dbt finds it (DBT_TARGET_PATH, then target-path); ignored when manifest_path is given"),
   }),
-  async execute(args): Promise<{ title: string; metadata: MapRelationsMetadata; output: string }> {
-    const fail = (msg: string) => ({
+  async execute(args, ctx): Promise<{ title: string; metadata: MapRelationsMetadata; output: string }> {
+    const fail = (msg: string, reason?: MapRelationsMetadata["reason"]) => ({
       title: "dbt Map Relations: ERROR",
-      metadata: { success: false, error: msg, mappings: [] } as MapRelationsMetadata,
+      metadata: { success: false, ...(reason ? { reason } : {}), error: msg, mappings: [] } as MapRelationsMetadata,
       output: msg,
     })
     try {
       const manifestPath = args.manifest_path ?? (await defaultManifestPath(args.project_dir))
-      if (!manifestPath) return fail("No dbt project found here. Run from a dbt project or pass manifest_path.")
-      const manifest = loadRawManifest(manifestPath)
-      if (!manifest) return fail(`No manifest at ${manifestPath}. Run \`dbt parse\` or pass manifest_path.`)
+      if (!manifestPath) return fail("No dbt project found here. Run from a dbt project or pass manifest_path.", "no_dbt_project")
+      const manifest = await loadSettledManifest(manifestPath, ctx.abort)
+      if (!manifest) return fail(`No manifest at ${manifestPath}. Run \`dbt parse\` or pass manifest_path.`, "no_manifest")
       const dialect = (args.dialect || detectDialect(manifest)).toLowerCase()
       const result = await Dispatcher.call("altimate_core.metadata", { sql: args.sql, dialect })
       const data = (result.data ?? {}) as Record<string, any>
       const error = result.error ?? data.error
-      if (!result.success || error) return fail(`Could not read the tables of the SQL: ${error ?? "parse failed"}`)
-      const tables: string[] = Array.isArray(data.tables)
-        ? data.tables.filter((t: unknown) => typeof t === "string")
-        : []
+      const unread = !result.success || !!error
+      const unreadable = () => fail(`Could not read the tables of the SQL: ${error ?? "parse failed"}`)
+      // SQL the parser rejects (pipe syntax, say) still has FROM/JOIN references the text scan can read. Any other error is the engine's own.
+      const partial = unread && isParseFailure(String(error ?? ""))
+      if (unread && !partial) return unreadable()
+      let tables: string[] = []
+      if (partial) tables = scanTableReferences(args.sql, dialect).refs.map((r) => r.parts.join("."))
+      else if (Array.isArray(data.tables)) tables = data.tables.filter((t: unknown) => typeof t === "string")
       const mappings = mapRelations(tables, args.sql, manifestRelations(manifest, dialect), dialect)
+      // The scan also reads CTE names, which the mapping leaves out.
+      if (partial && mappings.length === 0) return unreadable()
       const count = (m: RelationMatch) => mappings.filter((r) => r.match === m).length
       return {
         title: `dbt Map Relations: ${mappings.length} tables, ${count("none")} unmatched`,
-        metadata: { success: true, dialect, manifest_path: manifestPath, mappings },
-        output: formatMapping(mappings),
+        metadata: { success: true, dialect, manifest_path: manifestPath, mappings, ...(partial ? { partial } : {}) },
+        output: partial
+          ? `${formatMapping(mappings)}\nThe SQL could not be fully parsed, so these tables were found by a scan of the text: some may be missing, and some may not be tables.`
+          : formatMapping(mappings),
       }
     } catch (e) {
-      return fail(e instanceof Error ? e.message : String(e))
+      if (ctx.abort.aborted) throw e
+      return fail(e instanceof Error ? e.message : String(e), e instanceof ManifestBusyError ? "manifest_busy" : undefined)
     }
   },
 })

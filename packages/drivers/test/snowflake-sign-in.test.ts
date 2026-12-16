@@ -105,6 +105,22 @@ describe("Snowflake browser sign-in", () => {
     expect(notices).toEqual([])
   })
 
+  test("a connection with no password, key, token or authenticator fails before connecting", async () => {
+    const { sdk, created } = fakeSdk({ connect: "ok" })
+    const c = await connect({ type: "snowflake", account: "a", user: "u" } as any, sdk)
+    await expect(c.connect()).rejects.toThrow(
+      "Snowflake connection has no credentials: set password, private_key_path, private_key, token, or authenticator (e.g. externalbrowser).",
+    )
+    expect(created).toHaveLength(0)
+  })
+
+  test("an authenticator that cannot sign in with the set fields is named, not reported as missing", async () => {
+    const { sdk, created } = fakeSdk({ connect: "ok" })
+    const c = await connect({ type: "snowflake", account: "a", user: "u", authenticator: "WORKLOAD_IDENTITY" } as any, sdk)
+    await expect(c.connect()).rejects.toThrow('Snowflake authenticator "WORKLOAD_IDENTITY" cannot sign in')
+    expect(created).toHaveLength(0)
+  })
+
   test("logs keep the sign-in page's host and path but not its SAML query", () => {
     expect(redactSignInUrl(SIGN_IN_URL)).toBe("https://idp.example.com/sso/saml")
   })

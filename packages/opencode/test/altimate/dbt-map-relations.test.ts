@@ -5,7 +5,7 @@
  * qualified names: it keeps only the last name part (quotes removed, case kept) and merges tables
  * that share it, so the matching rules read the qualifiers back from the SQL text.
  */
-import { describe, test, expect, afterEach, beforeAll } from "bun:test"
+import { describe, test, expect, afterEach, beforeAll, spyOn } from "bun:test"
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "fs"
 import { tmpdir } from "os"
 import { join } from "path"
@@ -450,6 +450,62 @@ describe("dbt_map_relations tool", () => {
     return tool.execute(args, ctx)
   }
 
+  test("BigQuery SQL with a dataset-qualified function call maps its tables", async () => {
+    const sql =
+      "select persistent_functions_temp.date_diff_function( LEAST(CURRENT_DATE(), a.d), b.d) from ds.t1 a join ds.t2 b on a.id=b.id"
+    const result = await run({ sql, dialect: "bigquery", manifest_path: manifestPath() })
+    expect(result.metadata.success).toBe(true)
+    expect((result.metadata.mappings as { raw: string }[]).map((r) => r.raw)).toEqual(["ds.t1", "ds.t2"])
+  })
+
+  test("BigQuery pipe syntax the parser rejects falls back to the scanned tables, marked partial", async () => {
+    const sql = "select * from ( FROM calendar_days |> LEFT JOIN events USING (day) )"
+    const result = await run({ sql, dialect: "bigquery", manifest_path: manifestPath() })
+    expect(result.metadata.success).toBe(true)
+    expect(result.metadata.partial).toBe(true)
+    expect((result.metadata.mappings as { raw: string }[]).map((r) => r.raw)).toEqual(["calendar_days", "events"])
+    expect(result.output).toContain("could not be fully parsed")
+  })
+
+  test("tables the fallback scan finds are still matched to the manifest", async () => {
+    const sql = "select * from ( FROM payments |> WHERE amount > 0 )"
+    const result = await run({ sql, dialect: "bigquery", manifest_path: manifestPath() })
+    expect(result.metadata.partial).toBe(true)
+    const [row] = result.metadata.mappings as { raw: string; match: string; candidates: unknown[] }[]
+    expect(row.raw).toBe("payments")
+    expect(row.match).not.toBe("none")
+    expect(row.candidates.length).toBeGreaterThan(0)
+  })
+
+  test("SQL the parser rejects whose only reference is a CTE still fails", async () => {
+    const sql = "with c as (select 1 as day) select * from ( FROM c |> SELECT day )"
+    const result = await run({ sql, dialect: "bigquery", manifest_path: manifestPath() })
+    expect(result.metadata.success).toBe(false)
+    expect(result.metadata.error).toContain("Could not read the tables of the SQL")
+  })
+
+  test("an engine error that is not a parse failure is reported, not scanned around", async () => {
+    const call = spyOn(Dispatcher, "call").mockResolvedValue({ success: false, data: {}, error: "JSON Parse error: Unexpected token" } as any)
+    try {
+      const result = await run({ sql: "select * from payments", manifest_path: manifestPath() })
+      expect(result.metadata.success).toBe(false)
+      expect(result.metadata.error).toContain("JSON Parse error")
+    } finally {
+      call.mockRestore()
+    }
+  })
+
+  test("a missing manifest carries its reason", async () => {
+    const result = await run({ sql: "select 1", manifest_path: manifestPath() + ".absent" })
+    expect(result.metadata.reason).toBe("no_manifest")
+  })
+
+  test("fully parsed SQL is not marked partial", async () => {
+    const result = await run({ sql: "select * from payments", manifest_path: manifestPath() })
+    expect(result.metadata.partial).toBeUndefined()
+    expect(result.output).not.toContain("could not be fully parsed")
+  })
+
   test("maps every table, takes the dialect from the manifest, returns rows in metadata", async () => {
     const result = await run({
       sql: 'select * from raw.jaffle.customers c join "ANALYTICS"."STAGING"."STG_ORDERS" o on 1=1 join legacy.thing t on 1=1 join payments p on 1=1',
@@ -521,8 +577,44 @@ describe("dbt_map_relations tool", () => {
     await inTempProject(null, async () => {
       const result = await run({ sql: "select * from t" })
       expect(result.metadata.success).toBe(false)
+      expect(result.metadata.reason).toBe("no_dbt_project")
       expect(result.output).toBe("No dbt project found here. Run from a dbt project or pass manifest_path.")
     })
+  })
+
+  test("a manifest that is still being written returns manifest_busy", async () => {
+    const path = manifestPath()
+    let text = '{"nodes": {"a": "unterminated'
+    writeFileSync(path, text)
+    const writer = setInterval(() => writeFileSync(path, (text += "x")), 40)
+    try {
+      const result = await run({ sql: "select * from payments", manifest_path: path })
+      expect(result.metadata.success).toBe(false)
+      expect(result.metadata.reason).toBe("manifest_busy")
+    } finally {
+      clearInterval(writer)
+    }
+  })
+
+  test("a damaged manifest that never changes fails with no reason", async () => {
+    const path = manifestPath()
+    writeFileSync(path, '{"nodes": {"a": "unterminated')
+    const result = await run({ sql: "select * from payments", manifest_path: path })
+    expect(result.metadata.success).toBe(false)
+    expect(result.metadata.reason).toBeUndefined()
+  })
+
+  test("a call cancelled while it waits for the manifest rejects with an abort", async () => {
+    const path = manifestPath()
+    writeFileSync(path, '{"nodes": {"a": "unterminated')
+    const call = new AbortController()
+    const timer = setTimeout(() => call.abort(), 30)
+    const tool = await initTool(DbtMapRelationsTool)
+    try {
+      await expect(tool.execute({ sql: "select * from payments", manifest_path: path }, { ...ctx, abort: call.signal })).rejects.toThrow(/abort/i)
+    } finally {
+      clearTimeout(timer)
+    }
   })
 
   test("with the real parser, a table a CTE shares its name with and a dot spaced out are both mapped", async () => {
