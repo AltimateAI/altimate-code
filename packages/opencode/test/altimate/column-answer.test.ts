@@ -1415,9 +1415,9 @@ describe("both tools: names at the edges", () => {
     expect(stripSql("select E'it\\'s, x', (E'a\\'b') as c from t", "postgres")).toBe("select '', ('') as c from t")
   })
 
-  test("only Postgres, Redshift and DuckDB read E'…' as an escape string; elsewhere e is a column", () => {
+  test("only the Postgres family reads E'…' as an escape string; elsewhere e is a column", () => {
     // A dialect named in any case, or as `postgresql`, is the same dialect.
-    for (const dialect of ["postgres", "redshift", "duckdb", "Postgres", "POSTGRES", "postgresql", "PostgreSQL", "Redshift", "DuckDB"]) {
+    for (const dialect of ["postgres", "redshift", "duckdb", "materialize", "cockroachdb", "risingwave", "Postgres", "POSTGRES", "postgresql", "PostgreSQL", "Redshift", "DuckDB", "Materialize"]) {
       expect(stripSql("select e'label' from t", dialect)).toBe("select '' from t")
       expect(stripSql("select E'it\\'s, x', c from t", dialect)).toBe("select '', c from t")
       expect(namesColumn("select e'label' from t", "e", dialect)).toBe(false)
@@ -1437,6 +1437,44 @@ describe("both tools: names at the edges", () => {
     const unknown = answer("no-such-adapter")
     expect(unknown.mayCarry).toEqual(["r:unresolved"])
     for (const adapter of ["constructor", "toString"]) expect(answer(adapter)).toEqual(unknown)
+  })
+
+  test("every caller reads the model's SQL in the model's dialect", () => {
+    // MySQL: `e'label'` is the column `e` with an alias, so the model that names it may read it.
+    const mysql = write(nodes("mysql", [model("f", [], "select 1 as e", ["e"]), model("r", ["f"], `select e'label' from ${T("f")}`)]))
+    const reach = columnReach(mysql, "f", "e")
+    expect([...reach.models, ...reach.uncertain].map((one) => one.name)).toEqual(["r"])
+    // Materialize: an escape string hides no column after it, so `val` in the WHERE keeps `r` a possible reader.
+    for (const dialect of ["materialize", "cockroachdb", "risingwave"]) {
+      const path = write(nodes(dialect, [
+        model("f", [], "select 1 as id, 2 as val, 'x' as note", ["id", "val", "note"]),
+        model("r", ["f"], `select id from ${T("f")} where note <> E'it\\'s' and val > 0 and note <> 'b'`),
+      ]))
+      expect(columnReach(path, "f", "val").uncertain.map((one) => one.name)).toEqual(["r"])
+      expect(columnAnswer(path, "f", "val").may_carry.map((m) => [m.name, m.reason])).toEqual([["r", "names_column"]])
+    }
+    // Text an escape string hides is no SQL: no `*`, positional name, row value, nested WITH or UNNEST.
+    for (const hidden of [", *, ", "$1", "|| f ||", "(with x as (", "unnest("]) {
+      const path = write(nodes("materialize", [
+        model("f", [], "select 1 as id, 2 as val, 'x' as note", ["id", "val", "note"]),
+        model("r", ["f"], `select id from ${T("f")} as f where val > 0 and note <> E'a\\' ${hidden} \\''`),
+      ]))
+      const a = columnAnswer(path, "f", "val")
+      expect([hidden, a.may_carry.map((m) => [m.name, m.reason]), a.flags]).toEqual([hidden, [["r", "names_column"]], []])
+    }
+    // Text inside an escape string is no column: nothing carries `amount` to a `_1` the model never wrote.
+    const strings = write(nodes("materialize", [
+      model("t", [], "select 1 as amount", ["amount"]),
+      model("r", ["t"], `select E'a\\' as _1, "x\\'y"' as s, amount::int from ${T("t")}`),
+      model("child", ["r"], `select * from ${T("r")}`),
+    ]))
+    expect(carried(columnAnswer(strings, "t", "amount")).filter((c) => c.endsWith("._1"))).toEqual([])
+    // dbt_lineage names Postgres's casts by the same text: the hidden `as _1` keeps no `_1`.
+    const pg = write(nodes("postgres", [
+      model("t", [], "select 1 as amount", ["amount"]),
+      model("r", ["t"], `select E'a\\' as _1, "x\\'y"' as s, amount::int from ${T("t")}`),
+    ]))
+    expect(dbtLineage({ manifest_path: pg, model: "r" }).raw_lineage.column_dict).toEqual({ amount: expect.anything() })
   })
 
   test("in DuckDB, a Unicode space before E'…' ends the name before it, as an ASCII space does", () => {

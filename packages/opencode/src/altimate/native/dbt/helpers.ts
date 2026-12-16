@@ -68,7 +68,8 @@ export function getUniqueId(nodes: Record<string, any>, model: string): string |
  * Detect SQL dialect from manifest metadata.adapter_type.
  */
 export function detectDialect(manifest: any): string {
-  const adapter = manifest.metadata?.adapter_type || ""
+  // Always a string: an adapter_type that isn't one passes through as text, which the engine reports as unknown.
+  const adapter = String(manifest.metadata?.adapter_type || "")
   const dialectMap: Record<string, string> = {
     snowflake: "snowflake",
     bigquery: "bigquery",

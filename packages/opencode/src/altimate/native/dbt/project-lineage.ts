@@ -87,11 +87,14 @@ const POSTGRES_NAME_CHAR = String.raw`[\w$\u0080-\uffff]`
 // DuckDB reads these Unicode spaces as spaces before it tokenizes, so one of them ends a name.
 const DUCKDB_NAME_CHAR = String.raw`(?![\u00a0\u2000-\u200b\u202f\u205f\u2060\u3000\ufeff])${POSTGRES_NAME_CHAR}`
 const LITERALS = lexer()
-/** The dialects with escape strings, by lowercase name; in the rest, `e'x'` is the column `e` and a string. */
+/**
+ * The engine's dialects with escape strings, by lowercase name: Postgres and those that read strings as it does. In the
+ * others, `e'x'` is the column `e` and a string.
+ */
 const ESCAPE_STRING_LEXERS = new Map([
-  ["postgres", lexer(POSTGRES_NAME_CHAR)],
-  ["postgresql", lexer(POSTGRES_NAME_CHAR)],
-  ["redshift", lexer(POSTGRES_NAME_CHAR)],
+  ...["postgres", "postgresql", "redshift", "materialize", "cockroachdb", "risingwave"].map(
+    (name) => [name, lexer(POSTGRES_NAME_CHAR)] as const,
+  ),
   ["duckdb", lexer(DUCKDB_NAME_CHAR)],
 ])
 
