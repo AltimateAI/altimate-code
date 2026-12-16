@@ -260,9 +260,14 @@ export namespace EffectFlock {
         const handle = yield* Effect.acquireRelease(acquireHandle(lockfile, key), (handle) => release(handle))
 
         // Heartbeat fiber — scoped, so it's interrupted before release runs
-        yield* fs
-          .utimes(handle.heartbeatPath, new Date(), new Date())
-          .pipe(Effect.ignore, Effect.repeat(Schedule.spaced(HEARTBEAT_MS)), Effect.forkScoped)
+        // altimate_change start — suspended so each tick writes the current time; built once, every
+        // repeat wrote the acquisition time and a lock held past STALE_MS could be broken while held
+        yield* Effect.suspend(() => fs.utimes(handle.heartbeatPath, new Date(), new Date())).pipe(
+          Effect.ignore,
+          Effect.repeat(Schedule.spaced(HEARTBEAT_MS)),
+          Effect.forkScoped,
+        )
+        // altimate_change end
       })
 
       const withLock: Interface["withLock"] = Function.dual(
