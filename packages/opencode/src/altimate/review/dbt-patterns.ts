@@ -251,9 +251,10 @@ function argsUseAColumn(args: string, from: SimpleFrom): boolean {
   if (args.split("\n").some((l) => (l.match(/'/g) ?? []).length % 2)) return false
   let unquoted = args.replace(/'(?:[^']|'')*'|"[^"]*"|`[^`]*`/g, "''")
   if (/["`]/.test(unquoted) || /(?:\)|(?<![\w$.])[A-Za-z_][\w$]*)\s*->/.test(unquoted)) return false
-  // `o . arr` is the qualified name `o.arr`; the date part of `extract(<part> from …)` is not a column.
+  // `o . arr` is the qualified name `o.arr` (and `o . "arr"` is `o.''`, so `o` is not read as a bare
+  // column); the date part of `extract(<part> from …)` is not a column.
   unquoted = unquoted
-    .replace(/([A-Za-z_][\w$]*)\s*\.\s*(?=[A-Za-z_])/g, "$1.")
+    .replace(/([A-Za-z_][\w$]*)\s*\.\s*(?=[A-Za-z_'])/g, "$1.")
     .replace(/(?<![\w$.])extract\s*\(\s*[A-Za-z_][\w$]*(?=\s+from(?![\w$]))/gi, "extract(")
   // Type text names fields, not columns: `array<struct<a int64>>`, `as row(a int)`, `::decimal(10, 2)`.
   for (let prev = ""; prev !== unquoted; ) {
@@ -274,7 +275,9 @@ function argsUseAColumn(args: string, from: SimpleFrom): boolean {
       if (!NOT_A_COLUMN.has(m[1].toLowerCase())) found = true
       continue
     }
-    if (!from.qualifiers.has(m[1].toLowerCase())) return false
+    // The qualifier is any leading part of the name: `orders.arr` or `public.orders.arr` for `from public.orders`.
+    const parts = m[0].toLowerCase().split(".")
+    if (!parts.slice(1).some((_, k) => from.qualifiers.has(parts.slice(0, k + 1).join(".")))) return false
     found = true
   }
   return found
@@ -402,7 +405,7 @@ function nothingJoinsAfter(lines: string[], end: number, rest: string): boolean 
 /** A block or Jinja comment mark: the line may sit inside, or end, a comment. */
 const COMMENT_MARK = /\/\*|\*\/|\{#|#\}/
 /** A blank line, or a `--` line with nothing that could make it code (a comment end, Jinja or a quote). */
-const PLAIN_LINE = /^\s*(?:--(?!.*(?:\*\/|#\}|\{%|\{\{|['"])).*)?$/
+const PLAIN_LINE = /^\s*(?:--(?![^\n]*(?:\*\/|#\}|\{%|\{\{|['"]))[^\n]*)?$/
 
 /**
  * Index of the nearest line before `i` that is not blank or a plain `--`

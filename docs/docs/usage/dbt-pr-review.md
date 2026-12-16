@@ -1205,14 +1205,15 @@ Notes on a few rules:
   has no alias), or a bare name that is not a function name, a `=>` label, a
   type, a `:param` or `@var`, a keyword, a date part (including the part in
   `EXTRACT(<part> FROM …)`) or a constant such as `CURRENT_DATE`; `t . arr`
-  with spaces reads as `t.arr`. A bare name cannot be checked against a schema, so a bare
+  with spaces reads as `t.arr`, and a quoted column (`t."arr"`) keeps the finding. The qualifier may be the full
+  name or its last part (`public.orders.arr` or `orders.arr` for `FROM public.orders`). A bare name cannot be checked against a schema, so a bare
   column of an outer query also counts. The call holds no `;`, subquery,
   Jinja, backslash, `$`, backtick, unterminated quote, `INTERVAL`, lambda or
   `FOR … IN`. The alias is on the line where the call closes. What follows
   is the end of input, `;`, `)`, or one of `WHERE`, `GROUP`, `ORDER`, `HAVING`,
   `QUALIFY`, `WINDOW`, `LIMIT` or `FETCH` (not followed by `,` or `(`). After
   such a keyword, the rest of the query is read up to `;` or the end of input
-  (at most 200 lines). A set operator (`UNION`, `INTERSECT`, `EXCEPT`) ends the
+  (at most 200 lines). A set operator (`UNION`, `INTERSECT`, `EXCEPT`, `MINUS`) ends the
   exemption. A `)` that closes the enclosing query may be followed only by
   another `)`, `, <name> as (` (the next CTE) or `SELECT`. A block or Jinja
   comment mark (`/*`, `*/`, `{#`, `#}`) or a backslash on any of these lines,
