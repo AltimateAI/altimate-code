@@ -1205,7 +1205,7 @@ Notes on a few rules:
   has no alias), or a bare name that is not a function name, a `=>` label, a
   type, a `:param` or `@var`, a keyword, a date part (including the part in
   `EXTRACT(<part> FROM …)`) or a constant such as `CURRENT_DATE`; `t . arr`
-  with spaces reads as `t.arr`, and a qualified quoted column (`t."arr"`) in any argument keeps the finding.
+  with spaces reads as `t.arr`, and a double-quoted name (`"arr"`, `t."arr"`) in any argument keeps the finding.
   When the relation has no alias, the qualifier may be its full name or last part (`public.orders.arr` or
   `orders.arr` for `FROM public.orders`); with an alias, only the alias. A bare name cannot be checked against a schema, so a bare
   column of an outer query also counts. The call holds no `;`, subquery,

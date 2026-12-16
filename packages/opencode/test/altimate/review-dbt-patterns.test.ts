@@ -1927,6 +1927,8 @@ describe("cross join: a row expansion of the current row is not a cartesian prod
     ["a schema that is not the relation's", "select 1\nfrom analytics.orders\ncross join unnest(staging.orders.arr) as u"],
     ["a qualified quoted column beside a valid one", "select 1\nfrom analytics.orders\ncross join unnest(analytics.orders.arr, analytics.orders.\"more\") u(a, b)"],
     ["a quoted column of another relation beside a valid one", "select t.id\nfrom orders t\ncross join unnest(t.arr, x.\"more\") u(a, b)"],
+    ["a quoted qualifier and column beside a valid one", "select t.id\nfrom orders t\ncross join unnest(t.arr, \"x\".\"more\") u(a, b)"],
+    ["a bare quoted column beside a valid one", "select t.id\nfrom orders t\ncross join unnest(t.arr, \"more\") u(a, b)"],
     ["the table name when the relation has an alias", "select 1\nfrom analytics.orders o\ncross join unnest(orders.arr) as u"],
     ["an extract date part over a constant", head + "cross join generate_series(1, extract(century from date '2024-01-01')::int) g(n)"],
     ["a block comment line between `cross join` and the call", head + "cross join\n/* note */\nunnest(t.arr) u"],

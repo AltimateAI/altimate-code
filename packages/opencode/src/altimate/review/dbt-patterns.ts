@@ -249,6 +249,8 @@ function blankQuoted(text: string): string {
 function argsUseAColumn(args: string, from: SimpleFrom): boolean {
   if (/\{[{%#]|\$\{|\bselect\b|;|\\|\binterval\b|\blambda\b|\bfor\s+[A-Za-z_][\w$]*\s+in\b/i.test(args)) return false
   if (args.split("\n").some((l) => (l.match(/'/g) ?? []).length % 2)) return false
+  // A double-quoted name (`"arr"`, `x."arr"`, `"x"."arr"`) cannot be checked against the FROM, so it keeps the finding.
+  if (args.replace(/'(?:[^']|'')*'/g, "''").includes('"')) return false
   let unquoted = args.replace(/'(?:[^']|'')*'|"[^"]*"|`[^`]*`/g, "''")
   if (/["`]/.test(unquoted) || /(?:\)|(?<![\w$.])[A-Za-z_][\w$]*)\s*->/.test(unquoted)) return false
   // `o . arr` is the qualified name `o.arr` (and `o . "arr"` is `o.''`, so `o` is not read as a bare
@@ -261,8 +263,6 @@ function argsUseAColumn(args: string, from: SimpleFrom): boolean {
     prev = unquoted
     unquoted = unquoted.replace(/\b(?:array|struct|map|row)\s*<[^<>]*>/gi, " array ")
   }
-  // A qualified quoted column (`x."arr"`, now `x.''`) has a qualifier that cannot be checked.
-  if (/[A-Za-z_][\w$]*\.''/.test(unquoted)) return false
   if (/[<>]/.test(unquoted.replace(/[<>]=|<>|->|=>/g, ""))) return false
   unquoted = unquoted.replace(/(?:\bas|::)\s*[A-Za-z_][\w$]*\s*\((?:[^()]|\([^()]*\))*\)/gi, " ")
   const typeStarts = new Set(
