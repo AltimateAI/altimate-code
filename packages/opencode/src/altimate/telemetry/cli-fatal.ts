@@ -1,8 +1,11 @@
 // cli_fatal: the `error` event for an uncaught error that ended a CLI command, built in the
 // top-level catch of src/index.ts. The message is sent as a fixed-vocabulary template.
+import path from "path"
+import fs from "fs/promises"
 import { isCancelledError } from "@/cli/error"
 import { templateErrorMessage } from "./error-detail"
 import { Telemetry } from "./index"
+import { TelemetryConfig } from "./config-state"
 
 /** Exit codes that are not a failure: 130 is a user cancel (Ctrl-C, declined prompt). */
 const NON_FAILURE_EXIT_CODES = new Set([0, 130])
@@ -57,5 +60,43 @@ export function cliFatalEvent(
     // Hash of the template, so errors group by message shape.
     error_hash: Telemetry.hashError(template),
     command: Telemetry.getCommand(),
+  }
+}
+
+/** Option and positional names that point a command at a directory: `review`/`acp --cwd`,
+ *  `run`/`attach`/`tool --dir`, `link`/`workspace --directory`, `agent create --path`. A file under
+ *  one of these names (`debug file read <path>`) counts as the directory it is in. */
+const DIRECTORY_OPTIONS = ["cwd", "dir", "directory", "path"]
+/** How long the crash path may spend reading configs before it gives up and sends nothing. */
+const OPT_OUT_CHECK_MS = 1000
+
+let pointedAt: string[] = []
+
+/** Note, before the command runs, every directory it was pointed at: the launch directory, the one
+ *  telemetry's init reads its config from, and each directory option it was given (relative to the
+ *  launch directory, as the commands resolve them). */
+export function noteDirectories(opts: Record<string, unknown>, configDirectory: string | undefined) {
+  const launch = process.cwd()
+  const given = DIRECTORY_OPTIONS.map((name) => opts[name]).filter(
+    (v): v is string => typeof v === "string" && v !== "",
+  )
+  pointedAt = [launch, ...(configDirectory ? [configDirectory] : []), ...given.map((v) => path.resolve(launch, v))]
+}
+
+/** Whether a crash may be reported: no directory the command was pointed at, nor the one it is in
+ *  now, turns telemetry off or has a config that cannot be read. init() reads the opt-out from one
+ *  directory, but a command can work in another (`review --cwd`) or change into it. False when the
+ *  reads take longer than OPT_OUT_CHECK_MS. */
+export async function optOutClear(): Promise<boolean> {
+  const dirOf = async (p: string) =>
+    (await fs.stat(p).catch(() => undefined))?.isDirectory() === false ? path.dirname(p) : p
+  const dirs = [...new Set([...pointedAt, process.cwd()])]
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timeout = new Promise<false>((resolve) => (timer = setTimeout(() => resolve(false), OPT_OUT_CHECK_MS)))
+  try {
+    const states = Promise.all(dirs.map(async (dir) => TelemetryConfig.disabledState(await dirOf(dir))))
+    return await Promise.race([states.then((all) => all.every((state) => state === "enabled")), timeout])
+  } finally {
+    clearTimeout(timer)
   }
 }

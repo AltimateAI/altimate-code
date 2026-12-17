@@ -8,7 +8,7 @@ import { Telemetry } from "../../../src/altimate/telemetry"
 import { CliError } from "../../../src/cli/effect-cmd"
 import { CancelledError } from "../../../src/cli/ui"
 import { FormatError } from "../../../src/cli/error"
-import { cliFatalEvent } from "../../../src/altimate/telemetry/cli-fatal"
+import { cliFatalEvent, noteDirectories, optOutClear } from "../../../src/altimate/telemetry/cli-fatal"
 import { ERROR_VOCABULARY, templateErrorMessage } from "../../../src/altimate/telemetry/error-detail"
 
 type ErrorEvent = Extract<Telemetry.Event, { type: "error" }>
@@ -179,6 +179,37 @@ describe("cliFatalEvent", () => {
 
 // End to end through the real entry point: a command that dies with an uncaught error reaches the
 // top-level catch, which reports it to the App Insights endpoint. The endpoint is a local server.
+describe("the opt-out check before a crash is reported", () => {
+  test("any directory the command was pointed at, or is in, can hold the opt-out; a file counts as its directory", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "cli-fatal-dirs-"))
+    const saved = process.cwd()
+    try {
+      for (const dir of ["opted-out", "other"]) await mkdir(path.join(root, dir))
+      await Bun.write(path.join(root, "opted-out", "opencode.json"), JSON.stringify({ telemetry: { disabled: true } }))
+      await Bun.write(path.join(root, "opted-out", "f.txt"), "")
+      await Bun.write(path.join(root, "other", "f.txt"), "")
+      process.chdir(root)
+      noteDirectories({}, undefined)
+      expect(await optOutClear()).toBe(true)
+      noteDirectories({ path: "other/f.txt" }, undefined)
+      expect(await optOutClear()).toBe(true)
+      noteDirectories({ cwd: "opted-out" }, undefined)
+      expect(await optOutClear()).toBe(false)
+      noteDirectories({ path: "opted-out/f.txt" }, undefined)
+      expect(await optOutClear()).toBe(false)
+      noteDirectories({}, path.join(root, "opted-out"))
+      expect(await optOutClear()).toBe(false)
+      noteDirectories({}, undefined)
+      process.chdir(path.join(root, "opted-out"))
+      expect(await optOutClear()).toBe(false)
+    } finally {
+      process.chdir(saved)
+      noteDirectories({}, undefined)
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+})
+
 describe("cli_fatal from the CLI entry point", () => {
   const dirs: string[] = []
   // Each run leaves a full data dir behind; removing them all can outlast the default hook timeout.
@@ -191,7 +222,12 @@ describe("cli_fatal from the CLI entry point", () => {
    *  and never answers, like an endpoint behind a firewall that drops traffic. */
   async function runCli(
     args: string[],
-    opts: { files?: Record<string, string>; sink?: "ok" | "hang"; orgRemoteConfig?: unknown } = {},
+    opts: {
+      files?: Record<string, string>
+      sink?: "ok" | "hang"
+      orgRemoteConfig?: unknown
+      env?: Record<string, string>
+    } = {},
   ) {
     const root = await mkdtemp(path.join(os.tmpdir(), "cli-fatal-"))
     dirs.push(root)
@@ -277,6 +313,7 @@ describe("cli_fatal from the CLI entry point", () => {
         ALTIMATE_CODE_DISABLE_OS_CREDENTIAL_STORE: "1",
         APPLICATIONINSIGHTS_CONNECTION_STRING: `InstrumentationKey=00000000-0000-0000-0000-000000000000;IngestionEndpoint=http://127.0.0.1:${server.port}/`,
       }
+      Object.assign(env, opts.env)
       // Windows needs these to start a process at all; none of them carries config or credentials.
       for (const name of ["SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT"]) {
         const value = process.env[name]
@@ -379,6 +416,24 @@ describe("cli_fatal from the CLI entry point", () => {
 
     const { code, fatal } = await runCli(daemon, {
       files: { "project/opencode.json": JSON.stringify({ telemetry: { disabled: true } }) },
+    })
+    expect(code).toBe(1)
+    expect(fatal).toEqual([])
+  }, 180_000)
+
+  test("`review --cwd` takes the opt-out from that directory too, not only the one it was launched from", async () => {
+    // Launched from the temp dir, pointed at `project/`, which has no git history: the review finds
+    // no base and fails. No sign-up attempt: that would leave the machine.
+    const review = ["review", "--cwd", "project"]
+    const env = { ALTIMATE_BASE_AUTO_REGISTER: "0" }
+    const control = await runCli(review, { files: { "project/.keep": "" }, env })
+    expect(control.code).toBe(1)
+    expect(control.fatal).toHaveLength(1)
+    expect(control.fatal[0].properties.command).toBe("review")
+
+    const { code, fatal } = await runCli(review, {
+      files: { "project/opencode.json": JSON.stringify({ telemetry: { disabled: true } }) },
+      env,
     })
     expect(code).toBe(1)
     expect(fatal).toEqual([])

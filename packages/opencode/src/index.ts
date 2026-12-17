@@ -82,7 +82,7 @@ import { Heap } from "./cli/heap"
 import { Telemetry } from "./telemetry"
 // altimate_change end
 // altimate_change start — cli_fatal: the error event for an uncaught command error
-import { cliFatalEvent } from "./altimate/telemetry/cli-fatal"
+import { cliFatalEvent, noteDirectories, optOutClear } from "./altimate/telemetry/cli-fatal"
 // altimate_change end
 // altimate_change start - welcome banner
 import { showWelcomeBannerIfNeeded } from "./cli/welcome"
@@ -228,15 +228,17 @@ let cli = yargs(args)
     const noNetwork = firstPositional === "debug" && (opts as { network?: unknown }).network === false
     // The command changes into its project only after this; the config opt-out is read from there.
     const target = opts as { dir?: unknown; project?: unknown; attach?: unknown }
-    Telemetry.setConfigDirectory(
+    const configDirectory =
       // `tool daemon --dir` too: its handler changes into that directory.
       (firstPositional === "attach" || (firstPositional === "run" && !target.attach) || firstPositional === "tool") &&
-        typeof target.dir === "string"
+      typeof target.dir === "string"
         ? path.resolve(target.dir)
         : !CLI_COMMAND_NAMES.has(firstPositional) && typeof target.project === "string"
           ? resolveThreadDirectory(target.project)
-          : undefined,
-    )
+          : undefined
+    Telemetry.setConfigDirectory(configDirectory)
+    // A crash is reported only if none of the directories the command was pointed at opts out.
+    noteDirectories(opts, configDirectory)
     if (!noNetwork) Telemetry.init().catch(() => {})
     // altimate_change end
   })
@@ -344,7 +346,7 @@ try {
   // excluded by cliFatalEvent); telemetry must never change the exit path
   try {
     const event = cliFatalEvent(e, process.exitCode)
-    if (event) Telemetry.track(event)
+    if (event && (await optOutClear())) Telemetry.track(event)
   } catch {
     // Telemetry failure must never change the exit code or output
   }
