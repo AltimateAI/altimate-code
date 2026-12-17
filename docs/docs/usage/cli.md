@@ -125,6 +125,8 @@ Dippr connects apps only for a person, so the credential sent is the first that 
    ```
 3. A Dippr API key (`alt_...`). It acts as a service user, so `apps list` works but Dippr refuses `connect`; the error then names the two steps above.
 
+Connecting to Dippr and each call after that, sign-in refresh included, gives up after 30 seconds. If Dippr, or a proxy in between, never answers, `apps` cancels its open requests and stops with `Dippr at <url> (<source>) did not answer within 30 seconds` and exit code 1 instead of waiting.
+
 ## Global Flags
 
 | Flag | Description |
