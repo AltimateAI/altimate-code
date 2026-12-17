@@ -640,7 +640,7 @@ export interface ExpensiveQueriesResult {
 export interface DatabricksSavingsParams {
   /** Databricks connection name. If omitted, the first Databricks connection is used. */
   warehouse?: string
-  /** Clock override for tests; the window ends at 06:00 UTC on this instant's UTC date. */
+  /** Clock override for tests; the window ends at 00:00 UTC on the latest date at least a day before this instant. */
   now_ms?: number
 }
 
@@ -756,7 +756,7 @@ export interface DatabricksSavingsReport {
 
 export interface DatabricksSavingsResult {
   success: boolean
-  /** The days the facts cover: `start` inclusive, `end` at 06:00 UTC (YYYY-MM-DD). */
+  /** The days the facts cover: `start` inclusive, `end` exclusive, at 00:00 UTC (YYYY-MM-DD). */
   window: { start: string; end: string }
   /** The connection that ran the check, and the SQL warehouse it runs on. */
   warehouse?: string

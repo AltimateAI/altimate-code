@@ -106,8 +106,10 @@ import { FinopsQueryHistoryTool } from "../altimate/tools/finops-query-history"
 import { FinopsAnalyzeCreditsTool } from "../altimate/tools/finops-analyze-credits"
 import { FinopsExpensiveQueriesTool } from "../altimate/tools/finops-expensive-queries"
 import { FinopsWarehouseAdviceTool } from "../altimate/tools/finops-warehouse-advice"
+// altimate_change start — warehouse savings tools
 import { FinopsDatabricksSavingsTool } from "../altimate/tools/finops-databricks-savings"
 import { FinopsSnowflakeSavingsTool } from "../altimate/tools/finops-snowflake-savings"
+// altimate_change end
 import { FinopsUnusedResourcesTool } from "../altimate/tools/finops-unused-resources"
 import {
   FinopsRoleGrantsTool,
@@ -492,8 +494,10 @@ export namespace ToolRegistry {
       FinopsAnalyzeCreditsTool,
       FinopsExpensiveQueriesTool,
       FinopsWarehouseAdviceTool,
+      // altimate_change start — warehouse savings tools
       FinopsDatabricksSavingsTool,
       FinopsSnowflakeSavingsTool,
+      // altimate_change end
       FinopsUnusedResourcesTool,
       FinopsRoleGrantsTool,
       FinopsRoleHierarchyTool,

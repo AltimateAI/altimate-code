@@ -339,9 +339,9 @@ describe("the fact queries", () => {
     expect(SNOWFLAKE_PERIOD_FACTS_SQL).toContain("DATEDIFF('millisecond', valid_from, valid_to) >= 1000")
     expect(SNOWFLAKE_PERIOD_FACTS_SQL).toContain("DATEDIFF('second', valid_from, valid_to)")
     expect(SNOWFLAKE_QUERY_FACTS_SQL).toContain("COUNT_IF(q.execution_ms <= 5000)")
-    expect(SNOWFLAKE_QUERY_FACTS_SQL).toContain("SUM(compute_credits) * 0.1")
-    // A query with no cloud services credits still counts its share of compute credits.
-    expect(SNOWFLAKE_QUERY_FACTS_SQL).toContain("COALESCE(q.cloud_credits, 0) / d.cloud_credits")
+    // Short queries are priced on compute credits only: a smaller warehouse does not reduce cloud services credits.
+    expect(SNOWFLAKE_QUERY_FACTS_SQL).toContain("SUM(IFF(q.execution_ms <= 5000, COALESCE(a.compute_credits, 0), 0))")
+    expect(SNOWFLAKE_QUERY_FACTS_SQL).not.toContain("CREDITS_USED_CLOUD_SERVICES")
   })
 
   test("active periods see every query overlapping them; query counts take only queries ending in the window", () => {

@@ -25,6 +25,9 @@ const SUPPORTED_TYPES = ["snowflake"] as const
 /** Days of usage the facts cover; the rules price a day of this window. */
 const LOOKBACK_DAYS = 7
 
+/** How long after the window ends a run happens: past `ACCOUNT_USAGE`'s latency (see above). */
+const ACCOUNT_USAGE_SETTLE_MS = 6 * 3_600_000
+
 /** Rows read per query; a query that fills it says so in the result. */
 export const ROW_LIMIT = 100_000
 
@@ -182,25 +185,20 @@ GROUP BY 1, 2, 3, 4 ORDER BY 2, 3, 4
 
 /**
  * Per warehouse: queries that ended in the window, those that executed for five seconds or less, and the
- * credits attributed to those: each metered hour's compute credits shared by execution time, plus the
- * query's share of the day's billable cloud services credits.
+ * compute credits attributed to those: each metered hour's compute credits shared by execution time.
+ * Cloud services credits are left out, as everywhere in this check: a smaller warehouse does not reduce them.
  */
 export const SNOWFLAKE_QUERY_FACTS_SQL = `
 WITH metered AS (
   SELECT WAREHOUSE_ID AS warehouse_id, TO_TIMESTAMP_NTZ(CONVERT_TIMEZONE('UTC', START_TIME)) AS hour_start,
-         CREDITS_USED_COMPUTE AS compute_credits, CREDITS_USED_CLOUD_SERVICES AS cloud_credits
+         CREDITS_USED_COMPUTE AS compute_credits
   FROM SNOWFLAKE.ACCOUNT_USAGE.WAREHOUSE_METERING_HISTORY
   WHERE START_TIME >= DATEADD(day, -9, ${WINDOW_END}) AND START_TIME < ${WINDOW_END}
 ),
 hourly AS (SELECT warehouse_id, hour_start, SUM(compute_credits) AS compute_credits FROM metered WHERE warehouse_id > 0 GROUP BY 1, 2),
-daily AS (
-  SELECT hour_start::DATE AS day, SUM(cloud_credits) AS cloud_credits,
-         GREATEST(SUM(cloud_credits) - SUM(compute_credits) * 0.1, 0) AS billable_cloud_credits
-  FROM metered GROUP BY 1
-),
 q AS (
   SELECT QUERY_ID AS query_id, WAREHOUSE_ID AS warehouse_id, WAREHOUSE_NAME AS warehouse_name, WAREHOUSE_SIZE AS warehouse_size,
-         EXECUTION_TIME AS execution_ms, CREDITS_USED_CLOUD_SERVICES AS cloud_credits,
+         EXECUTION_TIME AS execution_ms,
          TO_TIMESTAMP_NTZ(CONVERT_TIMEZONE('UTC', START_TIME)) AS st,
          TO_TIMESTAMP_NTZ(CONVERT_TIMEZONE('UTC', END_TIME)) AS et,
          DATEADD('millisecond', COALESCE(QUEUED_OVERLOAD_TIME, 0) + COALESCE(COMPILATION_TIME, 0) + COALESCE(QUEUED_PROVISIONING_TIME, 0)
@@ -224,12 +222,9 @@ allocated AS (
 SELECT q.warehouse_id, q.warehouse_name, DATE_PART(epoch_second, MIN(q.st)) AS first_start,
        COUNT(*) AS query_count,
        COUNT_IF(q.execution_ms <= 5000) AS sub_five_second_queries,
-       COALESCE(SUM(IFF(q.execution_ms <= 5000,
-         COALESCE(a.compute_credits, 0)
-         + IFF(d.cloud_credits > 0, COALESCE(q.cloud_credits, 0) / d.cloud_credits * d.billable_cloud_credits, 0), 0)), 0) AS sub_five_second_credits
+       COALESCE(SUM(IFF(q.execution_ms <= 5000, COALESCE(a.compute_credits, 0), 0)), 0) AS sub_five_second_credits
 FROM q
 LEFT JOIN allocated a ON a.query_id = q.query_id
-LEFT JOIN daily d ON d.day = q.st::DATE
 WHERE q.et >= DATEADD(day, -7, ${WINDOW_END_UTC}) AND q.et < ${WINDOW_END_UTC}
 GROUP BY 1, 2 ORDER BY 2
 `
@@ -603,7 +598,7 @@ export async function snowflakeSavings(
   rules: RulesEngine | null = rulesEngine(),
   context?: QueryContext,
 ): Promise<SnowflakeSavingsResult> {
-  const window = savingsWindow(params.now_ms ?? Date.now())
+  const window = savingsWindow(params.now_ms ?? Date.now(), ACCOUNT_USAGE_SETTLE_MS)
   const failed = (error: string): SnowflakeSavingsResult => ({ success: false, window, error })
 
   const resolved = resolveConnection(params.warehouse)

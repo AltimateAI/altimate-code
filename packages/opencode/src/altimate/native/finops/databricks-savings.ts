@@ -22,8 +22,12 @@ const LOOKBACK_DAYS = 7
 
 const DAY_MS = 86_400_000
 
-/** The window ends at 06:00 UTC, once the day before has been billed. */
-const WINDOW_END_MS = 6 * 3_600_000
+/**
+ * The window ends at 00:00 UTC on its end date, and a run happens at least a day after that: Databricks
+ * writes a day's billing records within about 12 hours of the usage, so a shorter wait can read a
+ * partly billed last day.
+ */
+const BILLING_SETTLE_MS = DAY_MS
 
 /** Rows read per query; a query that fills it says so in the result. */
 export const ROW_LIMIT = 10_000
@@ -55,23 +59,21 @@ const WINDOW_START = utcTimestamp("DATE_SUB(p.we_date, 7)")
 const WINDOW_END = utcTimestamp("p.we_date")
 
 /**
- * Per-warehouse usage over the seven days to 06:00 UTC on the parameter, for every warehouse of
- * every workspace the connection's system tables cover, each row naming its workspace. Uptime runs
+ * Per-warehouse usage over the seven full UTC days before the parameter, for every warehouse of
+ * every workspace the connection's system tables cover, each row naming its workspace. Uptime, busy
+ * time and billing all cover the same days. Uptime runs
  * from each event to the next: the last event before the window says whether a warehouse was
  * running when it opened, and a period still open at the window's end closes there, so a warehouse
  * that never stops is measured too. Busy time is the union of the queries' execution intervals, so
- * queries running side by side count their shared time once, and a query that started before the window
- * counts the part it executed inside it. Billing is the seven full UTC days
- * before the parameter.
+ * queries running side by side count their shared time once, and a query that started or waited for
+ * compute before the window counts the part it executed inside it.
  */
 export const DATABRICKS_WAREHOUSE_FACTS_SQL = `
 WITH p AS (
   SELECT CAST(? AS DATE) AS we_date
 ),
 w AS (
-  SELECT we_date,
-         ${utcTimestamp("we_date", 6)}                AS r,
-         ${utcTimestamp("DATE_SUB(we_date, 7)", 6)} AS rs
+  SELECT p.we_date, ${WINDOW_END} AS r, ${WINDOW_START} AS rs
   FROM p
 ),
 inv AS (
@@ -122,8 +124,10 @@ query_exec AS (
                                    + COALESCE(h.compilation_duration_ms, 0), h.start_time) AS exec_start,
          h.execution_duration_ms
   FROM system.query.history h CROSS JOIN w
-  -- A query that started before the window can still be executing in it: statements time out after two days.
-  WHERE h.start_time >= w.rs - INTERVAL 2 DAYS AND h.start_time < w.r AND h.compute.warehouse_id IS NOT NULL
+  -- A query that ended in the window can have started well before it: statements execute for up to two
+  -- days, after any time waiting for compute or queued. The start_time bound only limits the scan.
+  WHERE h.end_time > w.rs AND h.start_time >= w.rs - INTERVAL 7 DAYS AND h.start_time < w.r
+    AND h.compute.warehouse_id IS NOT NULL
     AND h.execution_duration_ms > 0
     AND h.workspace_id IN (SELECT workspace_id FROM inv) AND h.compute.warehouse_id IN (SELECT warehouse_id FROM inv)
 ),
@@ -218,7 +222,8 @@ ORDER BY inv.warehouse_name
  * connection's system tables cover: worker node minutes, active UTC days, idle worker minutes (CPU
  * under 5%, CPU wait under 5%, under 10 MB of network a minute), CPU averages, and the
  * all-purpose cost it billed (Databricks does not mark job runs on these billing rows, so their
- * time is included). A single-node cluster has no workers, so its driver is measured instead.
+ * time is included). A minute in which a cluster ran no workers (single-node) measures its driver
+ * instead, so a cluster that changes between single-node and workers is measured on what ran each minute.
  * Seven full UTC days before the window end, the parameter.
  */
 export const DATABRICKS_CLUSTER_FACTS_SQL = `
@@ -241,7 +246,8 @@ all_nodes AS (
 ),
 nodes AS (
   SELECT * FROM (
-    SELECT *, MAX(CASE WHEN is_driver THEN 0 ELSE 1 END) OVER (PARTITION BY workspace_id, cluster_id) AS has_workers
+    SELECT *, MAX(CASE WHEN is_driver THEN 0 ELSE 1 END)
+                OVER (PARTITION BY workspace_id, cluster_id, date_trunc('MINUTE', start_time)) AS has_workers
     FROM all_nodes
   ) WHERE is_driver = (has_workers = 0)
 ),
@@ -349,8 +355,8 @@ jobs_rate AS (
  * the workspace's jobs-compute rate to price them. The task timeline names the compute a run used
  * (billing does not name the job on all-purpose compute). It splits a run into contiguous rows cut
  * at each hour, so a run's hours are the sum of its rows, credited to the cluster it spent most of
- * them on. Deleted jobs, and one-time submissions (`SUBMIT_RUN`, which the submitted-run check
- * reads), are left out. Job ids repeat across workspaces, so every key pairs the
+ * them on. Deleted jobs, one-time submissions (`SUBMIT_RUN`, which the submitted-run check
+ * reads), and runs with no row in the job run timeline (which cannot be told from a submission) are left out. Job ids repeat across workspaces, so every key pairs the
  * workspace with the id. Seven full days before the window end, the parameter.
  */
 export const DATABRICKS_JOB_FACTS_SQL = `
@@ -376,8 +382,8 @@ task AS (
   SELECT tr.workspace_id, tr.job_id, tr.task_key, tr.cluster_id, rt.trigger_type,
          COUNT(*) AS task_runs, SUM(tr.hours) AS task_hours
   FROM task_run tr
-  LEFT JOIN run_trigger rt ON rt.workspace_id = tr.workspace_id AND rt.run_id = tr.job_run_id
-  WHERE COALESCE(rt.submitted, 0) = 0
+  JOIN run_trigger rt ON rt.workspace_id = tr.workspace_id AND rt.run_id = tr.job_run_id
+  WHERE rt.submitted = 0
   GROUP BY tr.workspace_id, tr.job_id, tr.task_key, tr.cluster_id, rt.trigger_type
 ),
 ${CLUSTER_BILL_CTES},
@@ -508,9 +514,12 @@ export function rulesEngine(lib: CoreModule = core as unknown as CoreModule): Ru
   return found as RulesEngine
 }
 
-/** The seven-day window the facts cover: it ends at 06:00 UTC on `end`, the latest one that has passed. */
-export function savingsWindow(nowMs: number): { start: string; end: string } {
-  const today = Math.floor((nowMs - WINDOW_END_MS) / DAY_MS) * DAY_MS
+/**
+ * The seven-day window the facts cover: it ends at 00:00 UTC on `end`, the latest date whose midnight is
+ * at least `settleMs` past, so the sources have recorded the window's last day in full.
+ */
+export function savingsWindow(nowMs: number, settleMs: number): { start: string; end: string } {
+  const today = Math.floor((nowMs - settleMs) / DAY_MS) * DAY_MS
   const day = (ms: number) => new Date(ms).toISOString().slice(0, 10)
   return { start: day(today - LOOKBACK_DAYS * DAY_MS), end: day(today) }
 }
@@ -684,7 +693,7 @@ export async function databricksSavings(
   rules: RulesEngine | null = rulesEngine(),
   context?: QueryContext,
 ): Promise<DatabricksSavingsResult> {
-  const window = savingsWindow(params.now_ms ?? Date.now())
+  const window = savingsWindow(params.now_ms ?? Date.now(), BILLING_SETTLE_MS)
   const failed = (error: string): DatabricksSavingsResult => ({ success: false, window, error })
 
   const resolved = resolveConnection(params.warehouse)

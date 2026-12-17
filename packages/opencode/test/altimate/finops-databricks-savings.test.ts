@@ -345,11 +345,16 @@ describe("databricks savings handler", () => {
     }
   })
 
-  test("the window is the seven days to the latest 06:00 UTC that has passed", () => {
-    expect(savingsWindow(Date.parse("2026-11-12T10:00:00Z"))).toEqual({ start: "2026-11-05", end: "2026-11-12" })
-    expect(savingsWindow(Date.parse("2026-11-12T06:00:00Z"))).toEqual({ start: "2026-11-05", end: "2026-11-12" })
-    // Before 06:00 the day before is not billed yet, so the window still ends the day before.
-    expect(savingsWindow(Date.parse("2026-11-12T05:59:00Z"))).toEqual({ start: "2026-11-04", end: "2026-11-11" })
+  test("the window ends at the latest midnight UTC at least the settling time past", () => {
+    const day = 86_400_000
+    // Databricks: a full day, past the up-to-12-hour lag of billing records.
+    expect(savingsWindow(Date.parse("2026-11-13T00:00:00Z"), day)).toEqual({ start: "2026-11-05", end: "2026-11-12" })
+    expect(savingsWindow(Date.parse("2026-11-13T23:59:00Z"), day)).toEqual({ start: "2026-11-05", end: "2026-11-12" })
+    // Less than a day after midnight, the day before may be partly billed, so the window ends a day earlier.
+    expect(savingsWindow(Date.parse("2026-11-12T23:59:00Z"), day)).toEqual({ start: "2026-11-04", end: "2026-11-11" })
+    // Snowflake: six hours.
+    expect(savingsWindow(Date.parse("2026-11-12T06:00:00Z"), 6 * 3_600_000)).toEqual({ start: "2026-11-05", end: "2026-11-12" })
+    expect(savingsWindow(Date.parse("2026-11-12T05:59:00Z"), 6 * 3_600_000)).toEqual({ start: "2026-11-04", end: "2026-11-11" })
   })
 
   test("the facts query is one read-only statement taking only the window end, over every workspace", () => {
@@ -535,24 +540,30 @@ describe("cluster and job findings", () => {
     expect(DATABRICKS_WAREHOUSE_FACTS_SQL).toContain("THEN 0 ELSE 1 END AS starts_stretch")
     expect(DATABRICKS_WAREHOUSE_FACTS_SQL).toContain("(unix_millis(MAX(e)) - unix_millis(MIN(s))) / 1000.0 AS sec")
     expect(DATABRICKS_WAREHOUSE_FACTS_SQL).toContain("1.0 - COALESCE(busy.busy_sec, 0) / up.wall_clock_uptime_sec")
-    // A query that started before the window counts the part it executed inside it.
-    expect(DATABRICKS_WAREHOUSE_FACTS_SQL).toContain("h.start_time >= w.rs - INTERVAL 2 DAYS AND h.start_time < w.r")
+    // A query that started, or waited for compute, before the window counts the part it executed inside it.
+    expect(DATABRICKS_WAREHOUSE_FACTS_SQL).toContain("WHERE h.end_time > w.rs AND h.start_time >= w.rs - INTERVAL 7 DAYS AND h.start_time < w.r")
     expect(DATABRICKS_WAREHOUSE_FACTS_SQL).toContain("SELECT workspace_id, warehouse_id, GREATEST(exec_start, rs) AS s,")
     // The state a warehouse was in when the window opened carries in, and an open period closes at the window's end.
     expect(DATABRICKS_WAREHOUSE_FACTS_SQL).toContain("SELECT e.workspace_id, e.warehouse_id, w.rs AS event_time, e.cluster_count, 0 AS ord")
     expect(DATABRICKS_WAREHOUSE_FACTS_SQL).toContain("ORDER BY e.event_time DESC) = 1")
     expect(DATABRICKS_WAREHOUSE_FACTS_SQL).toContain("ORDER BY x.event_time, x.ord), w.r))")
-    // Seven whole UTC billing days, and window edges in UTC whatever the session time zone.
+    // Seven whole UTC days, the same for billing, uptime and busy time, with edges in UTC whatever the session time zone.
     expect(DATABRICKS_WAREHOUSE_FACTS_SQL).toContain("u.usage_date >= DATE_SUB(w.we_date, 7) AND u.usage_date < w.we_date")
-    expect(DATABRICKS_WAREHOUSE_FACTS_SQL).toContain("make_timestamp(year(we_date), month(we_date), day(we_date), 6, 0, 0, 'UTC')")
+    expect(DATABRICKS_WAREHOUSE_FACTS_SQL).toContain(
+      "SELECT p.we_date, make_timestamp(year(p.we_date), month(p.we_date), day(p.we_date), 0, 0, 0, 'UTC') AS r, " +
+        "make_timestamp(year(DATE_SUB(p.we_date, 7)), month(DATE_SUB(p.we_date, 7)), day(DATE_SUB(p.we_date, 7)), 0, 0, 0, 'UTC') AS rs",
+    )
   })
 
-  test("a single-node cluster is measured by its driver, and the job query leaves one-time submissions to their own check", () => {
-    expect(DATABRICKS_CLUSTER_FACTS_SQL).toContain("MAX(CASE WHEN is_driver THEN 0 ELSE 1 END) OVER (PARTITION BY workspace_id, cluster_id) AS has_workers")
+  test("a minute with no workers is measured by the driver, and the job query leaves one-time submissions to their own check", () => {
+    // Per minute, so a cluster that changes between single-node and workers is measured on what ran.
+    expect(DATABRICKS_CLUSTER_FACTS_SQL).toContain("OVER (PARTITION BY workspace_id, cluster_id, date_trunc('MINUTE', start_time)) AS has_workers")
     expect(DATABRICKS_CLUSTER_FACTS_SQL).toContain("WHERE is_driver = (has_workers = 0)")
     expect(DATABRICKS_CLUSTER_FACTS_SQL).toContain("COUNT(DISTINCT CAST(to_utc_timestamp(start_time, current_timezone()) AS DATE))")
     expect(DATABRICKS_JOB_FACTS_SQL).toContain("MAX(CASE WHEN r.run_type = 'SUBMIT_RUN' THEN 1 ELSE 0 END) AS submitted")
-    expect(DATABRICKS_JOB_FACTS_SQL).toContain("WHERE COALESCE(rt.submitted, 0) = 0")
+    // A run with no row in the job run timeline cannot be told from a submission, so it is left out.
+    expect(DATABRICKS_JOB_FACTS_SQL).toContain("  JOIN run_trigger rt ON rt.workspace_id = tr.workspace_id AND rt.run_id = tr.job_run_id\n  WHERE rt.submitted = 0")
+    expect(DATABRICKS_JOB_FACTS_SQL).not.toContain("LEFT JOIN run_trigger")
   })
 
   test("the job query finds runs through the compute they used, on live all-purpose clusters, for jobs not deleted", () => {
@@ -656,7 +667,7 @@ describe("databricks savings handler over a stubbed connection", () => {
       DATABRICKS_JOB_FACTS_SQL,
       DATABRICKS_SUBMIT_RUN_FACTS_SQL,
     ])
-    for (const one of calls) expect(one.binds).toEqual(["2026-11-18"])
+    for (const one of calls) expect(one.binds).toEqual(["2026-11-17"])
     // Each query gets what is left of the check's 9 minutes, cancelled on the warehouse when it runs
     // out; none sets a client-only timeout that would abandon a query still running.
     expect(SAVINGS_RUN_LIMIT_MS).toBe(540_000)
