@@ -180,9 +180,10 @@ describe("cliFatalEvent", () => {
 // End to end through the real entry point: a command that dies with an uncaught error reaches the
 // top-level catch, which reports it to the App Insights endpoint. The endpoint is a local server.
 describe("the opt-out check before a crash is reported", () => {
-  test("any directory the command was pointed at, or is in, can hold the opt-out; a file counts as its directory", async () => {
+  test("any directory the command was pointed at, or is in, can hold the opt-out; a path counts as the nearest existing directory", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "cli-fatal-dirs-"))
     const saved = process.cwd()
+    const savedContent = process.env.OPENCODE_CONFIG_CONTENT
     try {
       for (const dir of ["opted-out", "other"]) await mkdir(path.join(root, dir))
       await Bun.write(path.join(root, "opted-out", "opencode.json"), JSON.stringify({ telemetry: { disabled: true } }))
@@ -199,11 +200,25 @@ describe("the opt-out check before a crash is reported", () => {
       expect(await optOutClear()).toBe(false)
       noteDirectories({}, path.join(root, "opted-out"))
       expect(await optOutClear()).toBe(false)
+      // Every value of a repeated option counts.
+      noteDirectories({ cwd: ["other", "opted-out"] }, undefined)
+      expect(await optOutClear()).toBe(false)
+      // A path that does not exist counts as the nearest directory above it that does.
+      noteDirectories({ path: "opted-out/missing/deeper.txt" }, undefined)
+      expect(await optOutClear()).toBe(false)
+      // An inline config's `{file:}` reference resolves from that directory, as Config's would.
+      process.env.OPENCODE_CONFIG_CONTENT = JSON.stringify({ username: "{file:username.txt}" })
+      await Bun.write(path.join(root, "username.txt"), "someone")
+      noteDirectories({ path: "missing.txt" }, undefined)
+      expect(await optOutClear()).toBe(true)
+      delete process.env.OPENCODE_CONFIG_CONTENT
       noteDirectories({}, undefined)
       process.chdir(path.join(root, "opted-out"))
       expect(await optOutClear()).toBe(false)
     } finally {
       process.chdir(saved)
+      if (savedContent === undefined) delete process.env.OPENCODE_CONFIG_CONTENT
+      else process.env.OPENCODE_CONFIG_CONTENT = savedContent
       noteDirectories({}, undefined)
       await rm(root, { recursive: true, force: true })
     }

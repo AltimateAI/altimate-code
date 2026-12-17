@@ -64,37 +64,55 @@ export function cliFatalEvent(
 }
 
 /** Option and positional names that point a command at a directory: `review`/`acp --cwd`,
- *  `run`/`attach`/`tool --dir`, `link`/`workspace --directory`, `agent create --path`. A file under
- *  one of these names (`debug file read <path>`) counts as the directory it is in. */
+ *  `run`/`attach`/`tool --dir`, `link`/`workspace --directory`, `agent create --path`, and paths
+ *  such as `debug file read <path>`. */
 const DIRECTORY_OPTIONS = ["cwd", "dir", "directory", "path"]
-/** How long the crash path may spend reading configs before it gives up and sends nothing. */
+/** How long the crash path may wait on config reads before it gives up and sends nothing. */
 const OPT_OUT_CHECK_MS = 1000
 
 let pointedAt: string[] = []
 
 /** Note, before the command runs, every directory it was pointed at: the launch directory, the one
- *  telemetry's init reads its config from, and each directory option it was given (relative to the
- *  launch directory, as the commands resolve them). */
+ *  telemetry's init reads its config from, and each directory option it was given, every value of
+ *  a repeated one too (relative to the launch directory, as the commands resolve them). */
 export function noteDirectories(opts: Record<string, unknown>, configDirectory: string | undefined) {
   const launch = process.cwd()
-  const given = DIRECTORY_OPTIONS.map((name) => opts[name]).filter(
+  const given = DIRECTORY_OPTIONS.flatMap((name) => [opts[name]].flat()).filter(
     (v): v is string => typeof v === "string" && v !== "",
   )
   pointedAt = [launch, ...(configDirectory ? [configDirectory] : []), ...given.map((v) => path.resolve(launch, v))]
 }
 
+/** The directory a path names for the config read: itself if it is one, else the nearest existing
+ *  directory above it (a file's own directory; for a path that does not exist, the closest parent
+ *  that does). Any other stat error leaves the path as it is, for the read to fail on. */
+async function nearestDirectory(p: string): Promise<string> {
+  let current = p
+  while (true) {
+    try {
+      if ((await fs.stat(current)).isDirectory()) return current
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code
+      if (code !== "ENOENT" && code !== "ENOTDIR") return current
+    }
+    const parent = path.dirname(current)
+    if (parent === current) return current
+    current = parent
+  }
+}
+
 /** Whether a crash may be reported: no directory the command was pointed at, nor the one it is in
  *  now, turns telemetry off or has a config that cannot be read. init() reads the opt-out from one
  *  directory, but a command can work in another (`review --cwd`) or change into it. False when the
- *  reads take longer than OPT_OUT_CHECK_MS. */
+ *  reads wait longer than OPT_OUT_CHECK_MS. */
 export async function optOutClear(): Promise<boolean> {
-  const dirOf = async (p: string) =>
-    (await fs.stat(p).catch(() => undefined))?.isDirectory() === false ? path.dirname(p) : p
-  const dirs = [...new Set([...pointedAt, process.cwd()])]
+  const named = [...new Set([...pointedAt, process.cwd()])]
   let timer: ReturnType<typeof setTimeout> | undefined
   const timeout = new Promise<false>((resolve) => (timer = setTimeout(() => resolve(false), OPT_OUT_CHECK_MS)))
   try {
-    const states = Promise.all(dirs.map(async (dir) => TelemetryConfig.disabledState(await dirOf(dir))))
+    const states = Promise.all(named.map(nearestDirectory)).then((dirs) =>
+      Promise.all([...new Set(dirs)].map((dir) => TelemetryConfig.disabledState(dir))),
+    )
     return await Promise.race([states.then((all) => all.every((state) => state === "enabled")), timeout])
   } finally {
     clearTimeout(timer)
