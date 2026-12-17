@@ -677,7 +677,8 @@ describe("shutdown budget", () => {
       Telemetry.track({ type: "onboarding_started", timestamp: 1, session_id: "" })
       const hanging = Telemetry.flush()
       // Its request is out (and its batch taken from the buffer) before the next event is tracked.
-      while (bodies.length === 0) await new Promise((resolve) => setTimeout(resolve, 5))
+      for (let i = 0; i < 200 && bodies.length === 0; i++) await new Promise((resolve) => setTimeout(resolve, 5))
+      expect(bodies).toHaveLength(1)
       // A second flush on the default budget, queued behind the hung one, as the 5 s interval
       // queues one while a request is stuck; the event it would carry is buffered by then.
       Telemetry.track({ type: "scan_gate_shown", timestamp: 2, session_id: "" })
