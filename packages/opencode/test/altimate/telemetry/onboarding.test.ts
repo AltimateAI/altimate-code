@@ -652,4 +652,55 @@ describe("shutdown budget", () => {
       fetchMock.mockRestore()
     }
   })
+
+  test("a flush queued behind a hung one cannot run on its own timeout after shutdown gives up", async () => {
+    const origDisabled = process.env.ALTIMATE_TELEMETRY_DISABLED
+    const origCs = process.env.APPLICATIONINSIGHTS_CONNECTION_STRING
+    const origHome = process.env.HOME
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "altimate-shutdown-test-"))
+    process.env.HOME = tmpHome
+
+    const bodies: string[] = []
+    const fetchMock = spyOn(global, "fetch").mockImplementation((async (_i: any, init: any) => {
+      bodies.push(String(init?.body ?? ""))
+      return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new Error("aborted")))
+      })
+    }) as unknown as typeof fetch)
+
+    try {
+      delete process.env.ALTIMATE_TELEMETRY_DISABLED
+      process.env.APPLICATIONINSIGHTS_CONNECTION_STRING =
+        "InstrumentationKey=k;IngestionEndpoint=https://example.invalid"
+      await Telemetry.init()
+
+      Telemetry.track({ type: "onboarding_started", timestamp: 1, session_id: "" })
+      const hanging = Telemetry.flush()
+      // Its request is out (and its batch taken from the buffer) before the next event is tracked.
+      while (bodies.length === 0) await new Promise((resolve) => setTimeout(resolve, 5))
+      // A second flush on the default budget, queued behind the hung one, as the 5 s interval
+      // queues one while a request is stuck; the event it would carry is buffered by then.
+      Telemetry.track({ type: "scan_gate_shown", timestamp: 2, session_id: "" })
+      const queued = Telemetry.flush()
+
+      const startedAt = Date.now()
+      await Telemetry.shutdown({ timeoutMs: 300 })
+      const elapsed = Date.now() - startedAt
+
+      // The budget plus the final request's 250 ms floor, not the queued flush's 10 s.
+      expect(elapsed).toBeLessThan(3000)
+      // The queued event is not lost: shutdown's final flush carries it.
+      expect(bodies.filter((body) => body.includes("scan_gate_shown"))).toHaveLength(1)
+      await Promise.all([hanging, queued].map((p) => p.catch(() => {})))
+    } finally {
+      process.env.ALTIMATE_TELEMETRY_DISABLED = origDisabled ?? undefined
+      if (origDisabled === undefined) delete process.env.ALTIMATE_TELEMETRY_DISABLED
+      if (origCs !== undefined) process.env.APPLICATIONINSIGHTS_CONNECTION_STRING = origCs
+      else delete process.env.APPLICATIONINSIGHTS_CONNECTION_STRING
+      if (origHome !== undefined) process.env.HOME = origHome
+      else delete process.env.HOME
+      fs.rmSync(tmpHome, { recursive: true, force: true })
+      fetchMock.mockRestore()
+    }
+  }, 20_000)
 })

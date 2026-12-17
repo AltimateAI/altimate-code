@@ -229,7 +229,9 @@ let cli = yargs(args)
     // The command changes into its project only after this; the config opt-out is read from there.
     const target = opts as { dir?: unknown; project?: unknown; attach?: unknown }
     Telemetry.setConfigDirectory(
-      (firstPositional === "attach" || (firstPositional === "run" && !target.attach)) && typeof target.dir === "string"
+      // `tool daemon --dir` too: its handler changes into that directory.
+      (firstPositional === "attach" || (firstPositional === "run" && !target.attach) || firstPositional === "tool") &&
+        typeof target.dir === "string"
         ? path.resolve(target.dir)
         : !CLI_COMMAND_NAMES.has(firstPositional) && typeof target.project === "string"
           ? resolveThreadDirectory(target.project)

@@ -3127,12 +3127,22 @@ export namespace Telemetry {
     //
     // Chaining every flush through one promise means shutdown waits for an in-flight batch instead
     // of racing it.
-    inFlightFlush = (inFlightFlush ?? Promise.resolve()).then(() => doFlush(timeoutMs)).catch(() => {})
-    return inFlightFlush
+    return queueFlush(timeoutMs, false)
     // altimate_change end
   }
 
-  async function doFlush(timeoutMs: number) {
+  // altimate_change — `final` marks shutdown's own flush, the only one that sends once shutdown
+  // has started (see doFlush).
+  function queueFlush(timeoutMs: number, final: boolean): Promise<void> {
+    inFlightFlush = (inFlightFlush ?? Promise.resolve()).then(() => doFlush(timeoutMs, final)).catch(() => {})
+    return inFlightFlush
+  }
+
+  async function doFlush(timeoutMs: number, final: boolean) {
+    // altimate_change — a flush queued behind one that shutdown gave up on would otherwise start
+    // after it, on its own (default 10 s) timeout, and hold the exit past the caller's budget.
+    // It leaves the buffer to shutdown's final flush, which runs on what is left of that budget.
+    if (shuttingDown && !final) return
     // altimate_change start — this batch is attributed to the identity in force when it is sent,
     // captured before the credential check below can start replacing it; then notice a credential
     // change on disk and re-resolve (cheap: two stats, and the cache answers unless the key changed).
@@ -3328,7 +3338,7 @@ export namespace Telemetry {
     }
     // Whatever the drain left of the shared deadline, never below a floor that lets the request
     // actually be made.
-    await flush(Math.max(250, deadline - Date.now()))
+    await queueFlush(Math.max(250, deadline - Date.now()), true)
     inFlightFlush = undefined
     shuttingDown = false
     enabled = false

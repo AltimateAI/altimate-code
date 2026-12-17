@@ -369,6 +369,21 @@ describe("cli_fatal from the CLI entry point", () => {
     expect(fatal).toEqual([])
   }, 120_000)
 
+  test("`tool daemon --dir` takes the opt-out from that directory, not the one it was launched from", async () => {
+    // Launched from the temp dir, pointed at `project/`; a missing connections file ends the command.
+    const daemon = ["tool", "daemon", "start", "--dir", "project", "--connections", "no-such-connections.json"]
+    const control = await runCli(daemon, { files: { "project/.keep": "" } })
+    expect(control.code).toBe(1)
+    expect(control.fatal).toHaveLength(1)
+    expect(control.fatal[0].properties.command).toBe("tool")
+
+    const { code, fatal } = await runCli(daemon, {
+      files: { "project/opencode.json": JSON.stringify({ telemetry: { disabled: true } }) },
+    })
+    expect(code).toBe(1)
+    expect(fatal).toEqual([])
+  }, 180_000)
+
   test("sent as usual with a readable config that leaves telemetry on", async () => {
     const { code, fatal } = await runCli(NO_SUCH_FILE, {
       files: { "opencode.json": JSON.stringify({ telemetry: { disabled: false } }) },
