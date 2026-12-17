@@ -1,3 +1,5 @@
+// altimate_change start — record transport options with prototype spies, not mock.module, which
+// replaced the MCP SDK for every test file sharing the process
 import { afterAll, beforeAll, describe, expect, beforeEach, spyOn } from "bun:test"
 import { Effect } from "effect"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
@@ -51,6 +53,7 @@ function bothTried(url = "https://example.com/mcp") {
   const tried = transportCalls.filter((call) => call.url === url).map((call) => call.type)
   expect(new Set(tried)).toEqual(new Set(["streamable", "sse"]))
 }
+// altimate_change end
 
 const it = testEffect(MCP.defaultLayer)
 
@@ -71,6 +74,7 @@ describe("mcp.headers", () => {
 
       // Both transports should have been created with headers
       expect(transportCalls.length).toBeGreaterThanOrEqual(1)
+      // altimate_change — check both transports were tried
       bothTried()
 
       for (const call of transportCalls) {
@@ -100,6 +104,7 @@ describe("mcp.headers", () => {
         .pipe(Effect.catch(() => Effect.void))
 
       expect(transportCalls.length).toBeGreaterThanOrEqual(1)
+      // altimate_change — check both transports were tried
       bothTried()
 
       for (const call of transportCalls) {
@@ -124,6 +129,7 @@ describe("mcp.headers", () => {
         .pipe(Effect.catch(() => Effect.void))
 
       expect(transportCalls.length).toBeGreaterThanOrEqual(1)
+      // altimate_change — check both transports were tried
       bothTried()
 
       for (const call of transportCalls) {
@@ -154,6 +160,7 @@ describe("mcp.headers", () => {
         .pipe(Effect.catch(() => Effect.void))
 
       expect(transportCalls.length).toBeGreaterThanOrEqual(1)
+      // altimate_change — check both transports were tried
       bothTried()
       for (const call of transportCalls) {
         expect(call.options.requestInit?.headers).toMatchObject({
@@ -179,6 +186,7 @@ describe("mcp.headers", () => {
         .pipe(Effect.catch(() => Effect.void))
 
       expect(transportCalls.length).toBeGreaterThanOrEqual(1)
+      // altimate_change — check both transports were tried
       bothTried()
       for (const call of transportCalls) {
         expect(call.options.requestInit?.headers).toMatchObject({
@@ -202,6 +210,7 @@ describe("mcp.headers", () => {
         .pipe(Effect.catch(() => Effect.void))
 
       expect(transportCalls.length).toBeGreaterThanOrEqual(1)
+      // altimate_change — check both transports were tried
       bothTried()
       for (const call of transportCalls) {
         // User explicitly opted in to OAuth, so provider is attached even
@@ -226,6 +235,7 @@ describe("mcp.headers", () => {
         .pipe(Effect.catch(() => Effect.void))
 
       expect(transportCalls.length).toBeGreaterThanOrEqual(1)
+      // altimate_change — check both transports were tried
       bothTried()
       for (const call of transportCalls) {
         // HTTP header names are case-insensitive: only the dynamic value may

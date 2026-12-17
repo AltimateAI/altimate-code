@@ -43,8 +43,26 @@ const options = {
 export type NetworkOptions = InferredOptionTypes<typeof options>
 
 export function withNetworkOptions<T>(yargs: Argv<T>) {
-  return yargs.options(options)
+  // altimate_change start — refuse an unrecognised hosted switch before the command runs: before
+  // instance bootstrap (project config and plugins), stdin reads, workers or free-tier registration
+  return yargs.options(options).middleware(refuseUnrecognisedHostedSwitch)
+  // altimate_change end
 }
+
+// altimate_change start — the hosted switch refusal, shared by command dispatch and resolveNetworkOptions
+export function hostedSwitchRefusal(): string | undefined {
+  const invalid = Hosted.invalid()
+  if (invalid === undefined) return undefined
+  return `Error: ALTIMATE_CODE_HOSTED=${JSON.stringify(invalid)} is not recognised. Set it to 1 or true for hosted mode, or 0 or false for an ordinary server. On Windows cmd, set it without quotes.`
+}
+
+function refuseUnrecognisedHostedSwitch() {
+  const refusal = hostedSwitchRefusal()
+  if (refusal === undefined) return
+  console.error(refusal)
+  process.exit(1)
+}
+// altimate_change end
 export const resolveNetworkOptions = Effect.fn("Cli.resolveNetworkOptions")(function* (args: NetworkOptions) {
   const { Config } = yield* Effect.promise(() => import("@/config/config"))
   const config = yield* Config.Service.use((cfg) => cfg.getGlobal())
@@ -64,9 +82,8 @@ export const resolveNetworkOptions = Effect.fn("Cli.resolveNetworkOptions")(func
 /** Returns the refusal for an unrecognised hosted switch; warns about a hosted listener that
  * other hosts can reach without a server password. */
 export function hostedStartupCheck(hostname: string, password: string | undefined): string | undefined {
-  const invalid = Hosted.invalid()
-  if (invalid !== undefined)
-    return `Error: ALTIMATE_CODE_HOSTED=${JSON.stringify(invalid)} is not recognised. Set it to 1 or true for hosted mode, or 0 or false for an ordinary server. On Windows cmd, set it without quotes.`
+  const refusal = hostedSwitchRefusal()
+  if (refusal !== undefined) return refusal
   if (Hosted.exposedWithoutPassword(hostname, password))
     console.error(
       `Warning: hosted mode is listening on ${hostname} without OPENCODE_SERVER_PASSWORD. Anything that can reach this address can run the agent's tools. Listen on 127.0.0.1 or set a server password.`,

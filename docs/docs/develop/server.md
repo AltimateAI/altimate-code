@@ -81,7 +81,7 @@ ALTIMATE_CODE_HOSTED=1 altimate-code serve --hostname 127.0.0.1 --port 4096
 
 `true` also enables it (case-insensitive). Unset, `0`, or `false` preserves ordinary behavior.
 
-**Any other value, an empty one included, stops the server from starting.** A value such as `yes`, `on`, `enabled` or `""` is refused with `Error: ALTIMATE_CODE_HOSTED="yes" is not recognised` and exit code 1, so a typo can never run a server without the protections below. This applies to every command that starts the agent server: `serve`, `web`, `acp`, the TUI and `workspace-serve`. Other commands print a warning and run without the hosted profile.
+**Any other value, an empty one included, stops the server from starting.** A value such as `yes`, `on`, `enabled` or `""` is refused with `Error: ALTIMATE_CODE_HOSTED="yes" is not recognised` and exit code 1, so a typo can never run a server without the protections below. This applies to every command that starts the agent server: `serve`, `web`, `acp`, the TUI and `workspace-serve`. They check it before anything else, before loading the project or its plugins, reading stdin or registering. Other commands print a warning and run without the hosted profile.
 
 On Windows, set the variable without quotes, because `cmd` keeps them in the value (`set ALTIMATE_CODE_HOSTED="1"` stores `"1"`, which is refused):
 
@@ -129,15 +129,19 @@ The following return **404**, before their handlers run, on both legacy and appl
 - Non-GET `/api/credential/*` and `/api/integration/*`, which store, change, delete and sign in credentials.
 - `POST /experimental/console/switch`, which changes the active account.
 - Non-GET `/experimental/workspace*` and `/experimental/control-plane/*`: workspace adapters receive the stored credentials, and moving a session can take it out of the project. Non-GET `/sync/*`, which syncs workspaces.
+- `DELETE /experimental/worktree`, which removes any directory it is given, not only the project's registered worktrees.
+- `POST /rule-proposal/<id>/reply`, which pushes or approves rules in the team queue with the signed-in account.
 - `/global/upgrade` and non-GET `/config` and `/global/config` requests.
 - `/altimate/base/*` and `/altimate/workspace/*` desktop integration actions, and non-GET `/altimate/rules/*` and `/altimate/skill/*` actions.
 - The catch-all web UI/upstream web-app proxy; unknown routes no longer reach `app.altimate.ai`.
 
+`HEAD` and CORS preflight (`OPTIONS`) requests are not writes: they still reach routes whose `GET` is allowed. Route names are matched segment by segment, so an encoded `/` (`%2F`) in a name such as an MCP server's cannot step around a block.
+
 The API remains available, including health checks, sessions, prompts, permissions, and explicitly configured MCP servers. Keep the listener on localhost when only the runner should reach it; the profile does not change authentication or tool permissions.
 
-Hosted mode adds no authentication. If anything other than the runner can reach the listener, for example with `--hostname 0.0.0.0`, set a server password (see [Authentication](#authentication)). A server warns on startup when hosted mode listens on an address other than `localhost` or a loopback address without `OPENCODE_SERVER_PASSWORD`.
+Hosted mode adds no authentication. If anything other than the runner can reach the listener, for example with `--hostname 0.0.0.0`, set a server password (see [Authentication](#authentication)). A server warns on startup when hosted mode listens on an address other than `localhost` or a loopback address without `OPENCODE_SERVER_PASSWORD`. `workspace-serve` enforces the same password and the same hosted blocks as `serve`.
 
-Every write route either router registers (the legacy routes and the HttpApi that `/api/*` is forwarded to) is either blocked above or on a reviewed list of routes that act only inside the agent's own sessions and project; a test fails when a new write route is neither.
+Every write route either router registers (the legacy routes and the HttpApi that `/api/*` is forwarded to) is either blocked above or on a reviewed list; a test fails when a new write route is neither. A reviewed route reaches nothing the agent's own shell cannot already reach as the same user, and holds no stored credential. Most act only inside the agent's sessions and project; two do not: `POST /global/dispose` disposes every cached instance in the process, and `PATCH /project/<id>` accepts any project id.
 
 Hosted configuration is read-only through the API and configuration services; supply changes through operator-owned files or environment and restart the server. This prevents config round trips from copying operator credentials into the agent workspace. Disabling snapshots means revert/undo has no snapshots to restore; disabling LSP removes post-edit diagnostics. Well-known provider tokens are not exported.
 

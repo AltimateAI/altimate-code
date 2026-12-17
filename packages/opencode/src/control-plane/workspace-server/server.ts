@@ -1,4 +1,9 @@
 import { Hono } from "hono"
+// altimate_change start — workspace-serve enforces the server password and the hosted blocks
+import { basicAuth } from "hono/basic-auth"
+import { Flag } from "@opencode-ai/core/flag/flag"
+import { Hosted } from "@opencode-ai/core/flag/hosted"
+// altimate_change end
 import { Instance } from "../../project/instance"
 import { InstanceBootstrap } from "../../project/bootstrap"
 import { SessionRoutes } from "../../server/routes/session"
@@ -20,6 +25,15 @@ export namespace WorkspaceServer {
       .route("/", SessionRoutes())
 
     return new Hono()
+      // altimate_change start — the same guards as the main server: hosted blocks, then the password
+      .use(async (c, next) => {
+        if (Hosted.blocks(c.req.method, c.req.path)) return c.notFound()
+        if (c.req.method === "OPTIONS") return next()
+        const password = Flag.OPENCODE_SERVER_PASSWORD
+        if (!password) return next()
+        return basicAuth({ username: Flag.OPENCODE_SERVER_USERNAME ?? "opencode", password })(c, next)
+      })
+      // altimate_change end
       .use(async (c, next) => {
         const rawWorkspaceID = c.req.query("workspace") || c.req.header("x-opencode-workspace")
         const raw = c.req.query("directory") || c.req.header("x-opencode-directory")

@@ -151,13 +151,14 @@ for (const path of ["/config", "/global/config", "/api/config", "/api/global/con
 }
 
 // Write routes a hosted server keeps, across both routers (Hono, and the Effect HttpApi that `/api/*`
-// and several bridged paths are forwarded to). Each one was reviewed: it acts only inside the agent's
-// own sessions and project, which bash can already reach. A new write route must be blocked in
-// `Hosted.blocks` or added here after the same review.
+// and several bridged paths are forwarded to). Each one was reviewed: it reaches nothing the agent's
+// shell (`POST /session/:sessionID/shell`) cannot already reach as the same user, and holds no stored
+// credential. Most act inside the agent's own sessions and project; two do not: `POST /global/dispose`
+// disposes every cached instance in the process, and `PATCH /project/:projectID` takes any project id.
+// A new write route must be blocked in `Hosted.blocks` or added here after the same review.
 const hostedAllowedWrites = new Set([
   "DELETE /api/permission/saved/:id",
   "DELETE /experimental/project/:projectID/copy",
-  "DELETE /experimental/worktree",
   "DELETE /session/:sessionID",
   "DELETE /session/:sessionID/message/:messageID",
   "DELETE /session/:sessionID/message/:messageID/part/:partID",
@@ -186,7 +187,6 @@ const hostedAllowedWrites = new Set([
   "POST /project/git/init",
   "POST /question/:requestID/reject",
   "POST /question/:requestID/reply",
-  "POST /rule-proposal/:id/reply",
   "POST /rule-proposal/renderer",
   "POST /session",
   "POST /session/:sessionID/abort",
@@ -271,4 +271,54 @@ test("every Hono catch-all route is a reviewed forwarder", () => {
   )
   expect([...catchAlls].filter((path) => !reviewedCatchAlls.has(path))).toEqual([])
   expect([...reviewedCatchAlls].filter((path) => !catchAlls.has(path))).toEqual([])
+})
+
+// HEAD reads like GET, and a CORS preflight is not a write: both still reach routes whose GET is allowed.
+for (const path of ["/mcp", "/api/mcp", "/api/integration", "/experimental/workspace"]) {
+  test(`hosted preflight is not a write: OPTIONS ${path}`, async () => {
+    process.env.ALTIMATE_CODE_HOSTED = "1"
+    const response = await Server.Default().request(path, {
+      method: "OPTIONS",
+      headers: { origin: "http://localhost:3000", "access-control-request-method": "GET", "access-control-request-headers": "Authorization" },
+    })
+    expect(response.status).toBe(204)
+  })
+}
+
+test("hosted HEAD and OPTIONS are not writes; other methods on the same paths are", () => {
+  process.env.ALTIMATE_CODE_HOSTED = "1"
+  for (const path of ["/mcp", "/api/integration", "/experimental/workspace", "/config"]) {
+    expect(Hosted.blocks("HEAD", path)).toBe(false)
+    expect(Hosted.blocks("OPTIONS", path)).toBe(false)
+    expect(Hosted.blocks("POST", path)).toBe(true)
+  }
+  // Routes blocked for every method stay blocked for HEAD too.
+  expect(Hosted.blocks("HEAD", "/pty")).toBe(true)
+})
+
+test("hosted blocks match a name with an encoded slash as one segment", () => {
+  process.env.ALTIMATE_CODE_HOSTED = "1"
+  for (const name of ["team%2Fserver", "team%2fserver", "team%5Cserver", "plain"]) {
+    expect(Hosted.blocks("POST", `/mcp/${name}/connect`)).toBe(true)
+    expect(Hosted.blocks("POST", `/mcp/${name}/disconnect`)).toBe(true)
+    expect(Hosted.blocks("GET", `/mcp/${name}/auth`)).toBe(true)
+    expect(Hosted.blocks("POST", `/api/mcp/${name}/connect`)).toBe(true)
+  }
+})
+
+test("hosted server refuses MCP connect for a name with an encoded slash", async () => {
+  process.env.ALTIMATE_CODE_HOSTED = "1"
+  for (const path of ["/mcp/team%2Fserver/connect", "/mcp/team%2Fserver/disconnect", "/mcp/team%2Fserver/auth"]) {
+    expect((await Server.Default().request(path, { method: "POST" })).status).toBe(404)
+  }
+})
+
+test("hosted blocks worktree removal and rule-proposal replies, not their reads", () => {
+  process.env.ALTIMATE_CODE_HOSTED = "1"
+  expect(Hosted.blocks("DELETE", "/experimental/worktree")).toBe(true)
+  expect(Hosted.blocks("POST", "/experimental/worktree")).toBe(false)
+  expect(Hosted.blocks("GET", "/experimental/worktree")).toBe(false)
+  expect(Hosted.blocks("POST", "/rule-proposal/abc/reply")).toBe(true)
+  expect(Hosted.blocks("POST", "/rule-proposal/renderer")).toBe(false)
+  expect(Hosted.blocks("GET", "/rule-proposal")).toBe(false)
 })

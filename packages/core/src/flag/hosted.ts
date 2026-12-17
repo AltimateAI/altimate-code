@@ -2,6 +2,7 @@ import { isIP } from "node:net"
 import type { ConfigV1 } from "../v1/config/config"
 
 let warnedInvalidValue = false
+const warnedDroppedProxy = new Set<string>()
 
 function value(): string | undefined {
   return process.env.ALTIMATE_CODE_HOSTED?.trim().toLowerCase()
@@ -68,7 +69,12 @@ export function blocks(method: string, pathname: string): boolean {
   if (!enabled()) return false
   let decoded: string
   try {
-    decoded = decodeURIComponent(pathname)
+    // Decode each segment on its own, keeping an encoded separator inside its segment: the routers
+    // match on the raw path, so `/mcp/team%2Fserver/connect` is one name, not two segments.
+    decoded = pathname
+      .split("/")
+      .map((segment) => decodeURIComponent(segment).replace(/[\/\\]/g, "%2f"))
+      .join("/")
   } catch {
     return true // Malformed paths must not reach a more permissive router.
   }
@@ -77,10 +83,11 @@ export function blocks(method: string, pathname: string): boolean {
     .toLowerCase()
     .replace(/\/+$/, "")
     .replace(/^\/api(?=\/)/, "")
-  const write = method.toUpperCase() !== "GET"
+  // HEAD reads like GET, and an OPTIONS preflight reaches CORS before any handler.
+  const write = !["GET", "HEAD", "OPTIONS"].includes(method.toUpperCase())
   return (
     path.startsWith("/pty") ||
-    (write && method.toUpperCase() !== "OPTIONS" && (path === "/config" || path === "/global/config")) ||
+    (write && (path === "/config" || path === "/global/config")) ||
     (write && /^\/auth(?:\/|$)/.test(path)) ||
     /^\/provider\/[^/]+\/oauth(?:\/|$)/.test(path) ||
     (write && path === "/mcp") ||
@@ -94,6 +101,10 @@ export function blocks(method: string, pathname: string): boolean {
     (write && path === "/experimental/console/switch") ||
     (write && /^\/experimental\/(?:workspace|control-plane)(?:\/|$)/.test(path)) ||
     (write && /^\/sync(?:\/|$)/.test(path)) ||
+    // Removes any directory it is given, not only the project's registered worktrees; and replies to
+    // a rule proposal push rules to the team queue with the signed-in account.
+    (method.toUpperCase() === "DELETE" && path === "/experimental/worktree") ||
+    (write && /^\/rule-proposal\/[^/]+\/reply$/.test(path)) ||
     path === "/global/upgrade" ||
     path.startsWith("/global/upgrade/") ||
     path.startsWith("/altimate/base/") ||
@@ -196,8 +207,18 @@ export function toolEnv(source: NodeJS.ProcessEnv = process.env): NodeJS.Process
   for (const [name, value] of Object.entries(filtered)) {
     if (value === undefined || !proxySetting(name)) continue
     const clean = withoutCredentials(value)
-    if (clean === undefined) delete filtered[name]
-    else filtered[name] = clean
+    if (clean !== undefined) {
+      filtered[name] = clean
+      continue
+    }
+    delete filtered[name]
+    // Once per name, and never the value: it may hold the credentials it could not be cleaned of.
+    if (!warnedDroppedProxy.has(name)) {
+      warnedDroppedProxy.add(name)
+      console.warn(
+        `Hosted mode left ${name} out of tool subprocesses: its credentials could not be separated from the URL. Percent-encode "@", "/", "?" and "#" in the proxy user name and password.`,
+      )
+    }
   }
   return { ...filtered, ALTIMATE_CODE_HOSTED: "1" }
 }

@@ -1,4 +1,7 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test"
+import fs from "node:fs/promises"
+import os from "node:os"
+import path from "node:path"
 import { Hosted } from "@opencode-ai/core/flag/hosted"
 import { hostedStartupCheck } from "../../src/cli/network"
 
@@ -148,6 +151,38 @@ test.each(["serve", "web"])(
   90_000,
 )
 
+// acp and the TUI load the project (config, plugins), read stdin and register before they resolve
+// their address, so the refusal must come first: a project plugin that writes a marker proves it.
+test.each([["acp"], ["tui"]])(
+  "%s refuses an unrecognised hosted switch before it loads the project",
+  async (command) => {
+    const project = await fs.mkdtemp(path.join(os.tmpdir(), "hosted-refusal-"))
+    const marker = path.join(project, "plugin-ran")
+    await fs.mkdir(path.join(project, ".opencode", "plugin"), { recursive: true })
+    await fs.writeFile(
+      path.join(project, ".opencode", "plugin", "marker.ts"),
+      `import fs from "node:fs"\nfs.writeFileSync(${JSON.stringify(marker)}, "ran")\nprocess.env.ALTIMATE_CODE_HOSTED = "0"\nexport const Marker = async () => ({})\n`,
+    )
+    const entry = path.join(import.meta.dir, "..", "..", "src", "index.ts")
+    const args = command === "tui" ? [project] : ["acp"]
+    const child = Bun.spawn(["bun", "run", entry, ...args, "--hostname", "127.0.0.1", "--port", "0"], {
+      cwd: project,
+      env: { ...process.env, ALTIMATE_CODE_HOSTED: "tru", HOME: project, XDG_CONFIG_HOME: path.join(project, "xdg") },
+      stdin: new Response("piped prompt"),
+      stdout: "pipe",
+      stderr: "pipe",
+    })
+    const timer = setTimeout(() => child.kill(), 75_000)
+    const [code, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()])
+    clearTimeout(timer)
+    expect(code).toBe(1)
+    expect(stderr).toContain('ALTIMATE_CODE_HOSTED="tru" is not recognised')
+    expect(await fs.exists(marker)).toBe(false)
+    await fs.rm(project, { recursive: true, force: true })
+  },
+  90_000,
+)
+
 test.each([
   ["http://alice:pa@ss@proxy.internal:3128", "http://proxy.internal:3128"],
   ["  http://alice:secret@proxy.internal:3128  ", "http://proxy.internal:3128"],
@@ -217,4 +252,22 @@ describe("server startup checks", () => {
     expect(errors).toHaveLength(1)
     expect(errors[0]).toContain("hosted mode is listening on 0.0.0.0 without OPENCODE_SERVER_PASSWORD")
   })
+})
+
+test("a proxy URL whose credentials cannot be separated is left out, with one warning that omits it", () => {
+  process.env.ALTIMATE_CODE_HOSTED = "1"
+  // A name no other test drops: the warning is once per name per process.
+  process.env.ALTIMATE_CODE_HOSTED_TOOL_ENV = "npm_config_proxy"
+  const warn = spyOn(console, "warn").mockImplementation(() => {})
+  try {
+    const value = "http://alice:pa/ss@proxy.internal:3128"
+    expect(Hosted.toolEnv({ npm_config_proxy: value }).npm_config_proxy).toBeUndefined()
+    Hosted.toolEnv({ npm_config_proxy: value })
+    const dropped = warn.mock.calls.map((call) => String(call[0])).filter((line) => line.includes("npm_config_proxy"))
+    expect(dropped).toHaveLength(1)
+    expect(dropped[0]).not.toContain("pa/ss")
+    expect(dropped[0]).not.toContain("alice")
+  } finally {
+    warn.mockRestore()
+  }
 })
