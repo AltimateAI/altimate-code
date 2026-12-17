@@ -6,8 +6,7 @@
  *
  * Days are UTC. Every window ends at 00:00 UTC on the window's end date, and a run happens at least
  * six hours after that, past the latency of each view read here: WAREHOUSE_METERING_HISTORY (three
- * hours, six for cloud services credits), WAREHOUSE_EVENTS_HISTORY (three) and QUERY_HISTORY (45
- * minutes).
+ * hours), WAREHOUSE_EVENTS_HISTORY (three) and QUERY_HISTORY (45 minutes).
  */
 
 import * as core from "@altimateai/altimate-core"

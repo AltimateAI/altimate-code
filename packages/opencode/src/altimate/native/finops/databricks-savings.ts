@@ -45,9 +45,9 @@ const LIST_PRICE_JOIN = `LEFT JOIN system.billing.list_prices lp
    AND u.usage_start_time >= lp.price_start_time
    AND (lp.price_end_time IS NULL OR u.usage_start_time < lp.price_end_time)`
 
-/** `hour`:00 UTC on a date, whatever the session time zone (casting a date to a timestamp uses the session's). */
-function utcTimestamp(date: string, hour = 0): string {
-  return `make_timestamp(year(${date}), month(${date}), day(${date}), ${hour}, 0, 0, 'UTC')`
+/** 00:00 UTC on a date, whatever the session time zone (casting a date to a timestamp uses the session's). */
+function utcTimestamp(date: string): string {
+  return `make_timestamp(year(${date}), month(${date}), day(${date}), 0, 0, 0, 'UTC')`
 }
 
 /** The UTC date of a timestamp, whatever the session time zone. */
