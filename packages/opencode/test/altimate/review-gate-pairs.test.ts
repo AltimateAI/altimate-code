@@ -30,6 +30,13 @@ describe("P1 regression set: verdicts against the previous release's", () => {
     expect(listed.scope?.unverified?.filter((u: any) => u.reason === UNRESOLVED_COLUMNS_REASON).map((u: any) => u.path)).toEqual([
       "models/marts/r0.sql",
     ])
+    // APPROVE because the column check abstained, not because it found nothing.
+    const star = GATE_PAIRS.find((p) => p.id === "column typo, upstream fully documented but `select *` over a source")!
+    const { env: starred } = await reviewPair(ROOT, star)
+    expect(starred.findings.filter((f: any) => f.title.endsWith(": validate"))).toEqual([])
+    expect(starred.scope?.unverified?.filter((u: any) => u.reason === UNRESOLVED_COLUMNS_REASON).map((u: any) => u.path)).toEqual([
+      "models/marts/r0.sql",
+    ])
   }, 60_000)
 
   test("an engine fault on the base PII check keeps main's critical and names the engine error", async () => {

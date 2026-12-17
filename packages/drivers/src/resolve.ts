@@ -18,6 +18,7 @@
  * upgrade path touches.
  */
 
+import { stripVTControlCharacters } from "node:util"
 import * as fs from "fs"
 import * as os from "os"
 import * as path from "path"
@@ -803,6 +804,9 @@ export interface InstallOptions {
   /** Rebuild even when the package resolves — the caller knows it does not load. */
   force?: boolean
   runNpm?: NpmRunner
+  /** `bun` installs with the runtime this process runs on, for a machine without npm (see `npmMissing`). Default: `npm`. */
+  installer?: "npm" | "bun"
+  runRuntime?: NpmRunner
 }
 
 export interface InstallResult {
@@ -812,6 +816,8 @@ export interface InstallResult {
   readonly installed: boolean
   readonly alreadyPresent: boolean
   readonly error?: string
+  /** npm is not on PATH, so nothing was installed: the caller can ask to install with `installer: "bun"` instead. */
+  readonly npmMissing?: boolean
 }
 
 interface KillTreeResult {
@@ -846,6 +852,9 @@ interface RunNpmOptions {
   platform?: NodeJS.Platform
   /** Whether cmd.exe can find npm from `cwd`. Consulted only after a failed run on Windows. */
   npmOnPath?: (cwd: string) => boolean
+  /** Program to run in place of `npm` (spawned directly, without a shell). */
+  command?: string
+  env?: NodeJS.ProcessEnv
 }
 
 /** False for anything unreadable as well as absent: a PATH entry can name a file, or a directory we may not stat. */
@@ -1051,9 +1060,10 @@ function runNpm(
     // whole group down.
     let child: ReturnType<typeof spawn>
     try {
-      child = (options.spawnProcess ?? spawn)("npm", args, {
+      child = (options.spawnProcess ?? spawn)(options.command ?? "npm", args, {
         cwd,
-        shell: true,
+        ...(options.env ? { env: options.env } : {}),
+        shell: !options.command,
         stdio: ["ignore", "pipe", "pipe"],
         detached: process.platform !== "win32",
       })
@@ -1100,7 +1110,7 @@ function runNpm(
       // language, so on Windows look npm up the way cmd.exe does instead.
       const platform = options.platform ?? process.platform
       const npmOnPath = options.npmOnPath ?? ((dir: string) => findOnWindowsPath("npm", dir) !== undefined)
-      if (code !== 0 && platform === "win32" && !npmOnPath(cwd)) {
+      if (code !== 0 && !options.command && platform === "win32" && !npmOnPath(cwd)) {
         finish(127)
         return
       }
@@ -1109,8 +1119,21 @@ function runNpm(
   })
 }
 
+/**
+ * `bun add` with the runtime this process is running on, for a machine without npm: the compiled CLI is a
+ * Bun executable, and `BUN_BE_BUN=1` makes it behave as the bun CLI. Not used when the process is not Bun.
+ */
+const runRuntimeInstall: NpmRunner = (args, cwd, timeoutMs) => {
+  if (!runtimeCanInstall()) return Promise.resolve({ code: 127, output: "not running on bun" })
+  return runNpm(args, cwd, timeoutMs, {
+    command: process.execPath,
+    env: { ...process.env, BUN_BE_BUN: "1" },
+  })
+}
+
 /** @internal — exported only for focused lifecycle and queue unit tests. */
 export const _testing = {
+  runRuntimeInstall,
   killTree,
   runNpm,
   runTaskkill,
@@ -1142,6 +1165,19 @@ function removeInstalledPackages(dir: string, packages: readonly string[]): void
  */
 export function npmInstallArgs(packages: readonly string[]): string[] {
   return ["install", "--save", "--no-audit", "--no-fund", "--loglevel=error", ...packages]
+}
+
+/**
+ * Arguments for installing with Bun. Bun runs a package's install script only when it is trusted; npm runs them
+ * all, and duckdb fetches its native binary in one.
+ */
+export function runtimeInstallArgs(packages: readonly string[]): string[] {
+  return ["add", "--trust", ...packages]
+}
+
+/** Whether this process can install packages itself: the compiled CLI is a Bun executable. */
+export function runtimeCanInstall(): boolean {
+  return Boolean(process.versions.bun)
 }
 
 /**
@@ -1668,16 +1704,23 @@ async function performInstall(
   // forces *fetching*, not overwriting an already-satisfied dependency.
   if (options.force) removeInstalledPackages(dir, packages)
 
-  const npm = options.runNpm ?? runNpm
-  const { code, output } = await npm(npmInstallArgs(packages), dir, options.timeoutMs ?? 180_000)
+  const bun = options.installer === "bun"
+  const run = bun ? (options.runRuntime ?? runRuntimeInstall) : (options.runNpm ?? runNpm)
+  const { code, output } = await run(
+    bun ? runtimeInstallArgs(packages) : npmInstallArgs(packages),
+    dir,
+    options.timeoutMs ?? 180_000,
+  )
 
-  if (code === 127) {
+  // npm passes on a lifecycle script's own 127, with a report that names the code; a shell that finds no npm writes none.
+  if (!bun && code === 127 && !/\bcode\b\W+127\b/.test(stripVTControlCharacters(output))) {
     return {
       driver,
       packages,
       dir,
       installed: false,
       alreadyPresent: false,
+      npmMissing: true,
       error:
         `npm is not available on PATH, so ${DRIVER_LABELS[driver]} cannot be installed automatically. ` +
         `Install Node.js, then run: npm install --prefix ${shellQuote(dir)} ${packages.join(" ")}`,
@@ -1691,7 +1734,7 @@ async function performInstall(
       dir,
       installed: false,
       alreadyPresent: false,
-      error: `npm install failed (exit ${code}) for ${packages.join(", ")}: ${output || "no output"}`,
+      error: `${bun ? "bun add" : "npm install"} failed (exit ${code}) for ${packages.join(", ")}: ${output || "no output"}`,
     }
   }
 
@@ -1705,7 +1748,7 @@ async function performInstall(
       dir,
       installed: false,
       alreadyPresent: false,
-      error: `npm reported success but ${packages.join(", ")} is still not resolvable from ${dir}.`,
+      error: `${bun ? "bun" : "npm"} reported success but ${packages.join(", ")} is still not resolvable from ${dir}.`,
     }
   }
 

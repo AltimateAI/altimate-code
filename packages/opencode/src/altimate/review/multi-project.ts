@@ -744,6 +744,8 @@ function mergeAi(runs: ProjectRun[]): VerdictEnvelope["ai"] {
     input,
     unsent: unsent.length ? unsent : undefined,
     notSent: notSent.length ? notSent : undefined,
+    // Any project's finder hitting its per-call cap, not only the base lane's.
+    capped: ais.some((a) => a.capped === true) || undefined,
     foreignDropped: foreignDropped || undefined,
     notSentReasons: notSentReasons.length ? notSentReasons : undefined,
     truncated: truncated.length ? truncated : undefined,
