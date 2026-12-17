@@ -351,24 +351,74 @@ export function signInProvider(signIn: McpSignIn): McpOAuthProvider {
   return new McpOAuthProvider(signIn.server, signIn.serverUrl, signIn.oauth, { onRedirect: () => {} }, signIn.auth)
 }
 
+/** How long one call to Dippr may take, sign-in refresh included, before `apps` gives up. */
+export const TIMEOUT_MS = 30_000
+
+class NoAnswer extends Error {}
+
+function noAnswer(url: URL, source: string, timeoutMs: number): NoAnswer {
+  const seconds = Math.round(timeoutMs / 1000)
+  return new NoAnswer(
+    `Dippr at ${url.origin} (${source}) did not answer within ${seconds} ${seconds === 1 ? "second" : "seconds"}. ` +
+      "Check your network and the MCP URL, then try again; behind a proxy, check that it forwards to Dippr.",
+  )
+}
+
+/** A fetch whose every request, MCP and OAuth alike, is cancelled when `signal` aborts. */
+function cancellable(signal: AbortSignal): typeof fetch {
+  return ((input: Parameters<typeof fetch>[0], init?: RequestInit) =>
+    fetch(input, { ...init, signal: init?.signal ? AbortSignal.any([init.signal, signal]) : signal })) as typeof fetch
+}
+
+/** Runs `work` with a deadline. On expiry it aborts every request the client has open, whether or
+ * not the SDK put its own timer on it (the `initialized` notification has none), and rejects. */
+async function within<T>(abort: AbortController, timeoutMs: number, work: () => Promise<T>, expired: () => Error): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      abort.abort()
+      reject(expired())
+    }, timeoutMs)
+  })
+  try {
+    return await Promise.race([work(), deadline])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 export class AppsClient {
   private constructor(
     private readonly client: Client,
     private readonly mcpUrl: URL,
+    private readonly source: string,
+    private readonly timeoutMs: number,
+    private readonly abort: AbortController,
   ) {}
 
-  static async open(cfg: DipprConfig): Promise<AppsClient> {
+  static async open(cfg: DipprConfig, options: { timeoutMs?: number } = {}): Promise<AppsClient> {
+    const timeoutMs = options.timeoutMs ?? TIMEOUT_MS
     const url = parseMcpUrl(cfg.mcpUrl, cfg.source)
     if (url.protocol !== "https:" && !isLoopbackHttp(url))
       throw new Error(`The Dippr MCP URL (${cfg.source}) must be https: ${url.origin}`)
     const headers: Record<string, string> = { "x-altimate-client": `altimate-code/${InstallationVersion}` }
     if (!cfg.signIn) headers.Authorization = `Bearer ${cfg.apiKey}`
     const authProvider = cfg.signIn ? signInProvider(cfg.signIn) : undefined
-    const transport = new StreamableHTTPClientTransport(url, { authProvider, requestInit: { headers } })
+    const abort = new AbortController()
+    const transport = new StreamableHTTPClientTransport(url, {
+      authProvider,
+      requestInit: { headers },
+      fetch: cancellable(abort.signal),
+    })
     const client = new Client({ name: "altimate-code-apps", version: InstallationVersion })
     try {
-      await client.connect(transport)
+      // The deadline covers the whole handshake, sign-in refresh and `initialized` notification included.
+      await within(abort, timeoutMs, () => client.connect(transport), () => noAnswer(url, cfg.source, timeoutMs))
     } catch (e) {
+      if (e instanceof NoAnswer) {
+        await client.close().catch(() => undefined)
+        throw e
+      }
       if (cfg.signIn && e instanceof UnauthorizedError)
         throw new Error(
           `Your Dippr sign-in has expired. Run \`altimate-code mcp auth ${cfg.signIn.server}\` to sign in again.`,
@@ -396,15 +446,25 @@ export class AppsClient {
         { cause: e },
       )
     }
-    return new AppsClient(client, url)
+    return new AppsClient(client, url, cfg.source, timeoutMs, abort)
   }
 
   async close() {
+    this.abort.abort()
     await this.client.close().catch(() => undefined)
   }
 
   private async call(name: string, args: Record<string, unknown>): Promise<unknown> {
-    const result = await this.client.callTool({ name, arguments: args })
+    const result = await within(
+      this.abort,
+      this.timeoutMs,
+      () => this.client.callTool({ name, arguments: args }),
+      () => noAnswer(this.mcpUrl, this.source, this.timeoutMs),
+    ).catch(async (e) => {
+      // A timed-out client has had its requests aborted; close it so nothing is left running.
+      if (e instanceof NoAnswer) await this.close()
+      throw e
+    })
     const body = payload(result)
     if (result.isError) throw refusalOf(body)
     return body

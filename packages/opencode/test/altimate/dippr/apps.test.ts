@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test"
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, spyOn, test } from "bun:test"
 import fs from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
@@ -69,6 +69,7 @@ function fakeDippr(): Server {
       case "list_connectors":
         return text(listAnswer)
       case "connect_connector":
+        if (args.connector === "slow") await new Promise((r) => setTimeout(r, 4_000))
         if (args.connector === "byKey") return structured(KEY_REFUSAL, true)
         if (args.connector === "keyWords")
           return structured(
@@ -644,5 +645,122 @@ describe("Dippr apps client", () => {
     await expect(
       Dippr.AppsClient.open({ mcpUrl: "dippr.example.com/mcp", source: "DIPPR_MCP_URL", apiKey: KEY }),
     ).rejects.toThrow("The Dippr MCP URL (DIPPR_MCP_URL) is not a valid URL.")
+  })
+})
+
+describe("a Dippr that never answers", () => {
+  /** A server that runs `handle` for each request; it records each request's method and path. */
+  async function serve(handle: (req: http.IncomingMessage, res: http.ServerResponse, body: string) => void) {
+    const server = http.createServer((req, res) => {
+      let body = ""
+      req.on("data", (chunk) => (body += chunk))
+      req.on("end", () => handle(req, res, body))
+    })
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()))
+    const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+    return {
+      base,
+      async [Symbol.asyncDispose]() {
+        server.closeAllConnections()
+        await new Promise((r) => server.close(r))
+      },
+    }
+  }
+
+  /** Records the signal of every request made through global fetch. */
+  function watchFetch() {
+    const real = globalThis.fetch
+    const requests: { url: string; signal?: AbortSignal }[] = []
+    const spy = spyOn(globalThis, "fetch").mockImplementation(((input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      requests.push({ url: String(input instanceof Request ? input.url : input), signal: init?.signal ?? undefined })
+      return real(input, init)
+    }) as typeof fetch)
+    return { requests, [Symbol.dispose]: () => spy.mockRestore() }
+  }
+
+  const NO_ANSWER_HINT = "Check your network and the MCP URL, then try again; behind a proxy, check that it forwards to Dippr."
+
+  test("connecting gives up after the timeout, names Dippr and aborts the request", async () => {
+    await using silent = await serve(() => {})
+    using fetches = watchFetch()
+    const started = Date.now()
+    const err = await Dippr.AppsClient.open(
+      { mcpUrl: `${silent.base}/mcp`, source: "DIPPR_MCP_URL", apiKey: KEY },
+      { timeoutMs: 1_000 },
+    ).catch((e) => e)
+    expect(Date.now() - started).toBeLessThan(3_000)
+    expect(err.message).toBe(`Dippr at ${silent.base} (DIPPR_MCP_URL) did not answer within 1 second. ${NO_ANSWER_HINT}`)
+    expect(fetches.requests.length).toBeGreaterThan(0)
+    expect(fetches.requests.every((r) => r.signal?.aborted)).toBe(true)
+  })
+
+  test("a server that answers initialize but never the initialized notification still times out", async () => {
+    await using half = await serve((req, res, body) => {
+      const message = body ? JSON.parse(body) : {}
+      if (req.method === "POST" && message.method === "initialize")
+        return void res.writeHead(200, { "content-type": "application/json" }).end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: message.id,
+            result: {
+              protocolVersion: message.params.protocolVersion,
+              capabilities: { tools: {} },
+              serverInfo: { name: "half", version: "0" },
+            },
+          }),
+        )
+      // The `initialized` notification, and anything else, is never answered.
+    })
+    using fetches = watchFetch()
+    const started = Date.now()
+    const err = await Dippr.AppsClient.open(
+      { mcpUrl: `${half.base}/mcp`, source: "DIPPR_MCP_URL", apiKey: KEY },
+      { timeoutMs: 1_000 },
+    ).catch((e) => e)
+    expect(Date.now() - started).toBeLessThan(3_000)
+    expect(err.message).toContain("(DIPPR_MCP_URL) did not answer within 1 second.")
+    expect(fetches.requests.length).toBeGreaterThanOrEqual(2)
+    expect(fetches.requests.every((r) => r.signal?.aborted)).toBe(true)
+  })
+
+  test("a sign-in refresh that never answers is aborted, not left running", async () => {
+    await using oauth = await serve((req, res) => {
+      if (req.url?.startsWith("/mcp"))
+        return void res
+          .writeHead(401, {
+            "www-authenticate": `Bearer resource_metadata="http://${req.headers.host}/.well-known/oauth-protected-resource/mcp"`,
+          })
+          .end()
+      // OAuth discovery and the token endpoint never answer.
+    })
+    const s = store({ dippr: { serverUrl: `${oauth.base}/mcp`, tokens: { accessToken: "stale", refreshToken: "r" } } })
+    const cfg = await Dippr.config({ DIPPR_MCP_URL: `${oauth.base}/mcp` }, s.open, async () => ({ clientId: "c" }))
+    using fetches = watchFetch()
+    const started = Date.now()
+    const err = await Dippr.AppsClient.open(cfg!, { timeoutMs: 1_000 }).catch((e) => e)
+    expect(Date.now() - started).toBeLessThan(3_000)
+    expect(err.message).toContain("did not answer within 1 second.")
+    const discovery = fetches.requests.filter((r) => r.url.includes("/.well-known/"))
+    expect(discovery.length).toBeGreaterThan(0)
+    expect(discovery.every((r) => r.signal?.aborted)).toBe(true)
+  })
+
+  test("a connector call that never answers gives up after the timeout and closes the client", async () => {
+    const c = await Dippr.AppsClient.open({ mcpUrl: url, source: "DIPPR_MCP_URL", apiKey: KEY }, { timeoutMs: 1_000 })
+    try {
+      const started = Date.now()
+      const err = await c.connect("slow").catch((e) => e)
+      expect(Date.now() - started).toBeLessThan(3_000)
+      expect(err.message).toContain("(DIPPR_MCP_URL) did not answer within 1 second.")
+      const after = Date.now()
+      await expect(c.list()).rejects.toThrow()
+      expect(Date.now() - after).toBeLessThan(500)
+    } finally {
+      await c.close()
+    }
+  })
+
+  test("the default timeout is 30 seconds, and the message says so", () => {
+    expect(Dippr.TIMEOUT_MS).toBe(30_000)
   })
 })

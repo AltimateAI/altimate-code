@@ -10,10 +10,10 @@ for (const value of ["yes", "tru", "unexpected-secret", "1", " TRUE ", "0", "fal
     const [code, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()])
     expect(code, stderr).toBe(0)
     expect(stdout.trim()).toBe(String(["1", "true"].includes(value.trim().toLowerCase())))
-    const invalid = ["yes", "tru", "unexpected-secret"].includes(value)
+    const invalid = ["yes", "tru", "unexpected-secret", "", "   "].includes(value)
     expect(stderr.split("Unrecognized ALTIMATE_CODE_HOSTED").length - 1).toBe(invalid ? 1 : 0)
     if (invalid) {
-      expect(stderr).toContain("hosted protections are disabled")
+      expect(stderr).toContain("Servers refuse to start with it; other commands run without the hosted profile.")
       expect(stderr).not.toContain("unexpected-secret")
     }
   })
