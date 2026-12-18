@@ -103,6 +103,15 @@ describe("resolveTableSources", () => {
     expect(mysql.targetCtePrefix).toContain("`db`.`orders`")
   })
 
+  test("dialect-aware quoting: bigquery and databricks use backticks, not string-literal double quotes", () => {
+    const bigquery = resolveTableSources("proj.analytics.orders", "SELECT 1 AS id", "bigquery", "bigquery")
+    expect(bigquery.sourceCtePrefix).toContain("SELECT * FROM `proj`.`analytics`.`orders`")
+    expect(bigquery.sourceCtePrefix).not.toContain('"orders"')
+
+    const databricks = resolveTableSources("SELECT 1 AS id", "main.sales.orders", "databricks", "databricks")
+    expect(databricks.targetCtePrefix).toContain("SELECT * FROM `main`.`sales`.`orders`")
+  })
+
   test("query detection requires both keyword AND whitespace", () => {
     // A table literally named "select" should NOT be treated as a query
     const r = resolveTableSources("select", "with")
