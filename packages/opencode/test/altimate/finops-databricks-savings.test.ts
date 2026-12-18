@@ -827,12 +827,22 @@ describe("databricks savings handler over a stubbed connection", () => {
     expect(calls.map((one) => one.sql)).toEqual([DATABRICKS_WAREHOUSE_FACTS_SQL, DATABRICKS_CLUSTER_FACTS_SQL])
   })
 
-  test("a query that fills the row limit is named, and the tool says so", async () => {
-    const spy = connect((sql) => (sql === DATABRICKS_WAREHOUSE_FACTS_SQL ? table(WAREHOUSE_ROW) : sql === DATABRICKS_JOB_FACTS_SQL ? table(JOB_ROW, true) : table({ cluster_id: "c1" })))
-    const result = await databricksSavings({ warehouse: "dbx", now_ms: Date.parse("2026-11-18T10:00:00Z") }, rules)
+  test("a job query that fills the row limit is not run through the rules, and the check is named as skipped", async () => {
+    connect((sql) => (sql === DATABRICKS_WAREHOUSE_FACTS_SQL ? table(WAREHOUSE_ROW) : sql === DATABRICKS_JOB_FACTS_SQL ? table(JOB_ROW, true) : table({ cluster_id: "c1" })))
+    const seen: any[] = []
+    const result = await databricksSavings({ warehouse: "dbx", now_ms: Date.parse("2026-11-18T10:00:00Z") }, (input) => (seen.push(JSON.parse(input)), rules(input)))
     expect(calls.every((one) => one.limit === 10_000)).toBe(true)
-    expect(result.limited).toEqual(["job task rows"])
-    expect(formatSavings(result)).toContain("Only the first 10,000 job task rows were read; any beyond them were not checked.")
+    expect(seen[0].jobs).toEqual([])
+    expect(result.limited).toEqual([])
+    expect(result.skipped?.map((one) => one.check)).toEqual(["Job Running on All-Purpose Compute"])
+    expect(result.skipped?.[0]?.reason).toContain("10,000-row limit of job task rows")
+  })
+
+  test("a cut cluster list is still read and named", async () => {
+    connect((sql) => (sql === DATABRICKS_WAREHOUSE_FACTS_SQL ? table(WAREHOUSE_ROW) : sql === DATABRICKS_CLUSTER_FACTS_SQL ? table({ cluster_id: "c1" }, true) : { columns: [], rows: [], truncated: false }))
+    const result = await databricksSavings({ warehouse: "dbx", now_ms: Date.parse("2026-11-18T10:00:00Z") }, rules)
+    expect(result.limited).toEqual(["all-purpose clusters"])
+    expect(formatSavings(result)).toContain("Only the first 10,000 all-purpose clusters were read; any beyond them were not checked.")
   })
 
   test("when core refuses the cluster or job facts, the warehouse findings still report and those checks are named", async () => {

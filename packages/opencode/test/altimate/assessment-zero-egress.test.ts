@@ -77,10 +77,13 @@ afterAll(async () => {
   await Promise.all(scratch.map((dir) => rm(dir, { recursive: true, force: true })))
 })
 
+// The Snowflake driver gives up connecting after this long; a child killed sooner returns no output to parse.
+const SNOWFLAKE_CONNECT_BOUND_MS = 120_000
+
 type Run = { code: number; stdout: string; hosts: string[]; home: string }
 
 /** Runs the packaged CLI in a fresh home that already holds a machine id (so an opt-out event could be sent). */
-async function run(args: string[], env: Record<string, string>, setup?: (home: string, project: string) => Promise<void>): Promise<Run> {
+async function run(args: string[], env: Record<string, string>, setup?: (home: string, project: string) => Promise<void>, timeout = 90_000): Promise<Run> {
   const home = await mkdtemp(path.join(tmpdir(), "assessment-egress-"))
   scratch.push(home)
   const project = path.join(home, "project")
@@ -95,7 +98,7 @@ async function run(args: string[], env: Record<string, string>, setup?: (home: s
     stdout: "pipe",
     stderr: "pipe",
     stdin: "ignore",
-    timeout: 90_000,
+    timeout,
     env: {
       ...base,
       HOME: home,
@@ -153,7 +156,7 @@ describe("assessment mode on the packaged CLI", () => {
         path.join(project, ".altimate-code", "connections.json"),
         JSON.stringify({ sf: { type: "snowflake", account, user: "u", password: "unused", warehouse: "W" } }),
       )
-    })
+    }, SNOWFLAKE_CONNECT_BOUND_MS + 30_000)
     expect(unreachable.hosts.filter((host) => !host.includes(account))).toEqual([])
     expect(JSON.parse(unreachable.stdout).output).not.toContain("none are set up")
   }, 360_000)

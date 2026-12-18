@@ -738,13 +738,22 @@ export async function databricksSavings(
       }
     }
     const clusters = await optional("Idle Cluster Detection", "all-purpose clusters", DATABRICKS_CLUSTER_FACTS_SQL)
-    const jobs = await optional("Job Running on All-Purpose Compute", "jobs", DATABRICKS_JOB_FACTS_SQL, "job task rows")
-    const submitted = await optional(
-      SUBMITTED_CHECK,
-      "submitted runs",
-      DATABRICKS_SUBMIT_RUN_FACTS_SQL,
-      "submitted workload rows",
-    )
+    // Every job and submitted-run row repeats its host cluster's whole bill, and core splits that bill across
+    // the rows it is given. A cut list leaves peers out, so the rest would each take too much of it: a check
+    // that fills the row limit is not run.
+    const sharedBilling = async (check: string, what: string, sql: string, rows: string) => {
+      const found = await optional(check, what, sql, rows)
+      const cut = limited.indexOf(rows)
+      if (cut === -1) return found
+      limited.splice(cut, 1)
+      skipped.push({
+        check,
+        reason: `more than the ${ROW_LIMIT.toLocaleString("en-US")}-row limit of ${rows}, and a partial list would overstate each one's share of its cluster's bill`,
+      })
+      return []
+    }
+    const jobs = await sharedBilling("Job Running on All-Purpose Compute", "jobs", DATABRICKS_JOB_FACTS_SQL, "job task rows")
+    const submitted = await sharedBilling(SUBMITTED_CHECK, "submitted runs", DATABRICKS_SUBMIT_RUN_FACTS_SQL, "submitted workload rows")
     const jobFacts = jobs.map(toJobFacts)
     const input = {
       lookback_days: LOOKBACK_DAYS,
