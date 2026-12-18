@@ -76,6 +76,18 @@ describe("the partial manifest note", () => {
     expect(partialManifestNote(adapter, ROOT)).not.toHaveProperty("omitted_errors")
   })
 
+  test("cuts a long message, leaving valid Unicode", () => {
+    const adapter = {}
+    const message = (text: string) => {
+      recordPartialManifest(adapter, parsed({ filePath: "/p/models/a.sql", message: text }))
+      return partialManifestNote(adapter, ROOT)?.errors[0]?.message
+    }
+    expect(message("x".repeat(500))).toBe("x".repeat(500))
+    expect(message("x".repeat(501))).toBe(`${"x".repeat(500)}…`)
+    // The cut falls between the two halves of the emoji: neither is kept.
+    expect(message(`${"x".repeat(499)}😀 and more`)).toBe(`${"x".repeat(499)}…`)
+  })
+
   test("goes once a later parse has no errors", () => {
     const adapter = {}
     recordPartialManifest(adapter, parsed({ filePath: "/p/models/customers.sql", message: MISSING_REF }))

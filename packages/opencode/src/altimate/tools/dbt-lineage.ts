@@ -7,7 +7,7 @@ import type { DbtLineageResult } from "../native/types"
 import { loadRawManifest } from "../native/dbt/helpers"
 import { lineageGraph } from "../native/dbt/graph"
 import { projectRoot } from "../native/connections/registry"
-import type { dbtPartialManifestNote } from "../native/connections/register"
+import { isReadOnlyCall, withPartialNote } from "./partial-manifest-note"
 
 /** The structured result of dbt-integration's `getModelLineage` (version 1), relayed as is. */
 export type ModelLineage = {
@@ -39,7 +39,7 @@ export type ModelLineage = {
 
 export const DbtLineageTool = Tool.define("dbt_lineage", {
   description:
-    "Column-level lineage for a dbt model: its upstream models, seeds and sources, its downstream models, their columns, and the column edges between them. Pass `column` to trace one column. Where writes are allowed, uses the project's dbt integration (compiles on demand, no `dbt compile` needed; up to 3 hops each way) and returns the result as structured content; a read-only call, or one without the integration, reads the compiled SQL in the manifest and traces the model's own SQL. While the dbt integration is running and its last parse had errors, the answer starts with a note naming the files that failed to parse: dbt Fusion leaves them out of the manifest, so the graph is missing parts.",
+    "Column-level lineage for a dbt model: its upstream models, seeds and sources, its downstream models, their columns, and the column edges between them. Pass `column` to trace one column. Where writes are allowed, uses the project's dbt integration (compiles on demand, no `dbt compile` needed; up to 3 hops each way) and returns the result as structured content; a read-only call, or one without the integration, reads the compiled SQL in the manifest and traces the model's own SQL. While the dbt integration is running and its last parse had errors, an answer from it or from the manifest that parse wrote starts with a note naming the files that failed to parse: dbt Fusion leaves them out of the manifest, so the graph is missing parts. A read-only or plan-mode call carries no such note.",
   parameters: z.object({
     model: z
       .string()
@@ -58,9 +58,7 @@ export const DbtLineageTool = Tool.define("dbt_lineage", {
       .describe("Also return the model's graph from the manifest (everything upstream and downstream, up to 500 nodes each side; the exposures and tests are those of the model and its downstream, upstream tests are not included; graph.upTruncated / graph.truncated are set when a side is cut) in the metadata; for lineage viewers. Over MCP the graph is left out of the structured result: read it with `altimate tool run dbt_lineage --json`"),
   }),
   async execute(args, ctx) {
-    // A call without write permission (MCP, `tool run`) and a plan-mode call are read-only. A subagent
-    // started from plan mode runs under its own agent's permissions.
-    const readOnly = ctx.extra?.forceReadOnly === true || ctx.agent === "plan"
+    const readOnly = isReadOnlyCall(ctx)
     // Read once per call, and only when needed: it reads the dbt config.
     let project: ReturnType<typeof sessionProject> | undefined
     const session = () => (project ??= sessionProject())
@@ -76,93 +74,68 @@ export const DbtLineageTool = Tool.define("dbt_lineage", {
       const what = result.focus.column ? `${result.focus.name}.${result.focus.column}` : result.focus.name
       // A lineage viewer also wants the manifest's graph: exposures and tests sit there, not here.
       const graph = args.include_graph ? manifestGraph(args.manifest_path ?? (await defaultManifestPath(session)), result.focus.uniqueId) : undefined
-      const partial = await partialManifest(readOnly)
-      // A call cancelled while the answer was put together doesn't answer.
-      ctx.abort.throwIfAborted()
-      return {
+      const answer = await withPartialNote(ctx, undefined, {
         title: `dbt Lineage: ${what} [${result.confidence}]`,
         metadata: {
           model_name: result.focus.name,
           model_unique_id: result.focus.uniqueId,
           confidence: result.confidence,
-          ...(partial && { partial_manifest: partial }),
           structuredContent: result,
           ...(graph?.graph && { graph: graph.graph }),
           ...(graph?.error && { graph_error: graph.error }),
         },
-        output: withPartialNote(partial, formatModelLineage(result)),
-      }
+        output: formatModelLineage(result),
+      })
+      // A call cancelled while the answer was put together doesn't answer.
+      ctx.abort.throwIfAborted()
+      return answer
     }
     const notUsed = viaAdapter.reason ? `dbt integration not used: ${viaAdapter.reason}` : undefined
     const manifestPath = args.manifest_path ?? (await defaultManifestPath(session))
     ctx.abort.throwIfAborted()
-    // The manifest read here is the one the running adapter's last parse wrote only when it lies in that
-    // adapter's project.
-    const partial = await partialManifest(readOnly, manifestPath)
+    const answer = await (async () => {
+      try {
+        const result = await Dispatcher.call("dbt.lineage", {
+          manifest_path: manifestPath,
+          model: args.model,
+          dialect: args.dialect,
+          include_graph: args.include_graph,
+        })
+        if (notUsed) result.confidence_factors.push(notUsed)
+        if (args.column) {
+          result.confidence_factors.push(`tracing ${args.column} needs the dbt integration; this is the whole model's lineage`)
+        }
+        const lineage = result.raw_lineage as { column_dict?: Record<string, unknown>; column_lineage?: unknown[] }
+        return withPartialNote(ctx, manifestPath, {
+          title: `dbt Lineage: ${result.model_name} [${result.confidence}]`,
+          // The same lineage as the text, as data: callers (the MCP server's structured result, the
+          // Claude Code plugin's lineage pane) read it here instead of parsing the text.
+          metadata: {
+            model_name: result.model_name,
+            model_unique_id: result.model_unique_id ?? null,
+            confidence: result.confidence,
+            confidence_factors: result.confidence_factors,
+            upstream: result.upstream ?? [],
+            columns: lineage?.column_dict ?? {},
+            edges: Array.isArray(lineage?.column_lineage) ? lineage.column_lineage : [],
+            ...(result.graph && { graph: result.graph }),
+          },
+          output: formatDbtLineage(result),
+        })
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e)
+        return withPartialNote(ctx, manifestPath, {
+          title: "dbt Lineage: ERROR",
+          metadata: { model_name: args.model, confidence: "unknown", error: msg },
+          output: `Failed: ${msg}${notUsed ? `\n(${notUsed})` : ""}`,
+        })
+      }
+    })()
+    // A call cancelled while the note was read doesn't answer.
     ctx.abort.throwIfAborted()
-    try {
-      const result = await Dispatcher.call("dbt.lineage", {
-        manifest_path: manifestPath,
-        model: args.model,
-        dialect: args.dialect,
-        include_graph: args.include_graph,
-      })
-      if (notUsed) result.confidence_factors.push(notUsed)
-      if (args.column) {
-        result.confidence_factors.push(`tracing ${args.column} needs the dbt integration; this is the whole model's lineage`)
-      }
-      const lineage = result.raw_lineage as { column_dict?: Record<string, unknown>; column_lineage?: unknown[] }
-      return {
-        title: `dbt Lineage: ${result.model_name} [${result.confidence}]`,
-        // The same lineage as the text, as data: callers (the MCP server's structured result, the
-        // Claude Code plugin's lineage pane) read it here instead of parsing the text.
-        metadata: {
-          model_name: result.model_name,
-          model_unique_id: result.model_unique_id ?? null,
-          confidence: result.confidence,
-          ...(partial && { partial_manifest: partial }),
-          confidence_factors: result.confidence_factors,
-          upstream: result.upstream ?? [],
-          columns: lineage?.column_dict ?? {},
-          edges: Array.isArray(lineage?.column_lineage) ? lineage.column_lineage : [],
-          ...(result.graph && { graph: result.graph }),
-        },
-        output: withPartialNote(partial, formatDbtLineage(result)),
-      }
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e)
-      return {
-        title: "dbt Lineage: ERROR",
-        metadata: { model_name: args.model, confidence: "unknown", ...(partial && { partial_manifest: partial }), error: msg },
-        output: withPartialNote(partial, `Failed: ${msg}${notUsed ? `\n(${notUsed})` : ""}`),
-      }
-    }
+    return answer
   },
 })
-
-type PartialManifestNote = NonNullable<Awaited<ReturnType<typeof dbtPartialManifestNote>>>
-
-/**
- * The running dbt adapter's note when its last parse had errors, so the manifest dbt wrote is missing
- * what failed to parse. It answers for the adapter's own lineage, and for a manifest that exists in the
- * adapter's project. A read-only call never asks: it never uses the adapter.
- */
-async function partialManifest(readOnly: boolean, manifest?: string): Promise<PartialManifestNote | undefined> {
-  if (readOnly) return undefined
-  const { dbtPartialManifestNote } = await import("../native/connections/register")
-  const note = await dbtPartialManifestNote()
-  if (!note || manifest === undefined) return note
-  return fs.existsSync(manifest) && !(await manifestOutsideAdapterProject(manifest)) ? note : undefined
-}
-
-/** The answer led by the partial manifest's note: a long answer can be cut off on its way to the reader. */
-function withPartialNote(note: PartialManifestNote | undefined, text: string): string {
-  if (!note) return text
-  const errors = note.errors.map((e) => `  ${e.file_path}: ${e.message.split("\n").join("\n    ")}`)
-  const more = note.omitted_errors ?? 0
-  if (more > 0) errors.push(`  … ${more} more error${more === 1 ? "" : "s"}`)
-  return [note.message, ...errors, "", text].join("\n")
-}
 
 /**
  * Why a named manifest is not the adapter's project's, or undefined when it is: it must lie in that
