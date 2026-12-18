@@ -19,7 +19,7 @@ We collect the following categories of events:
 | `tool_call` | A tool is invoked (tool name, category, and whether it succeeded, failed or was skipped because a required precondition was not met — no arguments or output) |
 | `native_call` | A native engine call completes (method name and duration — no arguments) |
 | `command` | A CLI command is executed (command name only) |
-| `error` | An unhandled error occurs (error type and truncated message, but no stack traces) |
+| `error` | An unhandled error occurs (error type and truncated message, but no stack traces). `context` says where; `cli_fatal` is an uncaught error that ended a CLI command (see [Notes on `cli_fatal`](#notes-on-cli_fatal)). |
 | `auth_login` | Authentication succeeds or fails (provider and method, but no credentials) |
 | `auth_logout` | A user logs out (provider only) |
 | `mcp_server_status` | An MCP server connects, disconnects, or errors (server name and transport) |
@@ -133,6 +133,15 @@ Other rows gain workspace fields in a linked project:
   by category rather than by individual rule.
 - Reviews run through the `dbt_pr_review` tool also emit the standard `tool_call` event. They are
   the same review; count `review_run` rather than both.
+
+### Notes on `cli_fatal`
+
+An `error` event with `context: "cli_fatal"` is sent when an uncaught error ends a CLI command.
+
+- `error_message` is the error's first line in the same fixed vocabulary as `error_fingerprint`: every other word becomes `<x>`. `error_hash` is a hash of that template, so errors of the same shape group together.
+- It also carries `error_class` (the classified error kind) and `command` (the top-level command name, from a fixed list).
+- It is not sent for a usage error (an unknown option or a missing argument), a cancel, an exit code of 0 or 130, or while the opt-out can't be checked: a config file that can't be read, or an org sign-in whose remote config the CLI doesn't fetch at that point. Either may hold the opt-out.
+- It is a lower bound: a command that prints its own error and exits is not counted.
 
 ### A note on the derived activation events
 

@@ -141,11 +141,20 @@ export function FormatError(input: unknown): string | undefined {
   }
 
   // UICancelledError: user cancelled an interactive CLI prompt
-  if (isTaggedError(input, "UICancelledError") || NamedError.hasName(input, "UICancelledError")) {
+  // altimate_change start — one cancel predicate, shared with the cli_fatal telemetry event
+  if (isCancelledError(input)) {
     return ""
   }
+  // altimate_change end
   return undefined
 }
+
+// altimate_change start — a cancelled interactive prompt, which FormatError prints as nothing.
+// Exported so the cli_fatal telemetry event excludes exactly what the formatter treats as a cancel.
+export function isCancelledError(input: unknown): boolean {
+  return isTaggedError(input, "UICancelledError") || NamedError.hasName(input, "UICancelledError")
+}
+// altimate_change end
 
 export function FormatUnknownError(input: unknown): string {
   return errorFormat(input)
