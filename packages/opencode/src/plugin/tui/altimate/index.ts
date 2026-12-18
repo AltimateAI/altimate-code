@@ -19,6 +19,7 @@ import WorkspaceSidebar from "./workspace-sidebar"
 import LearnNudge from "./learn-nudge"
 import WorkspaceWelcome from "./workspace-welcome"
 import Rules from "./rules"
+import DipprNotice from "./dippr-notice"
 
 // Feature plugins are registered here as they are ported from the pre-merge sources on `main`
 // (see the ADR re-home plan). Each lives in its own file under this directory and default-exports
@@ -32,10 +33,13 @@ export function altimateTuiPlugins(_flags: Pick<RuntimeFlags.Info, "experimental
   const base = [ProviderCredentials, PromptEnhance, SkillOps, TraceViewer, LearnNudge]
   // Workspace TUI plugin and right-pane sidebar tile are left out entirely under
   // ALTIMATE_DISABLE_WORKSPACE, so the post-scan dialog, the
-  // altimate.workspace.link palette command and the sidebar's 30s poll are gone.
+  // altimate.workspace.link palette command and the sidebar's 30s poll are gone, as is the Dippr notice
+  // with its two tenant lookups per session.
   // The boot-box welcome section (./workspace-welcome) is back: 0.12.6 took it out because every keybinding
   // stopped working once its lines arrived, which came from its view rendering nothing on first mount (see
   // `WelcomeBlock` there).
-  return Flag.ALTIMATE_DISABLE_WORKSPACE ? base : [...base, Workspace, WorkspaceSidebar, WorkspaceWelcome, Rules]
+  return Flag.ALTIMATE_DISABLE_WORKSPACE
+    ? base
+    : [...base, Workspace, WorkspaceSidebar, WorkspaceWelcome, Rules, DipprNotice]
 }
 // altimate_change end

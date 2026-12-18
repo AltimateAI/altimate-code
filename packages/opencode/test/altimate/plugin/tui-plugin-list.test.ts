@@ -20,10 +20,13 @@ describe("altimate TUI plugins", () => {
     expect(ids()).toContain("altimate:workspace")
     expect(ids()).toContain("altimate:sidebar-workspace")
     expect(ids()).toContain("altimate:welcome-workspace")
+    expect(ids()).toContain("altimate:dippr-notice")
   })
 
   test("the kill switch leaves every workspace plugin out", () => {
     process.env.ALTIMATE_DISABLE_WORKSPACE = "1"
     expect(ids().filter((id) => id.includes("workspace"))).toEqual([])
+    // The Dippr notice looks up the tenant through the workspace API, so the switch removes it too.
+    expect(ids()).not.toContain("altimate:dippr-notice")
   })
 })
