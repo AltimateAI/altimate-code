@@ -130,6 +130,7 @@ import { AI_PYTHON_KIND, isAiPythonFile } from "./ai-python-files"
 import { type Convention, type ConventionRecord, conventionTexts, isConventionFile } from "./conventions"
 import type { ColumnReach } from "../native/dbt/column-reach"
 import { plainColumnName } from "../native/dbt/manifest"
+import { foldIdentifierCase } from "../native/schema-resolver"
 
 const AI_SUPPORTING_KINDS = new Set(["macro", "test", "snapshot", "schema_yml", "source_yml", "seed", "project_config"])
 
@@ -1135,8 +1136,9 @@ export function rawOutputColumns(sql: string): Set<string> | undefined {
       GLUE.test(text[at - 1] ?? "") || GLUE.test(text[at + m.length] ?? "") ? JINJA_PLACEHOLDER : ` ${JINJA_PLACEHOLDER} `,
     )
     .split(/(\{%[\s\S]*?%\})/)
-  // `plain`: tags blanked. `flat`: same offsets, string literals and SQL
-  // comments blanked too and each tag marked, for the structural scan.
+  // `plain`: tags blanked. `flat`: same offsets, string literals, quoted
+  // identifiers (`"from"`) and SQL comments blanked too and each tag marked,
+  // for the structural scan.
   let plain = ""
   let flat = ""
   let blocks = 0
@@ -1150,7 +1152,9 @@ export function rawOutputColumns(sql: string): Set<string> | undefined {
       flat += TAG_MARK + blank.slice(1)
       continue
     }
-    const stripped = part.replace(/'(?:[^']|'')*'|--[^\n]*|\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, " "))
+    const stripped = part.replace(/'(?:[^']|'')*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]|--[^\n]*|\/\*[\s\S]*?\*\//g, (m) =>
+      m.replace(/[^\n]/g, " "),
+    )
     if (blocks > 0 && (relationOutsideOwnParens(stripped) || /\bas\s*\(/i.test(stripped))) return undefined
     plain += part
     flat += stripped
@@ -2201,7 +2205,9 @@ interface DeclaredKey {
  *  literals and quoted identifiers (`'a  b'`, `'A'`, `"Name"` stay as written). */
 function keyEntry(entry: string): KeyEntry {
   const column = plainColumnName(entry)
-  if (column !== undefined) return { kind: "column", text: column.toLowerCase() }
+  // A quoted mixed-case name keeps its case (`"Id"` is not `id`).
+  if (column !== undefined)
+    return { kind: "column", text: column !== entry.trim() ? foldIdentifierCase(column) : column.toLowerCase() }
   let text = ""
   const s = entry.trim()
   for (let i = 0; i < s.length; ) {
