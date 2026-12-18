@@ -690,7 +690,7 @@ describe("columnReach where the engine's schema falls short", () => {
 
 describe("selectsStar", () => {
   test("a CR-terminated line comment does not hide the SQL after it", () => {
-    expect(selectsStar("select 1 -- note\rfrom t where x = 1 and y = (select *\rfrom u)")).toBe(true)
+    expect(selectsStar("select 1 -- note\rfrom t where x = 1 and y = (select *\rfrom u)", "postgres")).toBe(true)
   })
 
   test("finds * and t.* in a select list, not multiplication or count(*)", () => {
@@ -713,7 +713,7 @@ describe("selectsStar", () => {
       'select "my col".* from t',
       "select * replace (1 as x) from a",
     ])
-      expect(selectsStar(sql)).toBe(true)
+      expect(selectsStar(sql, "postgres")).toBe(true)
     for (const sql of [
       "select revenue * 100 as cents from a",
       "select count(*) as n from a",
@@ -731,7 +731,7 @@ describe("selectsStar", () => {
       "select $$ * $$ as s from a",
       "select $q$ select * $q$ as s from a",
     ])
-      expect(selectsStar(sql)).toBe(false)
+      expect(selectsStar(sql, "postgres")).toBe(false)
     // A function over the whole row reads every column; only count(*) reads none.
     for (const sql of [
       "select id, hash(*) as h from a",
@@ -739,7 +739,7 @@ describe("selectsStar", () => {
       "select to_json(struct(*)) as j from a",
       "select columns(*) from a",
     ])
-      expect(selectsStar(sql)).toBe(true)
+      expect(selectsStar(sql, "postgres")).toBe(true)
   })
 })
 
