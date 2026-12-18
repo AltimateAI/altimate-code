@@ -165,7 +165,9 @@ export namespace ModelsDev {
   }
 
   export async function refresh(force = false) {
-    if (Hosted.enabled()) return
+    // altimate_change start — assessment mode and hosted mode contact no catalog host, even when asked to refresh
+    if (Flag.assessmentMode() || Hosted.enabled()) return
+    // altimate_change end
     if (skip(force)) return ModelsDev.Data.reset()
     await Flock.withLock(`models-dev:${filepath}`, async () => {
       if (skip(force)) return ModelsDev.Data.reset()

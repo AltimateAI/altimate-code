@@ -292,8 +292,9 @@ export const layer = Layer.effect(
     const get = (): Effect.Effect<Record<string, Provider>> => cachedGet
 
     const refresh = Effect.fn("ModelsDev.refresh")(function* (force = false) {
-      // altimate_change start — also gate explicit refreshes in hosted mode
-      if (Hosted.enabled()) return
+      // altimate_change start — assessment mode contacts no catalog host, even when asked to refresh;
+      // hosted mode also gates explicit refreshes
+      if (Flag.ALTIMATE_ASSESSMENT_MODE || Hosted.enabled()) return
       // altimate_change end
       if (!force && (yield* fresh())) return
       yield* Effect.scoped(

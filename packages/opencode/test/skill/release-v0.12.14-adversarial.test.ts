@@ -24,7 +24,7 @@ import { ENGINE } from "../../src/altimate/native/dbt/column-answer"
 const pkg = JSON.parse(readFileSync(path.join(import.meta.dir, "../../package.json"), "utf8"))
 const pinned: string = pkg.dependencies["@altimateai/altimate-core"]
 
-describe("core 0.10.0 is the core that runs", () => {
+describe("the pinned core is the core that runs", () => {
   test("the installed core is the pinned version, and the column-answer ENGINE names it", () => {
     const installed = JSON.parse(
       readFileSync(require.resolve("@altimateai/altimate-core/package.json"), "utf8"),

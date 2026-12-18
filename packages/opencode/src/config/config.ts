@@ -577,6 +577,9 @@ export const layer = Layer.effect(
           // altimate_change end
             const url = key.replace(/\/+$/, "")
             authEnv[value.key] = value.token
+            // altimate_change start — assessment mode fetches no remote config; the token stays available for substitution
+            if (Flag.ALTIMATE_ASSESSMENT_MODE) continue
+            // altimate_change end
             const wellknownURL = `${url}/.well-known/opencode`
             yield* Effect.logDebug("fetching remote config", { url: wellknownURL })
             const wellknown = yield* fetchRemoteJson(wellknownURL, undefined, ConfigV1.WellKnown, url)
@@ -705,8 +708,9 @@ export const layer = Layer.effect(
         const activeAccount = Option.getOrUndefined(
           yield* accountSvc.active().pipe(Effect.catch(() => Effect.succeed(Option.none()))),
         )
-        // altimate_change start — enforce operator-owned hosted configuration
-        if (!Hosted.enabled() && activeAccount?.active_org_id) {
+        // altimate_change start — enforce operator-owned hosted configuration; assessment mode makes no
+        // account calls (config fetch, token refresh)
+        if (!Hosted.enabled() && !Flag.ALTIMATE_ASSESSMENT_MODE && activeAccount?.active_org_id) {
         // altimate_change end
           const accountID = activeAccount.id
           const orgID = activeAccount.active_org_id

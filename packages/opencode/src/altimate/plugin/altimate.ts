@@ -88,7 +88,8 @@ export async function buildCliContext(machineIdPath?: string, directory?: string
   let disabled =
     Flag.truthyEnv("ALTIMATE_TELEMETRY_DISABLED") ||
     Flag.truthyEnv("OPENCODE_DISABLE_TELEMETRY") ||
-    Flag.truthyEnv("DO_NOT_TRACK")
+    Flag.truthyEnv("DO_NOT_TRACK") ||
+    Flag.assessmentMode()
   if (!disabled) {
     try {
       const userConfig = (await Config.get()) as any
