@@ -4,7 +4,7 @@ import { Tool } from "../../tool/tool"
 import { Dispatcher } from "../native"
 import type { DatabricksSavingsFinding, DatabricksSavingsReport, DatabricksSavingsResult } from "../native/types"
 import { SAVINGS_RUN_LIMIT_MINUTES } from "../native/finops/savings-run"
-import { ROW_LIMIT, savingsConnection } from "../native/finops/databricks-savings"
+import { ROW_LIMIT, rulesEngine, savingsConnection } from "../native/finops/databricks-savings"
 import { dollars, oneLine, range } from "./finops-formatting"
 
 /** One shape for every outcome, so a reader of the metadata never guesses which fields exist. */
@@ -152,6 +152,16 @@ export const FinopsDatabricksSavingsTool = Tool.define("finops_databricks_saving
         title: "Databricks Savings: FAILED",
         metadata: { success: false, error: connection.error } as SavingsMetadata,
         output: `The Databricks savings check failed: ${connection.error}`,
+      }
+    }
+    // A build whose core lacks the rules cannot run the check, so refuse before asking the user to approve a
+    // run that could start a warehouse.
+    if (rulesEngine() === null) {
+      const error = "This altimate-code build's altimate-core has no Databricks savings rules. Update altimate-code, then try again."
+      return {
+        title: "Databricks Savings: FAILED",
+        metadata: { success: false, error } as SavingsMetadata,
+        output: `The Databricks savings check failed: ${error}`,
       }
     }
     // "Always" covers this connection only, so allowing one does not allow the others.

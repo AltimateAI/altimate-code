@@ -4,7 +4,7 @@ import { Tool } from "../../tool/tool"
 import { Dispatcher } from "../native"
 import type { SnowflakeSavingsFinding, SnowflakeSavingsReport, SnowflakeSavingsResult } from "../native/types"
 import { SAVINGS_RUN_LIMIT_MINUTES } from "../native/finops/savings-run"
-import { savingsConnection } from "../native/finops/snowflake-savings"
+import { rulesEngine, savingsConnection } from "../native/finops/snowflake-savings"
 import { oneLine, range } from "./finops-formatting"
 
 /** One shape for every outcome, so a reader of the metadata never guesses which fields exist. */
@@ -135,6 +135,16 @@ export const FinopsSnowflakeSavingsTool = Tool.define("finops_snowflake_savings"
         title: "Snowflake Savings: FAILED",
         metadata: { success: false, error: connection.error } as SavingsMetadata,
         output: `The Snowflake savings check failed: ${connection.error}`,
+      }
+    }
+    // A build whose core lacks the rules cannot run the check, so refuse before asking the user to approve a
+    // run that could start a warehouse.
+    if (rulesEngine() === null) {
+      const error = "This altimate-code build's altimate-core has no Snowflake savings rules. Update altimate-code, then try again."
+      return {
+        title: "Snowflake Savings: FAILED",
+        metadata: { success: false, error } as SavingsMetadata,
+        output: `The Snowflake savings check failed: ${error}`,
       }
     }
     // "Always" covers this connection only, so allowing one does not allow the others.

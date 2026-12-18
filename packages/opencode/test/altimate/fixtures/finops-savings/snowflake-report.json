@@ -1,6 +1,6 @@
 {
   "generated_by": "generate.ts",
-  "core_commit": "a2689879",
+  "core_commit": "a2bee02bc4",
   "input": {
     "lookback_days": 7,
     "price_per_credit": 3,
