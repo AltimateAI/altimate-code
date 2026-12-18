@@ -1166,8 +1166,8 @@ function forgetBinding(
 }
 
 /** The server's answer for this project, with no cache consulted. `report`: how a failed lookup is
- * reported, `stale` when the caller serves the saved link if it fails (a fallback the user never sees,
- * not an API error). */
+ * reported, `stale` when the caller serves the saved link if it fails (`workspace_link_check_stale`, not an
+ * API error, even where a caller then reports that the link couldn't be confirmed). */
 async function lookupBinding(
   directory: string,
   key: AccountKey,
