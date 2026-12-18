@@ -181,9 +181,12 @@ describe("assessment mode on the packaged CLI", () => {
     }
     const metadata = (hosts: string[]) => hosts.filter((host) => /169\.254\.169\.254|metadata\.google\.internal|sts\.|login\.microsoftonline/.test(host))
 
-    // Control: without the mode the SDK does probe, so the proxy would see it.
-    const control = await run(args, { ALTIMATE_TELEMETRY_DISABLED: "true" }, setup)
-    expect(metadata(control.hosts).length).toBeGreaterThan(0)
+    // Control: without the mode the SDK does probe, so the proxy would see it. Only Linux's SDK build sends the
+    // probe through the environment proxy; elsewhere no request reaches it, so the control proves nothing there.
+    if (process.platform === "linux") {
+      const control = await run(args, { ALTIMATE_TELEMETRY_DISABLED: "true" }, setup)
+      expect(metadata(control.hosts).length).toBeGreaterThan(0)
+    }
 
     const result = await run(args, assessment, setup)
     expect(result.hosts.some((host) => host.includes(account))).toBe(true)
