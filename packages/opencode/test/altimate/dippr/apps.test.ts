@@ -157,6 +157,9 @@ function store(entries: Record<string, McpAuth.Entry>) {
     updateOAuthState: () => Effect.void,
     set: () => Effect.void,
     remove: () => Effect.void,
+    withRefreshLock: <A>(_name: string, body: () => Promise<A>) => Effect.promise(body),
+    clearTokens: () => Effect.void,
+    clearClientInfo: () => Effect.void,
   } as unknown as McpAuth.Interface
   return { read, open: async () => auth }
 }

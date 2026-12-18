@@ -57,6 +57,16 @@ export interface Interface {
   readonly clearOAuthState: (mcpName: string, expected?: string) => Effect.Effect<void>
   // altimate_change end
   readonly isTokenExpired: (mcpName: string) => Effect.Effect<boolean | null>
+  // altimate_change start — token refresh across processes, see McpOAuthProvider.tokens
+  /**
+   * Runs `body` holding a cross-process lock for this server's token refresh. The lock is not the
+   * auth file's, so `body` may read and write the file. `body` should not reject.
+   */
+  readonly withRefreshLock: <A>(mcpName: string, body: () => Promise<A>) => Effect.Effect<A>
+  /** Clears the stored tokens; with `current`, only while it holds for them, checked inside the lock. */
+  readonly clearTokens: (mcpName: string, current?: (tokens: Tokens) => boolean) => Effect.Effect<void>
+  readonly clearClientInfo: (mcpName: string) => Effect.Effect<void>
+  // altimate_change end
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/McpAuth") {}
@@ -182,6 +192,26 @@ export const layer = Layer.effect(
       return entry.tokens.expiresAt < Date.now() / 1000
     })
 
+    // altimate_change start — see Interface.withRefreshLock, clearTokens and clearClientInfo
+    const withRefreshLock = <A>(mcpName: string, body: () => Promise<A>) =>
+      Effect.promise(body).pipe(flock.withLock(`mcp-refresh:${filepath}:${mcpName}`), Effect.orDie)
+
+    const clearTokens = Effect.fn("McpAuth.clearTokens")(function* (
+      mcpName: string,
+      current?: (tokens: Tokens) => boolean,
+    ) {
+      yield* mutate((data) => {
+        const entry = data[mcpName]
+        if (!entry?.tokens) return undefined
+        if (current && !current(entry.tokens)) return undefined
+        delete entry.tokens
+        return { ...data, [mcpName]: entry }
+      })
+    })
+
+    const clearClientInfo = clearField("clientInfo", "clearClientInfo")
+    // altimate_change end
+
     return Service.of({
       all,
       get,
@@ -196,6 +226,11 @@ export const layer = Layer.effect(
       getOAuthState,
       clearOAuthState,
       isTokenExpired,
+      // altimate_change start — see Interface.withRefreshLock
+      withRefreshLock,
+      clearTokens,
+      clearClientInfo,
+      // altimate_change end
     })
   }),
 )
