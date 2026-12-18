@@ -141,9 +141,387 @@ const detectClock: Detector = (c) => {
 // 5. LEFT/RIGHT JOIN silently collapsed to INNER by a WHERE/AND on the outer table.
 
 // 6. Cross join / cartesian product added.
+
+/**
+ * Table functions that turn one value of the current row into rows. A
+ * `CROSS JOIN` to one of them, fed by a column of that row, repeats each row
+ * once per element of its own value; it does not multiply by another relation.
+ * - `unnest`: Trino, Presto, Athena, BigQuery, Postgres, DuckDB
+ * - `flatten` (bare or as `table(flatten(…))`): Snowflake
+ * - `explode`, `explode_outer`, `posexplode`, `posexplode_outer`, `inline`: Spark, Databricks
+ * - `json_each`, `json_array_elements`, `jsonb_array_elements`: Postgres, SQLite
+ * - `generate_series`: Postgres, DuckDB; `sequence`: Trino, Spark
+ */
+const ROW_EXPANDING_FUNCTIONS = [
+  "unnest",
+  "flatten",
+  "explode",
+  "explode_outer",
+  "posexplode",
+  "posexplode_outer",
+  "inline",
+  "json_each",
+  "json_array_elements",
+  "jsonb_array_elements",
+  "generate_series",
+  "sequence",
+]
+const CROSS_JOIN = /\bcross\s+join\b/gi
+/** Optional `lateral`, then `table(flatten(` (group 1) or a listed function and its `(`. */
+const ROW_EXPANSION_CALL = new RegExp(
+  `^\\s*(?:lateral\\s+)?(?:(table\\s*\\(\\s*)flatten|(?:${ROW_EXPANDING_FUNCTIONS.join("|")}))\\s*\\(`,
+  "i",
+)
+/** Words that end or continue a FROM clause, so cannot be a table alias. */
+const NOT_AN_ALIAS = new Set(
+  (
+    "join inner left right full outer cross natural semi anti asof positional on using where group order having " +
+    "qualify limit offset fetch window union intersect except lateral with from select and or as pivot unpivot " +
+    "match_recognize tablesample for"
+  ).split(" "),
+)
+/** Bare words in call arguments that are not a column: keywords, type names, date parts, niladic constants. */
+const NOT_A_COLUMN = new Set(
+  (
+    "as from for in is and or not null true false unknown case when then else end cast try_cast safe_cast interval " +
+    "lambda to array map struct row date time timestamp timestamptz datetime zone with without at local varchar " +
+    "char character string text int integer bigint smallint tinyint int64 float64 numeric bignumeric decimal " +
+    "double precision float real boolean bool bytes binary varbinary json jsonb variant object uuid distinct all " +
+    "any some exists between like ilike escape over partition by order asc desc nulls first last ordinality offset " +
+    "separator year years quarter quarters month months week weeks isoweek isoyear day days hour hours minute " +
+    "minutes second seconds millisecond milliseconds microsecond microseconds epoch dow doy dayofweek dayofyear e " +
+    "current_date current_time current_timestamp current_datetime localtime localtimestamp current_user " +
+    "session_user user sysdate systimestamp now current_schema current_catalog current_role current_path"
+  ).split(" "),
+)
+/** At most this many lines are read for one row-expansion call. */
+const MAX_CALL_LINES = 20
+/** Lines longer than this are not analysed: the cross join on them stays flagged. */
+const MAX_LINE_CHARS = 20_000
+/** Lines after the call that are scanned for a `)` closing the enclosing query. */
+const MAX_SCAN_LINES = 200
+/**
+ * Clause keywords that may follow a row expansion (on its closing line or the
+ * next line of code). A keyword followed by `,` or `(` may be an alias, so it
+ * does not count.
+ */
+const CLAUSE_AFTER_FROM = /^(?:where|group|order|having|qualify|window|limit|fetch)(?![\w$])(?!\s*[,(])/i
+/** A set operator: a later query block may add a relation, so it ends the exemption. */
+const SET_OPERATOR = /(?<![\w$])(?:union|intersect|except|minus)(?![\w$])/iy
+/**
+ * The only FROM clause a row expansion may follow: `from <name> [[as] <alias>]`
+ * and nothing else, where `<name>` is a plain or dotted name, or a
+ * `{{ ref(…) }}` / `{{ source(…) }}` call.
+ */
+const SIMPLE_FROM =
+  /^\s*from\s+(\{\{\s*(?:ref|source)\s*\([^(){}]*\)\s*\}\}|[A-Za-z_][\w$]*(?:\.[A-Za-z_][\w$]*)*)(?:\s+(as\s+)?([A-Za-z_][\w$]*))?\s*$/i
+
+/** The relation a row expansion follows, read from its {@link SIMPLE_FROM}. */
+interface SimpleFrom {
+  /** Lower-cased names a qualified column may use: the alias, or else the relation's name and last part. */
+  qualifiers: Set<string>
+}
+
+/** Index of the paren that closes the one at `open`, or -1 when the text does not close it. */
+function closingParen(text: string, open: number): number {
+  let depth = 0
+  for (let i = open; i < text.length; i++) {
+    if (text[i] === "(") depth++
+    else if (text[i] === ")" && --depth === 0) return i
+  }
+  return -1
+}
+
+/** `text` with each `'…'` and `"…"` run (on one line) blanked to spaces of the same length. */
+function blankQuoted(text: string): string {
+  return text.replace(/'(?:[^'\n]|'')*'|"[^"\n]*"/g, (q) => " ".repeat(q.length))
+}
+
+/**
+ * True when call arguments refer to a column of the row: `alias.column` whose
+ * alias is the FROM's alias or name ({@link SimpleFrom}; any other qualifier
+ * makes the answer false), or a bare name that is not a function name, a `=>` label, a type after `as` /
+ * `::`, a `:param` / `@var`, a keyword or a niladic constant
+ * ({@link NOT_A_COLUMN}). Quoted text is skipped. Jinja, a subquery, `;`, a
+ * backslash, `${`, an `interval`, a lambda (`x ->`, `(x, y) ->`, `lambda`) or a
+ * comprehension (`for x in`) makes the answer false.
+ */
+function argsUseAColumn(args: string, from: SimpleFrom): boolean {
+  if (/\{[{%#]|\$\{|\bselect\b|;|\\|\binterval\b|\blambda\b|\bfor\s+[A-Za-z_][\w$]*\s+in\b/i.test(args)) return false
+  if (args.split("\n").some((l) => (l.match(/'/g) ?? []).length % 2)) return false
+  // A double-quoted name (`"arr"`, `x."arr"`, `"x"."arr"`) cannot be checked against the FROM, so it keeps the finding.
+  if (args.replace(/'(?:[^']|'')*'/g, "''").includes('"')) return false
+  let unquoted = args.replace(/'(?:[^']|'')*'|"[^"]*"|`[^`]*`/g, "''")
+  if (/["`]/.test(unquoted) || /(?:\)|(?<![\w$.])[A-Za-z_][\w$]*)\s*->/.test(unquoted)) return false
+  // `o . arr` is the qualified name `o.arr` (and `o . "arr"` is `o.''`, so `o` is not read as a bare
+  // column); the date part of `extract(<part> from …)` is not a column.
+  unquoted = unquoted
+    .replace(/([A-Za-z_][\w$]*)\s*\.\s*(?=[A-Za-z_'])/g, "$1.")
+    .replace(/(?<![\w$.])extract\s*\(\s*[A-Za-z_][\w$]*(?=\s+from(?![\w$]))/gi, "extract(")
+  // Type text names fields, not columns: `array<struct<a int64>>`, `as row(a int)`, `::decimal(10, 2)`.
+  for (let prev = ""; prev !== unquoted; ) {
+    prev = unquoted
+    unquoted = unquoted.replace(/\b(?:array|struct|map|row)\s*<[^<>]*>/gi, " array ")
+  }
+  if (/[<>]/.test(unquoted.replace(/[<>]=|<>|->|=>/g, ""))) return false
+  unquoted = unquoted.replace(/(?:\bas|::)\s*[A-Za-z_][\w$]*\s*\((?:[^()]|\([^()]*\))*\)/gi, " ")
+  const typeStarts = new Set(
+    [...unquoted.matchAll(/(?:\bas\s+|::\s*)(?=[A-Za-z_])/gi)].map((t) => t.index! + t[0].length),
+  )
+  const notAColumnAfter = /\s*(?:\(|=>|')/y
+  let found = false
+  for (const m of unquoted.matchAll(/(?<![\w$:@.])([A-Za-z_][\w$]*)(?:\.[A-Za-z_][\w$]*)*(?![\w$.])/g)) {
+    notAColumnAfter.lastIndex = m.index! + m[0].length
+    if (notAColumnAfter.test(unquoted) || typeStarts.has(m.index!)) continue
+    if (m[0] === m[1]) {
+      if (!NOT_A_COLUMN.has(m[1].toLowerCase())) found = true
+      continue
+    }
+    // The qualifier is a leading part of the name: `orders.arr` or `public.orders.arr` for `from public.orders`.
+    const name = m[0].toLowerCase()
+    if (![...from.qualifiers].some((q) => name.startsWith(q + "."))) return false
+    found = true
+  }
+  return found
+}
+
+/**
+ * When `operand` (code on `lines[at]`, from where the operand starts) opens a
+ * listed row expansion over a column of the row, returns where the call ends:
+ * the closing line's index and the text after the call and its optional alias
+ * (`as u`, `u(x)`) on that line. Otherwise undefined. The call may continue
+ * over the next lines (at most {@link MAX_CALL_LINES} in all) when none of them
+ * holds `;`, a `/*` comment, Jinja or a backslash. Parentheses inside quotes do
+ * not count; a `$`, a backtick or an unterminated quote makes it unreadable.
+ */
+function rowExpansionEnd(
+  lines: string[],
+  at: number,
+  operand: string,
+  from: SimpleFrom,
+): { end: number; rest: string } | undefined {
+  const m = ROW_EXPANSION_CALL.exec(operand)
+  if (!m) return undefined
+  const open = m[0].length - 1
+  let text = operand
+  let end = at
+  let close = closingParen(blankQuoted(text), open)
+  while (close < 0 && end - at < MAX_CALL_LINES - 1 && end + 1 < lines.length) {
+    end++
+    if (lines[end].length > MAX_LINE_CHARS) return undefined
+    text += "\n" + stripComments(lines[end])
+    close = closingParen(blankQuoted(text), open)
+  }
+  if (close < 0 || /[$`'"]/.test(blankQuoted(text))) return undefined
+  if (end > at && /;|\/\*|\{[{%#]|\\/.test(lines.slice(at, end + 1).join("\n"))) return undefined
+  if (!argsUseAColumn(text.slice(open + 1, close), from)) return undefined
+  let rest = text.slice(close + 1)
+  if (m[1]) {
+    const wrapper = /^\s*\)/.exec(rest)
+    if (!wrapper) return undefined
+    rest = rest.slice(wrapper[0].length)
+  }
+  const alias = /^\s*(?:(as\s+)?([A-Za-z_][\w$]*)(?:\s*\([\w$\s,]*\))?)?/i.exec(rest)!
+  if (alias[2] && NOT_AN_ALIAS.has(alias[2].toLowerCase())) {
+    // A keyword is not an alias: leave it for the clause check.
+    if (alias[1]) return undefined
+  } else rest = rest.slice(alias[0].length)
+  return { end, rest }
+}
+
+/**
+ * True when what follows a row expansion cannot add a relation: starting with
+ * `rest` (the rest of line `end`), the next code is the end of input, a `)`,
+ * or a clause keyword ({@link CLAUSE_AFTER_FROM}). After a clause keyword the
+ * text is scanned (quoted text blanked) up to `;` or the end of input; a set
+ * operator outside parentheses, or more than {@link MAX_SCAN_LINES} lines,
+ * ends the exemption, and a `)` that closes the enclosing query is read as
+ * below. After such a `)`, only another `)`, `, name as (` (the next CTE),
+ * `select`, `;` or the end of input may follow. A `/*` or `{#` comment, a `$`,
+ * a backtick or an unterminated quote also ends the exemption.
+ */
+function nothingJoinsAfter(lines: string[], end: number, rest: string): boolean {
+  let state: "start" | "clause" | "afterParen" = "start"
+  let depth = 0
+  let pendingComma = false
+  let line = end
+  if (rest.includes("\\")) return false
+  let text = blankQuoted(rest)
+  if (/[$`'"]/.test(text) || (rest.trim() && !text.trim())) return false
+  for (let read = 0; ; ) {
+    if (!text.trim()) {
+      line++
+      // After a `)` the opener is unknown: the end of input may close a derived table.
+      if (line >= lines.length) return state !== "afterParen"
+      if (++read > MAX_SCAN_LINES || lines[line].length > MAX_LINE_CHARS || /\\/.test(lines[line])) return false
+      if (COMMENT_MARK.test(lines[line])) return false
+      const code = stripComments(lines[line])
+      text = blankQuoted(code)
+      // Outside a clause, a line of only quoted text is not empty: it may be an alias.
+      if (/[$`'"]/.test(text) || (state !== "clause" && code.trim() && !text.trim())) return false
+      if (pendingComma && text.trim()) {
+        text = ", " + text.trimStart()
+        pendingComma = false
+      }
+      continue
+    }
+    if (state !== "clause") {
+      text = text.trimStart()
+      // A top-level `;` right after the call ends the statement.
+      if (state === "start" && text[0] === ";") return true
+      if (state === "afterParen" && /^(?:,\s*[A-Za-z_][\w$]*\s+as\s*\(|select(?![\w$]))/i.test(text)) return true
+      if (state === "afterParen" && /^,\s*$/.test(text)) {
+        pendingComma = true
+        text = ""
+        continue
+      }
+      if (text[0] === ")") {
+        state = "afterParen"
+        text = text.slice(1)
+        continue
+      }
+      if (state === "afterParen" || !CLAUSE_AFTER_FROM.test(text)) return false
+      state = "clause"
+    }
+    let next = ""
+    for (let k = 0; k < text.length; k++) {
+      const ch = text[k]
+      if (ch === "(") depth++
+      else if (ch === ")") {
+        if (depth === 0) {
+          state = "afterParen"
+          next = text.slice(k + 1)
+          break
+        }
+        depth--
+      } else if (ch === ";" && depth === 0) return true
+      else if (depth === 0) {
+        SET_OPERATOR.lastIndex = k
+        if (SET_OPERATOR.test(text)) return false
+      }
+    }
+    text = next
+  }
+}
+
+/** A block or Jinja comment mark: the line may sit inside, or end, a comment. */
+const COMMENT_MARK = /\/\*|\*\/|\{#|#\}/
+/** A blank line, or a `--` line with nothing that could make it code (a comment end, Jinja or a quote). */
+const PLAIN_LINE = /^\s*(?:--(?![^\n]*(?:\*\/|#\}|\{%|\{\{|['"]))[^\n]*)?$/
+
+/**
+ * Index of the nearest line before `i` that is not blank or a plain `--`
+ * comment, or -1. A `--` line holding a block or Jinja comment end, `{%`,
+ * `{{` or a quote may not be a comment (an open block comment, Jinja or
+ * string), so it counts.
+ */
+function skipBack(lines: string[], i: number): number {
+  let j = i - 1
+  while (j >= 0 && PLAIN_LINE.test(lines[j])) j--
+  return j
+}
+
+/**
+ * The {@link SIMPLE_FROM} that `lines[i]`'s `CROSS JOIN` follows: `prefix` (the
+ * code before `CROSS JOIN`) is itself `from <name> [[as] <alias>]`, or is blank
+ * and the nearest earlier line that is not blank or a `--` comment is. Any
+ * other text, or a `/*` or `{#` comment on those lines, gives undefined.
+ */
+function simpleFromBefore(lines: string[], i: number, prefix: string): SimpleFrom | undefined {
+  if (COMMENT_MARK.test(lines[i])) return undefined
+  let from = prefix
+  let j = i
+  if (!from.trim()) {
+    j = skipBack(lines, i)
+    if (j < 0 || lines[j].length > MAX_LINE_CHARS || COMMENT_MARK.test(lines[j])) return undefined
+    from = stripComments(lines[j])
+  }
+  // `is [not] distinct` then `from <expr>` on the next line is a comparison, not a FROM; a
+  // trailing comma means the line is not the start of a FROM clause either.
+  const before = skipBack(lines, j)
+  if (before >= 0 && /(?:(?<![\w$])distinct|,)\s*$/i.test(stripComments(lines[before]))) return undefined
+  const m = SIMPLE_FROM.exec(from)
+  if (!m || (m[3] && NOT_AN_ALIAS.has(m[3].toLowerCase()))) return undefined
+  if (m[3]) return { qualifiers: new Set([m[3].toLowerCase()]) }
+  const name = m[1].toLowerCase()
+  return { qualifiers: name.startsWith("{{") ? new Set() : new Set([name, name.split(".").pop()!]) }
+}
+
+/**
+ * True when the `CROSS JOIN` on `lines[i]` is the line's only one, follows a
+ * {@link simpleFromBefore}, joins a row expansion of the current row
+ * ({@link rowExpansionEnd}) and has nothing joined after it
+ * ({@link nothingJoinsAfter}). The operand starts on the same line, or on the
+ * next line when the keyword ends the line (that line must be one the PR adds).
+ */
+function crossJoinExpandsTheRow(lines: string[], i: number, isAdded: (j: number) => boolean): boolean {
+  if (lines[i].length > MAX_LINE_CHARS) return false
+  const code = stripComments(lines[i])
+  const matches = [...code.matchAll(CROSS_JOIN)]
+  if (matches.length !== 1) return false
+  const from = simpleFromBefore(lines, i, code.slice(0, matches[0].index))
+  if (!from) return false
+  let operand = code.slice(matches[0].index! + matches[0][0].length)
+  let at = i
+  if (!operand.trim()) {
+    // Only blank lines and plain `--` comments may sit between `cross join` and its operand.
+    at = i + 1
+    while (at < lines.length && PLAIN_LINE.test(lines[at])) at++
+    if (at >= lines.length || !isAdded(at) || lines[at].length > MAX_LINE_CHARS || COMMENT_MARK.test(lines[at])) {
+      return false
+    }
+    operand = stripComments(lines[at])
+  }
+  const call = rowExpansionEnd(lines, at, operand, from)
+  return !!call && nothingJoinsAfter(lines, call.end, call.rest)
+}
+
+/**
+ * An added line with `CROSS JOIN` (comments on that line ignored), unless it
+ * joins a row expansion of a column of the current row
+ * ({@link crossJoinExpandsTheRow}). When the hunk headers place the added lines
+ * in the file text, the lines around it are read from the file; otherwise the
+ * line must be exempt both among the added lines and at every place it occurs
+ * in the file. Each decision is computed once per line.
+ */
 const detectCrossJoin: Detector = (c) => {
-  const hit = c.added.find((l) => /\bcross\s+join\b/i.test(stripComments(l)))
-  if (!hit) return null
+  const candidates = c.added.flatMap((l, k) => (/\bcross\s+join\b/i.test(stripComments(l)) ? [k] : []))
+  if (!candidates.length) return null
+  const fileLines = c.newSql.split("\n")
+  const numbers = addedLineNumbers(c.file.diff)
+  const placed = numbers ? [...numbers] : []
+  const inFile = placed.length === c.added.length && placed.every((n, k) => fileLines[n - 1] === c.added[k])
+  const fileMemo = new Map<number, boolean>()
+  const inTheFile = (j: number, isAdded: (j: number) => boolean) => {
+    let v = fileMemo.get(j)
+    if (v === undefined) fileMemo.set(j, (v = crossJoinExpandsTheRow(fileLines, j, isAdded)))
+    return v
+  }
+  let where: Map<string, number[]> | undefined
+  const byText = new Map<string, boolean>()
+  const everywhere = (text: string) => {
+    let v = byText.get(text)
+    if (v !== undefined) return v
+    if (!where) {
+      where = new Map()
+      for (const [j, l] of fileLines.entries()) {
+        const seen = where.get(l)
+        if (seen) seen.push(j)
+        else where.set(l, [j])
+      }
+    }
+    const at = where.get(text) ?? []
+    v = at.length > 0 && at.every((j) => inTheFile(j, () => true))
+    byText.set(text, v)
+    return v
+  }
+  const exempt = (k: number) => {
+    if (inFile) return inTheFile(placed[k] - 1, (j) => numbers!.has(j + 1))
+    return crossJoinExpandsTheRow(c.added, k, () => true) && everywhere(c.added[k])
+  }
+  const k = candidates.find((k) => !exempt(k))
+  if (k === undefined) return null
+  const hit = c.added[k]
   return makeFinding({
     severity: "critical",
     category: "join_risk",
