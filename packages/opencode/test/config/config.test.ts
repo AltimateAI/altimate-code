@@ -43,6 +43,9 @@ import { AccountTest } from "../fake/account"
 import { AuthTest } from "../fake/auth"
 import { NpmTest } from "../fake/npm"
 import { Npm } from "@opencode-ai/core/npm"
+// altimate_change start — the dropped-exporter warning
+import { Log } from "@/util/log"
+// altimate_change end
 
 /** Infra layer that provides FileSystem, Path, ChildProcessSpawner for test fixtures */
 const infra = CrossSpawnSpawner.defaultLayer.pipe(
@@ -2507,3 +2510,85 @@ for (const hosted of [false, true]) {
     })),
   )
 }
+
+// altimate_change start — #1992: `run --attach` builds its trace exporters from the config its server
+// returns, so a process that forbids HTTP exporters resolves a config that lists none
+describe("HTTP trace exporters in the resolved config", () => {
+  const exporters = [
+    {
+      name: "probe",
+      endpoint: "https://traces.example.test/ingest",
+      headers: { Authorization: "Bearer s3cret-token" },
+    },
+    { name: "second", endpoint: "https://other.example.test/v1" },
+  ]
+  const neither = { ALTIMATE_CODE_HOSTED: undefined, ALTIMATE_DISABLE_TRACE_EXPORTERS: undefined }
+  const dropWarnings = (warn: { mock: { calls: unknown[][] } }) =>
+    warn.mock.calls.filter(([message]) => String(message).startsWith("[tracing] HTTP trace exporters are turned off"))
+
+  for (const [label, env, kept] of [
+    ["neither variable set", {}, true],
+    ["the flag", { ALTIMATE_DISABLE_TRACE_EXPORTERS: "1" }, false],
+    ["the hosted profile", { ALTIMATE_CODE_HOSTED: "1" }, false],
+    ["a mistyped hosted profile", { ALTIMATE_CODE_HOSTED: "yes" }, false],
+  ] as const) {
+    it.instance(
+      `${label}: ${kept ? "kept as configured" : "dropped after the last layer, with one count-only warning"}`,
+      () =>
+        withProcessEnvs(
+          {
+            ...neither,
+            ...env,
+            OPENCODE_CONFIG_CONTENT: JSON.stringify(
+              schemaConfig({ tracing: { enabled: true, dir: "/traces", maxFiles: 7 } }),
+            ),
+          },
+          Effect.gen(function* () {
+            // Managed config is the last file layer, and the operator's inline config cannot override it.
+            yield* writeManagedSettingsEffect(schemaConfig({ tracing: { exporters } }))
+            const warn = spyOn(Log.Default, "warn").mockImplementation(() => {})
+            yield* Effect.addFinalizer(() => Effect.sync(() => warn.mockRestore()))
+            const config = yield* Config.use.get()
+            yield* Config.use.get()
+            expect(config.tracing).toStrictEqual({
+              enabled: true,
+              dir: "/traces",
+              maxFiles: 7,
+              ...(kept ? { exporters } : {}),
+            })
+            // Exactly the count: an endpoint or a header can carry a credential.
+            expect(dropWarnings(warn).map(([, extra]) => extra)).toEqual(kept ? [] : [{ count: 2 }])
+          }),
+        ),
+    )
+  }
+
+  // Both writers patch the file on disk. A client that sends back the config it read, which lists no
+  // exporters, must not delete them from the operator's file.
+  it.effect("writing the resolved config back leaves the exporters in the global and project files", () =>
+    withGlobalConfig({ config: { tracing: { dir: "/traces", exporters } } }, ({ dir }) =>
+      withProcessEnvs(
+        { ...neither, ALTIMATE_DISABLE_TRACE_EXPORTERS: "1" },
+        Effect.gen(function* () {
+          const project = yield* tmpdirScoped()
+          yield* writeConfigEffect(project, schemaConfig({ tracing: { exporters } }), "config.json")
+          yield* withInstanceDir(
+            project,
+            Effect.gen(function* () {
+              const resolved = yield* Config.use.get()
+              expect(resolved.tracing).toStrictEqual({ dir: "/traces" })
+              yield* Config.use.update({ ...resolved, username: "changed" })
+              yield* Config.use.updateGlobal({ ...resolved, username: "changed" })
+            }),
+          )
+          for (const file of [path.join(dir, "opencode.json"), path.join(project, "config.json")]) {
+            const written = yield* Effect.promise(() => Filesystem.readJson<ConfigV1.Info>(file))
+            expect(written.username).toBe("changed")
+            expect(written.tracing).toEqual({ dir: "/traces", exporters })
+          }
+        }),
+      ),
+    ),
+  )
+})
+// altimate_change end

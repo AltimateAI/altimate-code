@@ -44,6 +44,9 @@ import { ConfigManaged } from "./managed"
 // altimate_change start — the workspace engine overlay yields to managed config for this key
 import { DATAMATE_KEY } from "../altimate/datamate-transport"
 // altimate_change end
+// altimate_change start — a config that forbids HTTP trace exporters lists none
+import { withoutForbiddenExporters } from "../altimate/observability/tracing"
+// altimate_change end
 import { ConfigParse } from "./parse"
 import { ConfigPaths } from "./paths"
 import { ConfigPlugin } from "./plugin"
@@ -919,8 +922,9 @@ export const layer = Layer.effect(
         // altimate_change end
 
         return {
-          // altimate_change start — enforce operator-owned hosted configuration
-          config: Hosted.config(result),
+          // altimate_change start — enforce operator-owned hosted configuration, and hand out no trace
+          // exporters when they are forbidden: attached clients build theirs from this config
+          config: withoutForbiddenExporters(Hosted.config(result)),
           // altimate_change end
           directories,
           deps,

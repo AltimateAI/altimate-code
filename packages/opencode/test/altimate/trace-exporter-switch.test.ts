@@ -2,11 +2,21 @@
  * The switch that forbids HTTP trace exporters (#1992). Under the hosted profile, or with
  * ALTIMATE_DISABLE_TRACE_EXPORTERS set, no HttpExporter is built from config, so session
  * traces never leave the machine. `httpExporters` is the one place `run` and the shared
- * trace consumer (`serve`, TUI) build HTTP exporters from config.
+ * trace consumer (`serve`, TUI) build HTTP exporters from config. The resolved config drops
+ * them too, for attached clients: see "HTTP trace exporters in the resolved config" in
+ * test/config/config.test.ts and the `run --attach` cases in test/cli/run/run-process.test.ts.
  */
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test"
-import { HttpExporter, httpExporters, traceExportersForbidden } from "../../src/altimate/observability/tracing"
+import { TraceConsumer } from "../../src/altimate/observability/trace-consumer"
+import {
+  FileExporter,
+  HttpExporter,
+  httpExporters,
+  traceExportersForbidden,
+  withoutForbiddenExporters,
+} from "../../src/altimate/observability/tracing"
 import { Log } from "../../src/altimate/util/log"
+import { Config } from "@/config/config"
 
 const FLAG = "ALTIMATE_DISABLE_TRACE_EXPORTERS"
 const HOSTED = "ALTIMATE_CODE_HOSTED"
@@ -59,6 +69,13 @@ describe("traceExportersForbidden", () => {
     process.env[HOSTED] = "0"
     expect(traceExportersForbidden()).toBe(false)
   })
+
+  for (const value of ["yes", "on", "ture", ""]) {
+    test(`a mistyped ${HOSTED}=${JSON.stringify(value)} forbids them`, () => {
+      process.env[HOSTED] = value
+      expect(traceExportersForbidden()).toBe(true)
+    })
+  }
 })
 
 describe("httpExporters", () => {
@@ -107,4 +124,52 @@ describe("httpExporters", () => {
       warn.mockRestore()
     }
   })
+})
+
+describe("withoutForbiddenExporters", () => {
+  test("returns a copy without exporters and leaves the config it was given alone", () => {
+    process.env[FLAG] = "1"
+    const warn = spyOn(Log.Default, "warn").mockImplementation(() => {})
+    try {
+      const merged = { username: "someone", tracing: { dir: "/traces", exporters: configured } }
+      const before = structuredClone(merged)
+      expect(withoutForbiddenExporters(merged)).toStrictEqual({
+        username: "someone",
+        tracing: { dir: "/traces" },
+      } as typeof merged)
+      expect(merged).toStrictEqual(before)
+    } finally {
+      warn.mockRestore()
+    }
+  })
+})
+
+// The one place `serve` and the TUI build exporters. The config is handed to it with its exporters
+// still listed, so what is under test is the consumer's own guard.
+describe("TraceConsumer.loadConfig", () => {
+  for (const [label, env, http] of [
+    ["neither variable set", {}, 1],
+    ["the flag", { [FLAG]: "1" }, 0],
+    ["the hosted profile", { [HOSTED]: "1" }, 0],
+  ] as const) {
+    test(`${label}: one file exporter and ${http ? "one HTTP exporter" : "no HTTP exporter"}`, async () => {
+      Object.assign(process.env, env)
+      const get = spyOn(Config as any, "get").mockResolvedValue({
+        tracing: { dir: "/traces", exporters: [configured[0]] },
+      })
+      const warn = spyOn(Log.Default, "warn").mockImplementation(() => {})
+      try {
+        const consumer = new TraceConsumer()
+        await consumer.loadConfig()
+        const built = consumer["exporters"] ?? []
+        expect(built.filter((exp) => exp instanceof FileExporter).length).toBe(1)
+        expect(built.filter((exp) => exp instanceof HttpExporter).length).toBe(http)
+        expect(built.length).toBe(1 + http)
+        expect(consumer.getTraceDirectory()).toBe("/traces")
+      } finally {
+        get.mockRestore()
+        warn.mockRestore()
+      }
+    })
+  }
 })

@@ -494,25 +494,44 @@ export class HttpExporter implements TraceExporter {
 /**
  * Whether HTTP trace exporters are forbidden: under the hosted profile, or when
  * ALTIMATE_DISABLE_TRACE_EXPORTERS is set. Either way traces stay on this machine,
- * whatever any config layer lists in `tracing.exporters`.
+ * whatever any config layer lists in `tracing.exporters`. A mistyped ALTIMATE_CODE_HOSTED
+ * counts as the hosted profile here, so a typo cannot turn exporters back on.
  */
 export function traceExportersForbidden(): boolean {
-  return Hosted.enabled() || Flag.ALTIMATE_DISABLE_TRACE_EXPORTERS
+  return Hosted.enabled() || Hosted.invalid() !== undefined || Flag.ALTIMATE_DISABLE_TRACE_EXPORTERS
+}
+
+/** One warning with the count only: endpoints and headers can carry credentials. */
+function warnExportersDropped(count: number) {
+  Log.Default.warn("[tracing] HTTP trace exporters are turned off; configured exporters dropped", { count })
 }
 
 /**
- * The HTTP exporters a tracing config lists, or none when they are forbidden. Every
- * place that builds exporters from config goes through here. Dropping them logs one
- * warning with their count only: endpoints and headers can carry credentials.
+ * The resolved config without `tracing.exporters` when they are forbidden, otherwise the config
+ * itself. `run --attach` builds its exporters from the config its server returns, in a process
+ * that may have neither variable set, so a server that forbids them must not hand them out.
+ * Returns a copy: the merged config it is given is left as it was.
+ */
+export function withoutForbiddenExporters<T extends { tracing?: { exporters?: ReadonlyArray<unknown> } }>(
+  config: T,
+): T {
+  if (!config.tracing?.exporters || !traceExportersForbidden()) return config
+  const { exporters, ...tracing } = config.tracing
+  if (exporters.length) warnExportersDropped(exporters.length)
+  return { ...config, tracing }
+}
+
+/**
+ * The HTTP exporters a tracing config lists, or none when they are forbidden. Every place that
+ * builds exporters from config goes through here. A process that forbids them already dropped them
+ * from its own config (`withoutForbiddenExporters`); this covers one attached to a server that did not.
  */
 export function httpExporters(
   configured: ReadonlyArray<{ name: string; endpoint: string; headers?: Record<string, string> }> | undefined,
 ): HttpExporter[] {
   if (!configured?.length) return []
   if (traceExportersForbidden()) {
-    Log.Default.warn("[tracing] HTTP trace exporters are turned off; configured exporters dropped", {
-      count: configured.length,
-    })
+    warnExportersDropped(configured.length)
     return []
   }
   return configured.map((exp) => new HttpExporter(exp.name, exp.endpoint, exp.headers))

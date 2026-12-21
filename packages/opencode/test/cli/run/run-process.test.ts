@@ -63,7 +63,7 @@ describe("opencode run (non-interactive subprocess)", () => {
   // before it exits, so a POST that was going to arrive has arrived.
   const traceListener = Effect.acquireRelease(
     Effect.sync(() => {
-      const received: Array<{ sessionId?: string }> = []
+      const received: Array<Partial<TraceFile>> = []
       const server = Bun.serve({
         hostname: "127.0.0.1",
         port: 0,
@@ -88,7 +88,7 @@ describe("opencode run (non-interactive subprocess)", () => {
         files.map(async (file) => {
           const trace: TraceFile = JSON.parse(await fs.readFile(path.join(dir, file), "utf8"))
           const ended = trace.spans.some((s) => s.parentSpanId === null && s.endTime !== undefined)
-          return { file, status: ended && trace.summary.status === "completed" ? "finalized" : "unfinished" }
+          return { file, trace, status: ended && trace.summary.status === "completed" ? "finalized" : "unfinished" }
         }),
       )
     })
@@ -199,6 +199,57 @@ describe("opencode run (non-interactive subprocess)", () => {
       }),
     120_000,
   )
+
+  // `run --attach` reads its tracing config from the server's `GET /config` and builds the exporters
+  // in its own process, so a locked server must not hand any out. Only `run` records a lineage
+  // (`metadata.run`), which tells the client's trace from one the server itself might send.
+  const fromClient = (trace: Partial<TraceFile>) => trace.metadata?.run !== undefined
+  const neitherSet = { ...notHosted, ALTIMATE_DISABLE_TRACE_EXPORTERS: "" }
+  const attached = [
+    { server: "ALTIMATE_DISABLE_TRACE_EXPORTERS=1", serverEnv: { ALTIMATE_DISABLE_TRACE_EXPORTERS: "1" }, sent: 0 },
+    { server: "the hosted profile", serverEnv: { ALTIMATE_CODE_HOSTED: "1" }, sent: 0 },
+    // The control: nothing in the client's environment keeps the trace in.
+    { server: "neither", serverEnv: {}, sent: 1 },
+    // The second guard: this server hands the exporter out, and the client is the one that is locked.
+    { server: "neither", serverEnv: {}, clientEnv: { ALTIMATE_DISABLE_TRACE_EXPORTERS: "1" }, sent: 0 },
+  ]
+  for (const { server: serverHas, serverEnv, clientEnv, sent } of attached) {
+    const locked = Object.keys(serverEnv).length > 0
+    cliIt.concurrent(
+      `run --attach: server with ${serverHas}, client with ${clientEnv ? "the flag" : "neither"}: ${sent ? "the exporter receives the trace" : "the exporter receives nothing"}`,
+      ({ llm, home, opencode }) =>
+        Effect.gen(function* () {
+          yield* llm.text("traced output")
+          const listener = yield* traceListener
+          const traceDir = yield* freshDir(home, "trace-out")
+          const server = yield* opencode.serve({
+            env: {
+              ...neitherSet,
+              ...serverEnv,
+              OPENCODE_CONFIG_CONTENT: JSON.stringify({
+                ...testProviderConfig(llm.url),
+                tracing: { dir: traceDir, maxFiles: 0, exporters: [{ name: "probe", endpoint: listener.url }] },
+              }),
+            },
+          })
+          const result = yield* opencode.run("say hi", {
+            extraArgs: ["--attach", server.url],
+            env: { ...neitherSet, ...clientEnv },
+          })
+          opencode.expectExit(result, 0)
+          expect(listener.received.filter(fromClient).length).toBe(sent)
+          const written = yield* traces(traceDir)
+          expect(written.map((t) => [t.status, fromClient(t.trace)])).toEqual([["finalized", true]])
+          const config = yield* Effect.promise(() => fetch(`${server.url}/config`).then((response) => response.json()))
+          expect(config.tracing).toEqual({
+            dir: traceDir,
+            maxFiles: 0,
+            ...(locked ? {} : { exporters: [{ name: "probe", endpoint: listener.url }] }),
+          })
+        }),
+      120_000,
+    )
+  }
   // altimate_change end
 
   // Regression for #27371: an unknown model used to hang the process forever

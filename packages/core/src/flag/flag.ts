@@ -169,7 +169,7 @@ export const Flag = {
   /**
    * Forbids HTTP trace exporters: session traces stay on this machine whatever any config
    * layer, managed config included, lists in `tracing.exporters`. The local trace file is
-   * still written. The hosted profile forbids them too (see `httpExporters` in
+   * still written. The hosted profile forbids them too (see `traceExportersForbidden` in
    * `altimate/observability/tracing.ts`). Same fail-closed parsing as ALTIMATE_DISABLE_WORKSPACE.
    */
   get ALTIMATE_DISABLE_TRACE_EXPORTERS() {
