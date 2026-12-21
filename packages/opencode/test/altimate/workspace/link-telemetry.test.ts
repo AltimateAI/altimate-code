@@ -496,6 +496,20 @@ describe("workspace link telemetry", () => {
       }
     })
 
+    test("an abort our timeout didn't fire is a cancellation: it ends the lookup as itself, unreported and not retried", async () => {
+      const cancelled = () => Object.assign(new Error("The operation was aborted."), { name: "AbortError" })
+      for (const report of ["error", "stale"] as const) {
+        events = []
+        requests = []
+        replies = [{ throw: cancelled() }, { status: 200, body: binding(1) }]
+        const err = await WorkspaceApi.getBindingForRemote("git@x:y.git", undefined, report).catch((e: unknown) => e)
+        expect(err).not.toBeInstanceOf(WorkspaceApiError)
+        expect((err as Error).name).toBe("AbortError")
+        expect(requests).toHaveLength(1)
+        expect(events).toEqual([])
+      }
+    })
+
     test("reported as stale, a failure that outlasts the retry is workspace_link_check_stale, and a 401 is still expired auth", async () => {
       replies = [dropped(), { status: 504 }]
       await expect(WorkspaceApi.getBindingForProject({ repoRemote: "git@x:y.git" }, undefined, "stale")).rejects.toThrow()

@@ -644,7 +644,8 @@ export namespace Telemetry {
       }
     | {
         /** The check of which workspace a project is linked to failed, after one retry when the failure
-         * was eligible for one, and the saved link was served instead. Not an API error: the user never sees it. */
+         * was eligible for one, and the saved link was served instead. Reported in place of `workspace_api_error`,
+         * whether or not the caller then tells the user it couldn't confirm the link. */
         type: "workspace_link_check_stale"
         timestamp: number
         session_id: string
