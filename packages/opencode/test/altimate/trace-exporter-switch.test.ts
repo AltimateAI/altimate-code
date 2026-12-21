@@ -105,7 +105,9 @@ describe("httpExporters", () => {
       }))
       try {
         expect(httpExporters(listed)).toEqual([])
-        expect(httpExporters(structuredClone(listed))).toEqual([])
+        // The same list again, its keys in another order: a reload or another project directory.
+        const reordered = listed.map(({ name, ...rest }) => ({ ...rest, name }))
+        expect(httpExporters(reordered)).toEqual([])
         expect(warn).toHaveBeenCalledTimes(1)
         const [message, extra] = warn.mock.calls[0]
         expect(extra).toEqual({ count: 2 })

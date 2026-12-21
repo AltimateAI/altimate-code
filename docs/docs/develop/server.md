@@ -81,7 +81,7 @@ ALTIMATE_CODE_HOSTED=1 altimate-code serve --hostname 127.0.0.1 --port 4096
 
 `true` also enables it (case-insensitive). Unset, `0`, or `false` preserves ordinary behavior.
 
-**Any other value, an empty one included, stops the server from starting.** A value such as `yes`, `on`, `enabled` or `""` is refused with `Error: ALTIMATE_CODE_HOSTED="yes" is not recognised` and exit code 1, so a typo can never run a server without the protections below. This applies to every command that starts the agent server: `serve`, `web`, `acp`, the TUI and `workspace-serve`. They check it before anything else, before loading the project or its plugins, reading stdin or registering. Other commands print a warning and run without the hosted profile.
+**Any other value, an empty one included, stops the server from starting.** A value such as `yes`, `on`, `enabled` or `""` is refused with `Error: ALTIMATE_CODE_HOSTED="yes" is not recognised` and exit code 1, so a typo can never run a server without the protections below. This applies to every command that starts the agent server: `serve`, `web`, `acp`, the TUI and `workspace-serve`. They check it before anything else, before loading the project or its plugins, reading stdin or registering. Other commands print a warning and run without the hosted profile, but still send no traces to HTTP exporters.
 
 On Windows, set the variable without quotes, because `cmd` keeps them in the value (`set ALTIMATE_CODE_HOSTED="1"` stores `"1"`, which is refused):
 
@@ -113,7 +113,7 @@ Restart the server to change profiles.
 | Altimate Base automatic registration | `altimate/free/client.ts` |
 | Workspace engine discovery/registration/overlay and background rules sync, learning capture, and reflection scheduling | `altimate/workspace/engine-seams.ts`, config, bootstrap |
 | Session sharing and background share synchronization | Resolved config, `share/share-next.ts` |
-| HTTP trace exporters listed in `tracing.exporters`, including in the config returned to attached clients (local trace files are still written) | Resolved config, `altimate/observability/tracing.ts` |
+| HTTP trace exporters listed in `tracing.exporters`, including in the config returned to attached clients (local trace files are unaffected) | Resolved config, `altimate/observability/tracing.ts` |
 | mDNS advertising, even if requested | `server/server.ts`, `server/mdns.ts` |
 | Model-catalog network fetches and hourly refresh | `provider/models.ts` (bundled/cached model metadata remains usable) |
 | Remote account and well-known configuration fetching | `config/config.ts` |

@@ -507,7 +507,7 @@ const reportedExporters = new Set<string>()
 /** One warning per list of exporters, with its count only: endpoints and headers can carry credentials. */
 function warnExportersDropped(exporters: ReadonlyArray<unknown>) {
   if (!exporters.length) return
-  const list = createHash("sha256").update(JSON.stringify(exporters)).digest("hex")
+  const list = createHash("sha256").update(snapshotJSON(exporters)).digest("hex")
   if (reportedExporters.has(list)) return
   reportedExporters.add(list)
   Log.Default.warn("[tracing] HTTP trace exporters are turned off; configured exporters dropped", {
