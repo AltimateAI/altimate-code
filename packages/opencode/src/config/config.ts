@@ -956,7 +956,10 @@ export const layer = Layer.effect(
     )
 
     const get = Effect.fn("Config.get")(function* () {
-      return yield* InstanceState.use(state, (s) => s.config)
+      // altimate_change start — checked again on every read: a plugin's `config` hook edits this object in
+      // place after it loads, and can add exporters
+      return yield* InstanceState.use(state, (s) => withoutForbiddenExporters(s.config))
+      // altimate_change end
     })
 
     const directories = Effect.fn("Config.directories")(function* () {

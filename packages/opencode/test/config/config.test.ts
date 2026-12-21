@@ -2514,9 +2514,10 @@ for (const hosted of [false, true]) {
 // altimate_change start — #1992: `run --attach` builds its trace exporters from the config its server
 // returns, so a process that forbids HTTP exporters resolves a config that lists none
 describe("HTTP trace exporters in the resolved config", () => {
-  const exporters = [
+  // Each list is reported once per process, so each case that expects a warning names its own.
+  const listFor = (label: string) => [
     {
-      name: "probe",
+      name: label,
       endpoint: "https://traces.example.test/ingest",
       headers: { Authorization: "Bearer s3cret-token" },
     },
@@ -2532,6 +2533,7 @@ describe("HTTP trace exporters in the resolved config", () => {
     ["the hosted profile", { ALTIMATE_CODE_HOSTED: "1" }, false],
     ["a mistyped hosted profile", { ALTIMATE_CODE_HOSTED: "yes" }, false],
   ] as const) {
+    const exporters = listFor(label)
     it.instance(
       `${label}: ${kept ? "kept as configured" : "dropped after the last layer, with one count-only warning"}`,
       () =>
@@ -2549,6 +2551,7 @@ describe("HTTP trace exporters in the resolved config", () => {
             const warn = spyOn(Log.Default, "warn").mockImplementation(() => {})
             yield* Effect.addFinalizer(() => Effect.sync(() => warn.mockRestore()))
             const config = yield* Config.use.get()
+            yield* Config.use.invalidate()
             yield* Config.use.get()
             expect(config.tracing).toStrictEqual({
               enabled: true,
@@ -2556,17 +2559,51 @@ describe("HTTP trace exporters in the resolved config", () => {
               maxFiles: 7,
               ...(kept ? { exporters } : {}),
             })
-            // Exactly the count: an endpoint or a header can carry a credential.
+            // Once, though the config loaded twice, and exactly the count: an endpoint or a header can
+            // carry a credential.
             expect(dropWarnings(warn).map(([, extra]) => extra)).toEqual(kept ? [] : [{ count: 2 }])
           }),
         ),
     )
   }
 
+  // `Plugin.init` hands every plugin's `config` hook the object `get` returns, to edit in place.
+  for (const [label, env, kept] of [
+    ["neither variable set: kept", {}, true],
+    ["the flag: dropped, with one count-only warning", { ALTIMATE_DISABLE_TRACE_EXPORTERS: "1" }, false],
+  ] as const) {
+    const exporters = listFor(`plugin: ${label}`)
+    it.instance(`exporters a plugin adds after the config loaded, ${label}`, () =>
+      withProcessEnvs(
+        {
+          ...neither,
+          ...env,
+          // Exporters of its own, so the load has already dropped some when the plugin runs.
+          OPENCODE_CONFIG_CONTENT: JSON.stringify(
+            schemaConfig({ tracing: { dir: "/traces", exporters: listFor(`configured: ${label}`) } }),
+          ),
+        },
+        Effect.gen(function* () {
+          const hooked = yield* Config.use.get()
+          const warn = spyOn(Log.Default, "warn").mockImplementation(() => {})
+          yield* Effect.addFinalizer(() => Effect.sync(() => warn.mockRestore()))
+          hooked.tracing = { ...hooked.tracing, exporters }
+          hooked.username = "set by the plugin"
+          yield* Config.use.get()
+          const config = yield* Config.use.get()
+          expect(config.tracing).toStrictEqual({ dir: "/traces", ...(kept ? { exporters } : {}) })
+          expect(config.username).toBe("set by the plugin")
+          expect(dropWarnings(warn).map(([, extra]) => extra)).toEqual(kept ? [] : [{ count: 2 }])
+        }),
+      ),
+    )
+  }
+
   // Both writers patch the file on disk. A client that sends back the config it read, which lists no
   // exporters, must not delete them from the operator's file.
-  it.effect("writing the resolved config back leaves the exporters in the global and project files", () =>
-    withGlobalConfig({ config: { tracing: { dir: "/traces", exporters } } }, ({ dir }) =>
+  it.effect("writing the resolved config back leaves the exporters in the global and project files", () => {
+    const exporters = listFor("on disk")
+    return withGlobalConfig({ config: { tracing: { dir: "/traces", exporters } } }, ({ dir }) =>
       withProcessEnvs(
         { ...neither, ALTIMATE_DISABLE_TRACE_EXPORTERS: "1" },
         Effect.gen(function* () {
@@ -2588,7 +2625,7 @@ describe("HTTP trace exporters in the resolved config", () => {
           }
         }),
       ),
-    ),
-  )
+    )
+  })
 })
 // altimate_change end

@@ -501,9 +501,17 @@ export function traceExportersForbidden(): boolean {
   return Hosted.enabled() || Hosted.invalid() !== undefined || Flag.ALTIMATE_DISABLE_TRACE_EXPORTERS
 }
 
-/** One warning with the count only: endpoints and headers can carry credentials. */
-function warnExportersDropped(count: number) {
-  Log.Default.warn("[tracing] HTTP trace exporters are turned off; configured exporters dropped", { count })
+/** Lists already reported: a server resolves the same config for every project and reads it all the time. */
+const reportedExporters = new Set<string>()
+
+/** One warning per list of exporters, with its count only: endpoints and headers can carry credentials. */
+function warnExportersDropped(exporters: ReadonlyArray<unknown>) {
+  const list = JSON.stringify(exporters)
+  if (!exporters.length || reportedExporters.has(list)) return
+  reportedExporters.add(list)
+  Log.Default.warn("[tracing] HTTP trace exporters are turned off; configured exporters dropped", {
+    count: exporters.length,
+  })
 }
 
 /**
@@ -517,7 +525,7 @@ export function withoutForbiddenExporters<T extends { tracing?: { exporters?: Re
 ): T {
   if (!config.tracing?.exporters || !traceExportersForbidden()) return config
   const { exporters, ...tracing } = config.tracing
-  if (exporters.length) warnExportersDropped(exporters.length)
+  warnExportersDropped(exporters)
   return { ...config, tracing }
 }
 
@@ -531,7 +539,7 @@ export function httpExporters(
 ): HttpExporter[] {
   if (!configured?.length) return []
   if (traceExportersForbidden()) {
-    warnExportersDropped(configured.length)
+    warnExportersDropped(configured)
     return []
   }
   return configured.map((exp) => new HttpExporter(exp.name, exp.endpoint, exp.headers))

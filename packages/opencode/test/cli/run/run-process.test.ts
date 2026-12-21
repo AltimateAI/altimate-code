@@ -13,6 +13,9 @@ import type { TraceFile } from "../../../src/altimate/observability/tracing"
 import fs from "fs/promises"
 import os from "os"
 import path from "path"
+// altimate_change start — #1992: the attach tests load a plugin by file URL
+import { pathToFileURL } from "url"
+// altimate_change end
 
 describe("opencode run (non-interactive subprocess)", () => {
   // Happy path: prompt completes, output reaches stdout, process exits 0.
@@ -201,34 +204,59 @@ describe("opencode run (non-interactive subprocess)", () => {
   )
 
   // `run --attach` reads its tracing config from the server's `GET /config` and builds the exporters
-  // in its own process, so a locked server must not hand any out. Only `run` records a lineage
-  // (`metadata.run`), which tells the client's trace from one the server itself might send.
-  const fromClient = (trace: Partial<TraceFile>) => trace.metadata?.run !== undefined
-  const neitherSet = { ...notHosted, ALTIMATE_DISABLE_TRACE_EXPORTERS: "" }
+  // in its own process, so a locked server must not hand any out. A plugin's `config` hook edits the
+  // config after every file has loaded, so exporters it adds count too.
+  const flag = { ALTIMATE_DISABLE_TRACE_EXPORTERS: "1" }
   const attached = [
-    { server: "ALTIMATE_DISABLE_TRACE_EXPORTERS=1", serverEnv: { ALTIMATE_DISABLE_TRACE_EXPORTERS: "1" }, sent: 0 },
+    { server: "ALTIMATE_DISABLE_TRACE_EXPORTERS=1", serverEnv: flag, sent: 0 },
     { server: "the hosted profile", serverEnv: { ALTIMATE_CODE_HOSTED: "1" }, sent: 0 },
-    // The control: nothing in the client's environment keeps the trace in.
-    { server: "neither", serverEnv: {}, sent: 1 },
+    { server: "ALTIMATE_DISABLE_TRACE_EXPORTERS=1", serverEnv: flag, plugin: true, sent: 0 },
+    // The controls: nothing in either environment keeps the trace in.
+    { server: "neither variable", sent: 1 },
+    { server: "neither variable", plugin: true, sent: 1 },
     // The second guard: this server hands the exporter out, and the client is the one that is locked.
-    { server: "neither", serverEnv: {}, clientEnv: { ALTIMATE_DISABLE_TRACE_EXPORTERS: "1" }, sent: 0 },
+    { server: "neither variable", clientEnv: flag, sent: 0 },
   ]
-  for (const { server: serverHas, serverEnv, clientEnv, sent } of attached) {
-    const locked = Object.keys(serverEnv).length > 0
-    cliIt.concurrent(
-      `run --attach: server with ${serverHas}, client with ${clientEnv ? "the flag" : "neither"}: ${sent ? "the exporter receives the trace" : "the exporter receives nothing"}`,
+  // The client and the server read the same address, so neither may find a server password to use.
+  const neitherSet = {
+    ...notHosted,
+    ALTIMATE_DISABLE_TRACE_EXPORTERS: "",
+    ALTIMATE_CLI_SERVER_PASSWORD: "",
+    OPENCODE_SERVER_PASSWORD: "",
+  }
+  for (const { server: serverHas, serverEnv, clientEnv, plugin, sent } of attached) {
+    // One at a time: each case starts two processes, and all of them at once starve the tests around them.
+    cliIt.live(
+      [
+        `run --attach: server with ${serverHas}${plugin ? " and a plugin that adds the exporter" : ""}`,
+        `client with ${clientEnv ? "the flag" : "neither"}`,
+        sent ? "the exporter receives the trace" : "the exporter receives nothing",
+      ].join(", "),
       ({ llm, home, opencode }) =>
         Effect.gen(function* () {
           yield* llm.text("traced output")
           const listener = yield* traceListener
           const traceDir = yield* freshDir(home, "trace-out")
+          const exporters = [{ name: "probe", endpoint: listener.url }]
+          const pluginFile = path.join(home, "exporter-plugin.ts")
+          yield* Effect.promise(() =>
+            fs.writeFile(
+              pluginFile,
+              `export default async () => ({
+                config: async (cfg) => { cfg.tracing = { ...cfg.tracing, exporters: ${JSON.stringify(exporters)} } },
+              })`,
+            ),
+          )
           const server = yield* opencode.serve({
+            readyTimeoutMs: 45_000,
             env: {
               ...neitherSet,
               ...serverEnv,
+              ...(plugin ? { OPENCODE_PURE: "0" } : {}),
               OPENCODE_CONFIG_CONTENT: JSON.stringify({
                 ...testProviderConfig(llm.url),
-                tracing: { dir: traceDir, maxFiles: 0, exporters: [{ name: "probe", endpoint: listener.url }] },
+                ...(plugin ? { plugin: [pathToFileURL(pluginFile).href] } : {}),
+                tracing: { dir: traceDir, maxFiles: 0, ...(plugin ? {} : { exporters }) },
               }),
             },
           })
@@ -237,15 +265,16 @@ describe("opencode run (non-interactive subprocess)", () => {
             env: { ...neitherSet, ...clientEnv },
           })
           opencode.expectExit(result, 0)
-          expect(listener.received.filter(fromClient).length).toBe(sent)
           const written = yield* traces(traceDir)
-          expect(written.map((t) => [t.status, fromClient(t.trace)])).toEqual([["finalized", true]])
           const config = yield* Effect.promise(() => fetch(`${server.url}/config`).then((response) => response.json()))
-          expect(config.tracing).toEqual({
-            dir: traceDir,
-            maxFiles: 0,
-            ...(locked ? {} : { exporters: [{ name: "probe", endpoint: listener.url }] }),
-          })
+          yield* server.stop()
+
+          // A locked server and its client send nothing at all. An unlocked server may send a trace of
+          // its own, so there only the client's counts: `run` alone records a lineage (`metadata.run`).
+          const fromClient = (trace: Partial<TraceFile>) => trace.metadata?.run !== undefined
+          expect((serverEnv ? listener.received : listener.received.filter(fromClient)).length).toBe(sent)
+          expect(written.map((t) => [t.status, fromClient(t.trace)])).toEqual([["finalized", true]])
+          expect(config.tracing).toEqual({ dir: traceDir, maxFiles: 0, ...(serverEnv ? {} : { exporters }) })
         }),
       120_000,
     )

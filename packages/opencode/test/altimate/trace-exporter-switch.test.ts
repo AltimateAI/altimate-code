@@ -98,8 +98,14 @@ describe("httpExporters", () => {
     test(`${label} drops every configured exporter with one warning that gives only their count`, () => {
       Object.assign(process.env, env)
       const warn = spyOn(Log.Default, "warn").mockImplementation(() => {})
+      // Each list is reported once per process, so each case needs its own.
+      const listed = configured.map((exp) => ({
+        ...exp,
+        endpoint: `${exp.endpoint}?case=${encodeURIComponent(label)}`,
+      }))
       try {
-        expect(httpExporters(configured)).toEqual([])
+        expect(httpExporters(listed)).toEqual([])
+        expect(httpExporters(structuredClone(listed))).toEqual([])
         expect(warn).toHaveBeenCalledTimes(1)
         const [message, extra] = warn.mock.calls[0]
         expect(extra).toEqual({ count: 2 })
