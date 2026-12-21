@@ -113,6 +113,7 @@ Restart the server to change profiles.
 | Altimate Base automatic registration | `altimate/free/client.ts` |
 | Workspace engine discovery/registration/overlay and background rules sync, learning capture, and reflection scheduling | `altimate/workspace/engine-seams.ts`, config, bootstrap |
 | Session sharing and background share synchronization | Resolved config, `share/share-next.ts` |
+| HTTP trace exporters listed in `tracing.exporters`, including in the config returned to attached clients (local trace files are still written) | Resolved config, `altimate/observability/tracing.ts` |
 | mDNS advertising, even if requested | `server/server.ts`, `server/mdns.ts` |
 | Model-catalog network fetches and hourly refresh | `provider/models.ts` (bundled/cached model metadata remains usable) |
 | Remote account and well-known configuration fetching | `config/config.ts` |

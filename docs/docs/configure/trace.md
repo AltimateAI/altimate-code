@@ -209,7 +209,8 @@ Traces can be sent to remote backends via HTTP POST. Each exporter receives the 
 - If the server responds with `{ "url": "..." }`, the URL is displayed to the user
 - Exporters have a 10-second timeout
 - All export operations are best-effort and never crash the CLI
-- `ALTIMATE_DISABLE_TRACE_EXPORTERS=1` and the hosted profile (`ALTIMATE_CODE_HOSTED=1`) turn every HTTP exporter off, whatever config layer lists it; the local trace file is still written, and one warning in the log (shown with `--print-logs`) gives the number of exporters dropped
+- `ALTIMATE_DISABLE_TRACE_EXPORTERS=1` and the hosted profile (`ALTIMATE_CODE_HOSTED=1`) turn every HTTP exporter off, whatever config layer lists it; the local trace file is still written, and one warning in the log (shown with `--print-logs`) gives the number of exporters dropped. A server started this way also leaves the exporters out of the config it gives attached clients (`run --attach`), so they do not send its sessions' traces either
+- Session sharing is a separate feature that `ALTIMATE_DISABLE_TRACE_EXPORTERS` does not turn off: set `share: "disabled"` in the config or `OPENCODE_DISABLE_SHARE=1`
 
 ## Trace File Format
 
