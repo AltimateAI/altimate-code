@@ -32,7 +32,7 @@ import { Config } from "@/config/config"
 import { Log } from "@/altimate/util/log"
 import { Server } from "@/server/server"
 import { Flag } from "@opencode-ai/core/flag/flag"
-import { Trace, FileExporter, HttpExporter, type TraceExporter } from "./tracing"
+import { Trace, FileExporter, httpExporters, type TraceExporter } from "./tracing"
 
 const MAX_TRACES = 100
 
@@ -88,13 +88,9 @@ export class TraceConsumer {
         this.enabled = false
         return
       }
-      const exporters: TraceExporter[] = [new FileExporter(tc?.dir)]
-      if (tc?.exporters) {
-        for (const exp of tc.exporters) {
-          exporters.push(new HttpExporter(exp.name, exp.endpoint, exp.headers))
-        }
-      }
-      this.exporters = exporters
+      // altimate_change start — the hosted profile and ALTIMATE_DISABLE_TRACE_EXPORTERS forbid HTTP exporters
+      this.exporters = [new FileExporter(tc?.dir), ...httpExporters(tc?.exporters)]
+      // altimate_change end
       this.maxFiles = tc?.maxFiles
     } catch (error) {
       // Config failure must not prevent the host (TUI/serve) from tracing:

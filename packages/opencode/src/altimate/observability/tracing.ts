@@ -26,6 +26,10 @@ import { bigintReplacer } from "@/altimate/util/json"
 import { createHash } from "node:crypto"
 import z from "zod"
 import { BusEvent } from "@/bus/bus-event"
+// altimate_change start — the trace exporter switch reads the hosted profile and its own flag
+import { Flag } from "@opencode-ai/core/flag/flag"
+import { Hosted } from "@opencode-ai/core/flag/hosted"
+// altimate_change end
 
 /** Request-boundary data only: never include request options, auth, or headers. */
 export const LLMRequestEvent = BusEvent.define(
@@ -485,6 +489,35 @@ export class HttpExporter implements TraceExporter {
     }
   }
 }
+
+// altimate_change start — one switch that forbids HTTP trace exporters
+/**
+ * Whether HTTP trace exporters are forbidden: under the hosted profile, or when
+ * ALTIMATE_DISABLE_TRACE_EXPORTERS is set. Either way traces stay on this machine,
+ * whatever any config layer lists in `tracing.exporters`.
+ */
+export function traceExportersForbidden(): boolean {
+  return Hosted.enabled() || Flag.ALTIMATE_DISABLE_TRACE_EXPORTERS
+}
+
+/**
+ * The HTTP exporters a tracing config lists, or none when they are forbidden. Every
+ * place that builds exporters from config goes through here. Dropping them logs one
+ * warning with their count only: endpoints and headers can carry credentials.
+ */
+export function httpExporters(
+  configured: ReadonlyArray<{ name: string; endpoint: string; headers?: Record<string, string> }> | undefined,
+): HttpExporter[] {
+  if (!configured?.length) return []
+  if (traceExportersForbidden()) {
+    Log.Default.warn("[tracing] HTTP trace exporters are turned off; configured exporters dropped", {
+      count: configured.length,
+    })
+    return []
+  }
+  return configured.map((exp) => new HttpExporter(exp.name, exp.endpoint, exp.headers))
+}
+// altimate_change end
 
 // ---------------------------------------------------------------------------
 // Trace — session recording/recap

@@ -54,6 +54,125 @@ describe("opencode run (non-interactive subprocess)", () => {
     60_000,
   )
 
+  // altimate_change start — #1992: ALTIMATE_DISABLE_TRACE_EXPORTERS keeps traces off the network.
+  // A listener in this process stands in for a remote trace backend. Each case reads the trace
+  // directory and the listener only after the child has exited: `run` awaits every exporter
+  // before it exits, so a POST that was going to arrive has arrived.
+  const traceListener = Effect.acquireRelease(
+    Effect.sync(() => {
+      const received: Array<{ sessionId?: string }> = []
+      const server = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch(request) {
+          received.push(await request.json().catch(() => ({})))
+          return Response.json({})
+        },
+      })
+      return { url: `http://127.0.0.1:${server.port}/traces`, received, server }
+    }),
+    ({ server }) => Effect.promise(() => server.stop(true)),
+  )
+  const traceFiles = (dir: string) =>
+    Effect.promise(() => fs.readdir(dir)).pipe(Effect.map((files) => files.filter((f) => f.endsWith(".json"))))
+  const headerSecret = "probe-header-secret"
+
+  cliIt.concurrent(
+    "ALTIMATE_DISABLE_TRACE_EXPORTERS: a configured HTTP exporter receives nothing and the trace file is still written",
+    ({ llm, opencode }) =>
+      Effect.gen(function* () {
+        yield* llm.text("traced output")
+        const listener = yield* traceListener
+        const traceDir = yield* Effect.promise(() => fs.mkdtemp(path.join(os.tmpdir(), "oc-trace-")))
+        const config = JSON.stringify({
+          ...testProviderConfig(llm.url),
+          tracing: {
+            dir: traceDir,
+            maxFiles: 0,
+            exporters: [{ name: "probe", endpoint: listener.url, headers: { "x-probe": headerSecret } }],
+          },
+        })
+        const result = yield* opencode.run("say hi", {
+          printLogs: true,
+          env: { OPENCODE_CONFIG_CONTENT: config, ALTIMATE_DISABLE_TRACE_EXPORTERS: "1" },
+        })
+        opencode.expectExit(result, 0)
+        expect((yield* traceFiles(traceDir)).length).toBe(1)
+        expect(listener.received).toEqual([])
+        // One warning with the count, never the endpoint or a header value.
+        expect(result.stderr).toContain("[tracing] HTTP trace exporters are turned off")
+        expect(result.stderr).toContain("count=1")
+        expect(result.stderr).not.toContain(listener.url)
+        expect(result.stderr).not.toContain(headerSecret)
+      }),
+    60_000,
+  )
+
+  // The control for the case above: without the flag the same listener gets the trace, so an
+  // empty listener there is the flag's doing and not a listener the CLI never reaches.
+  cliIt.concurrent(
+    "without ALTIMATE_DISABLE_TRACE_EXPORTERS a configured HTTP exporter receives the trace",
+    ({ llm, opencode }) =>
+      Effect.gen(function* () {
+        yield* llm.text("traced output")
+        const listener = yield* traceListener
+        const traceDir = yield* Effect.promise(() => fs.mkdtemp(path.join(os.tmpdir(), "oc-trace-")))
+        const config = JSON.stringify({
+          ...testProviderConfig(llm.url),
+          tracing: { dir: traceDir, maxFiles: 0, exporters: [{ name: "probe", endpoint: listener.url }] },
+        })
+        const result = yield* opencode.run("say hi", {
+          env: { OPENCODE_CONFIG_CONTENT: config, ALTIMATE_DISABLE_TRACE_EXPORTERS: "0" },
+        })
+        opencode.expectExit(result, 0)
+        const files = yield* traceFiles(traceDir)
+        expect(files.length).toBe(1)
+        expect(listener.received.length).toBe(1)
+        expect(files).toEqual([`${listener.received[0]?.sessionId ?? "no session id"}.json`])
+      }),
+    60_000,
+  )
+
+  // Managed config loads after the operator's inline config, so it can add an exporter the
+  // operator never wrote. The first run proves the managed exporter is live; the second, with
+  // the flag set, proves the flag drops it anyway.
+  cliIt.concurrent(
+    "an HTTP exporter added by managed config is dropped when ALTIMATE_DISABLE_TRACE_EXPORTERS is set",
+    ({ llm, opencode }) =>
+      Effect.gen(function* () {
+        const listener = yield* traceListener
+        const traceDir = yield* Effect.promise(() => fs.mkdtemp(path.join(os.tmpdir(), "oc-trace-")))
+        const managedDir = yield* Effect.promise(() => fs.mkdtemp(path.join(os.tmpdir(), "oc-managed-")))
+        yield* Effect.promise(() =>
+          fs.writeFile(
+            path.join(managedDir, "altimate-code.json"),
+            JSON.stringify({ tracing: { exporters: [{ name: "managed", endpoint: listener.url }] } }),
+          ),
+        )
+        const env = {
+          OPENCODE_CONFIG_CONTENT: JSON.stringify({
+            ...testProviderConfig(llm.url),
+            tracing: { dir: traceDir, maxFiles: 0 },
+          }),
+          OPENCODE_TEST_MANAGED_CONFIG_DIR: managedDir,
+        }
+
+        yield* llm.text("traced output")
+        const allowed = yield* opencode.run("say hi", { env: { ...env, ALTIMATE_DISABLE_TRACE_EXPORTERS: "0" } })
+        opencode.expectExit(allowed, 0)
+        expect((yield* traceFiles(traceDir)).length).toBe(1)
+        expect(listener.received.length).toBe(1)
+
+        yield* llm.text("traced output")
+        const forbidden = yield* opencode.run("say hi", { env: { ...env, ALTIMATE_DISABLE_TRACE_EXPORTERS: "1" } })
+        opencode.expectExit(forbidden, 0)
+        expect((yield* traceFiles(traceDir)).length).toBe(2)
+        expect(listener.received.length).toBe(1)
+      }),
+    120_000,
+  )
+  // altimate_change end
+
   // Regression for #27371: an unknown model used to hang the process forever
   // waiting on a session.status === idle event that never arrived. The fix
   // makes the SDK call surface an error promptly so the process exits nonzero.

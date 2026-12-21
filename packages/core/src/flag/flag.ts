@@ -166,6 +166,15 @@ export const Flag = {
   get ALTIMATE_DISABLE_DEPENDENCY_INSTALL() {
     return killSwitchSet(env("ALTIMATE_DISABLE_DEPENDENCY_INSTALL"))
   },
+  /**
+   * Forbids HTTP trace exporters: session traces stay on this machine whatever any config
+   * layer, managed config included, lists in `tracing.exporters`. The local trace file is
+   * still written. The hosted profile forbids them too (see `httpExporters` in
+   * `altimate/observability/tracing.ts`). Same fail-closed parsing as ALTIMATE_DISABLE_WORKSPACE.
+   */
+  get ALTIMATE_DISABLE_TRACE_EXPORTERS() {
+    return killSwitchSet(env("ALTIMATE_DISABLE_TRACE_EXPORTERS"))
+  },
   // altimate_change end
 
   // Evaluated at access time (not module load) because tests, the CLI, and

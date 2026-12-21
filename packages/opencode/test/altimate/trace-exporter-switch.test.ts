@@ -1,0 +1,110 @@
+/**
+ * The switch that forbids HTTP trace exporters (#1992). Under the hosted profile, or with
+ * ALTIMATE_DISABLE_TRACE_EXPORTERS set, no HttpExporter is built from config, so session
+ * traces never leave the machine. `httpExporters` is the one place `run` and the shared
+ * trace consumer (`serve`, TUI) build HTTP exporters from config.
+ */
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test"
+import { HttpExporter, httpExporters, traceExportersForbidden } from "../../src/altimate/observability/tracing"
+import { Log } from "../../src/altimate/util/log"
+
+const FLAG = "ALTIMATE_DISABLE_TRACE_EXPORTERS"
+const HOSTED = "ALTIMATE_CODE_HOSTED"
+const saved: Record<string, string | undefined> = {}
+
+beforeEach(() => {
+  for (const key of [FLAG, HOSTED]) {
+    saved[key] = process.env[key]
+    delete process.env[key]
+  }
+})
+
+afterEach(() => {
+  for (const key of [FLAG, HOSTED]) {
+    if (saved[key] === undefined) delete process.env[key]
+    else process.env[key] = saved[key]
+  }
+})
+
+const configured = [
+  { name: "probe", endpoint: "https://traces.example.test/ingest", headers: { Authorization: "Bearer s3cret-token" } },
+  { name: "second", endpoint: "https://other.example.test/v1" },
+]
+
+describe("traceExportersForbidden", () => {
+  test("the hosted profile forbids them", () => {
+    process.env[HOSTED] = "1"
+    expect(traceExportersForbidden()).toBe(true)
+  })
+
+  for (const value of ["1", "yes", "true", "TRUE", " on "]) {
+    test(`${FLAG}=${JSON.stringify(value)} forbids them`, () => {
+      process.env[FLAG] = value
+      expect(traceExportersForbidden()).toBe(true)
+    })
+  }
+
+  for (const value of ["0", "false", "FALSE", ""]) {
+    test(`${FLAG}=${JSON.stringify(value)} leaves them allowed`, () => {
+      process.env[FLAG] = value
+      expect(traceExportersForbidden()).toBe(false)
+    })
+  }
+
+  test("neither the hosted profile nor the flag: allowed", () => {
+    expect(traceExportersForbidden()).toBe(false)
+  })
+
+  test("the hosted profile switched off explicitly: allowed", () => {
+    process.env[HOSTED] = "0"
+    expect(traceExportersForbidden()).toBe(false)
+  })
+})
+
+describe("httpExporters", () => {
+  test("builds one HttpExporter per configured exporter when allowed, and logs nothing", () => {
+    const warn = spyOn(Log.Default, "warn").mockImplementation(() => {})
+    try {
+      const built = httpExporters(configured)
+      expect(built.map((exp) => exp instanceof HttpExporter)).toEqual([true, true])
+      expect(built.map((exp) => exp.name)).toEqual(["probe", "second"])
+      expect(warn).not.toHaveBeenCalled()
+    } finally {
+      warn.mockRestore()
+    }
+  })
+
+  for (const [label, env] of [
+    ["the flag", { [FLAG]: "1" }],
+    ["the hosted profile", { [HOSTED]: "1" }],
+  ] as const) {
+    test(`${label} drops every configured exporter with one warning that gives only their count`, () => {
+      Object.assign(process.env, env)
+      const warn = spyOn(Log.Default, "warn").mockImplementation(() => {})
+      try {
+        expect(httpExporters(configured)).toEqual([])
+        expect(warn).toHaveBeenCalledTimes(1)
+        const [message, extra] = warn.mock.calls[0]
+        expect(extra).toEqual({ count: 2 })
+        const logged = JSON.stringify([message, extra])
+        for (const secret of ["traces.example.test", "other.example.test", "s3cret-token", "probe", "second"]) {
+          expect(logged).not.toContain(secret)
+        }
+      } finally {
+        warn.mockRestore()
+      }
+    })
+  }
+
+  test("no configured exporters: nothing built and nothing logged, even when forbidden", () => {
+    process.env[FLAG] = "1"
+    const warn = spyOn(Log.Default, "warn").mockImplementation(() => {})
+    try {
+      expect(httpExporters(undefined)).toEqual([])
+      expect(httpExporters([])).toEqual([])
+      expect(warn).not.toHaveBeenCalled()
+    } finally {
+      warn.mockRestore()
+    }
+  })
+})

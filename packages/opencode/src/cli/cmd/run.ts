@@ -38,7 +38,9 @@ import { SkillTool } from "../../tool/skill"
 import { BashTool } from "../../tool/bash"
 import { TodoWriteTool } from "../../tool/todo"
 import { Locale } from "../../util/locale"
-import { Tracer, FileExporter, HttpExporter, type TraceExporter } from "../../altimate/observability/tracing"
+// altimate_change start — HTTP trace exporters are built through `httpExporters`, which can forbid them
+import { Tracer, FileExporter, httpExporters, type TraceExporter } from "../../altimate/observability/tracing"
+// altimate_change end
 // altimate_change start — run accounting helpers (fork-only module)
 import { RunAccounting } from "./run-accounting"
 // altimate_change start — wall-clock budget validation and deadline decisions
@@ -795,13 +797,12 @@ You are speaking to a non-technical business executive. Follow these rules stric
           // altimate_change end
           if (tracingCfg?.enabled === false) return null
 
-          const exporters: TraceExporter[] = [new FileExporter(tracingCfg?.dir)]
-
-          if (tracingCfg?.exporters) {
-            for (const exp of tracingCfg.exporters) {
-              exporters.push(new HttpExporter(exp.name, exp.endpoint, exp.headers))
-            }
-          }
+          // altimate_change start — the hosted profile and ALTIMATE_DISABLE_TRACE_EXPORTERS forbid HTTP exporters
+          const exporters: TraceExporter[] = [
+            new FileExporter(tracingCfg?.dir),
+            ...httpExporters(tracingCfg?.exporters),
+          ]
+          // altimate_change end
 
           return Tracer.withExporters(exporters, { maxFiles: tracingCfg?.maxFiles })
         } catch {
