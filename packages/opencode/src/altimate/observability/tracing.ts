@@ -501,13 +501,14 @@ export function traceExportersForbidden(): boolean {
   return Hosted.enabled() || Hosted.invalid() !== undefined || Flag.ALTIMATE_DISABLE_TRACE_EXPORTERS
 }
 
-/** Lists already reported: a server resolves the same config for every project and reads it all the time. */
+/** Lists already reported, as digests: a server resolves the same config for every project and on each reload. */
 const reportedExporters = new Set<string>()
 
 /** One warning per list of exporters, with its count only: endpoints and headers can carry credentials. */
 function warnExportersDropped(exporters: ReadonlyArray<unknown>) {
-  const list = JSON.stringify(exporters)
-  if (!exporters.length || reportedExporters.has(list)) return
+  if (!exporters.length) return
+  const list = createHash("sha256").update(JSON.stringify(exporters)).digest("hex")
+  if (reportedExporters.has(list)) return
   reportedExporters.add(list)
   Log.Default.warn("[tracing] HTTP trace exporters are turned off; configured exporters dropped", {
     count: exporters.length,

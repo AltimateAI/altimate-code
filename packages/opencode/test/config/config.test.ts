@@ -2523,7 +2523,12 @@ describe("HTTP trace exporters in the resolved config", () => {
     },
     { name: "second", endpoint: "https://other.example.test/v1" },
   ]
-  const neither = { ALTIMATE_CODE_HOSTED: undefined, ALTIMATE_DISABLE_TRACE_EXPORTERS: undefined }
+  // An inherited documented inline config would replace the one a case passes.
+  const neither = {
+    ALTIMATE_CODE_HOSTED: undefined,
+    ALTIMATE_DISABLE_TRACE_EXPORTERS: undefined,
+    ALTIMATE_CLI_CONFIG_CONTENT: undefined,
+  }
   const dropWarnings = (warn: { mock: { calls: unknown[][] } }) =>
     warn.mock.calls.filter(([message]) => String(message).startsWith("[tracing] HTTP trace exporters are turned off"))
 
@@ -2570,7 +2575,7 @@ describe("HTTP trace exporters in the resolved config", () => {
   // `Plugin.init` hands every plugin's `config` hook the object `get` returns, to edit in place.
   for (const [label, env, kept] of [
     ["neither variable set: kept", {}, true],
-    ["the flag: dropped, with one count-only warning", { ALTIMATE_DISABLE_TRACE_EXPORTERS: "1" }, false],
+    ["the flag: dropped, with one count-only warning for each list", { ALTIMATE_DISABLE_TRACE_EXPORTERS: "1" }, false],
   ] as const) {
     const exporters = listFor(`plugin: ${label}`)
     it.instance(`exporters a plugin adds after the config loaded, ${label}`, () =>
@@ -2580,20 +2585,22 @@ describe("HTTP trace exporters in the resolved config", () => {
           ...env,
           // Exporters of its own, so the load has already dropped some when the plugin runs.
           OPENCODE_CONFIG_CONTENT: JSON.stringify(
-            schemaConfig({ tracing: { dir: "/traces", exporters: listFor(`configured: ${label}`) } }),
+            schemaConfig({
+              tracing: { dir: "/traces", exporters: [{ name: label, endpoint: "https://configured.example.test" }] },
+            }),
           ),
         },
         Effect.gen(function* () {
-          const hooked = yield* Config.use.get()
           const warn = spyOn(Log.Default, "warn").mockImplementation(() => {})
           yield* Effect.addFinalizer(() => Effect.sync(() => warn.mockRestore()))
+          const hooked = yield* Config.use.get()
           hooked.tracing = { ...hooked.tracing, exporters }
           hooked.username = "set by the plugin"
           yield* Config.use.get()
           const config = yield* Config.use.get()
           expect(config.tracing).toStrictEqual({ dir: "/traces", ...(kept ? { exporters } : {}) })
           expect(config.username).toBe("set by the plugin")
-          expect(dropWarnings(warn).map(([, extra]) => extra)).toEqual(kept ? [] : [{ count: 2 }])
+          expect(dropWarnings(warn).map(([, extra]) => extra)).toEqual(kept ? [] : [{ count: 1 }, { count: 2 }])
         }),
       ),
     )
