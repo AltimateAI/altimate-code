@@ -7,6 +7,9 @@ import { describe, expect } from "bun:test"
 import { Effect } from "effect"
 import { cliIt } from "../../lib/cli-process"
 import { testProviderConfig } from "../../lib/test-provider"
+// altimate_change start — #1992: the exporter tests read back the finalized trace file
+import type { TraceFile } from "../../../src/altimate/observability/tracing"
+// altimate_change end
 import fs from "fs/promises"
 import os from "os"
 import path from "path"
@@ -73,17 +76,31 @@ describe("opencode run (non-interactive subprocess)", () => {
     }),
     ({ server }) => Effect.promise(() => server.stop(true)),
   )
-  const traceFiles = (dir: string) =>
-    Effect.promise(() => fs.readdir(dir)).pipe(Effect.map((files) => files.filter((f) => f.endsWith(".json"))))
+  // Under the fixture's home, so the fixture removes it.
+  const freshDir = (home: string, name: string) =>
+    Effect.promise(() => fs.mkdir(path.join(home, name), { recursive: true }).then(() => path.join(home, name)))
+  // Every trace file in `dir` with its final status: "completed" once the run finalized it.
+  const traces = (dir: string) =>
+    Effect.promise(async () => {
+      const files = (await fs.readdir(dir)).filter((f) => f.endsWith(".json")).sort()
+      return Promise.all(
+        files.map(async (file) => {
+          const trace: TraceFile = JSON.parse(await fs.readFile(path.join(dir, file), "utf8"))
+          return { file, status: trace.summary.status }
+        }),
+      )
+    })
+  // An inherited hosted profile would forbid exporters in the controls too.
+  const notHosted = { ALTIMATE_CODE_HOSTED: "0" }
   const headerSecret = "probe-header-secret"
 
   cliIt.concurrent(
     "ALTIMATE_DISABLE_TRACE_EXPORTERS: a configured HTTP exporter receives nothing and the trace file is still written",
-    ({ llm, opencode }) =>
+    ({ llm, home, opencode }) =>
       Effect.gen(function* () {
         yield* llm.text("traced output")
         const listener = yield* traceListener
-        const traceDir = yield* Effect.promise(() => fs.mkdtemp(path.join(os.tmpdir(), "oc-trace-")))
+        const traceDir = yield* freshDir(home, "trace-out")
         const config = JSON.stringify({
           ...testProviderConfig(llm.url),
           tracing: {
@@ -94,13 +111,20 @@ describe("opencode run (non-interactive subprocess)", () => {
         })
         const result = yield* opencode.run("say hi", {
           printLogs: true,
-          env: { OPENCODE_CONFIG_CONTENT: config, ALTIMATE_DISABLE_TRACE_EXPORTERS: "1" },
+          env: {
+            ...notHosted,
+            OPENCODE_CONFIG_CONTENT: config,
+            ALTIMATE_DISABLE_TRACE_EXPORTERS: "1",
+            // Inherited log settings must not hide the warning.
+            ALTIMATE_PRINT_LOGS: "1",
+            ALTIMATE_LOG_LEVEL: "INFO",
+          },
         })
         opencode.expectExit(result, 0)
-        expect((yield* traceFiles(traceDir)).length).toBe(1)
+        expect((yield* traces(traceDir)).map((t) => t.status)).toEqual(["completed"])
         expect(listener.received).toEqual([])
         // One warning with the count, never the endpoint or a header value.
-        expect(result.stderr).toContain("[tracing] HTTP trace exporters are turned off")
+        expect(result.stderr.split("[tracing] HTTP trace exporters are turned off").length - 1).toBe(1)
         expect(result.stderr).toContain("count=1")
         expect(result.stderr).not.toContain(listener.url)
         expect(result.stderr).not.toContain(headerSecret)
@@ -112,23 +136,23 @@ describe("opencode run (non-interactive subprocess)", () => {
   // empty listener there is the flag's doing and not a listener the CLI never reaches.
   cliIt.concurrent(
     "without ALTIMATE_DISABLE_TRACE_EXPORTERS a configured HTTP exporter receives the trace",
-    ({ llm, opencode }) =>
+    ({ llm, home, opencode }) =>
       Effect.gen(function* () {
         yield* llm.text("traced output")
         const listener = yield* traceListener
-        const traceDir = yield* Effect.promise(() => fs.mkdtemp(path.join(os.tmpdir(), "oc-trace-")))
+        const traceDir = yield* freshDir(home, "trace-out")
         const config = JSON.stringify({
           ...testProviderConfig(llm.url),
           tracing: { dir: traceDir, maxFiles: 0, exporters: [{ name: "probe", endpoint: listener.url }] },
         })
         const result = yield* opencode.run("say hi", {
-          env: { OPENCODE_CONFIG_CONTENT: config, ALTIMATE_DISABLE_TRACE_EXPORTERS: "0" },
+          env: { ...notHosted, OPENCODE_CONFIG_CONTENT: config, ALTIMATE_DISABLE_TRACE_EXPORTERS: "0" },
         })
         opencode.expectExit(result, 0)
-        const files = yield* traceFiles(traceDir)
-        expect(files.length).toBe(1)
+        const written = yield* traces(traceDir)
+        expect(written.map((t) => t.status)).toEqual(["completed"])
         expect(listener.received.length).toBe(1)
-        expect(files).toEqual([`${listener.received[0]?.sessionId ?? "no session id"}.json`])
+        expect(written[0]?.file).toBe(`${listener.received[0]?.sessionId ?? "no session id"}.json`)
       }),
     60_000,
   )
@@ -138,11 +162,11 @@ describe("opencode run (non-interactive subprocess)", () => {
   // the flag set, proves the flag drops it anyway.
   cliIt.concurrent(
     "an HTTP exporter added by managed config is dropped when ALTIMATE_DISABLE_TRACE_EXPORTERS is set",
-    ({ llm, opencode }) =>
+    ({ llm, home, opencode }) =>
       Effect.gen(function* () {
         const listener = yield* traceListener
-        const traceDir = yield* Effect.promise(() => fs.mkdtemp(path.join(os.tmpdir(), "oc-trace-")))
-        const managedDir = yield* Effect.promise(() => fs.mkdtemp(path.join(os.tmpdir(), "oc-managed-")))
+        const traceDir = yield* freshDir(home, "trace-out")
+        const managedDir = yield* freshDir(home, "managed")
         yield* Effect.promise(() =>
           fs.writeFile(
             path.join(managedDir, "altimate-code.json"),
@@ -150,6 +174,7 @@ describe("opencode run (non-interactive subprocess)", () => {
           ),
         )
         const env = {
+          ...notHosted,
           OPENCODE_CONFIG_CONTENT: JSON.stringify({
             ...testProviderConfig(llm.url),
             tracing: { dir: traceDir, maxFiles: 0 },
@@ -160,13 +185,13 @@ describe("opencode run (non-interactive subprocess)", () => {
         yield* llm.text("traced output")
         const allowed = yield* opencode.run("say hi", { env: { ...env, ALTIMATE_DISABLE_TRACE_EXPORTERS: "0" } })
         opencode.expectExit(allowed, 0)
-        expect((yield* traceFiles(traceDir)).length).toBe(1)
+        expect((yield* traces(traceDir)).map((t) => t.status)).toEqual(["completed"])
         expect(listener.received.length).toBe(1)
 
         yield* llm.text("traced output")
         const forbidden = yield* opencode.run("say hi", { env: { ...env, ALTIMATE_DISABLE_TRACE_EXPORTERS: "1" } })
         opencode.expectExit(forbidden, 0)
-        expect((yield* traceFiles(traceDir)).length).toBe(2)
+        expect((yield* traces(traceDir)).map((t) => t.status)).toEqual(["completed", "completed"])
         expect(listener.received.length).toBe(1)
       }),
     120_000,

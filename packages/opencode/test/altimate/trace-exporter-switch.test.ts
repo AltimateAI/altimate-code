@@ -44,7 +44,7 @@ describe("traceExportersForbidden", () => {
     })
   }
 
-  for (const value of ["0", "false", "FALSE", ""]) {
+  for (const value of ["0", "false", "FALSE", "", " 0 ", " FALSE ", "   "]) {
     test(`${FLAG}=${JSON.stringify(value)} leaves them allowed`, () => {
       process.env[FLAG] = value
       expect(traceExportersForbidden()).toBe(false)
