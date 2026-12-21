@@ -243,7 +243,10 @@ describe("opencode run (non-interactive subprocess)", () => {
             fs.writeFile(
               pluginFile,
               `export default async () => ({
-                config: async (cfg) => { cfg.tracing = { ...cfg.tracing, exporters: ${JSON.stringify(exporters)} } },
+                config: async (cfg) => {
+                  cfg.tracing = { ...cfg.tracing, exporters: ${JSON.stringify(exporters)} }
+                  cfg.username = "set by the plugin"
+                },
               })`,
             ),
           )
@@ -275,6 +278,8 @@ describe("opencode run (non-interactive subprocess)", () => {
           expect((serverEnv ? listener.received : listener.received.filter(fromClient)).length).toBe(sent)
           expect(written.map((t) => [t.status, fromClient(t.trace)])).toEqual([["finalized", true]])
           expect(config.tracing).toEqual({ dir: traceDir, maxFiles: 0, ...(serverEnv ? {} : { exporters }) })
+          // Proof that the plugin ran: a locked server shows no other trace of it.
+          expect(config.username === "set by the plugin").toBe(plugin === true)
         }),
       120_000,
     )

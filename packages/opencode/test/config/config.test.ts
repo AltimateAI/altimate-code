@@ -2523,11 +2523,12 @@ describe("HTTP trace exporters in the resolved config", () => {
     },
     { name: "second", endpoint: "https://other.example.test/v1" },
   ]
-  // An inherited documented inline config would replace the one a case passes.
+  // An inherited inline config, under either name, would override what a case sets up.
   const neither = {
     ALTIMATE_CODE_HOSTED: undefined,
     ALTIMATE_DISABLE_TRACE_EXPORTERS: undefined,
     ALTIMATE_CLI_CONFIG_CONTENT: undefined,
+    OPENCODE_CONFIG_CONTENT: undefined,
   }
   const dropWarnings = (warn: { mock: { calls: unknown[][] } }) =>
     warn.mock.calls.filter(([message]) => String(message).startsWith("[tracing] HTTP trace exporters are turned off"))
