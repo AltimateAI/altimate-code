@@ -7,6 +7,14 @@ description: Find a broken dbt setup at session start instead of in the middle o
 
 Find a broken dbt setup at session start, not in the middle of a task.
 
+## Watch it
+
+<video controls muted playsinline preload="none" width="100%" poster="../../assets/videos/claude-mods/environment-doctor.jpg" aria-label="The doctor reports missing packages at session start, Run dbt deps installs them, and /dbt-doctor tests the connection.">
+  <source src="../../assets/videos/claude-mods/environment-doctor.mp4" type="video/mp4">
+</video>
+
+The doctor reports missing packages at session start, **Run dbt deps** installs them, and `/dbt-doctor` tests the connection.
+
 ## Before you start
 
 Open Claude Code in a dbt project folder you trust. At session start the plugin runs the project's own dbt and Python to check them. See [installation and setup](setup.md).

@@ -7,6 +7,14 @@ description: Turn a raw SQL query into a dbt model with ref() and source() calls
 
 Turn a raw SQL query into a dbt model whose tables are `ref()` and `source()` calls.
 
+## Watch it
+
+<video controls muted playsinline preload="none" width="100%" poster="../../assets/videos/claude-mods/raw-sql-to-model.jpg" aria-label="Running /to-model turns scratch.sql into a dbt model with ref() calls, and the pane shows its columns after dbt compile.">
+  <source src="../../assets/videos/claude-mods/raw-sql-to-model.mp4" type="video/mp4">
+</video>
+
+`/to-model` turns `scratch.sql` into a dbt model with `ref()` calls, and the pane shows its columns after `dbt compile`.
+
 ## Before you start
 
 Use a configured dbt project and the intended development warehouse target. This mod calls Altimate Code's dbt tools, so it needs altimate-code 0.12.12 or later. See [installation and setup](setup.md). The project needs a `target/manifest.json`.

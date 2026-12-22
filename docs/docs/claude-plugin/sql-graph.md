@@ -7,6 +7,14 @@ description: See a dbt model's CTEs, joins and groupings as a graph beside the c
 
 See a model's CTEs, joins and groupings as a graph instead of reading its SQL from top to bottom.
 
+## Watch it
+
+<video controls muted playsinline preload="none" width="100%" poster="../../assets/videos/claude-mods/sql-graph.jpg" aria-label="Running /sql-graph customers lists the CTEs and joins of the model, and pressing a row shows its SQL.">
+  <source src="../../assets/videos/claude-mods/sql-graph.mp4" type="video/mp4">
+</video>
+
+`/sql-graph customers` lists the CTEs and joins of the model, and pressing a row shows its SQL.
+
 ## Before you start
 
 Use a configured dbt project and the intended development warehouse target. See [installation and setup](setup.md).

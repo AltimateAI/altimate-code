@@ -7,6 +7,14 @@ description: See only the DataPilot issues Claude introduced on the models it ch
 
 See only the DataPilot issues Claude introduced, on the models it changed.
 
+## Watch it
+
+<video controls muted playsinline preload="none" width="100%" poster="../../assets/videos/claude-mods/project-health.jpg" aria-label="Claude adds a model with a hard-coded table, and /health lists the new issues.">
+  <source src="../../assets/videos/claude-mods/project-health.mp4" type="video/mp4">
+</video>
+
+Claude adds a model with a hard-coded table, and `/health` lists the new issues.
+
 ## Before you start
 
 Use a configured dbt project and the intended development warehouse target. This mod calls Altimate Code's dbt tools, so it needs altimate-code 0.12.12 or later. See [installation and setup](setup.md). The `altimate-datapilot-cli` package must be installed in the project's Python environment.

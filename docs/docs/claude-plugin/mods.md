@@ -9,6 +9,8 @@ Claude mods bring dbt Power User features into Claude Code: panes beside the cha
 
 Most mods act on their own when Claude reads, edits or runs dbt. The lineage pane follows Claude by itself, and the dbt check pane opens by itself when an edit's check finds a problem; the other panes open with a slash command.
 
+Each guide opens with a short video of the mod in a real Claude Code session. Waiting time in the videos is shortened.
+
 ## All mods
 
 ### While Claude reads and edits models

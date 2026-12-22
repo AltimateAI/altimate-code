@@ -7,6 +7,14 @@ description: Follow model dependencies and column impact alongside Claude Code.
 
 Follow model dependencies and column impact alongside Claude Code.
 
+## Watch it
+
+<video controls muted playsinline preload="none" width="100%" poster="../../assets/videos/claude-mods/lineage.jpg" aria-label="Claude reads a model and the lineage pane opens by itself, then /lineage stg_payments.amount shows which models and dashboards read the column.">
+  <source src="../../assets/videos/claude-mods/lineage.mp4" type="video/mp4">
+</video>
+
+Claude reads a model and the lineage pane opens by itself, then `/lineage stg_payments.amount` shows which models and dashboards read the column.
+
 ## Before you start
 
 Use a configured dbt project and the intended development warehouse target. See [installation and setup](setup.md).

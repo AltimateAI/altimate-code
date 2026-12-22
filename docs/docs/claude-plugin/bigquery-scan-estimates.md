@@ -7,6 +7,14 @@ description: Inspect BigQuery dry-run estimates before supported dbt commands ex
 
 Inspect BigQuery dry-run estimates before supported dbt commands execute.
 
+## Watch it
+
+<video controls muted playsinline preload="none" width="100%" poster="../../assets/videos/claude-mods/bigquery-scan-estimates.jpg" aria-label="Running /scan-cost shows an estimate over the limit, Claude's dbt run is held, and /allow-scan lets it through once.">
+  <source src="../../assets/videos/claude-mods/bigquery-scan-estimates.mp4" type="video/mp4">
+</video>
+
+`/scan-cost` shows an estimate over the limit, Claude's `dbt run` is held, and `/allow-scan` lets it through once. The recording uses a sample estimate instead of a live BigQuery dry run.
+
 ## Before you start
 
 Use a dbt project configured for BigQuery. The estimate starts the project's dbt adapter. This mod calls Altimate Code's dbt tools, so it needs altimate-code 0.12.12 or later. See [installation and setup](setup.md).
