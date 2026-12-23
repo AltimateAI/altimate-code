@@ -19,7 +19,7 @@ function withWarehouseNames(lineage: Record<string, any>, sql: string, dialect: 
   if ((dialect !== "postgres" && dialect !== "redshift") || !Array.isArray(lineage.column_lineage)) return lineage
   const lower = (text: unknown) => String(text ?? "").toLowerCase()
   const edges = lineage.column_lineage.map((e: any) => ({ source: lower(e?.source), to: lower(e?.target) }))
-  const names = warehouseNames(edges, stripSql(sql), dialect)
+  const names = warehouseNames(edges, stripSql(sql, dialect), dialect)
   const renamed = new Map<string, string>()
   for (const [i, e] of edges.entries()) if (names[i] && names[i] !== e.to) renamed.set(e.to, names[i]!)
   if (!renamed.size) return lineage

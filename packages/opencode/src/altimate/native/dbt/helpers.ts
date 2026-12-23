@@ -115,7 +115,9 @@ export function getUniqueId(nodes: Record<string, any>, model: string): string |
  * Detect SQL dialect from manifest metadata.adapter_type.
  */
 export function detectDialect(manifest: any): string {
-  const adapter = manifest.metadata?.adapter_type || ""
+  const type: unknown = manifest.metadata?.adapter_type
+  // Always a string: a JSON value that isn't one passes through as its JSON text, which the engine reports as unknown.
+  const adapter = typeof type === "string" ? type : type ? JSON.stringify(type) : ""
   const dialectMap: Record<string, string> = {
     snowflake: "snowflake",
     bigquery: "bigquery",
@@ -129,7 +131,8 @@ export function detectDialect(manifest: any): string {
     sqlserver: "tsql",
     trino: "trino",
   }
-  return dialectMap[adapter] || adapter || "snowflake"
+  // Own keys only: an adapter named like an Object method (`constructor`) passes through as its name, like any other.
+  return (Object.hasOwn(dialectMap, adapter) && dialectMap[adapter]) || adapter || "snowflake"
 }
 
 /**
