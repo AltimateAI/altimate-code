@@ -11,7 +11,10 @@ import * as Playbook from "./playbook"
 import * as Store from "./store"
 import * as Lessons from "./lesson"
 import * as Signals from "./signals"
-import { curate, flagSuspiciousFeedback, type CurateResult, type Delta } from "./curator"
+import {
+  curate, DEDUPE_THRESHOLD, flagSuspiciousFeedback, jaccard, MAX_ADDS, MAX_EDITS, normalizeText,
+  type Applied, type CurateResult, type Delta, type Rejected,
+} from "./curator"
 import { buildDigest, redactSecrets, sourceFromMessages, type DigestSource } from "./digest"
 import { FEEDBACK_CAP, feedbackText, reflect, replace, type FeedbackKind, type Generate } from "./reflect"
 import { analyzeRecurrence, recurrenceHint } from "./recurrence"
@@ -23,8 +26,42 @@ const log = Log.create({ service: "learn.reflect" })
 const MAX_REPLACEMENTS = 3
 const MAX_REPLACEMENT_ATTEMPTS = 5
 const HISTORY_TEXT_CAP = 500
+/** Marks a history rejection that the follow-up call settled, so it is not counted as rejected. */
+export const REPAIRED_PREFIX = "repaired on retry: "
 
 const historyText = (text: string) => redactSecrets(text).slice(0, HISTORY_TEXT_CAP)
+
+/**
+ * Whether the follow-up call settled `rejection`: every rule it was unclear about has an explicit, accepted
+ * disposition. Text that lands beside a rule only settles a proposal it is about, and when several proposals
+ * were unclear about the same rule, an answer settles the one closest to it.
+ */
+function settled(rejection: Rejected, all: Rejected[], before: Playbook.Bullet[], repaired: CurateResult): boolean {
+  if (!rejection.conflicts?.length) return false
+  const proposed = (r: Rejected) => normalizeText(r.delta.text ?? "")
+  return rejection.conflicts.every((id) => {
+    const rivals = all.filter((r) => r !== rejection && r.conflicts?.includes(id))
+    const replaced = repaired.applied.find((a) => a.id === id && a.note === "superseded")
+    const removedFirst = !before.some((b) => b.id === id)
+    return repaired.applied.some((a) => {
+      const final = repaired.next.find((b) => b.id === a.id)?.text
+      // Wording that a later answer in the same call replaced settles nothing.
+      if ((a.op === "ADD" || a.op === "EDIT") && a.text !== undefined && a.text !== final) return false
+      const text = a.text ?? final ?? ""
+      const score = jaccard(text, proposed(rejection))
+      const closest = !rivals.some((r) => jaccard(text, proposed(r)) > score)
+      const about = text !== "" && closest &&
+        (score >= DEDUPE_THRESHOLD || sharedAnchors(text, proposed(rejection)).length > 0)
+      if (a.coexists?.includes(id)) return about
+      if (a.op === "REMOVE") return a.id === id && !a.note
+      if (a.op === "HELPFUL") return a.id === id && closest
+      if ((a.op === "EDIT" && a.id === id) || a.supersedes === id ||
+        replaced?.reason === `superseded by ${a.id}`) return about
+      // The first pass already removed the rule, so nothing is left to disagree with.
+      return removedFirst && (a.op === "ADD" || a.op === "EDIT") && about
+    })
+  })
+}
 
 /** Reflection history is local evidence, including proposals that failed secret lint. */
 async function appendReflectionHistory(
@@ -136,8 +173,10 @@ export async function reflectCore(input: ReflectCoreInput): Promise<ReflectCoreR
     for (const rejection of result.rejected) {
       if (!rejection.reason.startsWith("overlaps ")) continue
       const delta = rejection.delta
-      rejection.conflicts = result.next.filter((b) => b.id !== delta.supersedes && b.id !== (delta.op === "EDIT" ? delta.id : undefined) &&
-        !delta.coexists?.includes(b.id) && sharedAnchors(delta.text ?? "", b.text).length).map((b) => b.id)
+      const text = normalizeText(delta.text ?? "")
+      const conflicts = result.next.filter((b) => b.id !== delta.supersedes && b.id !== (delta.op === "EDIT" ? delta.id : undefined) &&
+        !delta.coexists?.includes(b.id) && sharedAnchors(text, b.text).length).map((b) => b.id)
+      if (conflicts.length) rejection.conflicts = conflicts
     }
   }
   const prepare = async (newId: typeof Playbook.newId) => {
@@ -166,14 +205,12 @@ export async function reflectCore(input: ReflectCoreInput): Promise<ReflectCoreR
       const repaired = curate(curated.next, repairs, {
         newId, maxStored: input.maxStored, snapshot: repairSnapshot,
         feedbackId: Store.feedbackId(input.feedback, input.origin),
-        harmfulFrom: curated.harmfulFrom, priorApplied: curated.applied,
+        harmfulFrom: curated.harmfulFrom, priorApplied: curated.applied, original: bullets,
       })
-      // A retry may abstain or propose unrelated work. Only an accepted, explicit disposition of
-      // every named neighbour resolves the original ambiguity. Otherwise retain its rejection.
-      curated.rejected = curated.rejected.filter((r) => {
-        if (!r.conflicts?.length || !r.conflicts.every((id) => repaired.applied.some((a) =>
-          ((a.op === "EDIT" || a.op === "REMOVE" || a.op === "HELPFUL") && a.id === id) ||
-          a.supersedes === id || a.coexists?.includes(id)))) return true
+      // A retry may abstain or propose unrelated work; then the original rejection stands.
+      const first = curated.rejected
+      curated.rejected = first.filter((r) => {
+        if (!settled(r, first, curated.next, repaired)) return true
         retried.push(r)
         return false
       })
@@ -210,7 +247,7 @@ export async function reflectCore(input: ReflectCoreInput): Promise<ReflectCoreR
         attempts: 0,
       })
     }
-    return { pb, curated, pending, onlyRejected, protectedIDs, retried }
+    return { pb, bullets, curated, pending, onlyRejected, protectedIDs, retried }
   }
   const key = (record: Store.PendingReplacement) => JSON.stringify([
     record.id, record.text, record.reasons, record.feedback, record.kind, record.attempts,
@@ -225,11 +262,14 @@ export async function reflectCore(input: ReflectCoreInput): Promise<ReflectCoreR
     newId: typeof Playbook.newId,
     snapshot: Playbook.Bullet[],
     protectedIDs: Set<string>,
+    original: Playbook.Bullet[],
   ) => {
     const result = curate(curated.next, [{ op: "ADD", ...replacement, reason: `replacement for ${record.id}` }], {
       newId,
       // Omitted ids also count as changed. Preserve edits from either unlocked model call.
       snapshot: snapshot.filter((b) => !protectedIDs.has(b.id)),
+      coexistSnapshot: snapshot,
+      original,
       harmfulFrom: curated.harmfulFrom,
       priorApplied: curated.applied,
       maxStored: input.maxStored,
@@ -244,7 +284,7 @@ export async function reflectCore(input: ReflectCoreInput): Promise<ReflectCoreR
   let planned = await Store.transaction(root, () => prepare(newId))
   // A fresh reflection must reconsider stale evidence; do not launder it through a repair snapshot.
   const ambiguous = planned.curated.rejected.some((r) => r.reason === "changed concurrently; will be reconsidered")
-    ? [] : planned.curated.rejected.filter((r) => r.conflicts?.length)
+    ? [] : planned.curated.rejected.filter((r) => r.conflicts?.length).slice(0, MAX_ADDS + MAX_EDITS)
   // Spend one of the existing three follow-up slots on relationship repair. Never remove a rule
   // merely to enter pending-replacement recovery; the reflector must name the relationship first.
   if (ambiguous.length) {
@@ -271,12 +311,12 @@ export async function reflectCore(input: ReflectCoreInput): Promise<ReflectCoreR
       return undefined
     })
     generated.set(key(record), { snapshot, replacement })
-    if (replacement) applyReplacement(planned.curated, record, replacement, newId, snapshot, planned.protectedIDs)
+    if (replacement) applyReplacement(planned.curated, record, replacement, newId, snapshot, planned.protectedIDs, planned.bullets)
   }
   return Store.transaction(root, async () => {
     await input.beforeCommit?.()
     const newId = allocator()
-    const { pb, curated, pending, onlyRejected, protectedIDs, retried } = await prepare(newId)
+    const { pb, bullets, curated, pending, onlyRejected, protectedIDs, retried } = await prepare(newId)
     const resolved = new Set<Store.PendingReplacement>()
     const replacements = new Map<Store.PendingReplacement, string>()
     // New or changed recoveries remain queued, unattempted. Older recoveries keep their priority.
@@ -297,7 +337,7 @@ export async function reflectCore(input: ReflectCoreInput): Promise<ReflectCoreR
         continue
       }
       if (!replacement) continue
-      const id = applyReplacement(curated, record, replacement, newId, snapshot, protectedIDs)
+      const id = applyReplacement(curated, record, replacement, newId, snapshot, protectedIDs, bullets)
       if (id) replacements.set(record, id)
     }
     const remaining = pending.filter((record) => {
@@ -333,7 +373,7 @@ export async function reflectCore(input: ReflectCoreInput): Promise<ReflectCoreR
         reason: historyText(delta.reason),
         ...(delta.removed ? { removed: { ...delta.removed, text: historyText(delta.removed.text) } } : {}),
       })),
-      rejected: [...retried.map((r) => ({ ...r, reason: `repaired on retry: ${r.reason}` })), ...curated.rejected].map(({ delta, reason }) => ({
+      rejected: [...retried.map((r) => ({ ...r, reason: REPAIRED_PREFIX + r.reason })), ...curated.rejected].map(({ delta, reason }) => ({
         delta: { ...delta, text: delta.text === undefined ? undefined : historyText(delta.text), reason: historyText(delta.reason) },
         reason: historyText(reason),
       })),

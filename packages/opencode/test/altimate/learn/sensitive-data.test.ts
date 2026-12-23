@@ -130,3 +130,15 @@ describe("verification warning regression", () => {
     expect(Store.validateCandidate(name, candidate(text))).toBeUndefined()
   })
 })
+
+test("secrets in rejected proposals are redacted before JSON hides them from the detectors", () => {
+  const secrets = [["mysql -phunter2 now", "hunter2"], ['use --password "two words"', "two words"], ["x\nAuthorization: Basic private-auth", "private-auth"]]
+  for (const [reason, secret] of secrets) {
+    const { prompt } = buildPrompt({ digest: "d", feedback: "f", kind: "user", bullets: [], rejected: [{
+      delta: { op: "ADD", id: reason, text: reason, reason }, reason, conflicts: ["L-0001"],
+    }] })
+    expect(prompt.split("[REDACTED]").length).toBeGreaterThan(4)
+    expect(prompt).toContain(reason.slice(0, 5).split("\n")[0])
+    expect(prompt).not.toContain(secret)
+  }
+})

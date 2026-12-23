@@ -22,6 +22,17 @@ describe("buildPrompt", () => {
     expect(prompt).not.toContain("hunter2")
     expect(prompt).toContain("Use net revenue.")
   })
+  test("long fields in rejected proposals are cut", () => {
+    const long = buildPrompt({ digest: "d", feedback: "f", kind: "user", bullets: [], rejected: [{
+      delta: { op: "ADD", text: "Use net revenue.", reason: "word ".repeat(5000), coexists: Array(500).fill("L-0002") },
+      reason: "unresolved", conflicts: ["L-0001"],
+    }] }).prompt
+    const [sent] = JSON.parse(long.split('<rejected-proposals untrusted="true">\n')[1].split("\n</rejected-proposals>")[0])
+    expect(sent.delta.reason).toHaveLength(500)
+    expect(sent.delta.coexists).toEqual(["L-0002"])
+    expect(sent.conflicts).toEqual(["L-0001"])
+  })
+
   test("recurrence hints appear only at two distinct sessions", () => {
     for (const recurred of [undefined, 0, 1, 2, 3]) {
       const { prompt, system } = buildPrompt({ digest: "d", feedback: "f", kind: "user", bullets: [{ ...bullets[0], recurred }] })

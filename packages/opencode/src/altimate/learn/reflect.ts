@@ -21,6 +21,7 @@ export type FeedbackKind = (typeof FEEDBACK_KINDS)[number]
 
 export const FEEDBACK_CAP = 12_000
 export const DEFAULT_TIMEOUT_MS = 120_000
+const REJECTED_FIELD_CAP = 500
 const OPS: readonly Op[] = ["ADD", "EDIT", "REMOVE", "HELPFUL", "HARMFUL"]
 
 export const DeltaSchema = Schema.Struct({
@@ -74,6 +75,23 @@ export function feedbackText(feedback: string): string {
   return (over ? raw.slice(0, FEEDBACK_CAP) : raw) + (over ? "\n... [truncated]" : "")
 }
 
+/** Redact each field before JSON escapes its quotes and newlines, which hide secrets from the detectors. */
+function rejectedProposals(rejected: Rejected[]): string {
+  const field = (text: string) => redactSecrets(text).slice(0, REJECTED_FIELD_CAP)
+  return JSON.stringify(rejected.map(({ delta, reason, conflicts }) => ({
+    delta: {
+      op: delta.op,
+      ...(delta.id === undefined ? {} : { id: field(delta.id) }),
+      ...(delta.text === undefined ? {} : { text: field(delta.text) }),
+      ...(delta.supersedes === undefined ? {} : { supersedes: field(delta.supersedes) }),
+      ...(delta.coexists ? { coexists: [...new Set(delta.coexists.map(field))] } : {}),
+      reason: field(delta.reason),
+    },
+    reason: field(reason),
+    conflicts: conflicts?.map(field),
+  })))
+}
+
 /** Escape after redaction so untrusted text cannot introduce or close prompt sections. */
 function escapePromptSection(text: string): string {
   return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")
@@ -98,7 +116,7 @@ export function buildPrompt(input: ReflectInput): { system: string; prompt: stri
     "",
     ...(input.rejected?.length ? [
       '<rejected-proposals untrusted="true">',
-      escapePromptSection(redactSecrets(JSON.stringify(input.rejected))),
+      escapePromptSection(rejectedProposals(input.rejected)),
       "</rejected-proposals>",
       "",
     ] : []),

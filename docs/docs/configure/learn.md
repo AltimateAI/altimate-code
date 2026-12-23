@@ -64,7 +64,7 @@ Every signal is redacted for secrets and clipped to 2,000 characters before it i
 
 ### 2. Reflect
 
-Reflection is one model call that reads a digest of the session plus the open signals and proposes edits to the rule list. If a proposed rule is close to an existing one and does not say how they relate, one more call asks (see [Curate](#3-curate)). It runs when `learn.auto_reflect` is on, or when you run `learn reflect`.
+Reflection is one model call that reads a digest of the session plus the open signals and proposes edits to the rule list. If a proposed rule is close to an existing one or shares a code identifier with it, and does not say how they relate, one more call asks (see [Curate](#3-curate)). It runs when `learn.auto_reflect` is on, or when you run `learn reflect`.
 
 | Trigger | Behaviour |
 |---|---|
@@ -90,8 +90,8 @@ The model's proposals are not applied directly. A deterministic curator checks e
 
 - **Lint.** A rule must be one line, at most 140 characters. It is rejected, not repaired, if it contains a shell command, a URL, a markdown link, an email address, an absolute path or `..`, a session or message id, a comment marker, text that looks like prompt injection, or something that looks like a secret.
 - **Redaction.** Rule text echoed back in reports is redacted again. Other model output in reports and `history.jsonl` (rejected proposals, removal reasons) is not filtered a second time; the model only saw redacted input.
-- **Dedupe.** A new rule with the same wording as an existing one is counted as "helpful" on the existing rule instead of being added. If another existing rule is just as close, the model is asked about that one first.
-- **Close to an existing rule.** A new rule that is at least 60% similar (word overlap) but worded differently may be a correction, so it is not counted for the old rule. The model is asked once more to say whether it changes the old rule, replaces it, or stands beside it. If it does not say, the old rule stays as it is and the proposal is recorded as rejected in `history.jsonl`.
+- **Dedupe.** A new rule with the same wording as an existing one is counted as "helpful" on the existing rule instead of being added. The exceptions are sent back to the model as a question: another existing rule is also at least 60% similar, or the existing rule is called wrong in the same reflection or already has more harmful than helpful marks. The words of such a rule cannot be added back under another id in that reflection.
+- **Close to an existing rule.** A new rule that is at least 60% similar (word overlap) but worded differently may be a correction, so it is not counted for the old rule. The model is asked once more to say whether it changes, replaces or removes the old rule, repeats it, or stands beside it. The same question is asked when a new or edited rule shares a code identifier with an existing one without saying how they relate. The question is skipped, and the feedback stays open, when a rule involved changed while the model was answering. If the model does not say, the proposal does not change the old rule and is recorded as rejected in `history.jsonl`.
 - **Contradictions.** If a new or edited rule shares a code identifier in backticks (for example `` `amount_cents` ``) with an existing rule, it must say that it supersedes it or coexists with it. Two silent versions of the same rule are not allowed. A rule the reflector marks harmful and replaces in the same reflection is superseded implicitly. Superseded rules move to a retired list.
 - **Replacement step.** If a rule is removed because it was wrong and no replacement was proposed, one narrow model call writes the corrected rule, or answers "none". Failures are queued for the next reflection.
 - **Counters and removal.** Each rule has helpful and harmful counters. A rule is removed automatically only when it has at least two harmful marks, more harmful than helpful, from at least two different pieces of feedback.
@@ -524,7 +524,7 @@ Because the rule section does not change between turns, it does not break the ca
 
 ### What learning itself costs
 
-Reflection is a model call. Each one sends the current rules, the session digest (up to 24,000 characters), and the feedback (up to 12,000 characters). The replacement step adds a smaller call when a rule was removed without a replacement. When a proposed rule is close to an existing one without saying how they relate, one more call of the same size asks. A reflection makes at most three such follow-up calls in total.
+Reflection is a model call. Each one sends the current rules, the session digest (up to 24,000 characters), and the feedback (up to 12,000 characters). The replacement step adds a smaller call when a rule was removed without a replacement. When a proposed rule is close to an existing one without saying how they relate, one more call asks; it sends the same material plus the unclear proposals. A reflection makes at most three follow-up calls in total: at most one of these questions, and the rest replacements. If the question itself fails, nothing is saved and the feedback stays open for the next reflection.
 
 - Each reflection reports its token use and estimated cost. `learn reflect` prints them; `learn status --json` shows the last one.
 - `bootstrap` and `import-reviews` print an input-token estimate before you confirm, and a summary after (tokens, estimated cost, and whether the tokens were estimated because the provider did not report them).

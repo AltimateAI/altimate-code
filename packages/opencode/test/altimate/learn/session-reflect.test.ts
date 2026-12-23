@@ -447,6 +447,7 @@ describe("ambiguous ADD repair", () => {
     expect(result.curated.rejected).toEqual([])
     expect(result.curated.next.map((b) => b.text)).toEqual([old, text])
     expect(result.curated.next[0].helpful).toBe(2)
+    expect((await Store.loadCandidateLessons(root, NAME))?.[1].coexists).toEqual(["L-aaaa"])
     expect(await Signals.listSignals(root)).toEqual([])
   })
 
@@ -519,6 +520,8 @@ describe("ambiguous ADD repair", () => {
       ] } : { deltas: [{ op: "EDIT", id: "L-cccc", text: "Drop `archived_flag` rows in reports.", reason: "r" }] },
     })
     if (result.status !== "done") throw new Error("expected reflection")
+    expect(calls).toBe(2)
+    expect(result.result.curated.next.find((b) => b.id === "L-cccc")?.text).toBe("Drop `archived_flag` rows in reports.")
     expect(result.result.history.rejected).toContainEqual(expect.objectContaining({
       delta: expect.objectContaining({ op: "EDIT", id: "L-aaaa" }), reason: expect.stringMatching(/^overlaps /),
     }))
@@ -537,7 +540,59 @@ describe("ambiguous ADD repair", () => {
     expect(result.curated.rejected.some((r) => r.reason.includes("changed concurrently"))).toBe(true)
     expect(result.curated.next[0].text).toBe("Use `net_revenue` only for audited reports.")
     expect(result.curated.next[0].helpful).toBe(4)
+    expect((await Store.loadCandidateLessons(root, NAME))?.[0].text).toBe("Use `net_revenue` only for audited reports.")
     expect(await Signals.listSignals(root)).toHaveLength(1)
+  })
+
+  test("a repair cannot declare coexistence with a rule that changed while it ran", async () => {
+    await stage()
+    const edited = "Use `net_revenue` only for audited reports."
+    const text = "Use `gross_revenue` from `fct_orders` for weekly reports"
+    const result = await run(async () => {
+      const pb = await Store.loadCandidate(root, NAME)
+      await Store.saveCandidate(root, NAME, Playbook.withBullets(pb, [{ id: "L-aaaa", text: edited, helpful: 4, harmful: 0 }]))
+      return { deltas: [{ ...proposal, text: `${text} too`, coexists: ["L-aaaa"] }] }
+    }, { ...proposal, text })
+    expect(result.curated.next.some((b) => b.text === `${text} too`)).toBe(false)
+    expect((await Store.loadCandidateLessons(root, NAME))?.[0]).toMatchObject({ text: edited, helpful: 4 })
+    expect(result.curated.rejected.some((r) => r.reason.includes("changed concurrently"))).toBe(true)
+    expect(await Signals.listSignals(root)).toHaveLength(1)
+  })
+
+  test("repairing one of two proposals about the same rule leaves the other recorded as rejected", async () => {
+    // All three share an identifier, so only the wording can tell which proposal an answer is about.
+    const rule = "Round `amount_usd` values to whole dollars in all reports"
+    await stage()
+    const pb = await Store.loadCandidate(root, NAME)
+    await Store.saveCandidate(root, NAME, Playbook.withBullets(pb, [{ id: "L-aaaa", text: rule, helpful: 0, harmful: 0 }]))
+    const cents = "Round `amount_usd` values to whole cents in all reports"
+    const audits = "Round `amount_usd` values to whole dollars in all audit extracts and board reports"
+    let calls = 0
+    const result = await reflectSessionSignals({ root, name: NAME, sessionID: "ses_1", loadSource: source,
+      getGenerate: async () => async () => ++calls === 1 ? { deltas: [cents, audits].map((text) => ({ op: "ADD", text, reason: "r" })) }
+        : { deltas: [{ op: "ADD", text: audits, coexists: ["L-aaaa"], reason: "r" }, { op: "ADD", text: "Qualify joined columns.", coexists: ["L-aaaa"], reason: "r" }] },
+    })
+    if (result.status !== "done") throw new Error("expected reflection")
+    expect(calls).toBe(2)
+    expect(result.result.curated.next.map((b) => b.text)).toEqual([rule, audits, "Qualify joined columns."])
+    expect(result.result.curated.rejected.map((r) => r.delta.text)).toEqual([cents])
+    expect(result.result.history.rejected?.map((r) => [r.delta.text, r.reason.startsWith("repaired on retry: ")])).toEqual([[audits, true], [cents, false]])
+  })
+
+  test("a repair whose wording is overwritten in the same call does not settle the proposal", async () => {
+    await stage()
+    const pb = await Store.loadCandidate(root, NAME)
+    await Store.saveCandidate(root, NAME, Playbook.withBullets(pb, [{ id: "L-aaaa", text: "Round `amount_usd` values to whole dollars in all reports", helpful: 0, harmful: 0 }]))
+    const cents = "Round `amount_usd` values to whole cents in all reports"
+    let calls = 0
+    const result = await reflectSessionSignals({ root, name: NAME, sessionID: "ses_1", loadSource: source,
+      getGenerate: async () => async () => ++calls === 1 ? { deltas: [{ op: "ADD", text: cents, reason: "r" }] }
+        : { deltas: [cents, "Qualify joined columns."].map((text) => ({ op: "EDIT", id: "L-aaaa", text, reason: "r" })) },
+    })
+    if (result.status !== "done") throw new Error("expected reflection")
+    expect(calls).toBe(2)
+    expect(result.result.curated.next.map((b) => b.text)).toEqual(["Qualify joined columns."])
+    expect(result.result.curated.rejected.map((r) => r.delta.text)).toEqual([cents])
   })
 
   test("repair shares ADD budgets and the three replacement call slots", async () => {
