@@ -175,7 +175,7 @@ export async function importReviews(options: ImportReviewsOptions, deps: ImportR
   const label = model ? `${model.providerID}/${model.modelID}` : "none (no reflections)"
   deps.out(`Review import scope: ${key}; ${prs.length} PR(s), ${summary.commentsFetched} comment(s) fetched, ${all.length} signal(s) (${all.length - signals.length} pending).`)
   deps.out(`Merged since ${new Date(fetched?.cursor.since ?? since).toISOString()}; newest updated PRs first; limit ${limit}.`)
-  deps.out(`Model/provider: ${label}. Estimated input tokens: ${estimatedInput} for up to ${estimatedReflections} reflection(s), excluding candidate growth.`)
+  deps.out(`Model/provider: ${label}. Estimated input tokens: ${estimatedInput} for up to ${estimatedReflections} reflection(s), excluding candidate growth and up to one follow-up call per reflection, which can double it.`)
   deps.out(model ? "Review import sends these redacted comments to this model and stages candidate rules only."
     : "No comments will be sent to a model; eligible review signals are stored locally only.")
   if (fetched?.paused) deps.out(`GitHub rate limit low; fetch paused${fetched.resetAt ? ` until ${fetched.resetAt}` : ""}. Rerun to resume from the last completed PR.`)
@@ -234,9 +234,10 @@ export async function importReviews(options: ImportReviewsOptions, deps: ImportR
           getGenerate: async () => {
             summary.reflectionsRun++
             let usage: GenerateUsage | undefined
-            const generate = await model.generate(AbortSignal.timeout(DEFAULT_TIMEOUT_MS), (value) => { usage = value })
             return async (request, onUsage) => {
               usage = undefined
+              // Each call gets its own time limit, so a slow first call cannot cancel its follow-up.
+              const generate = await model.generate(AbortSignal.timeout(DEFAULT_TIMEOUT_MS), (value) => { usage = value })
               const estimated = tokenEstimate(request.system + request.prompt)
               let output: unknown
               let completed = false

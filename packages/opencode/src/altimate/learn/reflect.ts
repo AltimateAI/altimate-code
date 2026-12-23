@@ -10,7 +10,7 @@ import { generateObject, NoObjectGeneratedError, type ProviderMetadata } from "a
 import { Provider } from "@/provider/provider"
 import { ProviderID, ModelID } from "@/provider/schema"
 import type { Bullet } from "./playbook"
-import type { Delta, Op } from "./curator"
+import type { Delta, Op, Rejected } from "./curator"
 import { redactSecrets } from "./digest"
 import { accountUsage, type UsageModel } from "./usage"
 import PROMPT from "./prompt.txt"
@@ -21,6 +21,7 @@ export type FeedbackKind = (typeof FEEDBACK_KINDS)[number]
 
 export const FEEDBACK_CAP = 12_000
 export const DEFAULT_TIMEOUT_MS = 120_000
+const REJECTED_FIELD_CAP = 500
 const OPS: readonly Op[] = ["ADD", "EDIT", "REMOVE", "HELPFUL", "HARMFUL"]
 
 const deltaFields = {
@@ -67,6 +68,8 @@ export interface ReflectInput {
   feedback: string
   kind: FeedbackKind
   bullets: (Bullet & { recurred?: number })[]
+  /** A single repair pass over ambiguous proposals; successful deltas are already staged in bullets. */
+  rejected?: Rejected[]
 }
 
 /** The model call, injectable so tests need no provider. Returns the raw object. */
@@ -97,6 +100,23 @@ export function feedbackText(feedback: string): string {
   return (over ? raw.slice(0, FEEDBACK_CAP) : raw) + (over ? "\n... [truncated]" : "")
 }
 
+/** Redact each field before JSON escapes its quotes and newlines, which hide secrets from the detectors. */
+function rejectedProposals(rejected: Rejected[]): string {
+  const field = (text: string) => redactSecrets(text).slice(0, REJECTED_FIELD_CAP)
+  return JSON.stringify(rejected.map(({ delta, reason, conflicts }) => ({
+    delta: {
+      op: delta.op,
+      ...(delta.id === undefined ? {} : { id: field(delta.id) }),
+      ...(delta.text === undefined ? {} : { text: field(delta.text) }),
+      ...(delta.supersedes === undefined ? {} : { supersedes: field(delta.supersedes) }),
+      ...(delta.coexists ? { coexists: [...new Set(delta.coexists.map(field))] } : {}),
+      reason: field(delta.reason),
+    },
+    reason: field(reason),
+    conflicts: conflicts?.map(field),
+  })))
+}
+
 /** Escape after redaction so untrusted text cannot introduce or close prompt sections. */
 function escapePromptSection(text: string): string {
   return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")
@@ -119,6 +139,12 @@ export function buildPrompt(input: ReflectInput): { system: string; prompt: stri
     escapePromptSection(feedbackText(input.feedback)) || "(empty)",
     "</feedback>",
     "",
+    ...(input.rejected?.length ? [
+      '<rejected-proposals untrusted="true">',
+      escapePromptSection(rejectedProposals(input.rejected)),
+      "</rejected-proposals>",
+      "",
+    ] : []),
     'Respond with the JSON object {"deltas": [...]} only.',
   ].join("\n")
   return { system: PROMPT, prompt }

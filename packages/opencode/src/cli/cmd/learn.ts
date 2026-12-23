@@ -42,7 +42,7 @@ import { autoPromoteEnabled, resolveAutoPromoteLimits } from "../../altimate/lea
 import { autoPromotedIds, lastCompletedPromotion, readAutoPromoteState, type AutoPromoteState } from "../../altimate/learn/auto-promote"
 // altimate_change end
 import { fileHookEnabled, resolveLimits } from "../../altimate/learn/select"
-import { errText, prepareReflection, reflectCore, reflectSessionSignals, sourceFromSession } from "../../altimate/learn/session-reflect"
+import { errText, prepareReflection, reflectCore, reflectSessionSignals, REPAIRED_PREFIX, sourceFromSession } from "../../altimate/learn/session-reflect"
 import { bootstrap, DEFAULT_BOOTSTRAP_LIMIT, DEFAULT_MAX_REFLECTIONS, DEFAULT_MAX_SECONDS, type BootstrapModel } from "../../altimate/learn/bootstrap"
 import { importReviews } from "../../altimate/learn/import-reviews"
 import { formatUsage } from "../../altimate/learn/usage"
@@ -335,7 +335,9 @@ const StatusCommand = effectCmd({
             at: entry.ts,
             sessionID: entry.session ?? "external",
             result: "success",
-            summary: `${entry.applied?.length ?? 0} applied, ${entry.rejected?.length ?? 0} rejected`,
+            // altimate_change start — a proposal settled by the follow-up call is not a rejection
+            summary: `${entry.applied?.length ?? 0} applied, ${Array.isArray(entry.rejected) ? entry.rejected.filter((r) => !r?.reason?.startsWith(REPAIRED_PREFIX)).length : 0} rejected`,
+            // altimate_change end
             usage: entry.usage,
           }
           break

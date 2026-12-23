@@ -40,6 +40,8 @@ export interface Applied extends Delta {
 export interface Rejected {
   delta: Delta
   reason: string
+  /** Ambiguous ADD relationships for the reflector to resolve, never inferred supersession. */
+  conflicts?: string[]
 }
 
 /** Bullet id -> short hashes of the distinct feedback inputs that marked it HARMFUL. */
@@ -169,6 +171,11 @@ export function jaccard(a: string, b: string): number {
   return inter / (x.size + y.size - inter)
 }
 
+/** Only a polite prefix, the first word's capital and a final prose period are cosmetic. Keep code, order and case intact. */
+function repeatText(text: string): string {
+  return normalizeText(text).trim().replace(/^[Pp]lease +/, "").replace(/^(?:[A-Z](?=[a-z]+(?:[ ,:]|['’-][a-z]))|A(?= [a-z]))/, (c) => c.toLowerCase()).replace(/\.$/, "")
+}
+
 // --- curate ---
 
 export interface CurateOptions {
@@ -178,6 +185,10 @@ export interface CurateOptions {
   newId?: (taken: Iterable<string>) => string
   /** Model input before the lock was reacquired; destructive deltas must still match its text. */
   snapshot?: Bullet[]
+  /** The rules as this reflection found them, so later passes still know the words of a rule it called wrong. */
+  original?: Bullet[]
+  /** What the model saw when it declared `coexists`, when that is newer than `snapshot`. */
+  coexistSnapshot?: Bullet[]
   /**
    * Short hash of this reflection's feedback. One reflection applies at most one
    * HARMFUL per bullet and counts once toward its distinct-feedback total.
@@ -199,12 +210,15 @@ export function curate(current: Bullet[], deltas: Delta[], opts: CurateOptions =
   const snapshot = opts.snapshot && new Map(opts.snapshot.map((b) => [b.id, b.text]))
   const currentText = new Map(current.map((b) => [b.id, b.text]))
   const changed = (id: string | undefined) => id !== undefined && snapshot !== undefined && snapshot.get(id) !== currentText.get(id)
+  const coexistText = opts.coexistSnapshot ? new Map(opts.coexistSnapshot.map((b) => [b.id, b.text])) : snapshot
+  const coexistChanged = (id: string) => coexistText !== undefined && coexistText.get(id) !== currentText.get(id)
   const staleReason = "changed concurrently; will be reconsidered"
   // Reject before deriving contradiction evidence: stale HARMFUL/REMOVE must not authorize an ADD
   // to implicitly supersede a newer rule. Compare against current, not our own edits within this pass.
+  // A vote for, or compatibility with, wording the model never saw is just as stale.
   deltas = deltas.filter((delta) => {
-    const target = delta.op === "EDIT" || delta.op === "REMOVE" || delta.op === "HARMFUL" ? delta.id : delta.supersedes
-    if (!changed(target)) return true
+    const target = delta.op === "ADD" ? delta.supersedes : delta.id
+    if (!changed(target) && !delta.coexists?.some(coexistChanged)) return true
     rejected.push({ delta, reason: staleReason })
     return false
   })
@@ -226,12 +240,36 @@ export function curate(current: Bullet[], deltas: Delta[], opts: CurateOptions =
   for (const delta of [...priorApplied, ...deltas.filter((d) => d.op === "HARMFUL")]) {
     if (delta.id && (delta.op === "HARMFUL" || delta.op === "REMOVE")) contradicted.add(delta.id)
   }
+  // Every rule this answer calls wrong, including a REMOVE that is over budget: it may not authorize a
+  // replacement, but the same answer cannot also vote for the rule or write its words again.
+  const calledWrong = new Set([...priorApplied, ...deltas].flatMap((d) =>
+    d.id && (d.op === "HARMFUL" || (d.op === "REMOVE" && (d as Applied).note !== "cap eviction")) ? [d.id] : []))
+  const markedHarmful = new Set([...priorApplied, ...deltas].flatMap((d) => d.op === "HARMFUL" && d.id ? [d.id] : []))
+  const addedBefore = new Set(priorApplied.flatMap((a) => a.op === "ADD" && a.id ? [a.id] : []))
+  const mintedNow = new Set<string>()
+  const wrongRules = [...(opts.original ?? []), ...current].filter((b) => b.harmful > b.helpful || calledWrong.has(b.id))
   const positions = new Map(current.map((b, i) => [b.id, i]))
   const removed = new Map<string, Bullet>()
   const superseded = new Map<string, Bullet>()
 
   const find = (id: string | undefined) => (id ? next.find((b) => b.id === id) : undefined)
   const reject = (delta: Delta, reason: string) => rejected.push({ delta, reason })
+  const unresolved = (delta: Delta, ids: string[]) => rejected.push({ delta, conflicts: ids,
+    reason: `unresolved relationship with ${ids.join(", ")}: EDIT it, or ADD with "supersedes" or "coexists"` })
+  /**
+   * Writing the words of a rule this answer calls wrong would reinstate it under another id with clean
+   * counters, whatever relationship the delta declares. It is a question, not a replacement.
+   */
+  const reinstates = (text: string, delta: Delta, except?: string): boolean => {
+    const repeat = repeatText(text)
+    const wrong = [...wrongRules, ...superseded.values()].filter((b) => b.id !== except && repeatText(b.text) === repeat)
+    if (!wrong.length) return false
+    const ids = [...new Set(wrong.map((b) => b.id))].filter((id) => repeatText(find(id)?.text ?? "") === repeat)
+    if (!ids.length) reject(delta, "repeats a rule removed or reworded in this reflection")
+    else rejected.push({ delta, conflicts: ids,
+      reason: `repeats ${ids.join(", ")}, which feedback calls wrong: EDIT it to corrected wording or REMOVE it` })
+    return true
+  }
   const relationships = (delta: Delta): string | undefined => {
     if (delta.supersedes !== undefined && !find(delta.supersedes))
       return `unknown supersedes bullet id ${delta.supersedes}`
@@ -277,6 +315,7 @@ export function curate(current: Bullet[], deltas: Delta[], opts: CurateOptions =
           pendingRemovals.add(proposal.id)
           contradictedNow.add(proposal.id)
         }
+        if (reinstates(text, delta)) break
         // Keep earlier REMOVEs available for in-place supersession until this pass ends.
         const overlaps = [...next, ...removed.values()]
           .filter((b) => !delta.coexists?.includes(b.id) && sharedAnchors(text, b.text).length)
@@ -289,26 +328,40 @@ export function curate(current: Bullet[], deltas: Delta[], opts: CurateOptions =
           break
         }
         if (delta.supersedes === undefined && !implicit.length) {
-          let best: Bullet | undefined
-          let bestScore = 0
-          for (const b of next) {
-            if (delta.coexists?.includes(b.id)) continue
-            if (contradictedNow.has(b.id) && sharedAnchors(text, b.text).length) continue
-            const s = jaccard(text, b.text)
-            if (s > bestScore) [best, bestScore] = [b, s]
+          const candidates = next.filter((b) => !delta.coexists?.includes(b.id))
+          const repeats = (b: Bullet) => repeatText(b.text) === repeatText(text)
+          const similar = candidates.filter((b) => jaccard(text, b.text) >= DEDUPE_THRESHOLD || repeats(b))
+          const best = similar.find(repeats)
+          // Shared words identify a question for the reflector, not evidence that the old rule helped.
+          // A stored coexistence remains valid for identical wording. Sharing only a table name
+          // does not make an exact repeat ambiguous with every other rule about that table.
+          const conflicts = similar.filter((b) => !best ||
+            (b.id !== best.id && !best.coexists?.includes(b.id) && !b.coexists?.includes(best.id)))
+          if (conflicts.length) {
+            // There is one repair call, so also name the rules that the overlap check would refuse next.
+            unresolved(delta, candidates
+              .filter((b) => conflicts.includes(b) || (!best && sharedAnchors(text, b.text).length))
+              .map((b) => b.id))
+            break
           }
-          if (best && bestScore >= DEDUPE_THRESHOLD) {
+          if (best) {
+            if (addedBefore.has(best.id) || mintedNow.has(best.id)) {
+              reject(delta, "already added in this reflection")
+              break
+            }
             if (helpedNow.has(best.id)) {
               reject(delta, "duplicate HELPFUL for this bullet in one reflection")
               break
             }
             helpedNow.add(best.id)
             best.helpful++
+            if (delta.coexists?.length) best.coexists = [...new Set([...(best.coexists ?? []), ...delta.coexists])]
             applied.push({
               op: "HELPFUL",
               id: best.id,
               reason: delta.reason,
-              note: `duplicate ADD (similarity ${bestScore.toFixed(2)})`,
+              ...(delta.coexists?.length ? { coexists: delta.coexists } : {}),
+              note: `duplicate ADD (similarity ${jaccard(text, best.text).toFixed(2)})`,
             })
             break
           }
@@ -325,6 +378,7 @@ export function curate(current: Bullet[], deltas: Delta[], opts: CurateOptions =
         }
         const id = mint(taken)
         taken.add(id)
+        mintedNow.add(id)
         const replacingId = delta.supersedes ?? implicit[0]?.id
         positions.set(id, replacingId ? positions.get(replacingId)! : taken.size)
         const bullet: Bullet = { id, text, helpful: 0, harmful: 0 }
@@ -362,6 +416,7 @@ export function curate(current: Bullet[], deltas: Delta[], opts: CurateOptions =
           break
         }
         const text = normalizeText(delta.text ?? "").trim()
+        if (reinstates(text, delta, target.id)) break
         const invalid = relationships(delta) ?? overlap(text, delta, target.id)
         if (invalid) {
           reject(delta, invalid)
@@ -408,6 +463,10 @@ export function curate(current: Bullet[], deltas: Delta[], opts: CurateOptions =
           break
         }
         if (delta.op === "HELPFUL") {
+          if (markedHarmful.has(target.id) || addedBefore.has(target.id)) {
+            reject(delta, markedHarmful.has(target.id) ? "marked HARMFUL in the same reflection" : "added in this same reflection")
+            break
+          }
           if (helpedNow.has(target.id)) {
             reject(delta, "duplicate HELPFUL for this bullet in one reflection")
             break

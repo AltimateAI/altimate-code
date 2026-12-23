@@ -657,7 +657,10 @@ spyOn(fs, "open").mockImplementation(async (target, ...args) => {
     await Store.promote(dir.path, name)
     await Store.saveCandidate(dir.path, name, Playbook.withBullets(Playbook.create({ name }), [first]))
     const at = "2026-09-30T12:34:56.000Z"
-    await Store.appendHistory(dir.path, name, { action: "reflect", ts: at, session: "ses_old", applied: [], rejected: [] })
+    await Store.appendHistory(dir.path, name, { action: "reflect", ts: at, session: "ses_old", applied: [], rejected: [
+      { delta: { op: "ADD", reason: "r" }, reason: "repaired on retry: unresolved relationship with L-0001" },
+      { delta: { op: "ADD", reason: "r" }, reason: "empty text" },
+    ] })
     await Signals.appendSignal(dir.path, { kind: "review", sessionID: "ses_old", text: "Check schema tests.", reason: "review" }, name)
     await Signals.appendSignal(dir.path, { kind: "review", sessionID: "ses_other", text: "Check uniqueness tests.", reason: "review" }, name)
     await fs.writeFile(Store.paths(dir.path, name).pendingReplacements, JSON.stringify({
@@ -673,14 +676,14 @@ spyOn(fs, "open").mockImplementation(async (target, ...args) => {
     expect(JSON.parse(shown.stdout)).toMatchObject({
       name, enabled: true, capture: true, auto_reflect: true, approved: 1, candidate: 1, retired: 1,
       open_signals: 2, pending_recoveries: 2, pending_replacements: 1, backoff_sessions: 0,
-      last_reflection: { at, sessionID: "ses_old", result: "success", summary: "0 applied, 0 rejected" },
+      last_reflection: { at, sessionID: "ses_old", result: "success", summary: "0 applied, 1 rejected" },
       limits: { core_lessons: 7, retrieved_lessons: 6, budget_tokens: 500, session_max_lessons: 8, max_stored: 19, recovery_max_reflections: 1, recovery_max_seconds: 10 },
     })
     const overridden = await runLearn(dir.path, ["status", "--name", name], undefined, { ALTIMATE_LEARN_CAPTURE: "0" })
     expect(overridden.code).toBe(0)
     expect(overridden.stdout).toContain("Learning enabled: yes")
     expect(overridden.stdout).toContain("automatic reflection: off")
-    expect(overridden.stdout).toContain(`Last reflection: ${at} - success: 0 applied, 0 rejected`)
+    expect(overridden.stdout).toContain(`Last reflection: ${at} - success: 0 applied, 1 rejected`)
 
     const failedAt = Date.now()
     await recordReflection(dir.path, "ses_old", "failure", "Provider unavailable", name, failedAt)

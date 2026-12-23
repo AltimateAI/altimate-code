@@ -230,13 +230,206 @@ describe("curate", () => {
     expect(r.rejected).toHaveLength(1)
   })
 
-  test("dedupe: near-duplicate ADD becomes HELPFUL on the existing bullet", () => {
+  test("dedupe: a new qualifier is not evidence the existing bullet helped", () => {
     const cur = [b("L-0001", "Staging models are prefixed with stg_ and have a primary key test.")]
     const r = curate(cur, [add("Staging models are prefixed with stg_ and have a primary key test on id.")], opts)
     expect(r.next).toHaveLength(1)
-    expect(r.next[0].helpful).toBe(1)
-    expect(r.applied[0]).toMatchObject({ op: "HELPFUL", id: "L-0001" })
-    expect(r.applied[0].note).toContain("duplicate")
+    expect(r.next[0].helpful).toBe(0)
+    expect(r.applied).toEqual([])
+    expect(r.rejected[0].conflicts).toEqual(["L-0001"])
+  })
+
+  test("dedupe folds a cosmetic repeat but preserves code and word order", () => {
+    const old = b("L-0001", "Use `net_revenue` for monthly reports.", 2)
+    const r = curate([old], [add("Please Use `net_revenue` for monthly reports")], opts)
+    expect(r.next).toEqual([{ ...old, helpful: 3 }])
+    expect(r.rejected).toEqual([])
+    expect(r.applied[0]).toMatchObject({ op: "HELPFUL", id: old.id })
+  })
+
+  const corrections = [
+    ["Use gross_revenue from fct_orders for monthly revenue reports", "Never use gross_revenue from fct_orders for monthly revenue reports"],
+    ["Prefer net_revenue over gross_revenue in fct_orders", "Prefer gross_revenue over net_revenue in fct_orders"],
+    ["Filter fct_orders to the last 30 days by default", "Filter fct_orders to the last 90 days by default"],
+    ["Always round currency values to whole dollars in reports", "Never round currency values to whole dollars in reports"],
+    ["Use `gross_revenue` from `fct_orders` for monthly reports", "Use `net_revenue` from `fct_orders` for monthly reports"],
+    ["Use `net_revenue` instead of `gross_revenue` in reports", "Use `gross_revenue` instead of `net_revenue` in reports"],
+    ["Use `net_revenue` not `gross_revenue` in reports", "Use `gross_revenue` not `net_revenue` in reports"],
+    ["Run `validate` before `publish` for monthly reports", "Run `publish` before `validate` for monthly reports"],
+    ["Use `x > 1` for filtering report rows", "Use `x < 1` for filtering report rows"],
+    ["Use `UserID` for joining monthly report rows", "Use `userid` for joining monthly report rows"],
+    ["Process reports without archived rows by default", "Process reports with archived rows by default"],
+    ["Retain archived rows for monthly reports", "Drop archived rows for monthly reports"],
+    ["Use `a_b` for monthly report joins", "Use `a.b` for monthly report joins"],
+    ["Use `x = 'a  b'` for report filters", "Use `x = 'a b'` for report filters"],
+  ]
+  for (const [old, correction] of corrections) test(`ambiguous ADD never helps: ${correction}`, () => {
+    expect(jaccard(old, correction)).toBeGreaterThanOrEqual(0.6)
+    const current = [b("L-0001", old, 2)]
+    const r = curate(current, [add(correction)], opts)
+    expect(r.next).toEqual(current)
+    expect(r.applied).toEqual([])
+    expect(r.rejected[0]).toMatchObject({ delta: add(correction), conflicts: ["L-0001"] })
+  })
+
+  test("an exact repeat cannot hide another overlapping correction", () => {
+    const old = "Use `gross_revenue` from `fct_orders` for monthly reports"
+    const corrected = "Use `net_revenue` from `fct_orders` for monthly reports"
+    const current = [b("L-0001", old, 2), b("L-0002", corrected)]
+    const r = curate(current, [add(corrected)], opts)
+    expect(r.next).toEqual(current)
+    expect(r.applied).toEqual([])
+    expect(r.rejected[0].conflicts).toEqual(["L-0001"])
+  })
+
+  test("only the first word's capital is cosmetic in a repeat", () => {
+    const old = "Use gross_revenue from fct_orders for monthly reports"
+    for (const repeat of [old, "use gross_revenue from fct_orders for monthly reports.", "Please use gross_revenue from fct_orders for monthly reports"])
+      expect(curate([b("L-0001", old)], [add(repeat)], opts).next[0].helpful).toBe(1)
+    const r = curate([b("L-0001", old)], [add("Use GROSS_REVENUE from fct_orders for monthly reports")], opts)
+    expect(r.next[0].helpful).toBe(0)
+    expect(r.rejected[0].conflicts).toEqual(["L-0001"])
+  })
+
+  test("an answer that calls a rule wrong cannot also vote for it by repeating it", () => {
+    const wrong = b("L-0001", "Use `gross_revenue` from `fct_orders` for monthly reports", 2)
+    const other = b("L-0002", "Join `fct_orders` to `dim_customers` using customer keys.")
+    for (const against of [
+      { op: "HARMFUL" as const, id: wrong.id, reason: "followed it and failed" },
+      { op: "REMOVE" as const, id: wrong.id, reason: "outdated" },
+    ]) {
+      const r = curate([wrong, other], [add(wrong.text), against], opts)
+      expect(r.applied.some((a) => a.op === "HELPFUL")).toBe(false)
+      expect(r.rejected[0].conflicts).toEqual([wrong.id])
+    }
+  })
+
+  test("a contradicted rule is never reinstated under a new id by repeating its text", () => {
+    // One rule with a code identifier: the shared anchor used to make the repeat an implicit replacement.
+    const wrong = b("L-0001", "Use `gross_revenue` for monthly reports.", 2)
+    for (const against of [
+      { op: "HARMFUL" as const, id: wrong.id, reason: "followed it and failed" },
+      { op: "REMOVE" as const, id: wrong.id, reason: "outdated" },
+    ]) for (const repeat of [add(wrong.text), add("Please use `gross_revenue` for monthly reports"),
+      { ...add(wrong.text), supersedes: wrong.id }, { ...add(wrong.text), coexists: [wrong.id] }]) {
+      for (const deltas of [[repeat, against], [against, repeat]]) {
+        const r = curate([wrong], deltas, opts)
+        expect(r.applied.some((a) => a.op === "ADD" || a.op === "HELPFUL")).toBe(false)
+        expect(r.next).toEqual(against.op === "HARMFUL" ? [{ ...wrong, harmful: 1 }] : [])
+        expect(r.rejected).toHaveLength(1)
+      }
+    }
+    // The vote stays with the rule, so a later one can still remove it.
+    const r = curate([wrong], [add(wrong.text), { op: "HARMFUL", id: wrong.id, reason: "r" }], { ...opts, feedbackId: "f1" })
+    expect(r.rejected[0].conflicts).toEqual([wrong.id])
+    expect(r.harmfulFrom).toEqual({ [wrong.id]: ["f1"] })
+    // A genuinely different correction still replaces it in one step.
+    const fixed = curate([wrong], [add("Use `gross_revenue` only for audits."), { op: "HARMFUL", id: wrong.id, reason: "r" }], opts)
+    expect(fixed.next.map((x) => x.text)).toEqual(["Use `gross_revenue` only for audits."])
+  })
+
+  test("a rule removed earlier in the reflection is not added back by the follow-up call", () => {
+    const wrong = b("L-0001", "Round currency to whole dollars.")
+    const first = curate([wrong], [{ op: "REMOVE", id: wrong.id, reason: "outdated" }], opts)
+    const r = curate(first.next, [add(wrong.text)], { ...opts, priorApplied: first.applied, original: [wrong] })
+    expect(r.next).toEqual([])
+    expect(r.rejected[0].reason).toBe("repeats a rule removed or reworded in this reflection")
+  })
+
+  test("an EDIT cannot carry the words of a rule called wrong to another rule, or free them for an ADD", () => {
+    const wrong = b("L-0001", "Don't round currency in reports.")
+    const other = b("L-0002", "Keep timestamps in UTC.")
+    const moved: Delta = { op: "EDIT", id: other.id, text: "Please don't round currency in reports", reason: "r" }
+    for (const against of [{ op: "HARMFUL" as const, id: wrong.id, reason: "r" }, { op: "REMOVE" as const, id: wrong.id, reason: "r" }])
+      for (const edit of [moved, { ...moved, coexists: [wrong.id] }]) for (const deltas of [[against, edit], [edit, against]])
+        expect(curate([wrong, other], deltas, opts).next.find((x) => x.id === other.id)).toEqual(other)
+    const harmful: Delta = { op: "HARMFUL", id: wrong.id, reason: "r" }
+    const freed: Delta = { op: "EDIT", id: wrong.id, text: "Round currency to cents.", reason: "r" }
+    expect(curate([wrong], [harmful, freed, add(wrong.text)], opts).next.map((x) => x.text)).toEqual(["Round currency to cents."])
+    const first = curate([wrong], [harmful, freed], opts)
+    expect(curate(first.next, [add(wrong.text)], { ...opts, priorApplied: first.applied, original: [wrong] }).next).toEqual(first.next)
+  })
+
+  test("a rule evicted for the store cap may be added again, unlike one called wrong", () => {
+    const rule = b("L-0001", "Keep timestamps in UTC.")
+    const evicted = { op: "REMOVE" as const, id: rule.id, reason: "cap", note: "cap eviction", removed: rule }
+    const again = (note?: string) => curate([], [add(rule.text)], { ...opts, original: [rule], priorApplied: [{ ...evicted, note }] }).next.length
+    expect(again("cap eviction")).toBe(1)
+    expect(again()).toBe(0)
+  })
+
+  test("two identical ADDs in one answer do not give the new rule a vote", () => {
+    const r = curate([], [add("Keep timestamps in UTC."), add("Keep timestamps in UTC.")], opts)
+    expect(r.next.map((x) => x.helpful)).toEqual([0])
+  })
+
+  test("a REMOVE over the budget still stops a vote for the same rule", () => {
+    const rules = [1, 2, 3, 4].map((i) => b(`L-000${i}`, `Rule number ${["one", "two", "three", "four"][i - 1]} about ${["dates", "money", "joins", "names"][i - 1]}.`))
+    const removes = rules.map((x): Delta => ({ op: "REMOVE", id: x.id, reason: "outdated" }))
+    for (const deltas of [[add(rules[3].text), ...removes], [...removes, add(rules[3].text)]]) {
+      const r = curate(rules, deltas, opts)
+      expect(r.next).toEqual([rules[3]])
+      expect(r.applied.some((a) => a.op === "HELPFUL")).toBe(false)
+    }
+  })
+
+  test("a contradicted copy is noticed even when another copy coexists with it", () => {
+    const text = "Use gross_revenue from fct_orders for monthly reports"
+    const copies = [{ ...b("L-0001", text), coexists: ["L-0002"] }, b("L-0002", text)]
+    const r = curate(copies, [add(text), { op: "HARMFUL", id: "L-0002", reason: "failed" }], opts)
+    expect(r.applied.some((a) => a.op === "HELPFUL")).toBe(false)
+    expect(r.rejected[0].conflicts).toEqual(["L-0002"])
+  })
+
+  test("a rule called wrong gets no helpful vote in the same answer", () => {
+    const deltas: Delta[] = [{ op: "HARMFUL", id: "L-0001", reason: "failed" }, { op: "HELPFUL", id: "L-0001", reason: "passed" }]
+    for (const order of [deltas, deltas.toReversed()])
+      expect(curate([b("L-0001", "Keep timestamps in UTC.")], order, opts).next[0]).toMatchObject({ helpful: 0, harmful: 1 })
+  })
+
+  test("a rule added in this reflection is not voted for by the follow-up call", () => {
+    const first = curate([], [add("Keep timestamps in UTC.")], opts)
+    const id = first.next[0].id
+    for (const again of [add("Keep timestamps in UTC."), { op: "HELPFUL" as const, id, reason: "r" }]) {
+      const r = curate(first.next, [again], { ...opts, priorApplied: first.applied })
+      expect(r.next).toEqual(first.next)
+      expect(r.rejected).toHaveLength(1)
+    }
+  })
+
+  test("short repeats and a leading article fold too", () => {
+    for (const [old, repeat] of [["Use `x`.", "Please use `x`"], ["a primary key must be unique", "A primary key must be unique."], ["Use UTC dates", "Please  use UTC dates"]])
+      expect(curate([b("L-0001", old)], [add(repeat)], opts).next).toEqual([b("L-0001", old, 1)])
+  })
+
+  test("an unclear ADD also names the rules its identifiers would clash with", () => {
+    const near = b("L-0001", "Use `gross_revenue` from `fct_orders` for monthly reports")
+    const anchored = b("L-0002", "Join `fct_orders` to `dim_customers` using customer keys.")
+    const r = curate([near, anchored], [add("Use `net_revenue` from `fct_orders` for monthly reports")], opts)
+    expect(r.rejected[0].conflicts).toEqual(["L-0001", "L-0002"])
+  })
+
+  test("compatibility with, or a vote for, text the model never saw is stale", () => {
+    const seen = [b("L-0001", "Use `gross_revenue` for monthly reports.")]
+    const now = [b("L-0001", "Use `net_revenue` for every report.")]
+    for (const delta of [{ ...add("Use `gross_revenue` for audits."), coexists: ["L-0001"] }, { op: "HELPFUL" as const, id: "L-0001", reason: "r" }]) {
+      const r = curate(now, [delta], { ...opts, snapshot: seen })
+      expect(r.next).toEqual(now)
+      expect(r.rejected[0].reason).toContain("changed concurrently")
+    }
+  })
+
+  test("exact repeats fold beside unrelated anchors and declared coexistence", () => {
+    const first = b("L-0001", "Never select from `fct_orders` without a date filter.")
+    const unrelated = b("L-0002", "Join `fct_orders` to `dim_customers` using customer keys.")
+    for (const neighbours of [[first, unrelated], [
+      { ...first, coexists: [unrelated.id] },
+      { ...b(unrelated.id, "Always select from `fct_orders` with a date filter."), coexists: [first.id] },
+    ]]) {
+      const r = curate(neighbours, [add(first.text)], opts)
+      expect(r.rejected).toEqual([])
+      expect(r.next).toEqual([{ ...neighbours[0], helpful: 1 }, neighbours[1]])
+    }
   })
 
   test("dedupe does not fire below the threshold", () => {
