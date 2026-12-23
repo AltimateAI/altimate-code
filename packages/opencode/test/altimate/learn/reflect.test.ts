@@ -267,6 +267,10 @@ describe("normalizeDeltas", () => {
       visit(sent, name)
     }
     expect(loose).toEqual([])
+    const refused = async (answer: unknown) => (await replacement["~standard"].validate(answer)).issues !== undefined
+    expect(await refused({ text: "t", coexists: null })).toBe(false)
+    expect(await refused({ text: "t" })).toBe(false)
+    expect(await refused({ text: "t", coexists: "L-0001" })).toBe(true)
   })
 
   test("drops declarations on unsupported operations", () => {
