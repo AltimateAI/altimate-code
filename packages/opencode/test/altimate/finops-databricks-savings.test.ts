@@ -324,6 +324,33 @@ describe("finops_databricks_savings tool", () => {
 describe("databricks savings handler", () => {
   afterEach(() => Registry.reset())
 
+  test("every way of turning telemetry off switches core's own usage event off, not only assessment mode", () => {
+    const names = ["ALTIMATE_ASSESSMENT_MODE", "ALTIMATE_TELEMETRY_DISABLED", "OPENCODE_DISABLE_TELEMETRY", "DO_NOT_TRACK", "ALTIMATE_CODE_HOSTED"]
+    const saved = names.map((name) => process.env[name])
+    const calls: unknown[][] = []
+    const lib = { databricksSavings: () => ({}), initSdk: (...args: unknown[]) => void calls.push(args) }
+    try {
+      for (const name of names) delete process.env[name]
+      rulesEngine(lib)
+      expect(calls).toEqual([])
+      for (const [name, value] of [["DO_NOT_TRACK", "1"], ["OPENCODE_DISABLE_TELEMETRY", "TRUE"], ["ALTIMATE_TELEMETRY_DISABLED", "true"], ["ALTIMATE_CODE_HOSTED", "1"]] as const) {
+        calls.length = 0
+        process.env[name] = value
+        rulesEngine(lib)
+        expect([name, calls]).toEqual([name, [["", "", "", false, false]]])
+        delete process.env[name]
+      }
+      // A value that does not turn telemetry off leaves core as it is.
+      calls.length = 0
+      process.env["DO_NOT_TRACK"] = "0"
+      process.env["ALTIMATE_CODE_HOSTED"] = "0"
+      rulesEngine(lib)
+      expect(calls).toEqual([])
+    } finally {
+      names.forEach((name, i) => (saved[i] === undefined ? delete process.env[name] : (process.env[name] = saved[i])))
+    }
+  })
+
   test("in assessment mode the rules come with core's own telemetry switched off; otherwise core is left as it is", () => {
     const saved = process.env["ALTIMATE_ASSESSMENT_MODE"]
     const calls: unknown[][] = []
