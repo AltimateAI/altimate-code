@@ -142,7 +142,7 @@ export const TrainingSaveTool = Tool.define("training_save", {
       // Show budget usage
       const budgetUsed = await TrainingPrompt.budgetUsage(undefined, budgetContext(ctx))
       output += `\n${formatBudgetUsage(budgetUsed)}`
-      if (budgetUsed.percent >= 80) {
+      if (budgetUsed.percent >= 80 || budgetUsed.omitted?.length) {
         output += "\nShared context is getting full. Consider consolidating entries."
       }
 

@@ -48,13 +48,14 @@ interface BudgetUsage {
   disabled?: boolean
 }
 
+const entryCount = (count: number) => `${count} ${count === 1 ? "entry" : "entries"}`
+
 export function formatBudgetUsage(usage: BudgetUsage): string {
   const status = usage.disabled
     ? "Memory injection is disabled; entries are not loaded."
-    : `${usage.loaded ?? 0} entries loaded; ${usage.omitted?.length ?? 0} entries not loaded.`
+    : `${entryCount(usage.loaded ?? 0)} loaded; ${entryCount(usage.omitted?.length ?? 0)} not loaded.`
   return `Training usage: ${usage.used}/${usage.budget} chars (${usage.percent}% full), shared with memory. ${status}`
 }
-// altimate_change end
 
 // Tool reports use the same agent, overlay and reading instructions as the calling turn.
 export function budgetContext(ctx: Pick<Tool.Context, "agent" | "sessionID" | "extra">): InjectionContext {
@@ -64,3 +65,4 @@ export function budgetContext(ctx: Pick<Tool.Context, "agent" | "sessionID" | "e
     readTools: ctx.extra?.knowledgeReadTools as InjectionContext["readTools"],
   }
 }
+// altimate_change end

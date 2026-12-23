@@ -153,11 +153,16 @@ function noteLabel(block: MemoryBlock): string {
   return `\`${id}\` (${block.scope}, ${origin.replace(/[\\`*_{}\[\]<>#!|]/g, "\\$&")})`
 }
 
+/** A block tagged "training" without a known kind has no training section or tool, so it is shown as memory. */
+function hasTrainingSection(block: MemoryBlock): boolean {
+  return isTrainingBlock(block) && trainingKind(block) !== undefined
+}
+
 function overflowNote(blocks: MemoryBlock[], ctx: InjectionContext | undefined, limit: number): string {
   const tools = new Set<string>()
   for (const block of blocks) {
-    if (isTrainingBlock(block) && !isRemote(block) && ctx?.readTools?.training)
-      tools.add("training_list (local training)")
+    if (hasTrainingSection(block) && !isRemote(block) && ctx?.readTools?.training)
+      tools.add("training_list (local training, by id)")
     else if (ctx?.readTools?.memory) tools.add("altimate_memory_read (saved blocks)")
   }
   const labels = blocks.map(noteLabel)
@@ -188,7 +193,7 @@ export function planInjection(blocks: MemoryBlock[], budget = UNIFIED_INJECTION_
   }))
   groups.push({
     header: "\n### Memory\n",
-    blocks: scored.filter(({ block }) => !isTrainingBlock(block)).map(({ block }) => block),
+    blocks: scored.filter(({ block }) => !hasTrainingSection(block)).map(({ block }) => block),
   })
   const pack = (limit: number) => {
     let text = KNOWLEDGE_HEADER
@@ -197,7 +202,7 @@ export function planInjection(blocks: MemoryBlock[], budget = UNIFIED_INJECTION_
     for (const group of groups) {
       let opened = false
       for (const block of group.blocks) {
-        const entry = `\n${isTrainingBlock(block) ? formatTrainingEntry(block) : MemoryPrompt.formatBlock(block)}\n`
+        const entry = `\n${hasTrainingSection(block) ? formatTrainingEntry(block) : MemoryPrompt.formatBlock(block)}\n`
         const header = opened ? "" : group.header
         if (text.length + header.length + entry.length > limit) {
           omitted.push(block)

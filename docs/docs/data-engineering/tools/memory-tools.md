@@ -149,11 +149,11 @@ This is useful for **benchmarks**, CI pipelines, or any environment where persis
 
 ## Context window impact
 
-Altimate Memory and training share a 20,000-character system prompt budget. Training is selected first by kind, then memory; entries within each group are ranked by relevance and recency. Entries that do not fit are skipped so smaller entries can still be loaded. When entries are left out, a bounded note names them and points to reading tools available to the agent. The agent also has access to memory tools (`altimate_memory_read`, `altimate_memory_write`, `altimate_memory_delete`) to manage blocks on demand during a session.
+Altimate Memory and training share a 20,000-character system prompt budget. Training is selected first by kind, then memory; entries within each group are ranked by relevance and recency. Entries that do not fit are skipped so smaller entries can still be loaded. When entries are left out, a short note names up to five of them, counts the rest, and points to the reading tools available to the agent. The agent also has access to memory tools (`altimate_memory_read`, `altimate_memory_write`, `altimate_memory_delete`) to manage blocks on demand during a session.
 
 **What this means in practice:**
 
-- With a typical block size of 200-500 characters, the shared budget fits about 40-100 blocks, fewer when training takes part of it
+- With a typical block size of 200-500 characters, the shared budget fits about 35-90 blocks, fewer when training takes part of it
 - Memory injection adds a one-time cost at session start and does not grow during the session
 - If you notice context pressure, reduce the number of blocks or keep them concise
 - The agent's own tool calls and responses consume far more context than memory blocks

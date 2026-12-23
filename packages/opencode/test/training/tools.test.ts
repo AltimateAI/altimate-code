@@ -1,4 +1,4 @@
-import { describe, test, expect } from "bun:test"
+import { describe, test, expect, spyOn } from "bun:test"
 
 // Standalone test for training tool parameter validation and logic
 // Mirrors the schemas from the training tools without importing from src/
@@ -214,6 +214,69 @@ for (const operation of ["save", "list", "remove", "import"] as const) {
     })),
   { git: true }, 30000)
 }
+
+const listContext = {
+  sessionID: SessionID.make("ses_listing"), messageID: MessageID.make("msg_listing"),
+  agent: "builder", abort: new AbortController().signal, messages: [],
+  extra: { knowledgeReadTools: { memory: true, training: true } },
+}
+
+it.instance("training_list by id returns an entry the full listing cannot show", () =>
+  withLegacyInstance(Effect.promise(async () => {
+    const text = (i: number) => `Rule ${i} heading\n## Detail ${i}\n${"x".repeat(1700)}\nEND OF RULE ${i}`
+    for (let i = 0; i < 50; i++) await TrainingStore.save({ kind: "rule", name: `long-${i}`, scope: "project", content: text(i) })
+    await TrainingStore.save({ kind: "rule", name: "long-7", scope: "global", content: "The global rule 7." })
+    const tool = await initTool(TrainingListTool)
+    const { omitted } = await TrainingPrompt.budgetUsage(undefined, { agent: "builder" })
+    expect(omitted!.length).toBeGreaterThan(30)
+
+    const listing = (await tool.execute({ kind: "rule", scope: "project" }, listContext)).output
+    // Every entry is still findable: the listing itself is not cut, and a shortened entry says how to read it.
+    expect(Buffer.byteLength(listing)).toBeLessThan(50 * 1024)
+    for (let i = 0; i < 50; i++) expect(listing).toContain(`**long-${i}**`)
+    expect(listing).toContain("\n  ## Detail ")
+    expect(listing).not.toContain("\n## Detail ")
+    const hidden = omitted!.filter((block) => !listing.includes(`END OF RULE ${block.id.split("-")[1]}\n`))
+    expect(hidden.length).toBeGreaterThan(10)
+    for (const block of hidden) {
+      expect(listing).toContain(`training_list with id "${block.id}"`)
+      const one = await tool.execute({ id: block.id, scope: "project" }, listContext)
+      expect(one.output).toBe(`### ${block.id} (project)\n${text(Number(block.id.split("-")[1]))}`)
+    }
+
+    const both = await tool.execute({ id: "training/rule/long-7", scope: "all" }, listContext)
+    expect(both.metadata.count).toBe(2)
+    expect(both.output).toContain("END OF RULE 7")
+    expect(both.output).toContain("The global rule 7.")
+    const missing = await tool.execute({ id: "training/rule/absent", scope: "all" }, listContext)
+    expect(missing.metadata.count).toBe(0)
+    expect(missing.output).toContain('No training entry with id "training/rule/absent"')
+  })),
+{ git: true }, 60000)
+
+it.instance("training_list marks every entry not loaded when memory injection is off", () =>
+  withLegacyInstance(Effect.promise(async () => {
+    await TrainingStore.save({ kind: "rule", name: "off", scope: "project", content: "First line.\nSecond line." })
+    const usage = spyOn(TrainingPrompt, "budgetUsage").mockResolvedValue({ used: 0, budget: 20000, percent: 0, loaded: 0, omitted: [], disabled: true })
+    try {
+      const result = await (await initTool(TrainingListTool)).execute({ scope: "project" }, listContext)
+      expect(result.output).toContain("- **off** [not loaded]\n  First line.\n  Second line.\n")
+    } finally { usage.mockRestore() }
+  })),
+{ git: true })
+
+it.instance("saving warns when an entry is left out, even far below the budget", () =>
+  withLegacyInstance(Effect.promise(async () => {
+    const usage = spyOn(TrainingPrompt, "budgetUsage").mockResolvedValue({ used: 900, budget: 20000, percent: 5, loaded: 1,
+      omitted: [{ id: "big", scope: "project", tags: [], content: "x", created: "2026-01-01T00:00:00.000Z", updated: "2026-01-01T00:00:00.000Z" }] })
+    try {
+      const tool = await initTool(TrainingSaveTool)
+      const result = await tool.execute({ kind: "rule", name: "small", scope: "project", content: "Small rule." }, listContext)
+      expect(result.output).toContain("1 entry loaded; 1 entry not loaded.")
+      expect(result.output).toContain("Consider consolidating entries.")
+    } finally { usage.mockRestore() }
+  })),
+{ git: true })
 
 it.instance("production shared context reports: empty filtered training still reports memory usage", () =>
   withLegacyInstance(Effect.promise(async () => {

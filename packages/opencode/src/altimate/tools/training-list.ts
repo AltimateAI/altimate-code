@@ -8,16 +8,27 @@ import { TrainingKind } from "../training/types"
 
 const log = Log.create({ service: "tool.training_list" })
 
+// Tool output past 50 KB loses its middle. Entries left out of the prompt share this much full text in a
+// listing; the rest are shortened and can be read one at a time by id.
+const FULL_TEXT_BYTES = 20 * 1024
+
+const indent = (text: string) => text.replaceAll("\n", "\n  ")
+
 export const TrainingListTool = Tool.define("training_list", {
   description: [
     "List all learned training entries (patterns, rules, glossary, standards).",
     "Shows what your teammate has been taught and how often each entry has been applied.",
-    "Reports shared training + memory usage and the full text of local training entries left out of the prompt.",
+    "Reports shared training + memory usage and marks local training entries left out of the prompt.",
+    "Pass id (for example training/rule/no-float) to read one entry in full.",
     "Use this to review training, check what's been learned, or find entries to update/remove.",
     "",
     "Filter by kind (pattern/rule/glossary/standard/context/playbook) or scope (global/project/all).",
   ].join("\n"),
   parameters: z.object({
+    id: z
+      .string()
+      .optional()
+      .describe("Read one entry in full by its id, training/<kind>/<name>, as named when an entry is left out of the prompt"),
     kind: TrainingKind.optional().describe("Filter by kind: pattern, rule, glossary, standard, context, or playbook"),
     scope: z
       .enum(["global", "project", "all"])
@@ -33,6 +44,18 @@ export const TrainingListTool = Tool.define("training_list", {
       })
 
       const budget = await TrainingPrompt.budgetUsage(undefined, budgetContext(ctx))
+
+      if (args.id !== undefined) {
+        // Both scopes can hold the same id; show each.
+        const matches = entries.filter((e) => e.id === args.id)
+        return {
+          title: matches.length ? `Training: ${args.id}` : "Training: not found",
+          metadata: { count: matches.length, budgetPercent: budget.percent },
+          output: matches.length
+            ? matches.map((e) => `### ${e.id} (${e.scope})\n${e.content}`).join("\n\n")
+            : `No training entry with id "${args.id}" matches these filters. Ids look like training/<kind>/<name>; call training_list without id to see the entries.`,
+        }
+      }
 
       if (entries.length === 0) {
         const hint = args.kind ? ` of kind "${args.kind}"` : ""
@@ -85,6 +108,10 @@ export const TrainingListTool = Tool.define("training_list", {
         grouped.set(e.kind, list)
       }
 
+      const omitted = new Set(
+        budget.omitted?.filter((block) => !("remote" in block)).map((block) => `${block.scope}:${block.id}`),
+      )
+      let fullTextLeft = FULL_TEXT_BYTES
       const sections: string[] = []
       for (const kind of ["rule", "pattern", "standard", "glossary", "context", "playbook"] as const) {
         const items = grouped.get(kind)
@@ -94,14 +121,16 @@ export const TrainingListTool = Tool.define("training_list", {
           const applied = e.meta.applied > 0 ? ` (applied ${e.meta.applied}x)` : ""
           const source = e.meta.source ? ` — from: ${e.meta.source}` : ""
           const scope = e.scope === "global" ? " [global]" : ""
-          const notLoaded = budget.omitted?.some(
-            (block) => block.id === e.id && block.scope === e.scope && !("remote" in block),
-          )
-          const firstLine = notLoaded ? e.content : e.content.split("\n")[0]
-          const preview = notLoaded ? firstLine : firstLine.slice(0, 120)
-          const truncated = !notLoaded && (firstLine.length > 120 || e.content.includes("\n")) ? "..." : ""
+          const notLoaded = budget.disabled === true || omitted.has(`${e.scope}:${e.id}`)
+          const size = Buffer.byteLength(e.content)
+          const full = notLoaded && size <= fullTextLeft
+          if (full) fullTextLeft -= size
+          const firstLine = e.content.split("\n")[0]
+          const shortened = !full && (firstLine.length > 120 || e.content.includes("\n"))
+          const preview = full ? indent(e.content) : firstLine.slice(0, 120) + (shortened ? "..." : "")
+          const readMore = notLoaded && shortened ? `\n  Full text: training_list with id "${e.id}"` : ""
           sections.push(
-            `- **${e.name}**${scope}${applied}${source}${notLoaded ? " [not loaded]" : ""}\n  ${preview}${truncated}`,
+            `- **${e.name}**${scope}${applied}${source}${notLoaded ? " [not loaded]" : ""}\n  ${preview}${readMore}`,
           )
         }
         sections.push("")

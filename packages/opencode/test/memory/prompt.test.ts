@@ -337,6 +337,7 @@ describe("production knowledge overflow", () => {
     expect(text).not.toContain("\n## heading")
     expect(text).not.toContain("\n### forged")
     expect(text).not.toContain("```")
+    expect(text).toContain("`bad ## heading '''long")
     expect(text.split("\n").at(-2)?.length).toBeLessThan(800)
     expect(text).toContain("…")
   })
@@ -347,6 +348,16 @@ describe("production knowledge overflow", () => {
     for (const block of blocks) MemoryBlockSchema.shape.id.parse(block.id)
     const text = planInjection(blocks, 3000, { readTools: readers }).text
     for (const id of ids) expect(text).toContain("`" + id + "`")
+  })
+
+  test("a block tagged training without a known kind is shown as memory, not dropped", () => {
+    const block = saved("team-note", "Ask finance first.", { tags: ["training", "misc"] })
+    expect(planInjection([block]).text).toContain("### team-note (project) [training, misc]\nAsk finance first.")
+    const plan = planInjection([{ ...block, content: "x".repeat(5000) }], 2000, { readTools: readers })
+    expect(plan.omitted.map((b) => b.id)).toEqual(["team-note"])
+    // training_list cannot read it, so the note must not send the model there.
+    expect(plan.text).toContain("altimate_memory_read")
+    expect(plan.text).not.toContain("training_list")
   })
 
   test("clipped origin collisions remain distinguishable in the omission list", () => {
