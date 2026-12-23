@@ -214,6 +214,43 @@ describe("dbt manifest parser: edge cases", () => {
     for (const expr of ['"a" || "b"', "`a` + `b`", "[a] + [b]", '"s"."session_id"']) expect(await pk(expr)).toBeUndefined()
   })
 
+  test("with quote_columns, combination entries are column names as written", async () => {
+    const names = ["order id", "line-id"]
+    for (const kwargs of [
+      { combination_of_columns: names, quote_columns: true },
+      { arguments: { combination_of_columns: names, quote_columns: true } },
+    ]) {
+      expect(await pkOf(keyedBy({ name: "unique_combination_of_columns", kwargs }))).toEqual(names)
+    }
+    // Without the flag, the same entries are expressions and no key.
+    expect(await pkOf(keyedBy({ name: "unique_combination_of_columns", kwargs: { combination_of_columns: names } }))).toBeUndefined()
+  })
+
+  // One `unique` test on `session_id`, with the given node fields (`column_name` is set for a column-level test).
+  const testedBy = (node: Record<string, unknown>) => ({
+    nodes: {
+      ...keyedBy().nodes,
+      "test.p.t": {
+        resource_type: "test",
+        name: "t",
+        attached_node: "model.p.fct_sessions",
+        depends_on: { nodes: ["model.p.fct_sessions"] },
+        test_metadata: { name: "unique", kwargs: { column_name: "session_id" } },
+        ...node,
+      },
+    },
+    sources: {},
+  })
+
+  test("a model-level unique test with a where filter is not a primary key", async () => {
+    expect(await pkOf(testedBy({ config: { where: "is_current" } }))).toBeUndefined()
+    expect(await pkOf(testedBy({ config: {} }))).toEqual(["session_id"])
+  })
+
+  test("a column-level unique test with a where filter is still a primary key", async () => {
+    expect(await pkOf(testedBy({ column_name: "session_id", config: { where: "is_current" } }))).toEqual(["session_id"])
+  })
+
   test("extracts source columns with type fallback", async () => {
     const manifest = {
       nodes: {},

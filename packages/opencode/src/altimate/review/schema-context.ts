@@ -11,6 +11,7 @@
  */
 
 import { plainColumnName } from "../native/dbt/manifest"
+import { foldIdentifierCase } from "../native/schema-resolver"
 
 export interface SchemaContext {
   tables: Record<string, { columns: Array<{ name: string; type: string }>; primary_key?: string[] }>
@@ -38,7 +39,8 @@ export interface SchemaNode {
  * `key` spelled as the table's own column names, or undefined unless every entry
  * is a column name the table lists, bare or quoted. The engine rejects the whole schema
  * when a primary key names anything else ("Primary key column … not found") and
- * matches names exactly, so `"id"` or `ID` becomes the listed `id`.
+ * matches names exactly, so `"id"` or `ID` becomes the listed `id`; `id` never
+ * becomes a listed mixed-case `"Id"`.
  */
 export function resolvePrimaryKey(
   key: readonly string[] | undefined,
@@ -48,7 +50,11 @@ export function resolvePrimaryKey(
   const listed = (name: string) => {
     const exact = columns.find((c) => c.name === name)
     if (exact) return exact.name
-    const folded = columns.filter((c) => typeof c.name === "string" && c.name.toLowerCase() === name.toLowerCase())
+    // Only an all-uppercase name meets its lowercase form (an unquoted identifier
+    // stored in upper case); a mixed-case name was created quoted and is a
+    // different column (`id` is not `"Id"`).
+    const target = foldIdentifierCase(name)
+    const folded = columns.filter((c) => typeof c.name === "string" && foldIdentifierCase(c.name) === target)
     return folded.length === 1 ? folded[0].name : undefined
   }
   // An entry is usually already a bare name (the manifest unquotes `"order id"`);
