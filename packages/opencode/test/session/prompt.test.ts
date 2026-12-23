@@ -3510,6 +3510,10 @@ for (const mode of ["plain", "compacted"] as const) {
           ),
         }).chatModel("test-model")
         const languageSpy = spyOn(ProviderSvc, "getLanguage").mockResolvedValue(language)
+        const saved = spyOn(MemoryStore, "listAll").mockResolvedValue([{
+          id: "oversized-memory", scope: "project", tags: [], content: "x".repeat(21000),
+          created: "2026-01-01T00:00:00.000Z", updated: "2026-01-01T00:00:00.000Z",
+        }])
         try {
           const result = yield* prompt.prompt({
             sessionID: chat.id,
@@ -3523,6 +3527,10 @@ for (const mode of ["plain", "compacted"] as const) {
           expect(requestMessages(last).at(-1)!.role).toBe("user")
           expect(requestText(requestMessages(last).at(-1)!.content)).toContain("CRITICAL - MAXIMUM STEPS REACHED")
           expect(last.tools ?? []).toHaveLength(0)
+          // Saved knowledge that did not fit is still named, but not the tools this request does not send.
+          expect(JSON.stringify(requests[0].messages)).toContain("Read with altimate_memory_read")
+          expect(JSON.stringify(last.messages)).toContain("1 entry left out of the prompt")
+          expect(JSON.stringify(last.messages)).not.toContain("Read with")
           for (const earlier of requests.slice(0, -1)) {
             expect(JSON.stringify(earlier.messages)).not.toContain("CRITICAL - MAXIMUM STEPS REACHED")
           }
@@ -3535,6 +3543,7 @@ for (const mode of ["plain", "compacted"] as const) {
             expect.objectContaining({ type: "text", text: "Maximum steps reached. Done so far: two probes." }),
           )
         } finally {
+          saved.mockRestore()
           languageSpy.mockRestore()
         }
       }),
@@ -3759,3 +3768,55 @@ it.instance("hosted first prompt does not start overdue workspace rules sync", (
     expect(credentials).not.toHaveBeenCalled()
   }),
 )
+
+// altimate_change start - overflow reading tools are selected at the real prompt boundary.
+import { MemoryStore } from "../../src/memory/store"
+import { embedTrainingMeta } from "../../src/altimate/training/types"
+
+for (const allowed of [
+  { altimate_memory_read: true, training_list: true },
+  { altimate_memory_read: false, training_list: true },
+  { altimate_memory_read: true, training_list: false },
+  { altimate_memory_read: false, training_list: false },
+]) {
+  noLLMServer.instance(`overflow reading tools follow the request ${JSON.stringify(allowed)}`, () =>
+    Effect.gen(function* () {
+      const block = {
+        scope: "project" as const, tags: [], created: "2026-01-01T00:00:00.000Z", updated: "2026-01-01T00:00:00.000Z",
+      }
+      const list = spyOn(MemoryStore, "listAll").mockResolvedValue([
+        { ...block, id: "oversized-memory", content: "x".repeat(21000) },
+        { ...block, id: "training/rule/oversized-training", tags: ["training", "rule"], content: embedTrainingMeta("y".repeat(21000), { kind: "rule", applied: 0 }) },
+      ])
+      const sent: LLM.StreamInput[] = []
+      const stream = spyOn(LLM, "stream").mockImplementation(async (input) => {
+        sent.push(input)
+        const usage = { inputTokens: 10, outputTokens: 5, totalTokens: 15 }
+        async function* fullStream() {
+          yield { type: "start" }
+          yield { type: "start-step" }
+          yield { type: "text-start", id: "reply" }
+          yield { type: "text-delta", id: "reply", text: "Done." }
+          yield { type: "text-end", id: "reply" }
+          yield { type: "finish-step", finishReason: "stop", usage }
+          yield { type: "finish", finishReason: "stop", totalUsage: usage }
+        }
+        return { fullStream: fullStream() } as unknown as Awaited<ReturnType<typeof LLM.stream>>
+      })
+      try {
+        const { prompt, chat } = yield* boot()
+        yield* prompt.prompt({ sessionID: chat.id, agent: "builder", model: promptRef, tools: allowed,
+          parts: [{ type: "text", text: "What rules did you learn?" }],
+        })
+        const note = sent[0].system.find((text) => text.includes("entries left out of the prompt"))!
+        expect(note).toBeDefined()
+        expect(note).toContain("2 entries left out")
+        expect(note.includes("Read with")).toBe(allowed.altimate_memory_read || allowed.training_list)
+        expect(note.includes("altimate_memory_read")).toBe(allowed.altimate_memory_read)
+        expect(note.includes("training_list")).toBe(allowed.training_list)
+      } finally { list.mockRestore(); stream.mockRestore() }
+    }),
+    { config: { ...cfg, snapshot: false, learn: { enabled: false } } }, 30000,
+  )
+}
+// altimate_change end

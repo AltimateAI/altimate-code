@@ -1,5 +1,6 @@
 // altimate_change - Training remove tool for AI Teammate
 import z from "zod"
+import { formatBudgetUsage, budgetContext } from "../training/prompt"
 import { Tool } from "../../tool/tool"
 import { Log } from "@/altimate/util/log"
 import { TrainingStore, TrainingPrompt } from "../training"
@@ -48,12 +49,12 @@ export const TrainingRemoveTool = Tool.define("training_remove", {
       }
 
       const appliedNote = entry && entry.meta.applied > 0 ? ` It had been applied ${entry.meta.applied} time(s).` : ""
-      const budget = await TrainingPrompt.budgetUsage()
+      const budget = await TrainingPrompt.budgetUsage(undefined, budgetContext(ctx))
 
       return {
         title: `Training: removed "${args.name}" (${args.kind})`,
         metadata: { action: "removed", kind: args.kind, name: args.name },
-        output: `Removed ${args.kind} "${args.name}" from ${args.scope} training.${appliedNote}\nTraining usage: ${budget.used}/${budget.budget} chars (${budget.percent}% full).`,
+        output: `Removed ${args.kind} "${args.name}" from ${args.scope} training.${appliedNote}\n${formatBudgetUsage(budget)}`,
       }
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e)

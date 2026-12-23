@@ -2056,10 +2056,30 @@ export namespace SessionPrompt {
       // Build system prompt, adding structured output instruction if needed
       const skills = await SystemPrompt.skills(agent)
       // altimate_change start - unified context-aware injection for memory + training
+      // Decided before the prompt is built: a step that sends no tools must not name any to read with.
+      const answerFormat = lastUser.format?.type ?? "text"
+      // Every successful commit makes the next generation an echo, including after compaction.
+      const echoCommittedAnswer =
+        answerFormat === "text" && agent.name === "analyst" && committedAnswer !== undefined
+      // At the step cap a text answer is produced with tools off. A json_schema request keeps
+      // its tools: its answer is the StructuredOutput tool call.
+      const textFinalStep = isLastStep && !echoCommittedAnswer && answerFormat !== "json_schema"
+      const toolless = echoCommittedAnswer || textFinalStep || RunBudgetEffort.toolsDisabled(sessionID)
+      // The left-out note and the team-memory line name memory tools; describe only the ones this
+      // agent and request keep.
+      const memoryRemoved = LLM.removedTools(["altimate_memory_read", "altimate_memory_write", "training_list"], {
+        agent,
+        user: lastUser,
+      })
+      const memoryCallable = (name: string) => name in tools && !memoryRemoved.has(name)
       const knowledgeInjection = Flag.ALTIMATE_DISABLE_MEMORY
         ? ""
         : await MemoryPrompt.inject(UNIFIED_INJECTION_BUDGET, {
             agent: agent.name,
+            readTools: {
+              memory: !toolless && memoryCallable("altimate_memory_read"),
+              training: !toolless && memoryCallable("training_list"),
+            },
             disableTraining: Flag.ALTIMATE_DISABLE_TRAINING,
             sessionID,
             // altimate_change — the turn's workspace and token, for the injection row and its count
@@ -2076,14 +2096,8 @@ export namespace SessionPrompt {
       // pure link identity. `systemSection()` reads `Instance.directory` itself, inside
       // its own try/catch — NOT passed as an argument here — so a missing instance
       // context can't throw synchronously at this call site.
-      // The team-memory line names memory tools; describe only the ones this agent and request
-      // keep. Steps that send no tools at all (answer echo, budget finalization) withhold every
-      // tool this prompt names, not just these, and are handled on their own paths.
-      const memoryRemoved = LLM.removedTools(["altimate_memory_read", "altimate_memory_write"], {
-        agent,
-        user: lastUser,
-      })
-      const memoryCallable = (name: string) => name in tools && !memoryRemoved.has(name)
+      // Steps that send no tools at all withhold every tool this section names, not just the memory
+      // ones, and are handled on their own paths.
       const workspaceIdentity = await WorkspaceIdentity.systemSection({
         memoryTools: {
           read: memoryCallable("altimate_memory_read"),
@@ -2144,12 +2158,7 @@ export namespace SessionPrompt {
       if (format.type === "json_schema") {
         system.push(STRUCTURED_OUTPUT_SYSTEM_PROMPT)
       }
-      // altimate_change start - every successful commit makes the next generation an echo, including after compaction
-      const echoCommittedAnswer =
-        format.type === "text" && agent.name === "analyst" && committedAnswer !== undefined
-      // At the step cap a text answer is produced with tools off. A json_schema request keeps
-      // its tools: its answer is the StructuredOutput tool call.
-      const textFinalStep = isLastStep && !echoCommittedAnswer && format.type !== "json_schema"
+      // altimate_change start - an echo's text is held back until it is checked
       const deferredText: MessageV2.TextPart[] = []
       // altimate_change end
 
@@ -2924,7 +2933,13 @@ export namespace SessionPrompt {
         turn: input.turn,
         // altimate_change end
         // altimate_change start — batch inner calls reuse the prompt's lesson delivery state
-        extra: { model: input.model, bypassAgentCheck: input.bypassAgentCheck, lessons: input.lessons },
+        extra: {
+          model: input.model,
+          bypassAgentCheck: input.bypassAgentCheck,
+          lessons: input.lessons,
+          // LLM.removedTools has pruned this live map before a model can call a tool.
+          knowledgeReadTools: { memory: "altimate_memory_read" in tools, training: "training_list" in tools },
+        },
         // altimate_change end
         agent: input.agent.name,
         // altimate_change start — pass effective permission rules to search result filtering

@@ -336,7 +336,11 @@ export namespace LLM {
             ? c.map((p: any) => (typeof p === "string" ? p : (p?.text ?? ""))).join(" ")
             : ""
       const list = Object.entries(tools).map(([name, t]) => ({ name, description: (t as any)?.description }))
-      const keep = Retrieval.select(query, list, { keep: referencedTools })
+      // A note about left-out knowledge names these two, so they must stay callable on that request.
+      const readers = input.system.some((text) => text.includes("left out of the prompt"))
+        ? ["altimate_memory_read", "training_list"]
+        : []
+      const keep = Retrieval.select(query, list, { keep: [...referencedTools, ...readers] })
       for (const name of Object.keys(tools)) {
         // Never delete "invalid": it's the AI-SDK fallback tool the runtime relies
         // on for malformed tool calls, not a user-facing tool, so it's exempt from
