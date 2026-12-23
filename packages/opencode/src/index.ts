@@ -82,6 +82,9 @@ import { Heap } from "./cli/heap"
 import { Telemetry } from "./telemetry"
 import { CoreTelemetry } from "./altimate/native/core-telemetry"
 // altimate_change end
+// altimate_change start — cli_fatal: the error event for an uncaught command error
+import { cliFatalEvent, noteDirectories, optOutClear } from "./altimate/telemetry/cli-fatal"
+// altimate_change end
 // altimate_change start - welcome banner
 import { showWelcomeBannerIfNeeded } from "./cli/welcome"
 // altimate_change start — debug mode
@@ -230,13 +233,17 @@ let cli = yargs(args)
     const noNetwork = firstPositional === "debug" && (opts as { network?: unknown }).network === false
     // The command changes into its project only after this; the config opt-out is read from there.
     const target = opts as { dir?: unknown; project?: unknown; attach?: unknown }
-    Telemetry.setConfigDirectory(
-      (firstPositional === "attach" || (firstPositional === "run" && !target.attach)) && typeof target.dir === "string"
+    const configDirectory =
+      // `tool daemon --dir` too: its handler changes into that directory.
+      (firstPositional === "attach" || (firstPositional === "run" && !target.attach) || firstPositional === "tool") &&
+      typeof target.dir === "string"
         ? path.resolve(target.dir)
         : !CLI_COMMAND_NAMES.has(firstPositional) && typeof target.project === "string"
           ? resolveThreadDirectory(target.project)
-          : undefined,
-    )
+          : undefined
+    Telemetry.setConfigDirectory(configDirectory)
+    // A crash is reported only if none of the directories the command was pointed at opts out.
+    noteDirectories(opts, configDirectory)
     if (!noNetwork) Telemetry.init().catch(() => {})
     // altimate_change end
   })
@@ -340,14 +347,24 @@ try {
     UI.error("Unexpected error" + EOL)
     process.stderr.write(errorMessage(e) + EOL)
   }
+  // altimate_change start — report the error that ended the command (usage errors and user cancels
+  // excluded by cliFatalEvent); telemetry must never change the exit path
+  try {
+    const event = cliFatalEvent(e, process.exitCode)
+    if (event && (await optOutClear())) Telemetry.track(event)
+  } catch {
+    // Telemetry failure must never change the exit code or output
+  }
+  // altimate_change end
 } finally {
   // altimate_change start - telemetry flush
   // Flush any buffered telemetry events before exiting.
   // This is critical for non-session commands (auth, upgrade, mcp, etc.)
   // that track events but don't go through the session prompt shutdown path.
   // shutdown() is idempotent — safe even if session prompt already called it.
+  // Bounded, so an endpoint that never answers cannot hold the shell past the exit budget.
   try {
-    await Telemetry.shutdown()
+    await Telemetry.shutdown({ timeoutMs: Telemetry.EXIT_FLUSH_BUDGET_MS })
   } catch {
     // Telemetry failure must never prevent shutdown
   }

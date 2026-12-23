@@ -151,6 +151,9 @@ export const TuiThreadCommand = cmd({
       }),
   handler: async (args) => {
     const unguard = win32InstallCtrlCGuard()
+    // altimate_change start — cli_fatal: set when the handler throws, see the catch below
+    let failing = false
+    // altimate_change end
     try {
       const { TuiConfig } = await import("@/config/tui")
       if (args.fork && !args.continue && !args.session) {
@@ -366,6 +369,13 @@ export const TuiThreadCommand = cmd({
         await stop()
       }
       // altimate_change end — upstream_fix: clean up TUI worker after failed --session validation
+      // altimate_change start — cli_fatal: an error leaving this handler is reported by the top-level
+      // catch in src/index.ts, whose finally flushes it. Shutting telemetry down here first would
+      // drop it, so the finally below leaves the shutdown to src/index.ts.
+    } catch (e) {
+      failing = true
+      throw e
+      // altimate_change end
     } finally {
       try {
         unguard?.()
@@ -394,7 +404,8 @@ export const TuiThreadCommand = cmd({
             // the same launch that already reported instance_connected.
             const connected = await AltimateApi.isConfigured().catch(() => false)
             await OnboardingTelemetry.emitAbandonedIfIncomplete({ connected })
-            await Telemetry.shutdown({ timeoutMs: Telemetry.EXIT_FLUSH_BUDGET_MS })
+            // Not when failing: the throw reaches src/index.ts, which tracks it and then shuts down.
+            if (!failing) await Telemetry.shutdown({ timeoutMs: Telemetry.EXIT_FLUSH_BUDGET_MS })
           })(),
           Telemetry.EXIT_FLUSH_BUDGET_MS + 1000,
         )

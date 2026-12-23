@@ -11,6 +11,8 @@ import { PLUGIN_ACTIONS } from "@/altimate/tool-cli/report-event"
 import { TelemetryIdentity } from "./identity"
 import { OptOutMarker } from "./opt-out"
 import { TelemetryConfig } from "./config-state"
+// altimate_change — org sign-ins, whose remote config can carry the telemetry opt-out
+import { Auth } from "@/auth"
 import { createHash, randomUUID } from "crypto"
 // altimate_change — first-run health: the event-loop stall monitor labels which thread stalled
 import { isMainThread } from "node:worker_threads"
@@ -360,6 +362,14 @@ export namespace Telemetry {
         error_name: string
         error_message: string
         context: string
+        // altimate_change start — grouping fields, set by the `cli_fatal` context (see telemetry/cli-fatal.ts)
+        /** Classification from classifyError() */
+        error_class?: string
+        /** hashError() of the fixed-vocabulary message template: groups by message shape */
+        error_hash?: string
+        /** Top-level CLI command, e.g. "run", "serve" (same values as startup_ready) */
+        command?: string
+        // altimate_change end
       }
     | {
         type: "command"
@@ -2435,11 +2445,28 @@ export namespace Telemetry {
   // altimate_change — false when this init could not read the user config: an opted-out user may be
   // behind it, so no identity is resolved (at init, at a flush or on refresh) until an init that can.
   let identityAllowed = true
+  // altimate_change — false when this init could not rule out an opt-out: an unreadable config, or an
+  // org sign-in whose remote config (which can carry the opt-out) init did not read. No `cli_fatal`
+  // leaves the process then (see doFlush).
+  let fatalReportAllowed = true
   // altimate_change — the project the command will run in, for reading the config without an
   // Instance: the CLI initialises telemetry before a command changes into its `--dir` or project.
   let configDirectory: string | undefined
   export function setConfigDirectory(directory: string | undefined) {
     configDirectory = directory
+  }
+  // altimate_change — whether an org sign-in ("wellknown" auth) brings a remote config, which the
+  // config read in init cannot see without an Instance. Read through the same `Auth.all()` Config
+  // uses to find them: a store it can't parse gives Config no sign-ins either, so no remote config
+  // is fetched and there is no opt-out to miss. Hosted launches never fetch one. If the read itself
+  // fails, assume there may be one.
+  async function hasOrgRemoteConfig(): Promise<boolean> {
+    if (Hosted.enabled()) return false
+    try {
+      return Object.values(await Auth.all()).some((info) => info.type === "wellknown")
+    } catch {
+      return true
+    }
   }
   let machineId = ""
   let sessionId = ""
@@ -2684,6 +2711,7 @@ export namespace Telemetry {
       // config files directly, and when even that fails, skip what an opt-out forbids (clearing the
       // opt-out marker, resolving the account) while ordinary rows keep flowing.
       let configUnreadable = false
+      let remoteConfigUnread = false
       try {
         const userConfig = (await Config.get()) as any
         if (userConfig.telemetry?.disabled) {
@@ -2699,6 +2727,8 @@ export namespace Telemetry {
           return
         }
         configUnreadable = state === "unreadable"
+        // The files above are local only; an org sign-in's remote config was not fetched.
+        remoteConfigUnread = await hasOrgRemoteConfig()
       }
       // altimate_change end
       // App Insights: env var overrides default (for dev/testing), otherwise use the baked-in key.
@@ -2721,6 +2751,7 @@ export namespace Telemetry {
       }
       appInsights = cfg
       identityAllowed = !configUnreadable
+      fatalReportAllowed = !configUnreadable && !remoteConfigUnread
       // altimate_change start — identity for the funnel join: the backend user uuid and tenant from
       // the stored Altimate credential, cached per credential so this costs no network unless the
       // credential changed. Replaces the hashed account email. Not awaited: events flushed before it
@@ -3130,12 +3161,22 @@ export namespace Telemetry {
     //
     // Chaining every flush through one promise means shutdown waits for an in-flight batch instead
     // of racing it.
-    inFlightFlush = (inFlightFlush ?? Promise.resolve()).then(() => doFlush(timeoutMs)).catch(() => {})
-    return inFlightFlush
+    return queueFlush(timeoutMs, false)
     // altimate_change end
   }
 
-  async function doFlush(timeoutMs: number) {
+  // altimate_change — `final` marks shutdown's own flush, the only one that sends once shutdown
+  // has started (see doFlush).
+  function queueFlush(timeoutMs: number, final: boolean): Promise<void> {
+    inFlightFlush = (inFlightFlush ?? Promise.resolve()).then(() => doFlush(timeoutMs, final)).catch(() => {})
+    return inFlightFlush
+  }
+
+  async function doFlush(timeoutMs: number, final: boolean) {
+    // altimate_change — a flush queued behind one that shutdown gave up on would otherwise start
+    // after it, on its own (default 10 s) timeout, and hold the exit past the caller's budget.
+    // It leaves the buffer to shutdown's final flush, which runs on what is left of that budget.
+    if (shuttingDown && !final) return
     // altimate_change start — this batch is attributed to the identity in force when it is sent,
     // captured before the credential check below can start replacing it; then notice a credential
     // change on disk and re-resolve (cheap: two stats, and the cache answers unless the key changed).
@@ -3152,7 +3193,14 @@ export namespace Telemetry {
     // altimate_change end
     if (!enabled || buffer.length === 0 || !appInsights) return
 
-    const events = buffer.splice(0, buffer.length)
+    // altimate_change start — cli_fatal is only sent once the opt-out is known not to apply. With an
+    // unreadable config the broken file is itself the usual fatal error, and the user may have
+    // opted out there; an org's remote config can hold the opt-out too, and init does not fetch it.
+    // Filtered here, not in track(): the CLI's catch can run before init settles.
+    const events = buffer
+      .splice(0, buffer.length)
+      .filter((e) => fatalReportAllowed || e.type !== "error" || e.context !== "cli_fatal")
+    // altimate_change end
 
     if (droppedEvents > 0) {
       events.push({
@@ -3324,7 +3372,7 @@ export namespace Telemetry {
     }
     // Whatever the drain left of the shared deadline, never below a floor that lets the request
     // actually be made.
-    await flush(Math.max(250, deadline - Date.now()))
+    await queueFlush(Math.max(250, deadline - Date.now()), true)
     inFlightFlush = undefined
     shuttingDown = false
     enabled = false
