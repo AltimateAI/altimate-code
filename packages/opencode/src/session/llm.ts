@@ -336,7 +336,10 @@ export namespace LLM {
             ? c.map((p: any) => (typeof p === "string" ? p : (p?.text ?? ""))).join(" ")
             : ""
       const list = Object.entries(tools).map(([name, t]) => ({ name, description: (t as any)?.description }))
-      const keep = Retrieval.select(query, list, { keep: referencedTools })
+      // The knowledge section may tell the model to read left-out entries with these two.
+      const keep = Retrieval.select(query, list, {
+        keep: [...referencedTools, "altimate_memory_read", "training_list"],
+      })
       for (const name of Object.keys(tools)) {
         // Never delete "invalid": it's the AI-SDK fallback tool the runtime relies
         // on for malformed tool calls, not a user-facing tool, so it's exempt from

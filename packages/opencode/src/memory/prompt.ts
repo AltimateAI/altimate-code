@@ -100,7 +100,7 @@ function scoreBlock(block: MemoryBlock, ctx?: InjectionContext): number {
   let score = 0
   const agentName = ctx?.agent
 
-  if (isTrainingBlock(block)) {
+  if (hasTrainingSection(block)) {
     // Exclude training if disabled
     if (ctx?.disableTraining) return -1
 

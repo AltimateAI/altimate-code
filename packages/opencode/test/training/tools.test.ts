@@ -245,12 +245,36 @@ it.instance("training_list by id returns an entry the full listing cannot show",
     }
 
     const both = await tool.execute({ id: "training/rule/long-7", scope: "all" }, listContext)
+    // Global entries outlive this test's project.
+    await TrainingStore.remove("global", "rule", "long-7")
     expect(both.metadata.count).toBe(2)
     expect(both.output).toContain("END OF RULE 7")
     expect(both.output).toContain("The global rule 7.")
     const missing = await tool.execute({ id: "training/rule/absent", scope: "all" }, listContext)
     expect(missing.metadata.count).toBe(0)
     expect(missing.output).toContain('No training entry with id "training/rule/absent"')
+  })),
+{ git: true }, 60000)
+
+it.instance("training_list stays below the tool output limits for any stored entries", () =>
+  withLegacyInstance(Effect.promise(async () => {
+    const limits = (output: string) => {
+      expect(Buffer.byteLength(output)).toBeLessThan(50 * 1024)
+      expect(output.split("\n").length).toBeLessThan(2000)
+    }
+    const tool = await initTool(TrainingListTool)
+    // Newlines grow when indented and count toward the line limit.
+    for (let i = 0; i < 30; i++) await TrainingStore.save({ kind: "rule", name: `lines-${i}`, scope: "project", content: `Rule ${i}${"\n".repeat(1700)}end` })
+    const lines = (await tool.execute({ scope: "all" }, listContext)).output
+    limits(lines)
+    for (let i = 0; i < 30; i++) expect(lines).toContain(`**lines-${i}**`)
+    // Even the shortened form can be long: wide characters and a long source on every entry in both scopes.
+    for (const scope of ["project", "global"] as const) for (let i = 0; i < 20; i++)
+      await TrainingStore.save({ kind: "glossary", name: `wide-${i}`, scope, source: "\u8a9e".repeat(200), content: "\u8a9e".repeat(500) })
+    const wide = (await tool.execute({ scope: "all" }, listContext)).output
+    for (let i = 0; i < 20; i++) await TrainingStore.remove("global", "glossary", `wide-${i}`)
+    limits(wide)
+    expect(wide).toMatch(/\d+ more not listed here\. Filter by kind or scope, or read one by its id\./)
   })),
 { git: true }, 60000)
 

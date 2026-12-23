@@ -8,9 +8,10 @@ import { TrainingKind } from "../training/types"
 
 const log = Log.create({ service: "tool.training_list" })
 
-// Tool output past 50 KB loses its middle. Entries left out of the prompt share this much full text in a
-// listing; the rest are shortened and can be read one at a time by id.
-const FULL_TEXT_BYTES = 20 * 1024
+// Tool output past 50 KB or 2,000 lines loses its middle, so the entries in a listing stay well below both.
+// Whatever does not fit in full is shortened and can be read one at a time by id.
+const LISTING_BYTES = 40 * 1024
+const LISTING_LINES = 1500
 
 const indent = (text: string) => text.replaceAll("\n", "\n  ")
 
@@ -43,19 +44,19 @@ export const TrainingListTool = Tool.define("training_list", {
         scope: args.scope === "all" ? undefined : args.scope,
       })
 
-      const budget = await TrainingPrompt.budgetUsage(undefined, budgetContext(ctx))
-
       if (args.id !== undefined) {
         // Both scopes can hold the same id; show each.
         const matches = entries.filter((e) => e.id === args.id)
         return {
           title: matches.length ? `Training: ${args.id}` : "Training: not found",
-          metadata: { count: matches.length, budgetPercent: budget.percent },
+          metadata: { count: matches.length },
           output: matches.length
             ? matches.map((e) => `### ${e.id} (${e.scope})\n${e.content}`).join("\n\n")
             : `No training entry with id "${args.id}" matches these filters. Ids look like training/<kind>/<name>; call training_list without id to see the entries.`,
         }
       }
+
+      const budget = await TrainingPrompt.budgetUsage(undefined, budgetContext(ctx))
 
       if (entries.length === 0) {
         const hint = args.kind ? ` of kind "${args.kind}"` : ""
@@ -111,30 +112,47 @@ export const TrainingListTool = Tool.define("training_list", {
       const omitted = new Set(
         budget.omitted?.filter((block) => !("remote" in block)).map((block) => `${block.scope}:${block.id}`),
       )
-      let fullTextLeft = FULL_TEXT_BYTES
-      const sections: string[] = []
-      for (const kind of ["rule", "pattern", "standard", "glossary", "context", "playbook"] as const) {
-        const items = grouped.get(kind)
-        if (!items || items.length === 0) continue
-        sections.push(`### ${kind.charAt(0).toUpperCase() + kind.slice(1)}s`)
-        for (const e of items) {
+      const room = { bytes: LISTING_BYTES, lines: LISTING_LINES }
+      /** Takes the space `text` needs beyond the `shown` text it replaces, if there is any left. */
+      const take = (text: string, shown?: string) => {
+        const bytes = Buffer.byteLength(text + "\n") - (shown === undefined ? 0 : Buffer.byteLength(shown + "\n"))
+        const lines = text.split("\n").length - (shown === undefined ? 0 : shown.split("\n").length)
+        if (bytes > room.bytes || lines > room.lines) return false
+        room.bytes -= bytes
+        room.lines -= lines
+        return true
+      }
+      let unlisted = 0
+      const listed = (["rule", "pattern", "standard", "glossary", "context", "playbook"] as const).flatMap((kind) => {
+        const items = (grouped.get(kind) ?? []).flatMap((e) => {
           const applied = e.meta.applied > 0 ? ` (applied ${e.meta.applied}x)` : ""
           const source = e.meta.source ? ` — from: ${e.meta.source}` : ""
           const scope = e.scope === "global" ? " [global]" : ""
           const notLoaded = budget.disabled === true || omitted.has(`${e.scope}:${e.id}`)
-          const size = Buffer.byteLength(e.content)
-          const full = notLoaded && size <= fullTextLeft
-          if (full) fullTextLeft -= size
+          const heading = `- **${e.name}**${scope}${applied}${source}${notLoaded ? " [not loaded]" : ""}\n  `
           const firstLine = e.content.split("\n")[0]
-          const shortened = !full && (firstLine.length > 120 || e.content.includes("\n"))
-          const preview = full ? indent(e.content) : firstLine.slice(0, 120) + (shortened ? "..." : "")
-          const readMore = notLoaded && shortened ? `\n  Full text: training_list with id "${e.id}"` : ""
-          sections.push(
-            `- **${e.name}**${scope}${applied}${source}${notLoaded ? " [not loaded]" : ""}\n  ${preview}${readMore}`,
-          )
-        }
-        sections.push("")
-      }
+          const shortened = firstLine.length > 120 || e.content.includes("\n")
+          const short =
+            heading +
+            firstLine.slice(0, 120) +
+            (shortened ? "..." : "") +
+            (notLoaded && shortened ? `\n  Full text: training_list with id "${e.id}"` : "")
+          if (!take(short)) {
+            unlisted++
+            return []
+          }
+          return [{ short, full: notLoaded && shortened ? heading + indent(e.content) : undefined }]
+        })
+        return items.length ? [{ title: `### ${kind.charAt(0).toUpperCase() + kind.slice(1)}s`, items }] : []
+      })
+      // Every entry is listed before any gets its full text, so long entries cannot push others out.
+      const sections = listed.flatMap(({ title, items }) => [
+        title,
+        ...items.map(({ short, full }) => (full !== undefined && take(full, short) ? full : short)),
+        "",
+      ])
+      if (unlisted > 0)
+        sections.push(`${unlisted} more not listed here. Filter by kind or scope, or read one by its id.`, "")
 
       // Self-improvement insights
       const insights = await TrainingInsights.analyze()

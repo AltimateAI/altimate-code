@@ -3510,6 +3510,10 @@ for (const mode of ["plain", "compacted"] as const) {
           ),
         }).chatModel("test-model")
         const languageSpy = spyOn(ProviderSvc, "getLanguage").mockResolvedValue(language)
+        const saved = spyOn(MemoryStore, "listAll").mockResolvedValue([{
+          id: "oversized-memory", scope: "project", tags: [], content: "x".repeat(21000),
+          created: "2026-01-01T00:00:00.000Z", updated: "2026-01-01T00:00:00.000Z",
+        }])
         try {
           const result = yield* prompt.prompt({
             sessionID: chat.id,
@@ -3523,6 +3527,10 @@ for (const mode of ["plain", "compacted"] as const) {
           expect(requestMessages(last).at(-1)!.role).toBe("user")
           expect(requestText(requestMessages(last).at(-1)!.content)).toContain("CRITICAL - MAXIMUM STEPS REACHED")
           expect(last.tools ?? []).toHaveLength(0)
+          // Saved knowledge that did not fit is still named, but not the tools this request does not send.
+          expect(JSON.stringify(requests[0].messages)).toContain("Read with altimate_memory_read")
+          expect(JSON.stringify(last.messages)).toContain("1 entry left out of the prompt")
+          expect(JSON.stringify(last.messages)).not.toContain("Read with")
           for (const earlier of requests.slice(0, -1)) {
             expect(JSON.stringify(earlier.messages)).not.toContain("CRITICAL - MAXIMUM STEPS REACHED")
           }
@@ -3535,6 +3543,7 @@ for (const mode of ["plain", "compacted"] as const) {
             expect.objectContaining({ type: "text", text: "Maximum steps reached. Done so far: two probes." }),
           )
         } finally {
+          saved.mockRestore()
           languageSpy.mockRestore()
         }
       }),

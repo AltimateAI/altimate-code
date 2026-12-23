@@ -353,6 +353,7 @@ describe("production knowledge overflow", () => {
   test("a block tagged training without a known kind is shown as memory, not dropped", () => {
     const block = saved("team-note", "Ask finance first.", { tags: ["training", "misc"] })
     expect(planInjection([block]).text).toContain("### team-note (project) [training, misc]\nAsk finance first.")
+    expect(planInjection([block], 20000, { disableTraining: true }).included).toEqual([block])
     const plan = planInjection([{ ...block, content: "x".repeat(5000) }], 2000, { readTools: readers })
     expect(plan.omitted.map((b) => b.id)).toEqual(["team-note"])
     // training_list cannot read it, so the note must not send the model there.

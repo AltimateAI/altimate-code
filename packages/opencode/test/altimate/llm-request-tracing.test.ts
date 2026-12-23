@@ -195,6 +195,15 @@ type Snapshot = { hash: string; content?: unknown }
 type RequestInput = { system: Snapshot; tools: Snapshot; instructions: Snapshot }
 
 describe("LLM request trace boundary", () => {
+  test("tool retrieval keeps the tools the knowledge note names", async () => {
+    const run = setup()
+    const select = spyOn(Retrieval, "select")
+    spies.push(select)
+    await stream()
+    await run.finish()
+    expect([...(select.mock.calls[0][2]?.keep ?? [])]).toEqual(expect.arrayContaining(["altimate_memory_read", "training_list"]))
+  })
+
   test("captures finalized inputs and deduplicates unchanged snapshots across real stream calls", async () => {
     const run = setup()
     await stream()
