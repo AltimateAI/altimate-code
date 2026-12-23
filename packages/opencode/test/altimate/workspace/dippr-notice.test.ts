@@ -68,7 +68,7 @@ describe("Dippr migration notice", () => {
 
   test.each(["Admin", "User", "Owner (Read Only)", "owner"])("non-Owner gets guidance only: %j", async (role_title) => {
     const notice = await fixture(offered, role_title).load()
-    expect(notice?.message).toContain("Ask your Owner to move this workspace to Dippr.")
+    expect(notice?.message).toContain("Ask your Owner to move it.")
     expect(notice?.action).toBeUndefined()
   })
 

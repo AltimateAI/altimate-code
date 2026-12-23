@@ -103,7 +103,7 @@ export async function loadDipprNotice(
     }
     return {
       key,
-      message: "Your Altimate workspace can move to Dippr. Ask your Owner to move this workspace to Dippr.",
+      message: "Your Altimate workspace can move to Dippr. Ask your Owner to move it.",
     }
   } catch {
     return undefined
