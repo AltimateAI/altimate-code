@@ -248,7 +248,7 @@ describe("MemoryPrompt", () => {
 import { spyOn } from "bun:test"
 import { MemoryPrompt as RealMemoryPrompt, planInjection } from "../../src/memory/prompt"
 import { MemoryStore } from "../../src/memory/store"
-import { type MemoryBlock as StoredBlock, UNIFIED_INJECTION_BUDGET } from "../../src/memory/types"
+import { MemoryBlockSchema, type MemoryBlock as StoredBlock, UNIFIED_INJECTION_BUDGET } from "../../src/memory/types"
 import { TrainingStore } from "../../src/altimate/training/store"
 import { TrainingPrompt } from "../../src/altimate/training/prompt"
 import { embedTrainingMeta } from "../../src/altimate/training/types"
@@ -308,7 +308,7 @@ describe("production knowledge overflow", () => {
     const blocks = [taught("too-big", "x".repeat(5000))]
     const plan = planInjection(blocks, 1000, { readTools: readers })
     expect(plan.included).toEqual([])
-    expect(plan.text).toContain("1 entry left out of the prompt: training/rule/too-big")
+    expect(plan.text).toContain("1 entry left out of the prompt: `training/rule/too-big`")
     for (const budget of [0, 1, 20, 40, 100, 200]) {
       expect(planInjection(blocks, budget).text.length).toBeLessThanOrEqual(budget)
     }
@@ -331,14 +331,22 @@ describe("production knowledge overflow", () => {
     const blocks = [saved("same-id", "x".repeat(5000)), saved("same-id", "x".repeat(5000), { scope: "global" }), remote,
       saved("bad\n## heading\r```" + "long".repeat(200), "x".repeat(5000))]
     const text = planInjection(blocks, 2000, { readTools: readers }).text
-    expect(text).toContain("same-id (project, local)")
-    expect(text).toContain("same-id (global, local)")
-    expect(text).toContain("same-id (project, sibling \\#\\#\\# forged \\`heading\\`)")
+    expect(text).toContain("`same-id` (project, local)")
+    expect(text).toContain("`same-id` (global, local)")
+    expect(text).toContain("`same-id` (project, sibling \\#\\#\\# forged \\`heading\\`)")
     expect(text).not.toContain("\n## heading")
     expect(text).not.toContain("\n### forged")
     expect(text).not.toContain("```")
     expect(text.split("\n").at(-2)?.length).toBeLessThan(800)
     expect(text).toContain("…")
+  })
+
+  test("an omitted entry is named by the exact id the reading tool accepts", () => {
+    const ids = ["warehouse_config", "team/data_eng.v2/" + "long-name_".repeat(12) + "end"]
+    const blocks = ids.map((id) => saved(id, "x".repeat(5000)))
+    for (const block of blocks) MemoryBlockSchema.shape.id.parse(block.id)
+    const text = planInjection(blocks, 3000, { readTools: readers }).text
+    for (const id of ids) expect(text).toContain("`" + id + "`")
   })
 
   test("clipped origin collisions remain distinguishable in the omission list", () => {

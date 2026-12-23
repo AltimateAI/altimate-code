@@ -145,11 +145,12 @@ const OVERFLOW_RESERVE = 800
 function noteLabel(block: MemoryBlock): string {
   const clean = (text: string, max: number) => {
     const line = text.replace(/[\s\p{Cc}\p{Cf}]+/gu, " ").trim()
-    const clipped = line.length > max ? line.slice(0, max - 1) + "…" : line
-    return clipped.replace(/[\\`*_{}\[\]<>#!|]/g, "\\$&")
+    return line.length > max ? line.slice(0, max - 1) + "…" : line
   }
-  const origin = isRemote(block) ? (block.origin ?? "workspace") : "local"
-  return `${clean(block.id, 64)} (${block.scope}, ${clean(origin, 32)})`
+  // The model passes the id back to the reading tool, so a valid id is printed whole and unescaped.
+  const id = clean(block.id, 256).replaceAll("`", "'")
+  const origin = clean(isRemote(block) ? (block.origin ?? "workspace") : "local", 32)
+  return `\`${id}\` (${block.scope}, ${origin.replace(/[\\`*_{}\[\]<>#!|]/g, "\\$&")})`
 }
 
 function overflowNote(blocks: MemoryBlock[], ctx: InjectionContext | undefined, limit: number): string {

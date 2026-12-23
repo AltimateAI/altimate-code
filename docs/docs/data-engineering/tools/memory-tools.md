@@ -153,7 +153,7 @@ Altimate Memory and training share a 20,000-character system prompt budget. Trai
 
 **What this means in practice:**
 
-- With a typical block size of 200-500 characters, the default budget comfortably fits 15-40 blocks
+- With a typical block size of 200-500 characters, the shared budget fits about 40-100 blocks, fewer when training takes part of it
 - Memory injection adds a one-time cost at session start and does not grow during the session
 - If you notice context pressure, reduce the number of blocks or keep them concise
 - The agent's own tool calls and responses consume far more context than memory blocks
@@ -215,7 +215,7 @@ With 50 blocks at 2KB each, the theoretical maximum injection is ~100KB. In prac
 - Keep the total block count low (10-20 active blocks is a sweet spot)
 - Delete blocks you no longer need
 - Use tags to categorize and let the agent filter to what's relevant
-- Reduce the injection budget if needed
+- Shorten or merge long blocks; the shared budget is fixed
 
 ### Security considerations
 
