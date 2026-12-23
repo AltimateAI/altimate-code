@@ -8,10 +8,15 @@ import { TrainingKind } from "../training/types"
 
 const log = Log.create({ service: "tool.training_list" })
 
-// Tool output past 50 KB or 2,000 lines loses its middle, so the entries in a listing stay well below both.
+// Tool output past 50 KB or 2,000 lines loses its middle, so a whole listing stays below both.
 // Whatever does not fit in full is shortened and can be read one at a time by id.
-const LISTING_BYTES = 40 * 1024
-const LISTING_LINES = 1500
+const LISTING_BYTES = 46 * 1024
+const LISTING_LINES = 1800
+/** Room for the kind headings and the "more not listed" line. */
+const HEADINGS = { bytes: 512, lines: 24 }
+const INSIGHTS = { bytes: 6 * 1024, lines: 200 }
+
+const sizeOf = (text: string) => ({ bytes: Buffer.byteLength(text), lines: text.split("\n").length })
 
 const indent = (text: string) => text.replaceAll("\n", "\n  ")
 
@@ -112,11 +117,24 @@ export const TrainingListTool = Tool.define("training_list", {
       const omitted = new Set(
         budget.omitted?.filter((block) => !("remote" in block)).map((block) => `${block.scope}:${block.id}`),
       )
-      const room = { bytes: LISTING_BYTES, lines: LISTING_LINES }
+      // Self-improvement insights, fewer of them when there are very many
+      let insights = await TrainingInsights.analyze()
+      const fitsInsights = (size: { bytes: number; lines: number }) =>
+        size.bytes <= INSIGHTS.bytes && size.lines <= INSIGHTS.lines
+      while (!fitsInsights(sizeOf(TrainingInsights.format(insights)))) insights = insights.slice(0, -1)
+      const insightText = TrainingInsights.format(insights)
+
+      const fixed = sizeOf(summary + highlights + insightText)
+      const room = {
+        bytes: LISTING_BYTES - HEADINGS.bytes - fixed.bytes,
+        lines: LISTING_LINES - HEADINGS.lines - fixed.lines,
+      }
       /** Takes the space `text` needs beyond the `shown` text it replaces, if there is any left. */
       const take = (text: string, shown?: string) => {
-        const bytes = Buffer.byteLength(text + "\n") - (shown === undefined ? 0 : Buffer.byteLength(shown + "\n"))
-        const lines = text.split("\n").length - (shown === undefined ? 0 : shown.split("\n").length)
+        const before = shown === undefined ? { bytes: 0, lines: 0 } : sizeOf(shown + "\n")
+        const after = sizeOf(text + "\n")
+        const bytes = after.bytes - before.bytes
+        const lines = after.lines - before.lines
         if (bytes > room.bytes || lines > room.lines) return false
         room.bytes -= bytes
         room.lines -= lines
@@ -153,10 +171,6 @@ export const TrainingListTool = Tool.define("training_list", {
       ])
       if (unlisted > 0)
         sections.push(`${unlisted} more not listed here. Filter by kind or scope, or read one by its id.`, "")
-
-      // Self-improvement insights
-      const insights = await TrainingInsights.analyze()
-      const insightText = TrainingInsights.format(insights)
 
       return {
         title: `Training: ${entries.length} entries`,

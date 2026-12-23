@@ -195,13 +195,16 @@ type Snapshot = { hash: string; content?: unknown }
 type RequestInput = { system: Snapshot; tools: Snapshot; instructions: Snapshot }
 
 describe("LLM request trace boundary", () => {
-  test("tool retrieval keeps the tools the knowledge note names", async () => {
+  test("tool retrieval keeps the tools a left-out note names, only when there is a note", async () => {
     const run = setup()
     const select = spyOn(Retrieval, "select")
     spies.push(select)
-    await stream()
+    const request = input()
+    await stream(request)
+    await stream({ ...request, system: [...request.system, "2 entries left out of the prompt: `a`, `b`."] })
     await run.finish()
-    expect([...(select.mock.calls[0][2]?.keep ?? [])]).toEqual(expect.arrayContaining(["altimate_memory_read", "training_list"]))
+    const kept = select.mock.calls.map((call) => [...(call[2]?.keep ?? [])].filter((name) => /memory_read|training_list/.test(name)))
+    expect(kept).toEqual([[], ["altimate_memory_read", "training_list"]])
   })
 
   test("captures finalized inputs and deduplicates unchanged snapshots across real stream calls", async () => {

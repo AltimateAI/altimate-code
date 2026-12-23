@@ -174,6 +174,7 @@ import { TrainingListTool } from "../../src/altimate/tools/training-list"
 import { TrainingRemoveTool } from "../../src/altimate/tools/training-remove"
 import { TrainingImportTool } from "../../src/altimate/tools/training-import"
 import { TrainingStore } from "../../src/altimate/training/store"
+import { TrainingInsights } from "../../src/altimate/training/insights"
 import { TrainingPrompt } from "../../src/altimate/training/prompt"
 import { MemoryStore } from "../../src/memory/store"
 import { SessionID, MessageID } from "../../src/session/schema"
@@ -225,7 +226,6 @@ it.instance("training_list by id returns an entry the full listing cannot show",
   withLegacyInstance(Effect.promise(async () => {
     const text = (i: number) => `Rule ${i} heading\n## Detail ${i}\n${"x".repeat(1700)}\nEND OF RULE ${i}`
     for (let i = 0; i < 50; i++) await TrainingStore.save({ kind: "rule", name: `long-${i}`, scope: "project", content: text(i) })
-    await TrainingStore.save({ kind: "rule", name: "long-7", scope: "global", content: "The global rule 7." })
     const tool = await initTool(TrainingListTool)
     const { omitted } = await TrainingPrompt.budgetUsage(undefined, { agent: "builder" })
     expect(omitted!.length).toBeGreaterThan(30)
@@ -244,12 +244,14 @@ it.instance("training_list by id returns an entry the full listing cannot show",
       expect(one.output).toBe(`### ${block.id} (project)\n${text(Number(block.id.split("-")[1]))}`)
     }
 
-    const both = await tool.execute({ id: "training/rule/long-7", scope: "all" }, listContext)
     // Global entries outlive this test's project.
-    await TrainingStore.remove("global", "rule", "long-7")
-    expect(both.metadata.count).toBe(2)
-    expect(both.output).toContain("END OF RULE 7")
-    expect(both.output).toContain("The global rule 7.")
+    try {
+      await TrainingStore.save({ kind: "rule", name: "long-7", scope: "global", content: "The global rule 7." })
+      const both = await tool.execute({ id: "training/rule/long-7", scope: "all" }, listContext)
+      expect(both.metadata.count).toBe(2)
+      expect(both.output).toContain("END OF RULE 7")
+      expect(both.output).toContain("The global rule 7.")
+    } finally { await TrainingStore.remove("global", "rule", "long-7") }
     const missing = await tool.execute({ id: "training/rule/absent", scope: "all" }, listContext)
     expect(missing.metadata.count).toBe(0)
     expect(missing.output).toContain('No training entry with id "training/rule/absent"')
@@ -269,12 +271,19 @@ it.instance("training_list stays below the tool output limits for any stored ent
     limits(lines)
     for (let i = 0; i < 30; i++) expect(lines).toContain(`**lines-${i}**`)
     // Even the shortened form can be long: wide characters and a long source on every entry in both scopes.
-    for (const scope of ["project", "global"] as const) for (let i = 0; i < 20; i++)
-      await TrainingStore.save({ kind: "glossary", name: `wide-${i}`, scope, source: "\u8a9e".repeat(200), content: "\u8a9e".repeat(500) })
-    const wide = (await tool.execute({ scope: "all" }, listContext)).output
-    for (let i = 0; i < 20; i++) await TrainingStore.remove("global", "glossary", `wide-${i}`)
-    limits(wide)
-    expect(wide).toMatch(/\d+ more not listed here\. Filter by kind or scope, or read one by its id\./)
+    try {
+      for (const scope of ["project", "global"] as const) for (let i = 0; i < 20; i++)
+        await TrainingStore.save({ kind: "glossary", name: `wide-${i}`, scope, source: "\u8a9e".repeat(200), content: "\u8a9e".repeat(500) })
+      // Consolidation hints grow with the number of name groups and are not filtered by kind.
+      const insight = { type: "consolidation" as const, severity: "info" as const, message: "Consolidate " + "d".repeat(300), entries: ["a", "b", "c"] }
+      const insights = spyOn(TrainingInsights, "analyze").mockResolvedValue(Array.from({ length: 200 }, () => insight))
+      try {
+        const wide = (await tool.execute({ scope: "all" }, listContext)).output
+        limits(wide)
+        expect(wide).toContain("Consolidate")
+        expect(wide).toMatch(/\d+ more not listed here\. Filter by kind or scope, or read one by its id\./)
+      } finally { insights.mockRestore() }
+    } finally { for (let i = 0; i < 20; i++) await TrainingStore.remove("global", "glossary", `wide-${i}`) }
   })),
 { git: true }, 60000)
 
