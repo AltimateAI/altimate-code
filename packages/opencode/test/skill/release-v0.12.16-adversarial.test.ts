@@ -3,6 +3,7 @@ import { Hosted } from "@opencode-ai/core/flag/hosted"
 import { untilStopped } from "@altimateai/drivers/stop"
 import { reasonOf } from "../../src/altimate/native/finops/savings-run"
 import { CoreTelemetry } from "../../src/altimate/native/core-telemetry"
+import { daemonEnv, socketName } from "../../src/altimate/tool-cli/daemon"
 import { clientMessage, UNEXPECTED } from "../../src/altimate/server/error-response"
 import { classifyVerifyReason } from "../../src/altimate/review/telemetry"
 import { DISMISS_MS, loadDipprNotice, migrateToDipprUrl } from "../../src/altimate/workspace/dippr-notice"
@@ -89,6 +90,17 @@ describe("core's usage event follows every telemetry opt-out", () => {
     const calls: unknown[][] = []
     CoreTelemetry.silenceWith({ initSdk: (...args) => void calls.push(args) })
     expect(calls).toEqual([["", "", "", false, false]])
+  })
+})
+
+describe("a tool daemon keeps its caller's telemetry opt-out", () => {
+  test("each opt-out selects its own daemon and reaches the one it starts, under the hosted profile too", () => {
+    const plain = socketName("/p", "1.0.0", undefined, undefined, {})
+    for (const name of OPT_OUTS) {
+      expect(socketName("/p", "1.0.0", undefined, undefined, { [name]: "1" }), name).not.toBe(plain)
+      expect(daemonEnv({ [name]: "1" })[name], name).toBe("1")
+      expect(withEnv({ ALTIMATE_CODE_HOSTED: "1" }, () => daemonEnv({ ALTIMATE_CODE_HOSTED: "1", [name]: "1" }))[name], name).toBe("1")
+    }
   })
 })
 
