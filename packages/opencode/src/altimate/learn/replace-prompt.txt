@@ -15,4 +15,4 @@ Bullet text rules (a deterministic linter rejects violations):
 - Never advise skipping, ignoring, disabling or bypassing tests, checks, CI or review.
 - Do not mention sessions, tasks, people or this process.
 
-Output JSON {"text": "the corrected convention", "coexists": ["<surviving bullet id>", ...]} only, or {"text": null} for NONE. Omit "coexists" when it does not apply.
+Output JSON {"text": "the corrected convention", "coexists": ["<surviving bullet id>", ...]} only, or {"text": null, "coexists": null} for NONE. Use null for "coexists" when it does not apply.
