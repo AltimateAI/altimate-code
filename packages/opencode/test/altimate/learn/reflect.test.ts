@@ -4,7 +4,7 @@
 // records what it was sent and returns canned objects.
 import { describe, expect, test } from "bun:test"
 import { NoObjectGeneratedError } from "ai"
-import { buildPrompt, feedbackText, makeGenerate, normalizeDeltas, reflect, replace, type Generate } from "../../../src/altimate/learn/reflect"
+import { buildPrompt, feedbackText, makeGenerate, normalizeDeltas, reflect, REFLECTION_OUTPUT, replace, type Generate } from "../../../src/altimate/learn/reflect"
 import { curate } from "../../../src/altimate/learn/curator"
 import { accountUsage, type UsageSummary } from "../../../src/altimate/learn/usage"
 
@@ -143,9 +143,13 @@ describe("replacement model call", () => {
     expect(await schema["~standard"].validate(correction)).toEqual({ value: correction })
   })
 
+  test("a null coexistence means none was declared", async () => {
+    expect(await replace(input, async () => ({ text: "Use `net_revenue`.", coexists: null }))).toEqual({ text: "Use `net_revenue`." })
+  })
+
   test("rejects malformed coexistence and ids absent from surviving overlaps", async () => {
     const surviving = { ...input, bullets: [{ id: "L-0002", text: "Analysis models convert `amount_cents` to dollars." }] }
-    for (const coexists of [null, "L-0002", [123], ["L-9999"], ["L-0002", "L-9999"]]) {
+    for (const coexists of ["L-0002", [123], ["L-9999"], ["L-0002", "L-9999"]]) {
       await expect(replace(surviving, async () => ({ text: "Staging models preserve `_cents` amounts as integers.", coexists })))
         .rejects.toThrow("valid `coexists`")
     }
@@ -211,12 +215,58 @@ describe("normalizeDeltas", () => {
   })
 
   test("drops whole deltas with malformed relationship fields", () => {
-    for (const supersedes of [null, 123, ["L-0001"], {}]) {
+    for (const supersedes of [123, ["L-0001"], {}]) {
       expect(normalizeDeltas({ deltas: [{ op: "ADD", text: "t", supersedes, reason: "r" }] })).toEqual([])
     }
-    for (const coexists of [null, "L-0001", 123, {}, ["L-0001", 123]]) {
+    for (const coexists of ["L-0001", 123, {}, ["L-0001", 123]]) {
       expect(normalizeDeltas({ deltas: [{ op: "ADD", text: "t", coexists, reason: "r" }] })).toEqual([])
     }
+  })
+
+  test("a null optional field means it was left out, in the schema and in the deltas", async () => {
+    const schema = REFLECTION_OUTPUT["~standard"]
+    const nulls = { supersedes: null, coexists: null }
+    const deltas = [
+      { op: "EDIT", id: "L-0001", text: "updated rule", reason: "r", ...nulls },
+      { op: "ADD", id: null, text: "new rule", reason: "r", ...nulls },
+      { op: "REMOVE", id: "L-0002", text: null, reason: "r", ...nulls },
+    ]
+    expect((await schema.validate({ deltas })).issues).toBeUndefined()
+    // A provider without strict mode may leave them out instead.
+    expect((await schema.validate({ deltas: [{ op: "REMOVE", id: "L-0002", reason: "r" }] })).issues).toBeUndefined()
+    expect(normalizeDeltas({ deltas })).toEqual([
+      { op: "EDIT", id: "L-0001", text: "updated rule", reason: "r" },
+      { op: "ADD", id: undefined, text: "new rule", reason: "r" },
+      { op: "REMOVE", id: "L-0002", text: undefined, reason: "r" },
+    ])
+    for (const wrong of [{ supersedes: 123 }, { coexists: "L-0001" }, { op: null }, { reason: null }])
+      expect((await schema.validate({ deltas: [{ ...deltas[0], ...wrong }] })).issues).toBeDefined()
+  })
+
+  test("both schemas sent to the model satisfy strict structured output", async () => {
+    let replacement: any
+    await replace({ text: "t", reasons: ["r"], feedback: "f", kind: "user", bullets: [] }, async (sent) => {
+      replacement = sent.schema
+      return { text: null, coexists: null }
+    })
+    const loose: string[] = []
+    const visit = (node: any, at: string) => {
+      if (Array.isArray(node)) return node.forEach((x, i) => visit(x, `${at}[${i}]`))
+      if (!node || typeof node !== "object") return
+      if (node.type === "object") {
+        const missing = Object.keys(node.properties).filter((key) => !node.required?.includes(key))
+        if (missing.length || node.additionalProperties !== false) loose.push(`${at}: ${missing.join(", ")}`)
+      }
+      // Some providers refuse a choice nested directly in a choice.
+      if (node.anyOf?.some((x: any) => x.anyOf)) loose.push(`${at}: nested anyOf`)
+      for (const [key, value] of Object.entries(node)) visit(value, `${at}.${key}`)
+    }
+    for (const [name, schema] of Object.entries({ reflection: REFLECTION_OUTPUT, replacement }) as [string, any][]) {
+      const sent = schema["~standard"].jsonSchema.input({ target: "draft-07" })
+      expect(Object.keys(sent.properties).length).toBeGreaterThan(0)
+      visit(sent, name)
+    }
+    expect(loose).toEqual([])
   })
 
   test("drops declarations on unsupported operations", () => {
