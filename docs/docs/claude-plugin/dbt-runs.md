@@ -7,6 +7,14 @@ description: Review every dbt command Claude ran and its results in one list.
 
 Review every dbt command Claude ran and its results in one list, even after the next command overwrites `run_results.json`.
 
+## Watch it
+
+<video controls muted playsinline preload="none" width="100%" poster="../../assets/videos/claude-mods/dbt-runs.jpg" aria-label="Running /runs lists the dbt commands Claude ran. One run is opened for its node results, then sent back to the prompt to re-run.">
+  <source src="../../assets/videos/claude-mods/dbt-runs.mp4" type="video/mp4">
+</video>
+
+`/runs` lists the dbt commands Claude ran. One run is opened for its node results, then sent back to the prompt to re-run.
+
 ## Before you start
 
 Use a configured dbt project and the intended development warehouse target. This mod calls Altimate Code's dbt tools, so it needs altimate-code 0.12.12 or later. See [installation and setup](setup.md).

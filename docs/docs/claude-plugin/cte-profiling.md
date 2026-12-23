@@ -7,6 +7,14 @@ description: Measure CTE query timings to investigate slow dbt models.
 
 Measure CTE query timings to investigate slow dbt models.
 
+## Watch it
+
+<video controls muted playsinline preload="none" width="100%" poster="../../assets/videos/claude-mods/cte-profiling.jpg" aria-label="Running /profile-ctes customers times each CTE, and the ranking is handed to Claude.">
+  <source src="../../assets/videos/claude-mods/cte-profiling.mp4" type="video/mp4">
+</video>
+
+`/profile-ctes customers` times each CTE, and the ranking is handed to Claude.
+
 ## Before you start
 
 Use a configured dbt project and the intended development warehouse target. This mod calls Altimate Code's dbt tools, so it needs altimate-code 0.12.12 or later. See [installation and setup](setup.md).

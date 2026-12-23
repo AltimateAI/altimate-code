@@ -7,6 +7,14 @@ description: Get an explanation or a fix for a failed dbt command with one press
 
 Get an explanation or a fix for a failed dbt command with one press, instead of pasting errors back to Claude.
 
+## Watch it
+
+<video controls muted playsinline preload="none" width="100%" poster="../../assets/videos/claude-mods/failed-runs.jpg" aria-label="A dbt build fails on a test, and Explain has Claude say why without changing a file.">
+  <source src="../../assets/videos/claude-mods/failed-runs.mp4" type="video/mp4">
+</video>
+
+A `dbt build` fails on a test, and **Explain** has Claude say why without changing a file.
+
 ## Before you start
 
 Use a configured dbt project and the intended development warehouse target. See [installation and setup](setup.md).

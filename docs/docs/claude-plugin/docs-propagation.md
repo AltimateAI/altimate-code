@@ -7,6 +7,14 @@ description: See undocumented columns and copy a column description to the downs
 
 Write a column description once and copy it to the downstream columns that carry the same value, and see which columns are undocumented.
 
+## Watch it
+
+<video controls muted playsinline preload="none" width="100%" poster="../../assets/videos/claude-mods/docs-propagation.jpg" aria-label="Claude describes stg_orders.status, then /propagate copies the description to orders.status.">
+  <source src="../../assets/videos/claude-mods/docs-propagation.mp4" type="video/mp4">
+</video>
+
+Claude describes `stg_orders.status`, then `/propagate` copies the description to `orders.status`.
+
 ## Before you start
 
 Use a configured dbt project and the intended development warehouse target. This mod calls Altimate Code's dbt tools, so it needs altimate-code 0.12.12 or later. See [installation and setup](setup.md). Propagation uses the compiled SQL already on disk and never starts `dbt compile`; run `dbt compile` first if the project has none.

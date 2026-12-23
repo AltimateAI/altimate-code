@@ -7,6 +7,14 @@ description: Preview dbt query rows and manage local query history and bookmarks
 
 Preview dbt query rows and manage local query history and bookmarks.
 
+## Watch it
+
+<video controls muted playsinline preload="none" width="100%" poster="../../assets/videos/claude-mods/query-results.jpg" aria-label="Running /dbt-show opens the rows of a model, then of a SQL query, and the query is bookmarked.">
+  <source src="../../assets/videos/claude-mods/query-results.mp4" type="video/mp4">
+</video>
+
+`/dbt-show` opens the rows of a model, then of a SQL query, and the query is bookmarked.
+
 ## Before you start
 
 Use a configured dbt project and the intended development warehouse target. See [installation and setup](setup.md).

@@ -7,6 +7,14 @@ description: Inspect dbt compilation errors and column differences after model e
 
 Inspect dbt compilation errors and column differences after model edits.
 
+## Watch it
+
+<video controls muted playsinline preload="none" width="100%" poster="../../assets/videos/claude-mods/automatic-compile-and-validation.jpg" aria-label="Claude renames a column, the dbt check pane shows the mismatch with schema.yml, and Check again passes once the documentation is updated.">
+  <source src="../../assets/videos/claude-mods/automatic-compile-and-validation.mp4" type="video/mp4">
+</video>
+
+Claude renames a column, the dbt check pane shows the mismatch with `schema.yml`, and **Check again** passes once the documentation is updated.
+
 ## Before you start
 
 Use a configured dbt project and the intended development warehouse target. See [installation and setup](setup.md).

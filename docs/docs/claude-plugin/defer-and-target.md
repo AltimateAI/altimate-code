@@ -7,6 +7,14 @@ description: Run Claude's dbt commands against production state and the right ta
 
 Run Claude's dbt commands against production state and the right target, without anyone typing the flags.
 
+## Watch it
+
+<video controls muted playsinline preload="none" width="100%" poster="../../assets/videos/claude-mods/defer-and-target.jpg" aria-label="With /target dev and /defer on set, Claude's plain dbt build runs with the target and defer flags added.">
+  <source src="../../assets/videos/claude-mods/defer-and-target.mp4" type="video/mp4">
+</video>
+
+`/target dev` and `/defer on` are set, and Claude's plain `dbt build` runs with the target and defer flags added.
+
 ## Before you start
 
 Use a configured dbt project. `/target` works with any altimate-code version. Defer needs altimate-code 0.12.12 or later and the dbt Power User defer setting for the project. See [installation and setup](setup.md).
