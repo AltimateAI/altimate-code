@@ -20,15 +20,16 @@ const MISMATCH = {
   model: "orders",
   verdict: "mismatch",
   columns_extra: ["note"],
+  findings: [{ kind: "contract", columns: ["note"], evidence: "An enforced contract in models/schema.yml excludes note." }],
   columns_missing: [],
   columns_reordered: [],
   type_mismatches: [],
 }
 // The validator's message for MISMATCH on a current manifest, as before the stale note existed.
 const CURRENT_REASON =
-  "1 of 1 models you edited have a column-shape mismatch against schema.yml: orders. The build may be green, but equality tests will fail."
+  "1 of 1 models you edited contradict the YAML that declares their columns: orders."
 const CURRENT_FIX_HINT =
-  "Model `orders`:\n  • Columns in your model NOT in spec — REMOVE: note\n\nFix the model SQL to match the schema.yml spec (do not edit the spec), rebuild, and the harness will re-check before declaring done."
+  "Model `orders`:\n  • «An enforced contract in models/schema.yml excludes note.»\n\nThese are facts about the built table and the YAML, not a verdict on which side is wrong: change the model if the YAML is right, or the YAML if its entry is stale. A column the model produces that the YAML does not list is not an error unless a contract is enforced."
 const NOTE_START = "The dbt project check failed, so schema-verify read the manifest of the last successful parse"
 
 let root: string
@@ -90,7 +91,7 @@ describe("dbt-schema-verify on a stale manifest", () => {
     const result = await check({ stale_manifest: STALE, ...MISMATCH })
     expect(result.ok).toBe(false)
     expect(result.reason?.startsWith(`${NOTE_START} (written «${WRITTEN_AT}»).`)).toBe(true)
-    expect(result.fixHint).toContain("Columns in your model NOT in spec — REMOVE: note")
+    expect(result.fixHint).toContain("An enforced contract in models/schema.yml excludes note.")
   })
 
   test("an error's message leads with the note too", async () => {
@@ -129,15 +130,20 @@ describe("dbt-schema-verify on a stale manifest", () => {
     await fs.writeFile(join(answersDir, "orders.json"), JSON.stringify({ stale_manifest: STALE, ...MISMATCH }))
     await fs.writeFile(
       join(answersDir, "customers.json"),
-      JSON.stringify({ ...MISMATCH, model: "customers", columns_extra: ["tier"] }),
+      JSON.stringify({
+        ...MISMATCH,
+        model: "customers",
+        columns_extra: ["tier"],
+        findings: [{ kind: "contract", columns: ["tier"], evidence: "An enforced contract in models/schema.yml excludes tier." }],
+      }),
     )
     await fs.writeFile(join(project, "models", "customers.sql"), "select 1 as id, 2 as tier\n")
     const result = await check({})
     expect(result.reason?.startsWith(`${NOTE_START} (written «${WRITTEN_AT}»).`)).toBe(true)
     expect(result.reason?.split(NOTE_START).length).toBe(2)
     expect(result.fixHint).not.toContain(NOTE_START)
-    expect(result.fixHint).toContain("REMOVE: note")
-    expect(result.fixHint).toContain("REMOVE: tier")
+    expect(result.fixHint).toContain("excludes note.")
+    expect(result.fixHint).toContain("excludes tier.")
   })
 
   test("the parse time is quoted on one line, whatever the answer carries", async () => {

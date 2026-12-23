@@ -1,9 +1,10 @@
-import { describe, test, expect } from "bun:test"
+import { describe, test, expect, spyOn } from "bun:test"
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs"
 import { tmpdir } from "os"
 import { join } from "path"
-import { DBTFusionCommandProjectIntegration } from "@altimateai/dbt-integration"
+import { DBTFusionCommandProjectIntegration, DBTProjectIntegrationAdapter } from "@altimateai/dbt-integration"
 import { create } from "../src/adapter"
+import * as packages from "../src/packages"
 import type { Config } from "../src/config"
 
 /** A stand-in `python` that records the DBT_TARGET_PATH each run sees and fails the bridge run. */
@@ -88,6 +89,27 @@ describe("create's Python for a Fusion config without one", () => {
       expect(seen).toEqual([""])
     } finally {
       proto.initializeProject = initializeProject
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+// A core integration starts its Python bridge when it is constructed, before the package check runs.
+describe.skipIf(process.platform === "win32")("create after the package lock wait times out", () => {
+  test("stops the adapter before rethrowing", async () => {
+    const root = mkdtempSync(join(tmpdir(), "dbt-tools-lock-timeout-"))
+    writeFileSync(join(root, "dbt_project.yml"), "name: p\nversion: '1.0'\nprofile: p\n")
+    const { python } = recordingPython(root)
+    const ensure = spyOn(packages, "ensurePackages").mockRejectedValue(new packages.PackageLockTimeoutError("held"))
+    const dispose = spyOn(DBTProjectIntegrationAdapter.prototype, "dispose")
+    try {
+      const cfg = { projectRoot: root, pythonPath: python, dbtIntegration: "corecommand", queryLimit: 500 } as Config
+      await expect(create(cfg)).rejects.toBeInstanceOf(packages.PackageLockTimeoutError)
+      expect(ensure).toHaveBeenCalledTimes(1)
+      expect(dispose).toHaveBeenCalledTimes(1)
+    } finally {
+      ensure.mockRestore()
+      dispose.mockRestore()
       rmSync(root, { recursive: true, force: true })
     }
   })
