@@ -23,41 +23,43 @@ export const FEEDBACK_CAP = 12_000
 export const DEFAULT_TIMEOUT_MS = 120_000
 const OPS: readonly Op[] = ["ADD", "EDIT", "REMOVE", "HELPFUL", "HARMFUL"]
 
-// What the model is asked for. A provider with strict structured output can refuse a schema that does not
-// require every field, which fails every reflection, so a field that does not apply is null.
-const AskedDelta = Schema.Struct({
+const deltaFields = {
   op: Schema.Literals(OPS),
   id: Schema.NullOr(Schema.String),
   text: Schema.NullOr(Schema.String),
   supersedes: Schema.NullOr(Schema.String),
   coexists: Schema.NullOr(Schema.Array(Schema.String)),
   reason: Schema.String,
-})
-const AskedReplacement = Schema.Struct({
+}
+const replacementFields = {
   text: Schema.NullOr(Schema.String),
   coexists: Schema.NullOr(Schema.Array(Schema.String)),
-})
+}
+
+// What the model is asked for. A provider with strict structured output can refuse a schema that does not
+// require every field, which fails every reflection, so a field that does not apply is null.
+const AskedReflection = Schema.Struct({ deltas: Schema.Array(Schema.Struct(deltaFields)) })
+const AskedReplacement = Schema.Struct(replacementFields)
 
 // What is accepted: providers without strict mode may also leave those fields out.
 export const DeltaSchema = Schema.Struct({
-  op: Schema.Literals(OPS),
-  id: Schema.optional(Schema.NullOr(Schema.String)),
-  text: Schema.optional(Schema.NullOr(Schema.String)),
-  supersedes: Schema.optional(Schema.NullOr(Schema.String)),
-  coexists: Schema.optional(Schema.NullOr(Schema.Array(Schema.String))),
-  reason: Schema.String,
+  ...deltaFields,
+  id: Schema.optional(deltaFields.id),
+  text: Schema.optional(deltaFields.text),
+  supersedes: Schema.optional(deltaFields.supersedes),
+  coexists: Schema.optional(deltaFields.coexists),
 })
 export const ReflectionSchema = Schema.Struct({ deltas: Schema.Array(DeltaSchema) })
 const ReplacementSchema = Schema.Struct({
-  text: Schema.NullOr(Schema.String),
-  coexists: Schema.optional(Schema.NullOr(Schema.Array(Schema.String))),
+  ...replacementFields,
+  coexists: Schema.optional(replacementFields.coexists),
 })
 
 function structuredOutput<A extends Schema.Decoder<unknown>>(asked: Schema.Top, accepted: A) {
   const { jsonSchema } = Schema.toStandardJSONSchemaV1(asked)["~standard"]
   return { "~standard": { ...Schema.toStandardSchemaV1(accepted)["~standard"], jsonSchema } }
 }
-export const REFLECTION_OUTPUT = structuredOutput(Schema.Struct({ deltas: Schema.Array(AskedDelta) }), ReflectionSchema)
+export const REFLECTION_OUTPUT = structuredOutput(AskedReflection, ReflectionSchema)
 const REPLACEMENT_OUTPUT = structuredOutput(AskedReplacement, ReplacementSchema)
 
 export interface ReflectInput {
@@ -128,19 +130,17 @@ export function normalizeDeltas(raw: unknown): Delta[] {
   if (!Array.isArray(list)) throw new Error("Reflector returned no `deltas` array.")
   return list.flatMap((d): Delta[] => {
     if (!d || typeof d !== "object") return []
-    const { op, id, text, reason, ...declared } = d as Record<string, unknown>
-    const supersedes = declared.supersedes ?? undefined
-    const coexists = declared.coexists ?? undefined
+    const { op, id, text, reason, supersedes, coexists } = d as Record<string, unknown>
     if (typeof op !== "string" || !OPS.includes(op as Op)) return []
-    if (supersedes !== undefined && (op !== "ADD" || typeof supersedes !== "string")) return []
-    if (coexists !== undefined && ((op !== "ADD" && op !== "EDIT") || !Array.isArray(coexists) || coexists.some((id) => typeof id !== "string"))) return []
+    if (supersedes != null && (op !== "ADD" || typeof supersedes !== "string")) return []
+    if (coexists != null && ((op !== "ADD" && op !== "EDIT") || !Array.isArray(coexists) || coexists.some((id) => typeof id !== "string"))) return []
     return [
       {
         op: op as Op,
         id: typeof id === "string" ? id : undefined,
         text: typeof text === "string" ? text : undefined,
-        ...(supersedes !== undefined ? { supersedes: supersedes as string } : {}),
-        ...(coexists !== undefined ? { coexists: coexists as string[] } : {}),
+        ...(supersedes != null ? { supersedes: supersedes as string } : {}),
+        ...(coexists != null ? { coexists: coexists as string[] } : {}),
         reason: typeof reason === "string" ? reason : "",
       },
     ]
