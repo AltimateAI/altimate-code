@@ -1216,6 +1216,31 @@ describe("snowflake savings handler over a stubbed connection", () => {
     })
   })
 
+  test("Snowflake's two-line refusal still reaches the grant hint, and a skipped check keeps the object's name", async () => {
+    const refusal = (view: string) =>
+      new Error(`SQL compilation error:\nObject 'SNOWFLAKE.ACCOUNT_USAGE.${view}' does not exist or not authorized.\n    at Statement.execute (snowflake-sdk/lib/x.js:1:1)`)
+    connect((sql) => {
+      if (sql === SNOWFLAKE_METERING_FACTS_SQL) throw refusal("WAREHOUSE_METERING_HISTORY")
+      return answers(sql)
+    })
+    expect(await snowflakeSavings({ warehouse: "sf", now_ms: NOW }, rules)).toMatchObject({
+      success: false,
+      error: `SQL compilation error: Object 'SNOWFLAKE.ACCOUNT_USAGE.WAREHOUSE_METERING_HISTORY' does not exist or not authorized. ${ACCOUNT_USAGE_GRANT}`,
+    })
+
+    connect((sql) => {
+      if (sql === SNOWFLAKE_RESTART_FACTS_SQL) throw refusal("WAREHOUSE_EVENTS_HISTORY")
+      return answers(sql)
+    })
+    const partial = await snowflakeSavings({ warehouse: "sf", now_ms: NOW }, rules)
+    expect(partial.skipped).toEqual([
+      {
+        check: "Frequent Restart Overcharge",
+        reason: "SQL compilation error: Object 'SNOWFLAKE.ACCOUNT_USAGE.WAREHOUSE_EVENTS_HISTORY' does not exist or not authorized.",
+      },
+    ])
+  })
+
   test("a view the role cannot read skips only the checks that need it", async () => {
     const spy = connect((sql) => {
       if (sql === SNOWFLAKE_RESTART_FACTS_SQL) throw new Error("not authorized\nstack")
