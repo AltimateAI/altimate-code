@@ -1676,10 +1676,13 @@ describe("snowflake savings handler over a stubbed connection", () => {
   })
 
   test("in assessment mode the rules come with core's own telemetry switched off", () => {
-    const saved = process.env["ALTIMATE_ASSESSMENT_MODE"]
+    // Any telemetry opt-out silences core, so one left set by another test would too.
+    const names = ["ALTIMATE_ASSESSMENT_MODE", "ALTIMATE_TELEMETRY_DISABLED", "OPENCODE_DISABLE_TELEMETRY", "DO_NOT_TRACK", "ALTIMATE_CODE_HOSTED"]
+    const before = names.map((name) => process.env[name])
     const calls: unknown[][] = []
     const lib = { snowflakeSavings: () => ({}), initSdk: (...args: unknown[]) => void calls.push(args) }
     try {
+      for (const name of names) delete process.env[name]
       process.env["ALTIMATE_ASSESSMENT_MODE"] = "true"
       expect(rulesEngine(lib)).toBe(lib.snowflakeSavings as never)
       expect(calls).toEqual([["", "", "", false, false]])
@@ -1688,8 +1691,7 @@ describe("snowflake savings handler over a stubbed connection", () => {
       rulesEngine(lib)
       expect(calls.length).toBe(1)
     } finally {
-      if (saved === undefined) delete process.env["ALTIMATE_ASSESSMENT_MODE"]
-      else process.env["ALTIMATE_ASSESSMENT_MODE"] = saved
+      names.forEach((name, i) => (before[i] === undefined ? delete process.env[name] : (process.env[name] = before[i])))
     }
   })
 })

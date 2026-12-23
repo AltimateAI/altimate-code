@@ -352,10 +352,13 @@ describe("databricks savings handler", () => {
   })
 
   test("in assessment mode the rules come with core's own telemetry switched off; otherwise core is left as it is", () => {
-    const saved = process.env["ALTIMATE_ASSESSMENT_MODE"]
+    // Any telemetry opt-out silences core, so one left set by another test would too.
+    const names = ["ALTIMATE_ASSESSMENT_MODE", "ALTIMATE_TELEMETRY_DISABLED", "OPENCODE_DISABLE_TELEMETRY", "DO_NOT_TRACK", "ALTIMATE_CODE_HOSTED"]
+    const before = names.map((name) => process.env[name])
     const calls: unknown[][] = []
     const lib = { databricksSavings: () => ({}), initSdk: (...args: unknown[]) => void calls.push(args) }
     try {
+      for (const name of names) delete process.env[name]
       process.env["ALTIMATE_ASSESSMENT_MODE"] = "true"
       expect(rulesEngine(lib)).toBe(lib.databricksSavings as never)
       // Telemetry off, failure reports off; `initSdk` only stores the setting.
@@ -367,8 +370,7 @@ describe("databricks savings handler", () => {
       expect(rulesEngine(lib)).toBe(lib.databricksSavings as never)
       expect(calls.length).toBe(1)
     } finally {
-      if (saved === undefined) delete process.env["ALTIMATE_ASSESSMENT_MODE"]
-      else process.env["ALTIMATE_ASSESSMENT_MODE"] = saved
+      names.forEach((name, i) => (before[i] === undefined ? delete process.env[name] : (process.env[name] = before[i])))
     }
   })
 
