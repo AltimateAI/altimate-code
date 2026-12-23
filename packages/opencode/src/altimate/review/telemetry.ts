@@ -103,8 +103,8 @@ type ReasonTable<C extends string> = ReadonlyArray<readonly [text: string, cls: 
 const PROJECT_LABEL = /^(`+)(?:(?!\1)[^\n])*?\1: /
 
 /** The dbt-grounded verifier's fixed reasons (ai-verify.ts; `no_model` is ai-replay.ts's skip). Built
- *  on use, as `ruleVerifierReasons` is: ai-verify.ts reaches this module through the runner, so when it
- *  is the first one loaded its exports are not initialised yet. */
+ *  on use, as `ruleVerifierReasons` is: an import cycle can load this module while ai-verify.ts is still
+ *  loading, before its exports are initialised. */
 const verifierReasons = () =>
   [
     [NO_FINDINGS_TO_VERIFY, "no_findings"],

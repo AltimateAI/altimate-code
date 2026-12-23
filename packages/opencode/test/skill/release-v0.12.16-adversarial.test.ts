@@ -40,6 +40,8 @@ describe("a savings check's reason for an error", () => {
   test("a stack frame is never joined, and a lone colon line does not throw", () => {
     expect(reasonOf(new Error("SQL compilation error:\n    at Statement.execute (x.js:1:1)"))).toBe("SQL compilation error:")
     expect(reasonOf(new Error("failed:"))).toBe("failed:")
+    expect(reasonOf(new Error("\n    at load (/srv/app/x.js:1:1)"))).toBe("")
+    expect(reasonOf(new Error("syntax error:\nat line 5, position 3"))).toBe("syntax error: at line 5, position 3")
     expect(reasonOf(new Error("failed:\n\n   \n"))).toBe("failed:")
   })
 

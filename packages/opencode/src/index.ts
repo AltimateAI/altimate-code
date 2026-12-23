@@ -174,9 +174,9 @@ let cli = yargs(args)
       process.env.OPENCODE_PURE = "1"
     }
     // altimate_change start — telemetry turned off (assessment mode, the hosted profile, DO_NOT_TRACK and
-    // the other opt-out variables) silences altimate-core's own usage event before any command can reach
-    // core, `mcp serve` (which returns just below) included
-    if (CoreTelemetry.off()) await CoreTelemetry.silence()
+    // the other opt-out variables, `telemetry.disabled` in the config) silences altimate-core's own usage
+    // event before any command can reach core, `mcp serve` (which returns just below) included
+    await CoreTelemetry.silenceIfOff(typeof opts.dir === "string" ? opts.dir : undefined)
     // altimate_change end
     // altimate_change start — MCP stdio needs no banner, telemetry startup or agent initialization
     if (opts._[0] === "mcp" && opts._[1] === "serve") return

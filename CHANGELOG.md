@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.12.16] - 2026-12-23
 
-**altimate-code can check a Snowflake account or a Databricks workspace for savings, and reports each finding with its evidence and a monthly dollar range.** The checks only read, and ask before they start because they can resume a warehouse that bills. The TUI tells you when your Altimate workspace is offered the move to Dippr. The hosted `serve` profile refuses to start on a mistyped switch, error text sent to clients is masked, and `altimate review` no longer reports missing columns from a partial yml.
+**altimate-code can check a Snowflake account or a Databricks workspace for savings, and reports each finding with its evidence and, where it can be priced, a monthly dollar range.** The checks only read, and ask before they start because they can resume a warehouse that bills. The TUI tells you when your Altimate workspace is offered the move to Dippr. The hosted `serve` profile refuses to start on a mistyped switch, error text sent to clients is masked, and `altimate review` no longer reports missing columns from a partial yml.
 
 **Heads-up for support:**
 - **Breaking for hosted operators: an unrecognised or empty `ALTIMATE_CODE_HOSTED` now stops `serve`, `web`, `acp`, `workspace-serve` and the TUI with exit `1`.** 0.12.15 started an ordinary server with a warning. Use `1`/`true` or `0`/`false`, or leave it unset; a compose file passing `${ALTIMATE_CODE_HOSTED:-}` sets it to empty and no longer starts. In hosted mode more write routes answer 404 (`POST /mcp`, credential and integration writes, workspace and control-plane writes, `/sync/*`), tool processes get proxy URLs without their credentials, and `workspace-serve` asks for the server password when one is set. (#1967)
@@ -29,7 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **A savings check on a role that cannot read `ACCOUNT_USAGE` names the grant it needs** — Snowflake answers in two lines and only the first, `SQL compilation error:`, was kept, so the hint never showed and a skipped check did not name the object.
-- **`DO_NOT_TRACK`, `OPENCODE_DISABLE_TELEMETRY` and the hosted profile also turn off altimate-core's own usage event** — Before, only `ALTIMATE_TELEMETRY_DISABLED` and assessment mode did. `telemetry.disabled` in the config is not covered yet. (#2004)
+- **Every telemetry opt-out also turns off altimate-core's own usage event** — `DO_NOT_TRACK`, `OPENCODE_DISABLE_TELEMETRY` (`ALTIMATE_CLI_DISABLE_TELEMETRY`), `telemetry.disabled` in the config and the hosted profile. Before, only `ALTIMATE_TELEMETRY_DISABLED` and assessment mode did. (#2007)
 - **`altimate review`:**
   - Without `catalog.json`, a "column not found" is checked against the upstream models' SQL instead of a partial yml. (#1950)
   - A uniqueness test on an expression, such as `date_trunc('day', end_time)`, no longer makes the column checks fail on every model. (#1954)

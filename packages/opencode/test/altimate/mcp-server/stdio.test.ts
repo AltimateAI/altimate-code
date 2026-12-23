@@ -212,12 +212,12 @@ test("mcp serve skips CLI middleware before starting the agent heap service", as
         },
       },
       {},
-      { off: () => off, silence: async () => void silenced++ },
+      { silenceIfOff: async () => void (off && silenced++) },
     )
   await build(false)({ _: ["mcp", "serve"] })
   expect(starts).toBe(0)
   expect(silenced).toBe(0)
-  // Telemetry turned off (assessment mode, an opt-out variable, the hosted profile) silences
+  // Telemetry turned off (assessment mode, an opt-out variable, the config, the hosted profile) silences
   // altimate-core's own usage event before `mcp serve` returns.
   await build(true)({ _: ["mcp", "serve"] })
   expect(starts).toBe(0)
