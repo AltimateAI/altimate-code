@@ -5,16 +5,12 @@
  * or assessment mode, and a variable set from this process does not reach it. Those switch it off
  * through `initSdk`, which only stores the setting. A core that cannot load has nothing to send.
  */
-import { Flag } from "@opencode-ai/core/flag/flag"
+import { Flag, truthy } from "@opencode-ai/core/flag/flag"
 import { Hosted } from "@opencode-ai/core/flag/hosted"
 
+// Read as the CLI's own telemetry reads them: `true` or `1` in any case, and an `OPENCODE_` name under
+// its documented `ALTIMATE_CLI_` spelling first.
 const OPT_OUT_VARIABLES = ["ALTIMATE_TELEMETRY_DISABLED", "OPENCODE_DISABLE_TELEMETRY", "DO_NOT_TRACK"]
-
-/** `true` or `1` in any case, as the CLI's own telemetry reads these variables. */
-function truthy(name: string): boolean {
-  const value = process.env[name]?.toLowerCase()
-  return value === "true" || value === "1"
-}
 
 /** Whether this process runs with telemetry turned off by its environment. Read live. */
 export function off(): boolean {

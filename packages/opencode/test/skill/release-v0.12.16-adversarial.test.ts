@@ -14,7 +14,7 @@ import { DISMISS_MS, loadDipprNotice, migrateToDipprUrl } from "../../src/altima
  * Adversarial inputs for each.
  */
 
-const OPT_OUTS = ["ALTIMATE_ASSESSMENT_MODE", "ALTIMATE_TELEMETRY_DISABLED", "OPENCODE_DISABLE_TELEMETRY", "DO_NOT_TRACK", "ALTIMATE_CODE_HOSTED"]
+const OPT_OUTS = ["ALTIMATE_ASSESSMENT_MODE", "ALTIMATE_TELEMETRY_DISABLED", "OPENCODE_DISABLE_TELEMETRY", "DO_NOT_TRACK", "ALTIMATE_CODE_HOSTED", "ALTIMATE_CLI_DISABLE_TELEMETRY"]
 
 function withEnv<T>(set: Record<string, string | undefined>, fn: () => T): T {
   const names = [...new Set([...OPT_OUTS, ...Object.keys(set)])]
@@ -76,7 +76,13 @@ describe("core's usage event follows every telemetry opt-out", () => {
     expect(withEnv({ ALTIMATE_CODE_HOSTED: "0" }, () => CoreTelemetry.off())).toBe(false)
   })
 
-  test("silencing a core without the switch, or one whose switch throws, is the caller's to see", () => {
+  test("the documented ALTIMATE_CLI_ spelling counts, and wins over the OPENCODE_ one as it does for the CLI", () => {
+    expect(withEnv({ ALTIMATE_CLI_DISABLE_TELEMETRY: "1" }, () => CoreTelemetry.off())).toBe(true)
+    expect(withEnv({ ALTIMATE_CLI_DISABLE_TELEMETRY: "false", OPENCODE_DISABLE_TELEMETRY: "1" }, () => CoreTelemetry.off())).toBe(false)
+    expect(withEnv({ ALTIMATE_CLI_DISABLE_TELEMETRY: "", OPENCODE_DISABLE_TELEMETRY: "1" }, () => CoreTelemetry.off())).toBe(true)
+  })
+
+  test("silencing a core without the switch does nothing; with it, telemetry and failure reports go off", () => {
     expect(() => CoreTelemetry.silenceWith({})).not.toThrow()
     const calls: unknown[][] = []
     CoreTelemetry.silenceWith({ initSdk: (...args) => void calls.push(args) })
@@ -256,8 +262,7 @@ describe("waiting on work that may be stopped", () => {
     const work = new Promise<never>((_, reject) => (fail = reject))
     expect(await untilStopped(work, { deadlineMs: 0 })).toEqual({ stopped: "deadline" })
     fail(new Error("late failure"))
-    await new Promise((resolve) => setTimeout(resolve, 5))
-    expect(untilStopped(Promise.reject(new Error("early failure")), { deadlineMs: 60_000 })).rejects.toThrow("early failure")
+    await expect(untilStopped(Promise.reject(new Error("early failure")), { deadlineMs: 60_000 })).rejects.toThrow("early failure")
   })
 
   test("an abort the caller says is not a stop leaves the work to finish", async () => {
