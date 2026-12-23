@@ -282,6 +282,28 @@ describe("curate", () => {
     expect(r.rejected[0].conflicts).toEqual(["L-0001"])
   })
 
+  test("only the first word's capital is cosmetic in a repeat", () => {
+    const old = "Use gross_revenue from fct_orders for monthly reports"
+    for (const repeat of [old, "use gross_revenue from fct_orders for monthly reports.", "Please use gross_revenue from fct_orders for monthly reports"])
+      expect(curate([b("L-0001", old)], [add(repeat)], opts).next[0].helpful).toBe(1)
+    const r = curate([b("L-0001", old)], [add("Use GROSS_REVENUE from fct_orders for monthly reports")], opts)
+    expect(r.next[0].helpful).toBe(0)
+    expect(r.rejected[0].conflicts).toEqual(["L-0001"])
+  })
+
+  test("an answer that calls a rule wrong cannot also vote for it by repeating it", () => {
+    const wrong = b("L-0001", "Use `gross_revenue` from `fct_orders` for monthly reports", 2)
+    const other = b("L-0002", "Join `fct_orders` to `dim_customers` using customer keys.")
+    for (const against of [
+      { op: "HARMFUL" as const, id: wrong.id, reason: "followed it and failed" },
+      { op: "REMOVE" as const, id: wrong.id, reason: "outdated" },
+    ]) {
+      const r = curate([wrong, other], [add(wrong.text), against], opts)
+      expect(r.applied.some((a) => a.op === "HELPFUL")).toBe(false)
+      expect(r.rejected[0].conflicts).toEqual([wrong.id])
+    }
+  })
+
   test("exact repeats fold beside unrelated anchors and declared coexistence", () => {
     const first = b("L-0001", "Never select from `fct_orders` without a date filter.")
     const unrelated = b("L-0002", "Join `fct_orders` to `dim_customers` using customer keys.")

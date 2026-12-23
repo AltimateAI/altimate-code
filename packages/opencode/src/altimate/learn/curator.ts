@@ -171,9 +171,9 @@ export function jaccard(a: string, b: string): number {
   return inter / (x.size + y.size - inter)
 }
 
-/** Only a polite prefix and a final prose period are cosmetic. Keep code, order and case intact. */
+/** Only a polite prefix, the first word's capital and a final prose period are cosmetic. Keep code, order and case intact. */
 function repeatText(text: string): string {
-  return normalizeText(text).trim().replace(/^[Pp]lease /, "").replace(/\.$/, "")
+  return normalizeText(text).trim().replace(/^[Pp]lease /, "").replace(/^[A-Z](?=[a-z]+ )/, (c) => c.toLowerCase()).replace(/\.$/, "")
 }
 
 // --- curate ---
@@ -302,7 +302,8 @@ export function curate(current: Bullet[], deltas: Delta[], opts: CurateOptions =
           // Shared words identify a question for the reflector, not evidence that the old rule helped.
           // A stored coexistence remains valid for identical wording. Sharing only a table name
           // does not make an exact repeat ambiguous with every other rule about that table.
-          const conflicts = similar.filter((b) => b.id !== best?.id &&
+          // A repeat of a rule this same answer calls wrong is a question too, not a vote for it.
+          const conflicts = similar.filter((b) => b.id === best?.id ? contradictedNow.has(b.id) :
             !best?.coexists?.includes(b.id) && !b.coexists?.includes(best?.id ?? ""))
           if (conflicts.length) {
             rejected.push({ delta, conflicts: conflicts.map((b) => b.id),
