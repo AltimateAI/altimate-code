@@ -130,11 +130,17 @@ async function ensureDbtAdapter(): Promise<any | null> {
       // Create the adapter. Its dbt commands write their artifacts to a folder of their own: the project's
       // target/manifest.json is the user's (and other tools'), and a tool's compile or show would rewrite
       // it with compiled SQL for only the nodes that command compiled.
-      // Only in the modes whose dbt-integration reads the artifacts back from where dbt wrote them.
+      // Only in the modes whose dbt-integration reads the artifacts back from where dbt wrote them. The others
+      // read <project>/target, so dbt is told to write there: an inherited DBT_TARGET_PATH would leave them
+      // reading a manifest this parse didn't write. That rewrites the user's own target/manifest.json in those
+      // modes, as before this folder existed: the integration has no other place to read it from. Absolute
+      // either way: dbt runs in the project, so a relative path would land inside it a second time.
       const create = dbtAdapterInternals.create ?? (await import("../../../../../dbt-tools/src/adapter")).create
-      const options = SEPARATE_TARGET_MODES.has(dbtConfig.dbtIntegration || "core")
-        ? { targetPath: await dbtToolTargetPath(dbtConfig.projectRoot) }
-        : {}
+      const options = {
+        targetPath: SEPARATE_TARGET_MODES.has(dbtConfig.dbtIntegration || "core")
+          ? path.resolve(await dbtToolTargetPath(dbtConfig.projectRoot))
+          : path.resolve(dbtConfig.projectRoot, "target"),
+      }
       return publish(await create(dbtConfig, options), dbtConfig.projectRoot)
     } catch {
       // dbt-tools not available or config invalid — fall back to native
@@ -150,7 +156,8 @@ async function ensureDbtAdapter(): Promise<any | null> {
 /**
  * The dbt-integration modes (dbt.json's `dbtIntegration`, `core` when unset) that read the manifest back from the
  * target path dbt itself reports, DBT_TARGET_PATH included. Fusion and dbt Cloud read `<project>/target` whatever
- * dbt was told, so they keep writing there: a separate folder would leave them reading a manifest nothing updates.
+ * dbt was told, so dbt writes there for them: a separate folder, or an inherited DBT_TARGET_PATH, would leave them
+ * reading a manifest nothing updates.
  */
 export const SEPARATE_TARGET_MODES: ReadonlySet<string> = new Set(["core", "corecommand"])
 
@@ -320,18 +327,24 @@ export async function dbtAdapterHasLineage(): Promise<boolean> {
 /**
  * The running dbt adapter's note when its last parse had errors and the manifest dbt wrote is missing
  * what failed to parse (dbt Fusion), or undefined. Asking starts nothing: with no adapter running there
- * is no parse to ask about.
+ * is no parse to ask about. For an answer read from a `manifest` file, only when it is the one the
+ * adapter's parses read: another in the same project (a deferral manifest, say) came from another parse.
  */
-export async function dbtPartialManifestNote(): Promise<
+export async function dbtPartialManifestNote(manifest?: string): Promise<
   { message: string; errors: { file_path: string; message: string }[]; omitted_errors?: number } | undefined
 > {
   const adapter = dbtAdapter
   if (!adapter) return undefined
   try {
+    if (manifest !== undefined) {
+      const { realpathSync } = await import("fs")
+      // path.relative ignores case on win32.
+      if (path.relative(realpathSync(adapter.getManifestPath()), realpathSync(manifest))) return undefined
+    }
     const { partialManifestNote } = await import("../../../../../dbt-tools/src/partial-manifest")
     return partialManifestNote(adapter, dbtProjectRoot ?? undefined)
   } catch {
-    // dbt-tools not available
+    // dbt-tools not available, or no such manifest
     return undefined
   }
 }
