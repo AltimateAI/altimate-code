@@ -3,6 +3,7 @@
 // Enables enterprise teams to import existing style guides, naming conventions,
 // glossaries, and standards from markdown documents into the training system.
 import z from "zod"
+import { formatBudgetUsage, budgetContext } from "../training/prompt"
 import { Tool } from "../../tool/tool"
 import { Log } from "@/altimate/util/log"
 import { TrainingStore, TrainingPrompt } from "../training"
@@ -128,7 +129,7 @@ export const TrainingImportTool = Tool.define("training_import", {
       }
 
       // Budget usage
-      const budgetUsed = await TrainingPrompt.budgetUsage()
+      const budgetUsed = await TrainingPrompt.budgetUsage(undefined, budgetContext(ctx))
 
       const output = [
         `Imported ${imported} ${args.kind} entries from ${args.file_path}`,
@@ -136,7 +137,7 @@ export const TrainingImportTool = Tool.define("training_import", {
         "",
         ...results,
         "",
-        `Training usage: ${budgetUsed.used}/${budgetUsed.budget} chars (${budgetUsed.percent}% full).`,
+        formatBudgetUsage(budgetUsed),
         args.scope === "project" ? "These entries will be shared with your team when committed to git." : "",
       ]
         .filter(Boolean)

@@ -2056,10 +2056,16 @@ export namespace SessionPrompt {
       // Build system prompt, adding structured output instruction if needed
       const skills = await SystemPrompt.skills(agent)
       // altimate_change start - unified context-aware injection for memory + training
+      const memoryRemoved = LLM.removedTools(["altimate_memory_read", "altimate_memory_write", "training_list"], {
+        agent,
+        user: lastUser,
+      })
+      const memoryCallable = (name: string) => name in tools && !memoryRemoved.has(name)
       const knowledgeInjection = Flag.ALTIMATE_DISABLE_MEMORY
         ? ""
         : await MemoryPrompt.inject(UNIFIED_INJECTION_BUDGET, {
             agent: agent.name,
+            readTools: { memory: memoryCallable("altimate_memory_read"), training: memoryCallable("training_list") },
             disableTraining: Flag.ALTIMATE_DISABLE_TRAINING,
             sessionID,
             // altimate_change — the turn's workspace and token, for the injection row and its count
@@ -2079,11 +2085,6 @@ export namespace SessionPrompt {
       // The team-memory line names memory tools; describe only the ones this agent and request
       // keep. Steps that send no tools at all (answer echo, budget finalization) withhold every
       // tool this prompt names, not just these, and are handled on their own paths.
-      const memoryRemoved = LLM.removedTools(["altimate_memory_read", "altimate_memory_write"], {
-        agent,
-        user: lastUser,
-      })
-      const memoryCallable = (name: string) => name in tools && !memoryRemoved.has(name)
       const workspaceIdentity = await WorkspaceIdentity.systemSection({
         memoryTools: {
           read: memoryCallable("altimate_memory_read"),
@@ -2924,7 +2925,13 @@ export namespace SessionPrompt {
         turn: input.turn,
         // altimate_change end
         // altimate_change start — batch inner calls reuse the prompt's lesson delivery state
-        extra: { model: input.model, bypassAgentCheck: input.bypassAgentCheck, lessons: input.lessons },
+        extra: {
+          model: input.model,
+          bypassAgentCheck: input.bypassAgentCheck,
+          lessons: input.lessons,
+          // LLM.removedTools has pruned this live map before a model can call a tool.
+          knowledgeReadTools: { memory: "altimate_memory_read" in tools, training: "training_list" in tools },
+        },
         // altimate_change end
         agent: input.agent.name,
         // altimate_change start — pass effective permission rules to search result filtering

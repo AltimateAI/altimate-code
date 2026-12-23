@@ -1,9 +1,10 @@
 // altimate_change - Training save tool for AI Teammate learning
 import z from "zod"
+import { formatBudgetUsage, budgetContext } from "../training/prompt"
 import { Tool } from "../../tool/tool"
 import { Log } from "@/altimate/util/log"
 import { TrainingStore, TrainingPrompt } from "../training"
-import { TrainingKind, TRAINING_MAX_PATTERNS_PER_KIND, TRAINING_BUDGET } from "../training/types"
+import { TrainingKind, TRAINING_MAX_PATTERNS_PER_KIND } from "../training/types"
 import { CitationSchema } from "../../memory/types"
 
 const log = Log.create({ service: "tool.training_save" })
@@ -139,10 +140,10 @@ export const TrainingSaveTool = Tool.define("training_save", {
       }
 
       // Show budget usage
-      const budgetUsed = await TrainingPrompt.budgetUsage()
-      output += `\nTraining usage: ${budgetUsed.used}/${budgetUsed.budget} chars (${budgetUsed.percent}% full).`
+      const budgetUsed = await TrainingPrompt.budgetUsage(undefined, budgetContext(ctx))
+      output += `\n${formatBudgetUsage(budgetUsed)}`
       if (budgetUsed.percent >= 80) {
-        output += "\nTraining is getting full. Least-applied entries may not fit in context. Consider consolidating."
+        output += "\nShared context is getting full. Consider consolidating entries."
       }
 
       // Show duplicate details

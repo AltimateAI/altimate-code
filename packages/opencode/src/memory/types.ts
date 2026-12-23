@@ -50,6 +50,8 @@ export interface InjectionContext {
   workspaceId?: number
   turn?: number
   // altimate_change end
+  /** Only tools retained by the current agent and request may be named in overflow notes. */
+  readTools?: { memory: boolean; training: boolean }
   agent?: string
   disableTraining?: boolean
   /** Identifies which session's workspace-memory overlay to merge. Omitted in

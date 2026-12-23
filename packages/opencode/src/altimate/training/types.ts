@@ -14,9 +14,6 @@ export const TRAINING_ID_PREFIX = "training"
 // multiple domains. 50 entries accommodates real enterprise glossaries, style guides,
 // and domain-specific conventions.
 export const TRAINING_MAX_PATTERNS_PER_KIND = 50
-// Budget scales with available context. 48KB accommodates enterprise teams with
-// rich glossaries, standards, and playbooks across multiple data domains.
-export const TRAINING_BUDGET = 48000
 // altimate_change end
 
 export const TrainingKind = z.enum(["pattern", "rule", "glossary", "standard", "context", "playbook"])

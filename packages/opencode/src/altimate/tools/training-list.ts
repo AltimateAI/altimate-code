@@ -1,5 +1,6 @@
 // altimate_change - Training list tool for AI Teammate learned knowledge
 import z from "zod"
+import { formatBudgetUsage, budgetContext } from "../training/prompt"
 import { Tool } from "../../tool/tool"
 import { Log } from "@/altimate/util/log"
 import { TrainingStore, TrainingPrompt, TrainingInsights } from "../training"
@@ -11,6 +12,7 @@ export const TrainingListTool = Tool.define("training_list", {
   description: [
     "List all learned training entries (patterns, rules, glossary, standards).",
     "Shows what your teammate has been taught and how often each entry has been applied.",
+    "Reports shared training + memory usage and the full text of local training entries left out of the prompt.",
     "Use this to review training, check what's been learned, or find entries to update/remove.",
     "",
     "Filter by kind (pattern/rule/glossary/standard/context/playbook) or scope (global/project/all).",
@@ -25,21 +27,26 @@ export const TrainingListTool = Tool.define("training_list", {
   }),
   async execute(args, ctx) {
     try {
-      const entries = await TrainingStore.list({ kind: args.kind, scope: args.scope === "all" ? undefined : args.scope })
+      const entries = await TrainingStore.list({
+        kind: args.kind,
+        scope: args.scope === "all" ? undefined : args.scope,
+      })
+
+      const budget = await TrainingPrompt.budgetUsage(undefined, budgetContext(ctx))
 
       if (entries.length === 0) {
         const hint = args.kind ? ` of kind "${args.kind}"` : ""
         return {
           title: "Training: empty",
-          metadata: { count: 0, budgetPercent: 0 },
-          output: `No training entries found${hint}. Use /teach to learn from example files, /train to learn from documents, or correct me and I'll offer to save the rule.`,
+          metadata: { count: 0, budgetPercent: budget.percent },
+          output: `No training entries found${hint}. Use /teach to learn from example files, /train to learn from documents, or correct me and I'll offer to save the rule.\n\n${formatBudgetUsage(budget)}`,
         }
       }
 
-      // Budget usage
-      const budget = await TrainingPrompt.budgetUsage()
-
-      const counts = await TrainingStore.count({ kind: args.kind, scope: args.scope === "all" ? undefined : args.scope })
+      const counts = await TrainingStore.count({
+        kind: args.kind,
+        scope: args.scope === "all" ? undefined : args.scope,
+      })
       const summary = [
         `## Training Status`,
         "",
@@ -53,7 +60,7 @@ export const TrainingListTool = Tool.define("training_list", {
         `| Playbooks | ${counts.playbook} |`,
         `| **Total** | **${entries.length}** |`,
         "",
-        `**Context budget**: ${budget.used}/${budget.budget} chars (${budget.percent}% full)`,
+        formatBudgetUsage(budget),
         "",
       ].join("\n")
 
@@ -87,10 +94,15 @@ export const TrainingListTool = Tool.define("training_list", {
           const applied = e.meta.applied > 0 ? ` (applied ${e.meta.applied}x)` : ""
           const source = e.meta.source ? ` — from: ${e.meta.source}` : ""
           const scope = e.scope === "global" ? " [global]" : ""
-          const firstLine = e.content.split("\n")[0]
-          const preview = firstLine.slice(0, 120)
-          const truncated = firstLine.length > 120 || e.content.includes("\n") ? "..." : ""
-          sections.push(`- **${e.name}**${scope}${applied}${source}\n  ${preview}${truncated}`)
+          const notLoaded = budget.omitted?.some(
+            (block) => block.id === e.id && block.scope === e.scope && !("remote" in block),
+          )
+          const firstLine = notLoaded ? e.content : e.content.split("\n")[0]
+          const preview = notLoaded ? firstLine : firstLine.slice(0, 120)
+          const truncated = !notLoaded && (firstLine.length > 120 || e.content.includes("\n")) ? "..." : ""
+          sections.push(
+            `- **${e.name}**${scope}${applied}${source}${notLoaded ? " [not loaded]" : ""}\n  ${preview}${truncated}`,
+          )
         }
         sections.push("")
       }

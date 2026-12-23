@@ -149,7 +149,7 @@ This is useful for **benchmarks**, CI pipelines, or any environment where persis
 
 ## Context window impact
 
-Altimate Memory automatically injects relevant blocks into the system prompt at session start, subject to a configurable token budget (default: 8,000 characters). Blocks are sorted by last-updated timestamp, so the most recently relevant information is loaded first. The agent also has access to memory tools (`altimate_memory_read`, `altimate_memory_write`, `altimate_memory_delete`) to manage blocks on demand during a session.
+Altimate Memory and training share a 20,000-character system prompt budget. Training is selected first by kind, then memory; entries within each group are ranked by relevance and recency. Entries that do not fit are skipped so smaller entries can still be loaded. When entries are left out, a bounded note names them and points to reading tools available to the agent. The agent also has access to memory tools (`altimate_memory_read`, `altimate_memory_write`, `altimate_memory_delete`) to manage blocks on demand during a session.
 
 **What this means in practice:**
 
@@ -203,7 +203,7 @@ The agent decides what to save based on conversation context. It may occasionall
 
 ### Context bloat
 
-With 50 blocks at 2KB each, the theoretical maximum injection is ~100KB. In practice, the 8,000-character default budget caps injection at well under 10KB.
+With 50 blocks at 2KB each, the theoretical maximum injection is ~100KB. In practice, the shared 20,000-character budget caps the combined memory and training section, including its overflow note.
 
 **Signs of context bloat:**
 

@@ -7,6 +7,7 @@ import { describe, test, expect } from "bun:test"
 // Import only from training/types which has minimal dependencies
 import {
   TrainingKind,
+  TRAINING_META_COMMENT,
   trainingId,
   trainingTags,
   embedTrainingMeta,
@@ -160,3 +161,71 @@ describe("content length validation", () => {
     expect(content.length).toBeGreaterThan(2500)
   })
 })
+
+// altimate_change start - production tools and selector over a real temporary memory store.
+import { Effect } from "effect"
+import path from "node:path"
+import { it } from "../lib/effect"
+import { TestInstance } from "../fixture/fixture"
+import { withLegacyInstance } from "../session/legacy-instance"
+import { initTool } from "../altimate/tool-fixture"
+import { TrainingSaveTool } from "../../src/altimate/tools/training-save"
+import { TrainingListTool } from "../../src/altimate/tools/training-list"
+import { TrainingRemoveTool } from "../../src/altimate/tools/training-remove"
+import { TrainingImportTool } from "../../src/altimate/tools/training-import"
+import { TrainingStore } from "../../src/altimate/training/store"
+import { TrainingPrompt } from "../../src/altimate/training/prompt"
+import { MemoryStore } from "../../src/memory/store"
+import { SessionID, MessageID } from "../../src/session/schema"
+
+for (const operation of ["save", "list", "remove", "import"] as const) {
+  it.instance(`production shared context reports: ${operation} counts memory and reports unloaded entries`, () =>
+    withLegacyInstance(Effect.gen(function* () {
+      const { directory } = yield* TestInstance
+      yield* Effect.promise(async () => {
+        for (let i = 0; i < 12; i++) await TrainingStore.save({ kind: "glossary", name: `term-${i}`, scope: "project", content: "x".repeat(1700) + ` FULL END ${i}` })
+        for (let i = 0; i < 4; i++) await MemoryStore.write({ id: `report-memory-${i}`, scope: "project", content: "y".repeat(1700), tags: [], created: "2026-01-01T00:00:00.000Z", updated: "2026-01-01T00:00:00.000Z" })
+        const ctx = {
+          sessionID: SessionID.make("ses_reports"), messageID: MessageID.make("msg_reports"),
+          agent: "builder", abort: new AbortController().signal, messages: [],
+          extra: { knowledgeReadTools: { memory: true, training: true } },
+        }
+        const tool = await initTool({ save: TrainingSaveTool, list: TrainingListTool, remove: TrainingRemoveTool, import: TrainingImportTool }[operation])
+        const file = path.join(directory, "terms.md")
+        await Bun.write(file, "## Imported term\nAn imported definition.")
+        const result = await tool.execute({
+          save: { kind: "glossary", name: "new-term", scope: "project", content: "New definition." },
+          list: { scope: "all" }, remove: { kind: "glossary", name: "term-0", scope: "project" },
+          import: { file_path: file, kind: "glossary", scope: "project", dry_run: false, max_entries: 20 },
+        }[operation], ctx)
+        const expected = await TrainingPrompt.budgetUsage(undefined, { agent: ctx.agent, sessionID: ctx.sessionID, readTools: ctx.extra.knowledgeReadTools })
+        expect(result.output).toContain("shared with memory")
+        expect(result.output).toContain(`${expected.used}/20000 chars`)
+        expect(result.output).toContain(`${expected.omitted?.length} entries not loaded`)
+        expect(expected.omitted?.some((block) => block.id.startsWith("report-memory-"))).toBe(true)
+        expect(result.output).not.toContain("48000")
+        if (operation === "list") {
+          const omitted = expected.omitted!.find((block) => block.id.startsWith("training/"))!
+          expect(omitted).toBeDefined()
+          expect(result.output).toContain("[not loaded]")
+          expect(result.output).toContain(omitted.content.replace(TRAINING_META_COMMENT, "").trim())
+        }
+      })
+    })),
+  { git: true }, 30000)
+}
+
+it.instance("production shared context reports: empty filtered training still reports memory usage", () =>
+  withLegacyInstance(Effect.promise(async () => {
+    await MemoryStore.write({ id: "report-only-memory", scope: "project", content: "Remember this setting.", tags: [], created: "2026-01-01T00:00:00.000Z", updated: "2026-01-01T00:00:00.000Z" })
+    const tool = await initTool(TrainingListTool)
+    const result = await tool.execute({ kind: "playbook", scope: "project" }, {
+      sessionID: SessionID.make("ses_empty_reports"), messageID: MessageID.make("msg_empty_reports"),
+      agent: "builder", abort: new AbortController().signal, messages: [],
+    })
+    expect(result.output).toContain("shared with memory")
+    expect(result.metadata.budgetPercent).toBeGreaterThan(0)
+    expect(result.output).toContain("/20000 chars")
+  })),
+{ git: true })
+// altimate_change end
