@@ -1677,7 +1677,7 @@ describe("snowflake savings handler over a stubbed connection", () => {
 
   test("in assessment mode the rules come with core's own telemetry switched off", () => {
     // Any telemetry opt-out silences core, so one left set by another test would too.
-    const names = ["ALTIMATE_ASSESSMENT_MODE", "ALTIMATE_TELEMETRY_DISABLED", "OPENCODE_DISABLE_TELEMETRY", "DO_NOT_TRACK", "ALTIMATE_CODE_HOSTED"]
+    const names = ["ALTIMATE_ASSESSMENT_MODE", "ALTIMATE_TELEMETRY_DISABLED", "OPENCODE_DISABLE_TELEMETRY", "DO_NOT_TRACK", "ALTIMATE_CODE_HOSTED", "ALTIMATE_CLI_DISABLE_TELEMETRY"]
     const before = names.map((name) => process.env[name])
     const calls: unknown[][] = []
     const lib = { snowflakeSavings: () => ({}), initSdk: (...args: unknown[]) => void calls.push(args) }

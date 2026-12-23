@@ -233,7 +233,7 @@ describe("the Migrate to Dippr notice", () => {
     expect(await load(offered, owner, now - 1, now)).toBeUndefined()
     expect(await load(offered, owner, now - DISMISS_MS + 1, now)).toBeUndefined()
     expect(await load(offered, owner, now - DISMISS_MS, now)).toBeDefined()
-    for (const stored of ["yesterday", NaN, Infinity, null, {}, true]) expect(await load(offered, owner, stored, now), String(stored)).toBeDefined()
+    for (const stored of [now + 1, now + DISMISS_MS * 100, "yesterday", NaN, Infinity, null, {}, true]) expect(await load(offered, owner, stored, now), String(stored)).toBeDefined()
   })
 
   test("the moved notice stores a hash of the user id, not the id", async () => {
