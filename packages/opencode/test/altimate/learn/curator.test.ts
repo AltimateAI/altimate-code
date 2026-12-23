@@ -230,13 +230,69 @@ describe("curate", () => {
     expect(r.rejected).toHaveLength(1)
   })
 
-  test("dedupe: near-duplicate ADD becomes HELPFUL on the existing bullet", () => {
+  test("dedupe: a new qualifier is not evidence the existing bullet helped", () => {
     const cur = [b("L-0001", "Staging models are prefixed with stg_ and have a primary key test.")]
     const r = curate(cur, [add("Staging models are prefixed with stg_ and have a primary key test on id.")], opts)
     expect(r.next).toHaveLength(1)
-    expect(r.next[0].helpful).toBe(1)
-    expect(r.applied[0]).toMatchObject({ op: "HELPFUL", id: "L-0001" })
-    expect(r.applied[0].note).toContain("duplicate")
+    expect(r.next[0].helpful).toBe(0)
+    expect(r.applied).toEqual([])
+    expect(r.rejected[0].conflicts).toEqual(["L-0001"])
+  })
+
+  test("dedupe folds a cosmetic repeat but preserves code and word order", () => {
+    const old = b("L-0001", "Use `net_revenue` for monthly reports.", 2)
+    const r = curate([old], [add("Please Use `net_revenue` for monthly reports")], opts)
+    expect(r.next).toEqual([{ ...old, helpful: 3 }])
+    expect(r.rejected).toEqual([])
+    expect(r.applied[0]).toMatchObject({ op: "HELPFUL", id: old.id })
+  })
+
+  const corrections = [
+    ["Use gross_revenue from fct_orders for monthly revenue reports", "Never use gross_revenue from fct_orders for monthly revenue reports"],
+    ["Prefer net_revenue over gross_revenue in fct_orders", "Prefer gross_revenue over net_revenue in fct_orders"],
+    ["Filter fct_orders to the last 30 days by default", "Filter fct_orders to the last 90 days by default"],
+    ["Always round currency values to whole dollars in reports", "Never round currency values to whole dollars in reports"],
+    ["Use `gross_revenue` from `fct_orders` for monthly reports", "Use `net_revenue` from `fct_orders` for monthly reports"],
+    ["Use `net_revenue` instead of `gross_revenue` in reports", "Use `gross_revenue` instead of `net_revenue` in reports"],
+    ["Use `net_revenue` not `gross_revenue` in reports", "Use `gross_revenue` not `net_revenue` in reports"],
+    ["Run `validate` before `publish` for monthly reports", "Run `publish` before `validate` for monthly reports"],
+    ["Use `x > 1` for filtering report rows", "Use `x < 1` for filtering report rows"],
+    ["Use `UserID` for joining monthly report rows", "Use `userid` for joining monthly report rows"],
+    ["Process reports without archived rows by default", "Process reports with archived rows by default"],
+    ["Retain archived rows for monthly reports", "Drop archived rows for monthly reports"],
+    ["Use `a_b` for monthly report joins", "Use `a.b` for monthly report joins"],
+    ["Use `x = 'a  b'` for report filters", "Use `x = 'a b'` for report filters"],
+  ]
+  for (const [old, correction] of corrections) test(`ambiguous ADD never helps: ${correction}`, () => {
+    expect(jaccard(old, correction)).toBeGreaterThanOrEqual(0.6)
+    const current = [b("L-0001", old, 2)]
+    const r = curate(current, [add(correction)], opts)
+    expect(r.next).toEqual(current)
+    expect(r.applied).toEqual([])
+    expect(r.rejected[0]).toMatchObject({ delta: add(correction), conflicts: ["L-0001"] })
+  })
+
+  test("an exact repeat cannot hide another overlapping correction", () => {
+    const old = "Use `gross_revenue` from `fct_orders` for monthly reports"
+    const corrected = "Use `net_revenue` from `fct_orders` for monthly reports"
+    const current = [b("L-0001", old, 2), b("L-0002", corrected)]
+    const r = curate(current, [add(corrected)], opts)
+    expect(r.next).toEqual(current)
+    expect(r.applied).toEqual([])
+    expect(r.rejected[0].conflicts).toEqual(["L-0001"])
+  })
+
+  test("exact repeats fold beside unrelated anchors and declared coexistence", () => {
+    const first = b("L-0001", "Never select from `fct_orders` without a date filter.")
+    const unrelated = b("L-0002", "Join `fct_orders` to `dim_customers` using customer keys.")
+    for (const neighbours of [[first, unrelated], [
+      { ...first, coexists: [unrelated.id] },
+      { ...b(unrelated.id, "Always select from `fct_orders` with a date filter."), coexists: [first.id] },
+    ]]) {
+      const r = curate(neighbours, [add(first.text)], opts)
+      expect(r.rejected).toEqual([])
+      expect(r.next).toEqual([{ ...neighbours[0], helpful: 1 }, neighbours[1]])
+    }
   })
 
   test("dedupe does not fire below the threshold", () => {

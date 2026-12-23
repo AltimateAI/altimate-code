@@ -36,6 +36,35 @@ async function signal(root: string, sessionID: string) {
 }
 
 describe("run-end automatic reflection claims", () => {
+  test("a successfully rejected correction appears in the automatic summary and history", async () => {
+    await using dir = await tmpdir({ git: true, config })
+    let calls = 0
+    const model = spyOn(Reflect, "providerGenerate").mockImplementation(() => Effect.succeed(async () => ++calls === 1
+      ? { deltas: [{ op: "ADD", text: "Use `net_revenue` from `fct_orders` for monthly reports", reason: "user correction" }] }
+      : { deltas: [] }))
+    try {
+      await Instance.provide({ directory: dir.path, fn: async () => {
+        await Store.saveCandidate(dir.path, DEFAULT_NAME, withBullets(create({ name: DEFAULT_NAME }), [
+          { id: "L-aaaa", text: "Use `gross_revenue` from `fct_orders` for monthly reports", helpful: 2, harmful: 0 },
+        ]))
+        const session = await Session.create({})
+        await Signals.appendSignal(dir.path, { kind: "user_correction", sessionID: session.id,
+          text: "No, use net revenue, not gross revenue.", reason: "correction" })
+        const result = await autoReflectSession(session.id)
+        expect(result).toMatchObject({ ok: true, signals: 1 })
+        expect(calls).toBe(2)
+        expect(result?.line).toContain("1 rejected (unresolved relationship with L-aaaa")
+        expect((await readScheduleState(dir.path)).lastReflection?.summary).toContain("1 rejected")
+        const history = (await Bun.file(Store.paths(dir.path, DEFAULT_NAME).history).text()).trim().split("\n").map((line) => JSON.parse(line))
+        expect(history.at(-1)).toMatchObject({ outcome: "rejected", rejected: [expect.objectContaining({
+          delta: expect.objectContaining({ op: "ADD" }), reason: expect.stringContaining("L-aaaa"),
+        })] })
+        expect(await Signals.listSignals(dir.path)).toEqual([])
+        expect((await Store.loadCandidateLessons(dir.path, DEFAULT_NAME))?.[0].helpful).toBe(2)
+      } })
+    } finally { model.mockRestore() }
+  })
+
   test("committed reflection stays successful when the status write fails", async () => {
     await using dir = await tmpdir({ git: true, config })
     const model = spyOn(Reflect, "providerGenerate").mockImplementation(() => Effect.succeed(async () => ({

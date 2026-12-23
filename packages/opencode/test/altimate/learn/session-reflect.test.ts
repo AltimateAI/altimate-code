@@ -12,7 +12,7 @@ import * as Store from "../../../src/altimate/learn/store"
 import * as Playbook from "../../../src/altimate/learn/playbook"
 import { reflectCore, reflectSessionSignals } from "../../../src/altimate/learn/session-reflect"
 import { makeGenerate, type Generate } from "../../../src/altimate/learn/reflect"
-import { type Delta } from "../../../src/altimate/learn/curator"
+import { describeRejected, type Delta } from "../../../src/altimate/learn/curator"
 import { autoReflectEnabled, captureEnabled } from "../../../src/altimate/learn/capture"
 import { learnMaxStored, learnModel } from "../../../src/altimate/learn/auto"
 
@@ -306,6 +306,264 @@ describe("reflection history", () => {
       expect((await fs.stat(file)).mode & 0o777).toBe(0o600)
       await fs.chmod(file, 0o644)
     }
+  })
+})
+
+describe("ambiguous ADD repair", () => {
+  const old = "Use `gross_revenue` from `fct_orders` for monthly reports"
+  const corrected = "Use `net_revenue` from `fct_orders` for monthly reports"
+  const proposal: Delta = { op: "ADD", text: corrected, reason: "Use net, not gross." }
+  async function stage(feedback = "No, use net_revenue, not gross_revenue for monthly reports.") {
+    await Store.saveCandidate(root, NAME, Playbook.withBullets(Playbook.create({ name: NAME }), [
+      { id: "L-aaaa", text: old, helpful: 2, harmful: 0 },
+    ]))
+    await Store.promote(root, NAME)
+    await seed("user_correction", feedback)
+  }
+  async function run(repair: Generate, initial = proposal) {
+    let calls = 0
+    const result = await reflectSessionSignals({
+      root, name: NAME, sessionID: "ses_1", loadSource: source,
+      getGenerate: async () => async (request, onUsage) => {
+        onUsage?.({ inputTokens: 10, outputTokens: 2 })
+        if (++calls === 1) return { deltas: [initial] }
+        return repair(request, onUsage)
+      },
+    })
+    expect(result.status).toBe("done")
+    if (result.status !== "done") throw new Error("expected reflection")
+    return { ...result.result, calls }
+  }
+
+  for (const op of ["EDIT", "supersedes"] as const) test(`repair ${op} stores net revenue for the next session`, async () => {
+    await stage()
+    const result = await run(async ({ prompt, system }) => {
+      expect(prompt).toContain('<rejected-proposals untrusted="true">')
+      expect(prompt).toContain(old)
+      expect(prompt).toContain(corrected)
+      expect(prompt).toContain("L-aaaa")
+      expect(prompt).toContain("Use net, not gross.")
+      expect(system).toContain("repair only those proposals")
+      return { deltas: [op === "EDIT" ? { ...proposal, op: "EDIT", id: "L-aaaa" } : { ...proposal, supersedes: "L-aaaa" }] }
+    })
+    expect(result.calls).toBe(2)
+    expect(result.usage).toMatchObject({ inputTokens: 20, outputTokens: 4 })
+    expect(result.curated.rejected).toEqual([])
+    expect(result.curated.next.map((b) => b.text)).toEqual([corrected])
+    expect(result.curated.applied.some((a) => a.op === "HELPFUL")).toBe(false)
+    expect(await Signals.listSignals(root)).toEqual([])
+    expect(result.history.rejected?.[0].reason).toContain("repaired on retry")
+    expect((await Store.loadApproved(root, NAME))[0].text).toBe(old)
+    await Store.promote(root, NAME)
+    expect((await Store.loadApproved(root, NAME)).map((b) => b.text)).toEqual([corrected])
+  })
+
+  for (const outcome of ["abstains", "repeats ADD", "unrelated"] as const)
+    test(`successful repair ${outcome} records rejection and consumes feedback`, async () => {
+      await stage()
+      const result = await run(async () => ({ deltas: outcome === "repeats ADD" ? [proposal] : outcome === "unrelated"
+        ? [{ op: "ADD", text: "Qualify query columns in joins.", reason: "r" }] : [] }))
+      expect(result.calls).toBe(2)
+      expect(result.curated.next.find((b) => b.id === "L-aaaa")).toMatchObject({ text: old, helpful: 2 })
+      expect(result.curated.rejected.some((r) => r.conflicts?.includes("L-aaaa"))).toBe(true)
+      expect(result.history.outcome).toBe(outcome === "unrelated" ? "applied" : "rejected")
+      expect(result.history.rejected?.length).toBeGreaterThan(0)
+      expect(describeRejected(result.curated.rejected[0])).toContain("REJECTED ADD: unresolved relationship with L-aaaa")
+      expect(await Signals.listSignals(root)).toEqual([])
+      expect((await Store.loadApproved(root, NAME))[0].text).toBe(old)
+    })
+
+  for (const failure of ["transport", "invalid object"] as const)
+    test(`repair ${failure} fails the entire reflection without publishing`, async () => {
+      await stage()
+      const history = await fs.readFile(Store.paths(root, NAME).history, "utf8")
+      let calls = 0
+      await expect(reflectSessionSignals({ root, name: NAME, sessionID: "ses_1", loadSource: source,
+        getGenerate: async () => async () => {
+          if (++calls === 1) return { deltas: [proposal,
+            { op: "ADD", text: "Qualify joined columns.", reason: "r" },
+            { op: "ADD", text: "Keep timestamps in UTC.", reason: "r" },
+          ] }
+          if (failure === "transport") throw new Error("model unavailable")
+          return { invalid: true }
+        },
+      })).rejects.toThrow("Model call failed")
+      expect(calls).toBe(2)
+      expect(await Store.readCandidate(root, NAME)).toBeUndefined()
+      expect((await Store.loadApproved(root, NAME))[0]).toMatchObject({ text: old, helpful: 2 })
+      expect(await Signals.listSignals(root)).toHaveLength(1)
+      expect(await fs.readFile(Store.paths(root, NAME).history, "utf8")).toBe(history)
+    })
+
+  test("an unresolved ADD does not block two good ADDs or a later reflection", async () => {
+    await stage()
+    let calls = 0
+    const getGenerate = async () => async () => ++calls === 1 ? { deltas: [proposal,
+      { op: "ADD", text: "Qualify joined columns.", reason: "r" },
+      { op: "ADD", text: "Keep timestamps in UTC.", reason: "r" },
+    ] } : { deltas: [] }
+    const input = { root, name: NAME, sessionID: "ses_1", loadSource: source, getGenerate }
+    const result = await reflectSessionSignals(input)
+    if (result.status !== "done") throw new Error("expected reflection")
+    expect(calls).toBe(2)
+    expect(result.result.curated.next.map((b) => b.text)).toEqual([old, "Qualify joined columns.", "Keep timestamps in UTC."])
+    expect(result.result.curated.next[0].helpful).toBe(2)
+    expect((await Store.loadCandidateLessons(root, NAME))?.map((b) => b.text)).toEqual(result.result.curated.next.map((b) => b.text))
+    expect(result.result.curated.rejected).toHaveLength(1)
+    expect(result.result.history.outcome).toBe("applied")
+    expect(result.result.history.rejected?.[0].delta.text).toBe(corrected)
+    expect(await Signals.listSignals(root)).toEqual([])
+    expect(await reflectSessionSignals(input)).toEqual({ status: "none" })
+    expect(calls).toBe(2)
+  })
+
+  test("a true reworded repeat repaired with HELPFUL earns exactly one vote", async () => {
+    await stage("The monthly report correctly used gross_revenue.")
+    const text = "For monthly reports, use `gross_revenue` from `fct_orders`"
+    const result = await run(async () => ({ deltas: [{ op: "HELPFUL", id: "L-aaaa", reason: "verified" }] }), { ...proposal, text })
+    expect(result.calls).toBe(2)
+    expect(result.curated.rejected).toEqual([])
+    expect(result.curated.applied.filter((d) => d.op === "HELPFUL")).toHaveLength(1)
+    expect((await Store.loadCandidateLessons(root, NAME))?.[0]).toMatchObject({ text: old, helpful: 3 })
+    expect(await Signals.listSignals(root)).toEqual([])
+  })
+
+  for (const repeat of [false, true]) test(`ordinary reflection uses one model call (repeat=${repeat})`, async () => {
+    await stage()
+    const result = await run(async () => { throw new Error("unexpected repair") }, {
+      ...proposal, text: repeat ? `Please ${old}.` : "Qualify joined columns.",
+    })
+    expect(result.calls).toBe(1)
+    expect(result.curated.rejected).toEqual([])
+    expect(result.curated.applied[0].op).toBe(repeat ? "HELPFUL" : "ADD")
+    expect(await Signals.listSignals(root)).toEqual([])
+  })
+
+  test("a compatible weekly convention can explicitly coexist without a helpful vote", async () => {
+    await stage("Use net_revenue for weekly reports; monthly reports still use gross_revenue.")
+    const text = "Use `net_revenue` from `fct_orders` for weekly reports"
+    const result = await run(async () => ({ deltas: [{ ...proposal, text, coexists: ["L-aaaa"] }] }), { ...proposal, text })
+    expect(result.calls).toBe(2)
+    expect(result.curated.rejected).toEqual([])
+    expect(result.curated.next.map((b) => b.text)).toEqual([old, text])
+    expect(result.curated.next[0].helpful).toBe(2)
+    expect(await Signals.listSignals(root)).toEqual([])
+  })
+
+  for (const id of [undefined, "L-aaaa"]) test(`anchored overlap gets the same repair chance below the similarity threshold (id=${id})`, async () => {
+    await stage()
+    const text = "Monthly income must come from `net_revenue` in `fct_orders`."
+    const result = await run(async ({ prompt }) => {
+      expect(prompt).toContain("overlaps L-aaaa")
+      return { deltas: [{ ...proposal, text, supersedes: "L-aaaa" }] }
+    }, { ...proposal, text, id })
+    expect(result.calls).toBe(2)
+    expect(result.curated.next.map((b) => b.text)).toEqual([text])
+    expect(result.curated.rejected).toEqual([])
+    expect(await Signals.listSignals(root)).toEqual([])
+  })
+
+  test("a reworded coexistence repair resolves the original proposal", async () => {
+    await stage("Use net revenue for weekly reports while monthly reports still use gross revenue.")
+    const text = "Weekly reports use `net_revenue` from `fct_orders`."
+    const result = await run(async () => ({ deltas: [{ ...proposal, text, coexists: ["L-aaaa"] }] }))
+    expect(result.curated.rejected).toEqual([])
+    expect(result.curated.next.map((b) => b.text)).toEqual([old, text])
+    expect(await Signals.listSignals(root)).toEqual([])
+  })
+
+  test("an EDIT with coexistence resolves its actual neighbours without including itself", async () => {
+    await stage()
+    const pb = await Store.loadCandidate(root, NAME)
+    await Store.saveCandidate(root, NAME, Playbook.withBullets(pb, [...Playbook.bullets(pb),
+      { id: "L-bbbb", text: "Filter `fct_orders` by month before reporting.", helpful: 0, harmful: 0 },
+    ]))
+    const edit: Delta = { ...proposal, op: "EDIT", id: "L-aaaa" }
+    const result = await run(async ({ prompt }) => {
+      expect(prompt).toContain('"conflicts":["L-bbbb"]')
+      return { deltas: [{ ...edit, coexists: ["L-bbbb"] }] }
+    }, edit)
+    expect(result.curated.rejected).toEqual([])
+    expect(result.curated.next[0].text).toBe(corrected)
+    expect(await Signals.listSignals(root)).toEqual([])
+  })
+
+  test("an exact-repeat coexistence repair persists the declaration and consumes feedback", async () => {
+    await stage("Weekly net reports and monthly gross reports are both correct.")
+    const weekly = "Use `net_revenue` from `fct_orders` for weekly reports"
+    const pb = await Store.loadCandidate(root, NAME)
+    await Store.saveCandidate(root, NAME, Playbook.withBullets(pb, [...Playbook.bullets(pb),
+      { id: "L-bbbb", text: weekly, helpful: 0, harmful: 0 },
+    ]))
+    const result = await run(async () => ({ deltas: [{ ...proposal, text: weekly, coexists: ["L-aaaa"] }] }), { ...proposal, text: weekly })
+    expect(result.curated.rejected).toEqual([])
+    expect(result.curated.next[1]).toMatchObject({ helpful: 1, coexists: ["L-aaaa"] })
+    expect(await Signals.listSignals(root)).toEqual([])
+    await Store.promote(root, NAME)
+    expect((await Store.loadApproved(root, NAME))[1]).toMatchObject({ text: weekly, coexists: ["L-aaaa"] })
+  })
+
+  test("an empty overlap is never recorded as repaired by unrelated work", async () => {
+    await stage()
+    const pb = await Store.loadCandidate(root, NAME)
+    await Store.saveCandidate(root, NAME, Playbook.withBullets(pb, [...Playbook.bullets(pb),
+      { id: "L-bbbb", text: "Keep `other_field` intact.", helpful: 0, harmful: 2 },
+      { id: "L-cccc", text: "Keep `archived_flag` rows in reports.", helpful: 0, harmful: 0 },
+    ]))
+    await Store.writeHarmfulFrom(root, NAME, { "L-bbbb": ["aaaa", "bbbb"] })
+    let calls = 0
+    const result = await reflectSessionSignals({ root, name: NAME, sessionID: "ses_1", loadSource: source, recoverPending: false,
+      getGenerate: async () => async () => ++calls === 1 ? { deltas: [
+        { op: "EDIT", id: "L-aaaa", text: "Use `other_field` for reports.", reason: "r" },
+        { op: "ADD", text: "Drop `archived_flag` rows in reports.", reason: "r" },
+      ] } : { deltas: [{ op: "EDIT", id: "L-cccc", text: "Drop `archived_flag` rows in reports.", reason: "r" }] },
+    })
+    if (result.status !== "done") throw new Error("expected reflection")
+    expect(result.result.history.rejected).toContainEqual(expect.objectContaining({
+      delta: expect.objectContaining({ op: "EDIT", id: "L-aaaa" }), reason: expect.stringMatching(/^overlaps /),
+    }))
+    expect(result.result.history.rejected?.find((r) => r.delta.id === "L-aaaa")?.reason).not.toContain("repaired on retry")
+  })
+
+  test("a concurrent edit during repair is never overwritten or consumed", async () => {
+    await stage()
+    const result = await run(async () => {
+      const pb = await Store.loadCandidate(root, NAME)
+      await Store.saveCandidate(root, NAME, Playbook.withBullets(pb, [
+        { id: "L-aaaa", text: "Use `net_revenue` only for audited reports.", helpful: 4, harmful: 0 },
+      ]))
+      return { deltas: [{ ...proposal, supersedes: "L-aaaa" }] }
+    })
+    expect(result.curated.rejected.some((r) => r.reason.includes("changed concurrently"))).toBe(true)
+    expect(result.curated.next[0].text).toBe("Use `net_revenue` only for audited reports.")
+    expect(result.curated.next[0].helpful).toBe(4)
+    expect(await Signals.listSignals(root)).toHaveLength(1)
+  })
+
+  test("repair shares ADD budgets and the three replacement call slots", async () => {
+    await stage()
+    await Store.writePendingReplacements(root, NAME, [1, 2, 3].map((i) => ({
+      id: `L-000${i}`, text: `Old rule ${i}.`, reasons: ["obsolete"], feedback: "obsolete", kind: "review", attempts: 0,
+    })))
+    let calls = 0
+    const result = await reflectSessionSignals({
+      root, name: NAME, sessionID: "ses_1", loadSource: source,
+      getGenerate: async () => async ({ prompt }) => {
+        calls++
+        if (calls === 1) return { deltas: [proposal, ...["alpha", "beta", "gamma"].map((word) =>
+          ({ op: "ADD", text: word, reason: "r" }))] }
+        if (prompt.includes("rejected-proposals")) return { deltas: [
+          { ...proposal, supersedes: "L-aaaa" }, { op: "ADD", text: "delta", reason: "r" },
+        ] }
+        return { text: null }
+      },
+    })
+    expect(result.status).toBe("done")
+    if (result.status !== "done") return
+    expect(calls).toBe(4)
+    expect(result.result.curated.next.map((b) => b.text)).toEqual([corrected, "alpha", "beta", "gamma"])
+    expect(result.result.curated.rejected.some((r) => r.reason.includes("budget"))).toBe(true)
+    expect(await Store.readPendingReplacements(root, NAME)).toEqual([expect.objectContaining({ id: "L-0003", attempts: 0 })])
   })
 })
 
@@ -679,7 +937,7 @@ describe("reflection replacements", () => {
     expect(await Store.loadRetired(root, NAME)).toContainEqual(expect.objectContaining({ reason: "store cap" }))
   })
 
-  test("a duplicate replacement cannot mark a surviving bullet HELPFUL twice", async () => {
+  test("a changed replacement cannot mark a surviving bullet HELPFUL twice", async () => {
     const survivor = { id: "L-bbbb", text: "Normalize `event_time` values to UTC before aggregation.", helpful: 0, harmful: 0 }
     await stage([stale, survivor])
     let calls = 0
@@ -692,6 +950,17 @@ describe("reflection replacements", () => {
     expect(calls).toBe(2)
     expect(result.curated.next).toEqual([{ ...survivor, helpful: 1 }])
     expect(result.curated.applied.filter((a) => a.op === "HELPFUL")).toHaveLength(1)
+    expect(result.curated.rejected).toContainEqual(expect.objectContaining({ conflicts: [survivor.id] }))
+  })
+
+  test("an exact duplicate replacement still respects the one helpful vote guard", async () => {
+    const survivor = { id: "L-bbbb", text: "Normalize `event_time` values to UTC before aggregation.", helpful: 0, harmful: 0 }
+    await stage([stale, survivor])
+    let calls = 0
+    const result = await reflectCore({ ...input(), generate: async () => ++calls === 1
+      ? { deltas: [{ op: "HELPFUL", id: survivor.id, reason: "verified" }, remove] }
+      : { text: survivor.text } })
+    expect(result.curated.next).toEqual([{ ...survivor, helpful: 1 }])
     expect(result.curated.rejected).toContainEqual(expect.objectContaining({ reason: "duplicate HELPFUL for this bullet in one reflection" }))
   })
 

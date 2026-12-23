@@ -10,7 +10,7 @@ import { generateObject, NoObjectGeneratedError, type ProviderMetadata } from "a
 import { Provider } from "@/provider/provider"
 import { ProviderID, ModelID } from "@/provider/schema"
 import type { Bullet } from "./playbook"
-import type { Delta, Op } from "./curator"
+import type { Delta, Op, Rejected } from "./curator"
 import { redactSecrets } from "./digest"
 import { accountUsage, type UsageModel } from "./usage"
 import PROMPT from "./prompt.txt"
@@ -42,6 +42,8 @@ export interface ReflectInput {
   feedback: string
   kind: FeedbackKind
   bullets: (Bullet & { recurred?: number })[]
+  /** A single repair pass over ambiguous proposals; successful deltas are already staged in bullets. */
+  rejected?: Rejected[]
 }
 
 /** The model call, injectable so tests need no provider. Returns the raw object. */
@@ -94,6 +96,12 @@ export function buildPrompt(input: ReflectInput): { system: string; prompt: stri
     escapePromptSection(feedbackText(input.feedback)) || "(empty)",
     "</feedback>",
     "",
+    ...(input.rejected?.length ? [
+      '<rejected-proposals untrusted="true">',
+      escapePromptSection(redactSecrets(JSON.stringify(input.rejected))),
+      "</rejected-proposals>",
+      "",
+    ] : []),
     'Respond with the JSON object {"deltas": [...]} only.',
   ].join("\n")
   return { system: PROMPT, prompt }

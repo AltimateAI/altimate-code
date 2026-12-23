@@ -40,6 +40,8 @@ export interface Applied extends Delta {
 export interface Rejected {
   delta: Delta
   reason: string
+  /** Ambiguous ADD relationships for the reflector to resolve, never inferred supersession. */
+  conflicts?: string[]
 }
 
 /** Bullet id -> short hashes of the distinct feedback inputs that marked it HARMFUL. */
@@ -169,6 +171,11 @@ export function jaccard(a: string, b: string): number {
   return inter / (x.size + y.size - inter)
 }
 
+/** Only a polite prefix and a final prose period are cosmetic. Keep code, order and case intact. */
+function repeatText(text: string): string {
+  return normalizeText(text).trim().replace(/^[Pp]lease /, "").replace(/\.$/, "")
+}
+
 // --- curate ---
 
 export interface CurateOptions {
@@ -289,26 +296,33 @@ export function curate(current: Bullet[], deltas: Delta[], opts: CurateOptions =
           break
         }
         if (delta.supersedes === undefined && !implicit.length) {
-          let best: Bullet | undefined
-          let bestScore = 0
-          for (const b of next) {
-            if (delta.coexists?.includes(b.id)) continue
-            if (contradictedNow.has(b.id) && sharedAnchors(text, b.text).length) continue
-            const s = jaccard(text, b.text)
-            if (s > bestScore) [best, bestScore] = [b, s]
+          const candidates = next.filter((b) => !delta.coexists?.includes(b.id))
+          const similar = candidates.filter((b) => jaccard(text, b.text) >= DEDUPE_THRESHOLD)
+          const best = similar.find((b) => repeatText(text) === repeatText(b.text))
+          // Shared words identify a question for the reflector, not evidence that the old rule helped.
+          // A stored coexistence remains valid for identical wording. Sharing only a table name
+          // does not make an exact repeat ambiguous with every other rule about that table.
+          const conflicts = similar.filter((b) => b.id !== best?.id &&
+            !best?.coexists?.includes(b.id) && !b.coexists?.includes(best?.id ?? ""))
+          if (conflicts.length) {
+            rejected.push({ delta, conflicts: conflicts.map((b) => b.id),
+              reason: `unresolved relationship with ${conflicts.map((b) => b.id).join(", ")}: EDIT it, or ADD with "supersedes" or "coexists"` })
+            break
           }
-          if (best && bestScore >= DEDUPE_THRESHOLD) {
+          if (best) {
             if (helpedNow.has(best.id)) {
               reject(delta, "duplicate HELPFUL for this bullet in one reflection")
               break
             }
             helpedNow.add(best.id)
             best.helpful++
+            if (delta.coexists?.length) best.coexists = [...new Set([...(best.coexists ?? []), ...delta.coexists])]
             applied.push({
               op: "HELPFUL",
               id: best.id,
               reason: delta.reason,
-              note: `duplicate ADD (similarity ${bestScore.toFixed(2)})`,
+              ...(delta.coexists?.length ? { coexists: delta.coexists } : {}),
+              note: `duplicate ADD (similarity ${jaccard(text, best.text).toFixed(2)})`,
             })
             break
           }
