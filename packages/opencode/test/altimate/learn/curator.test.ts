@@ -333,7 +333,7 @@ describe("curate", () => {
     const first = curate([wrong], [{ op: "REMOVE", id: wrong.id, reason: "outdated" }], opts)
     const r = curate(first.next, [add(wrong.text)], { ...opts, priorApplied: first.applied, original: [wrong] })
     expect(r.next).toEqual([])
-    expect(r.rejected[0].reason).toBe("repeats a rule removed in this reflection")
+    expect(r.rejected[0].reason).toBe("repeats a rule removed or reworded in this reflection")
   })
 
   test("an EDIT cannot carry the words of a rule called wrong to another rule, or free them for an ADD", () => {
@@ -348,6 +348,14 @@ describe("curate", () => {
     expect(curate([wrong], [harmful, freed, add(wrong.text)], opts).next.map((x) => x.text)).toEqual(["Round currency to cents."])
     const first = curate([wrong], [harmful, freed], opts)
     expect(curate(first.next, [add(wrong.text)], { ...opts, priorApplied: first.applied, original: [wrong] }).next).toEqual(first.next)
+  })
+
+  test("a rule evicted for the store cap may be added again, unlike one called wrong", () => {
+    const rule = b("L-0001", "Keep timestamps in UTC.")
+    const evicted = { op: "REMOVE" as const, id: rule.id, reason: "cap", note: "cap eviction", removed: rule }
+    const again = (note?: string) => curate([], [add(rule.text)], { ...opts, original: [rule], priorApplied: [{ ...evicted, note }] }).next.length
+    expect(again("cap eviction")).toBe(1)
+    expect(again()).toBe(0)
   })
 
   test("two identical ADDs in one answer do not give the new rule a vote", () => {

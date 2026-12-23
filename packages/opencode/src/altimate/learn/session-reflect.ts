@@ -31,6 +31,9 @@ export const REPAIRED_PREFIX = "repaired on retry: "
 
 const historyText = (text: string) => redactSecrets(text).slice(0, HISTORY_TEXT_CAP)
 
+/** Unclear proposals sent to the follow-up call; it could not apply more. */
+const MAX_REPAIRS = MAX_ADDS + MAX_EDITS
+
 /**
  * Whether the follow-up call settled `rejection`: every rule it was unclear about has an explicit, accepted
  * disposition. Text that lands beside a rule only settles a proposal it is about, and when several proposals
@@ -208,9 +211,9 @@ export async function reflectCore(input: ReflectCoreInput): Promise<ReflectCoreR
         harmfulFrom: curated.harmfulFrom, priorApplied: curated.applied, original: bullets,
       })
       // A retry may abstain or propose unrelated work; then the original rejection stands.
-      const first = curated.rejected
-      curated.rejected = first.filter((r) => {
-        if (!settled(r, first, curated.next, repaired)) return true
+      const sent = curated.rejected.filter((r) => r.conflicts?.length).slice(0, MAX_REPAIRS)
+      curated.rejected = curated.rejected.filter((r) => {
+        if (!sent.includes(r) || !settled(r, sent, curated.next, repaired)) return true
         retried.push(r)
         return false
       })
@@ -284,7 +287,7 @@ export async function reflectCore(input: ReflectCoreInput): Promise<ReflectCoreR
   let planned = await Store.transaction(root, () => prepare(newId))
   // A fresh reflection must reconsider stale evidence; do not launder it through a repair snapshot.
   const ambiguous = planned.curated.rejected.some((r) => r.reason === "changed concurrently; will be reconsidered")
-    ? [] : planned.curated.rejected.filter((r) => r.conflicts?.length).slice(0, MAX_ADDS + MAX_EDITS)
+    ? [] : planned.curated.rejected.filter((r) => r.conflicts?.length).slice(0, MAX_REPAIRS)
   // Spend one of the existing three follow-up slots on relationship repair. Never remove a rule
   // merely to enter pending-replacement recovery; the reflector must name the relationship first.
   if (ambiguous.length) {

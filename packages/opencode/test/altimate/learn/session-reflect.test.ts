@@ -579,6 +579,24 @@ describe("ambiguous ADD repair", () => {
     expect(result.result.history.rejected?.map((r) => [r.delta.text, r.reason.startsWith("repaired on retry: ")])).toEqual([[audits, true], [cents, false]])
   })
 
+  test("a proposal that was not sent to the follow-up call is not settled by it", async () => {
+    await stage()
+    const pb = await Store.loadCandidate(root, NAME)
+    await Store.saveCandidate(root, NAME, Playbook.withBullets(pb, [{ id: "L-aaaa", text: "Round `amount_usd` values.", helpful: 0, harmful: 0 }]))
+    const texts = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta"].map((word) => `Store \`amount_usd\` as ${word}.`)
+    let calls = 0
+    const result = await reflectSessionSignals({ root, name: NAME, sessionID: "ses_1", loadSource: source,
+      getGenerate: async () => async ({ prompt }) => {
+        if (++calls === 1) return { deltas: texts.map((text) => ({ op: "ADD", text, reason: "r" })) }
+        expect(prompt).not.toContain(texts[6])
+        return { deltas: [{ op: "REMOVE", id: "L-aaaa", reason: "obsolete" }] }
+      },
+    })
+    if (result.status !== "done") throw new Error("expected reflection")
+    expect(calls).toBeGreaterThanOrEqual(2)
+    expect(result.result.curated.rejected.map((r) => r.delta.text)).toEqual([texts[6]])
+  })
+
   test("a repair whose wording is overwritten in the same call does not settle the proposal", async () => {
     await stage()
     const pb = await Store.loadCandidate(root, NAME)

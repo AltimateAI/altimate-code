@@ -247,7 +247,7 @@ export function curate(current: Bullet[], deltas: Delta[], opts: CurateOptions =
   const markedHarmful = new Set([...priorApplied, ...deltas].flatMap((d) => d.op === "HARMFUL" && d.id ? [d.id] : []))
   const addedBefore = new Set(priorApplied.flatMap((a) => a.op === "ADD" && a.id ? [a.id] : []))
   const mintedNow = new Set<string>()
-  const wrongRules = [...(opts.original ?? []), ...current].filter((b) => contradicted.has(b.id) || calledWrong.has(b.id))
+  const wrongRules = [...(opts.original ?? []), ...current].filter((b) => b.harmful > b.helpful || calledWrong.has(b.id))
   const positions = new Map(current.map((b, i) => [b.id, i]))
   const removed = new Map<string, Bullet>()
   const superseded = new Map<string, Bullet>()
@@ -264,8 +264,8 @@ export function curate(current: Bullet[], deltas: Delta[], opts: CurateOptions =
     const repeat = repeatText(text)
     const wrong = [...wrongRules, ...superseded.values()].filter((b) => b.id !== except && repeatText(b.text) === repeat)
     if (!wrong.length) return false
-    const ids = [...new Set(wrong.map((b) => b.id))].filter((id) => find(id))
-    if (!ids.length) reject(delta, "repeats a rule removed in this reflection")
+    const ids = [...new Set(wrong.map((b) => b.id))].filter((id) => repeatText(find(id)?.text ?? "") === repeat)
+    if (!ids.length) reject(delta, "repeats a rule removed or reworded in this reflection")
     else rejected.push({ delta, conflicts: ids,
       reason: `repeats ${ids.join(", ")}, which feedback calls wrong: EDIT it to corrected wording or REMOVE it` })
     return true
