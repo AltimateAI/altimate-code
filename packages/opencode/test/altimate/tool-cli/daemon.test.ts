@@ -573,6 +573,7 @@ test("hosted daemon preserves socket identity and explicit connection settings",
   process.env.ALTIMATE_CODE_HOSTED = "1"
   try {
     const source = {
+      ALTIMATE_CODE_HOSTED: "1",
       VIRTUAL_ENV: "/tmp/project-venv",
       CONDA_PREFIX: "/tmp/conda",
       ALTIMATE_CODE_CONN_TEST: "configured-connection",

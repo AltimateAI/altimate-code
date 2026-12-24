@@ -11,6 +11,7 @@ import { PLUGIN_ACTIONS } from "@/altimate/tool-cli/report-event"
 import { TelemetryIdentity } from "./identity"
 import { OptOutMarker } from "./opt-out"
 import { TelemetryConfig } from "./config-state"
+import { CoreTelemetry } from "../native/core-telemetry"
 import { createHash, randomUUID } from "crypto"
 // altimate_change — first-run health: the event-loop stall monitor labels which thread stalled
 import { isMainThread } from "node:worker_threads"
@@ -2688,6 +2689,7 @@ export namespace Telemetry {
         const userConfig = (await Config.get()) as any
         if (userConfig.telemetry?.disabled) {
           buffer = []
+          await CoreTelemetry.silence()
           optOutSend = recordOptOut("config")
           return
         }
@@ -2695,6 +2697,7 @@ export namespace Telemetry {
         const state = await TelemetryConfig.disabledState(configDirectory)
         if (state === "disabled") {
           buffer = []
+          await CoreTelemetry.silence()
           optOutSend = recordOptOut("config")
           return
         }

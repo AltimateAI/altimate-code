@@ -67,7 +67,20 @@ export function savingsRun(context?: QueryContext) {
   return { signal, limitName, beforeStop, query }
 }
 
-/** The first line of an error, short enough for a `skipped` entry. */
+/** A stack frame (`at run (x.js:1:2)`), not a message that says `at line 5`. */
+const STACK_FRAME = /^at\s.*(?::\d+:\d+|native|<anonymous>)\)?$/
+
+/**
+ * The first line of an error, short enough for a `skipped` entry. A line that ends in a colon only
+ * introduces the next one (Snowflake: `SQL compilation error:` then `Object '...' does not exist or not
+ * authorized.`), so the next line is joined to it. Blank lines and stack frames are never the reason.
+ */
 export function reasonOf(e: unknown, length = 300): string {
-  return (e instanceof Error ? e.message : String(e)).split("\n")[0]!.slice(0, length)
+  const lines = (e instanceof Error ? e.message : String(e))
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line && !STACK_FRAME.test(line))
+  let reason = lines[0] ?? ""
+  for (let i = 1; i < lines.length && reason.endsWith(":"); i++) reason += ` ${lines[i]}`
+  return reason.slice(0, length)
 }

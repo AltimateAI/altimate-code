@@ -93,8 +93,9 @@ export async function loadDipprNotice(
     }
     const key = `dippr-notice:${JSON.stringify(scope)}`
     const dismissed = kv.get(key)
-    if (typeof dismissed === "number" && Number.isFinite(dismissed) && deps.now() - dismissed < DISMISS_MS)
-      return undefined
+    // A dismissal dated in the future (the clock was set back) does not count: it would hide the notice until then.
+    const age = typeof dismissed === "number" ? deps.now() - dismissed : NaN
+    if (age >= 0 && age < DISMISS_MS) return undefined
     const user = await deps.user(credentials)
     // A user without a readable role gets nothing, rather than a guess.
     if (!record(user) || typeof user.role_title !== "string") return undefined
@@ -103,7 +104,7 @@ export async function loadDipprNotice(
     }
     return {
       key,
-      message: "Your Altimate workspace can move to Dippr. Ask your Owner to move this workspace to Dippr.",
+      message: "Your Altimate workspace can move to Dippr. Ask your Owner to move it.",
     }
   } catch {
     return undefined

@@ -45,7 +45,7 @@ export function resolveDirectory(directory: string): string {
 const CONN_ENV_PREFIX = "ALTIMATE_CODE_CONN_"
 
 // Variables a daemon reads once at spawn that change what it returns or exposes (value sampling, integration
-// routing, workspace tools, assessment mode, and the Python environment its dbt adapter runs dbt with), so a caller
+// routing, workspace tools, assessment mode, the hosted profile, the telemetry opt-outs, and the Python environment its dbt adapter runs dbt with), so a caller
 // with a different value must not be served by a daemon started without it: a daemon started outside the project's
 // virtualenv would otherwise go on answering that dbt didn't load after the caller activated it.
 const BEHAVIOUR_ENV = [
@@ -54,6 +54,11 @@ const BEHAVIOUR_ENV = [
   "ALTIMATE_INTEGRATIONS",
   "ALTIMATE_DISABLE_WORKSPACE",
   "ALTIMATE_ASSESSMENT_MODE",
+  "ALTIMATE_CODE_HOSTED",
+  "ALTIMATE_TELEMETRY_DISABLED",
+  "ALTIMATE_CLI_DISABLE_TELEMETRY",
+  "OPENCODE_DISABLE_TELEMETRY",
+  "DO_NOT_TRACK",
   "VIRTUAL_ENV",
   "CONDA_PREFIX",
 ]

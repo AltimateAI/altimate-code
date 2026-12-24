@@ -102,15 +102,18 @@ type ReasonTable<C extends string> = ReadonlyArray<readonly [text: string, cls: 
  *  run as its fence) and ": ". */
 const PROJECT_LABEL = /^(`+)(?:(?!\1)[^\n])*?\1: /
 
-/** The dbt-grounded verifier's fixed reasons (ai-verify.ts; `no_model` is ai-replay.ts's skip). */
-const VERIFIER_REASONS = [
-  [NO_FINDINGS_TO_VERIFY, "no_findings"],
-  [aiFailureMessage("model"), "no_model"],
-  [VERIFIER_TIMEOUT, "deadline"],
-  [ANSWERED_EARLY, "answered_early"],
-  [aiFailureMessage("verifier"), "call_failed"],
-  [aiFailureMessage("verifier_answer"), "answer_unparsed"],
-] as const satisfies ReasonTable<string>
+/** The dbt-grounded verifier's fixed reasons (ai-verify.ts; `no_model` is ai-replay.ts's skip). Built
+ *  on use, as `ruleVerifierReasons` is: an import cycle can load this module while ai-verify.ts is still
+ *  loading, before its exports are initialised. */
+const verifierReasons = () =>
+  [
+    [NO_FINDINGS_TO_VERIFY, "no_findings"],
+    [aiFailureMessage("model"), "no_model"],
+    [VERIFIER_TIMEOUT, "deadline"],
+    [ANSWERED_EARLY, "answered_early"],
+    [aiFailureMessage("verifier"), "call_failed"],
+    [aiFailureMessage("verifier_answer"), "answer_unparsed"],
+  ] as const satisfies ReasonTable<string>
 
 /** The rule verifier's fixed reasons as the envelope keeps them: `publicRuleVerifier`'s, and the
  *  skip orchestrate.ts records without it when the AI lane's state is not `ok`. Built on use, since
@@ -226,7 +229,7 @@ export function emitReviewRun(input: {
       ai_verify_summary: env.ai?.verifier?.summary,
       ai_verify_reviewed: env.ai?.verifier?.reviewed,
       ai_verify_unreviewed: env.ai?.verifier?.unreviewed,
-      ai_verify_reason: classifyVerifyReason(env.ai?.verifier?.state, env.ai?.verifier?.reason, VERIFIER_REASONS),
+      ai_verify_reason: classifyVerifyReason(env.ai?.verifier?.state, env.ai?.verifier?.reason, verifierReasons()),
       ai_rule_verify_state: env.ai?.ruleVerifier?.state,
       ai_rule_verify_reason: classifyVerifyReason(
         env.ai?.ruleVerifier?.state,

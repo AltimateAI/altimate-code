@@ -203,7 +203,7 @@ test("mcp serve skips CLI middleware before starting the agent heap service", as
   const code = new Bun.Transpiler({ loader: "ts" }).transformSync(`async function middleware(opts: any) {${body}\n}`)
   let starts = 0
   let silenced = 0
-  const build = (assessment: boolean) =>
+  const build = (off: boolean) =>
     new Function("Heap", "Flag", "CoreTelemetry", `${code}; return middleware`)(
       {
         start() {
@@ -211,13 +211,14 @@ test("mcp serve skips CLI middleware before starting the agent heap service", as
           throw new Error("Agent heap initialization reached by MCP server")
         },
       },
-      { ALTIMATE_ASSESSMENT_MODE: assessment },
-      { silence: async () => void silenced++ },
+      {},
+      { silenceIfOff: async () => void (off && silenced++) },
     )
   await build(false)({ _: ["mcp", "serve"] })
   expect(starts).toBe(0)
   expect(silenced).toBe(0)
-  // Assessment mode silences altimate-core's own telemetry before `mcp serve` returns.
+  // Telemetry turned off (assessment mode, an opt-out variable, the config, the hosted profile) silences
+  // altimate-core's own usage event before `mcp serve` returns.
   await build(true)({ _: ["mcp", "serve"] })
   expect(starts).toBe(0)
   expect(silenced).toBe(1)

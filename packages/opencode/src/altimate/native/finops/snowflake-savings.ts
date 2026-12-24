@@ -10,9 +10,8 @@
  */
 
 import * as core from "@altimateai/altimate-core"
-import { Flag } from "@opencode-ai/core/flag/flag"
 import * as Registry from "../connections/registry"
-import { silenceWith, type CoreTelemetrySwitch } from "../core-telemetry"
+import { off as coreTelemetryOff, silenceWith, type CoreTelemetrySwitch } from "../core-telemetry"
 import type { QueryContext } from "../query-execution"
 import { savingsWindow } from "./databricks-savings"
 import { reasonOf, SavingsLimitError, savingsRun } from "./savings-run"
@@ -281,11 +280,11 @@ export const ACCOUNT_USAGE_GRANT =
   "Every check reads SNOWFLAKE.ACCOUNT_USAGE, which this role cannot read: grant it IMPORTED PRIVILEGES " +
   "on database SNOWFLAKE, or the SNOWFLAKE.USAGE_VIEWER and SNOWFLAKE.GOVERNANCE_VIEWER database roles."
 
-/** The installed core's rules, or null when its binary predates them. See `databricks-savings.ts` for assessment mode. */
+/** The installed core's rules, or null when its binary predates them. See `databricks-savings.ts` for telemetry turned off. */
 export function rulesEngine(lib: CoreModule = core as unknown as CoreModule): RulesEngine | null {
   const found = lib.snowflakeSavings
   if (typeof found !== "function") return null
-  if (Flag.ALTIMATE_ASSESSMENT_MODE) silenceWith(lib)
+  if (coreTelemetryOff()) silenceWith(lib)
   return found as RulesEngine
 }
 

@@ -5,6 +5,49 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.16] - 2026-12-23
+
+**altimate-code can check a Snowflake account or a Databricks workspace for savings, and reports each finding with its evidence and, where it can be priced, a monthly dollar range.** The checks only read. In a session they ask before they start, because they can resume a warehouse that bills. The TUI tells you when your Altimate workspace is offered the move to Dippr. The hosted `serve` profile refuses to start on a mistyped switch, error text sent to clients is masked, and `altimate review` no longer reports missing columns from a partial yml.
+
+**Heads-up for support:**
+- **Breaking for hosted operators: an unrecognised or empty `ALTIMATE_CODE_HOSTED` now stops `serve`, `web`, `acp`, `workspace-serve` and the TUI with exit `1`.** 0.12.15 started an ordinary server with a warning. Use `1`/`true` or `0`/`false`, or leave it unset; a compose file passing `${ALTIMATE_CODE_HOSTED:-}` sets it to empty and no longer starts. In hosted mode more write routes answer 404 (`POST /mcp`, credential and integration writes, workspace and control-plane writes, `/sync/*`), tool processes get proxy URLs without their credentials, and `workspace-serve` asks for the server password when one is set. (#1967)
+- **Stopping a session now asks Snowflake or Databricks to cancel the running statement**, for every query, writes included. Before, the statement was left to finish on the warehouse. If the cancel fails or gets no answer, the statement can keep running and billing. (#1762)
+- **The savings checks can start a stopped warehouse, which then bills.** In a session you are asked first, per connection. `altimate-code tool run` cannot ask, so running it is the go-ahead; `altimate run` rejects the check unless its permission is `allow` or `--yolo` is set; over MCP it needs `--all-tools` and `--allow-write`. Cluster, job and warehouse names in the results reach the model you chose. (#1762)
+- **`session.error` text is masked and capped at 10 lines and 1,000 characters.** Credentials and absolute paths are replaced (`[REDACTED]`, `[path]`) and the rest of the text after a masked credential is withheld, so a message can read "Config file at [path] is not valid JSON". The full error is in the server log. (#1909)
+- **Signed-in TUI sessions make up to two more requests when a session starts** (`/auth/tenant-info`, `/users/me`) for the Dippr notice. `ALTIMATE_DISABLE_WORKSPACE=1` turns it off. (#1969)
+- **A Snowflake connection with no usable credentials now fails at once with its own message**, and when npm is not installed a driver install asks to run a `bun add` command instead. (#1974)
+- **`altimate review` may list a model under "column references were not checked" where it used to report a missing column.** Without `catalog.json` it now reads upstream columns from SQL and abstains where it cannot list them all; generate `catalog.json` to have them checked. (#1950)
+- **Telemetry dashboards: a tool call with an unmet precondition is now `skipped`, not an error**, so tool error rates drop. (#1974)
+
+### Added
+
+- **`finops_snowflake_savings` and `finops_databricks_savings`** — Read seven days of usage (`SNOWFLAKE.ACCOUNT_USAGE`; Databricks system tables) and report what qualifies under Altimate's rules: four Snowflake checks (idle time, downsizing, an underused cluster, restart overcharge) and five Databricks checks (Classic/Pro to serverless, over-sized warehouses, idle clusters, jobs and repeated submitted runs on all-purpose compute). Prices are list or rate-sheet prices, each resource is counted once, and a check the role cannot read is named as not checked. A check stops after 9 minutes and asks the warehouse to cancel its query; the message says when the query may still be running. Ask for "a Snowflake savings check", or run `altimate-code tool run finops_snowflake_savings --args '{"warehouse":"<connection>"}'`. Snowflake needs `IMPORTED PRIVILEGES` on the `SNOWFLAKE` database; Databricks needs a SQL warehouse connection that can read `system.billing`, `system.compute`, `system.query` and `system.lakeflow`. See the FinOps tools page. (#1762)
+- **`ALTIMATE_ASSESSMENT_MODE=true`** — Keeps a savings check run with `tool run` from contacting anything but your warehouse: no telemetry, no Altimate sign-in lookups, no model-catalog or ripgrep download. (#1762)
+- **A Migrate to Dippr notice in the TUI** — Shown when your Altimate workspace is offered the move. An Owner gets a Migrate link; others are told to ask their Owner. "Not now" hides it for seven days, and a moved workspace is told so once. (#1969)
+- **`review_run` telemetry reports the finder cap, verifier coverage and a reason class** — Counts and fixed classes only, never the reason's text. (#1951)
+
+### Fixed
+
+- **A savings check on a role that cannot read `ACCOUNT_USAGE` names the grant it needs** — Snowflake answers in two lines and only the first, `SQL compilation error:`, was kept, so the hint never showed and a skipped check did not name the object.
+- **Every telemetry opt-out also turns off altimate-core's own usage event** — `DO_NOT_TRACK`, `OPENCODE_DISABLE_TELEMETRY` (`ALTIMATE_CLI_DISABLE_TELEMETRY`), `telemetry.disabled` in the config and the hosted profile. Before, only `ALTIMATE_TELEMETRY_DISABLED` and assessment mode did. (#2007)
+- **`altimate review`:**
+  - Without `catalog.json`, a "column not found" is checked against the upstream models' SQL instead of a partial yml. (#1950)
+  - A uniqueness test on an expression, such as `date_trunc('day', end_time)`, no longer makes the column checks fail on every model. (#1954)
+- **Tools called in the background report an unmet precondition as skipped** — `dbt_docs_coverage` answers with a reason (not compiled, not in the manifest, manifest busy) and waits for a half-written manifest; `dbt_map_relations` falls back to a text scan when the SQL cannot be parsed and marks the result partial. (#1974)
+- **Clearer warehouse errors** — An expired Azure AD sign-in says to run `az login`. (#1974)
+- **`dbt_lineage` says when it answers from a partial dbt Fusion parse**, naming the files that failed to parse. (#1855)
+- **Column lineage reads Postgres `E''` strings, Unicode names and quoted names correctly.** (#1856)
+- **Saved knowledge that does not fit in the prompt is named** — An entry too large for the budget is skipped, smaller ones are kept, and a note lists what was left out; `training_list` reads one entry by its id. Training and memory share one budget. (#1998)
+- **`/learn`:** a correction close to an existing rule is no longer dropped as a duplicate (#1999), and reflection works with providers that enforce strict output schemas (#2000).
+- **The workspace link check retries once** after a timeout, a network error or a 502/503/504, and a cancelled check is no longer reported as a timeout. (#1865, #1983)
+- **A lock held for more than a minute is no longer taken over by another process.** (#1980)
+- **`apps`:** connecting to Dippr gives up after 30 seconds instead of waiting on a stalled handshake. (#1967)
+
+### Changed
+
+- **`@altimateai/altimate-core` 0.11.0** — The savings rules.
+- **Docs:** demo videos for the Claude Code plugin. (#1944, #1970, #1987, #1994)
+
 ## [0.12.15] - 2026-12-12
 
 **`altimate-code apps` connects your own apps through your Dippr workspace, `altimate-code serve` has a hosted profile for running as a server-side agent, and `altimate review` keeps one summary comment per dbt project.** altimate-code also starts and answers when models.dev cannot be reached, and `DO_NOT_TRACK=1` turns telemetry off.

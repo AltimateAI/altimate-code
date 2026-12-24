@@ -341,7 +341,7 @@ describe("Dippr notice plugin", () => {
 
 describe("Dippr notice row", () => {
   const theme = () => ({ accent: "#00ff00", text: "#ffffff", textMuted: "#888888" }) as never
-  const notice = () => ({ ...offer, message: offer.message + " Ask your Owner to move this workspace to Dippr." })
+  const notice = () => ({ ...offer, message: offer.message + " Ask your Owner to move it." })
 
   test.each([100, 40])("renders as one row with both actions at width %d", async (width) => {
     const app = await testRender(
