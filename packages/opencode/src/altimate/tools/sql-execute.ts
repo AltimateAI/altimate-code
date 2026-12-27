@@ -159,6 +159,7 @@ export const SqlExecuteTool = Tool.define(
               throw new Error("Provide exactly one of query or query_from.")
             }
             let sourcePrecedence: Precedence.Verdict | undefined
+            let sourceNote = ""
             if (queryFrom) {
               if (!queryFrom.warehouse.trim() || !queryFrom.sql.trim()) {
                 throw new Error("query_from requires non-empty warehouse and sql.")
@@ -206,6 +207,7 @@ export const SqlExecuteTool = Tool.define(
                   throw new Error("query_from generated SQL exceeds the 1 MiB limit.")
                 }
                 sql = generatedRead(value, args.warehouse, "result")
+                if (result.sql_note) sourceNote = `query_from source: ${result.sql_note}`
               } catch (error) {
                 if (!sourcePrecedence.notice) throw error
                 const message = error instanceof Error ? error.message : String(error)
@@ -448,6 +450,8 @@ export const SqlExecuteTool = Tool.define(
                 notes: [
                   fullText ? "" : (precedence.notice ?? ""),
                   limitNote,
+                  sourceNote,
+                  result.sql_note ?? "",
                   lint?.output ?? "",
                   suggestion ?? "",
                 ].filter(Boolean),
