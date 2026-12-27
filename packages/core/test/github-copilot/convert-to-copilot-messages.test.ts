@@ -394,6 +394,19 @@ describe("reasoning (copilot-specific)", () => {
     ])
   })
 
+  test("preserves consecutive text but omits conflicting text signatures", () => {
+    const messages = convertToCopilotMessages([
+      {
+        role: "assistant",
+        content: [
+          { type: "text", text: "first", providerOptions: { copilot: { reasoningOpaque: "a" } } },
+          { type: "text", text: "second", providerOptions: { copilot: { reasoningOpaque: "b" } } },
+        ],
+      },
+    ])
+    expect(messages).toMatchObject([{ content: "firstsecond", reasoning_text: undefined, reasoning_opaque: undefined }])
+  })
+
   test("does not replay an ambiguous reasoning pair from multiple signed blocks", () => {
     const messages = convertToCopilotMessages([
       {
@@ -419,8 +432,15 @@ describe("reasoning (copilot-specific)", () => {
         ],
       },
     ])
-    expect(messages).toMatchObject([{ reasoning_text: "first", reasoning_opaque: "a" }])
-    expect(messages[0]).not.toHaveProperty("tool_calls.0.reasoningOpaque")
+    expect(messages).toEqual([
+      {
+        role: "assistant",
+        content: null,
+        reasoning_text: "first",
+        reasoning_opaque: "a",
+        tool_calls: [{ id: "call", type: "function", function: { name: "read", arguments: "{}" } }],
+      },
+    ])
   })
 
   test("should include reasoning_opaque from providerOptions", () => {

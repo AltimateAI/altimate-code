@@ -336,7 +336,8 @@ export class OpenAICompatibleChatLanguageModel implements LanguageModelV3 {
         arguments: string
       }
       hasFinished: boolean
-      providerMetadata?: SharedV3ProviderMetadata
+      signature?: string
+      fallback?: string
     }> = []
 
     let finishReason: {
@@ -379,15 +380,31 @@ export class OpenAICompatibleChatLanguageModel implements LanguageModelV3 {
     let reasoningIndex = 0
     let textIndex = 0
     let multipleSignatures = false
+    let previousReasoningOpaque: string | undefined
+
+    function signatureMetadata(reasoningOpaque?: string) {
+      return reasoningOpaque ? { copilot: { reasoningOpaque } } : undefined
+    }
+
+    function endText(controller: TransformStreamDefaultController<LanguageModelV3StreamPart>) {
+      if (!isActiveText) return
+      controller.enqueue({
+        type: "text-end",
+        id: `txt-${textIndex++}`,
+        providerMetadata: signatureMetadata(reasoningOpaque),
+      })
+      isActiveText = false
+    }
 
     function endReasoning(controller: TransformStreamDefaultController<LanguageModelV3StreamPart>) {
       if (!isActiveReasoning) return
       controller.enqueue({
         type: "reasoning-end",
         id: `reasoning-${reasoningIndex++}`,
-        providerMetadata: reasoningOpaque ? { copilot: { reasoningOpaque } } : undefined,
+        providerMetadata: signatureMetadata(reasoningOpaque),
       })
       isActiveReasoning = false
+      previousReasoningOpaque = reasoningOpaque
     }
 
     return {
@@ -480,23 +497,25 @@ export class OpenAICompatibleChatLanguageModel implements LanguageModelV3 {
             const delta = choice.delta
 
             const reasoningContent = delta.reasoning_text
-            if (reasoningContent && !isActiveReasoning && reasoningIndex > 0) {
+            if (reasoningContent) endText(controller)
+            if (reasoningContent && !isActiveReasoning && reasoningOpaque === previousReasoningOpaque) {
               reasoningOpaque = undefined
             }
             if (delta.reasoning_opaque) {
               if (reasoningOpaque && reasoningOpaque !== delta.reasoning_opaque) {
                 endReasoning(controller)
+                endText(controller)
                 multipleSignatures = true
               }
               reasoningOpaque = delta.reasoning_opaque
+              if (!delta.tool_calls?.length && !reasoningContent && !delta.content && !isActiveReasoning) {
+                const pending = toolCalls.filter((call) => !call.hasFinished)
+                if (pending.length === 1) pending[0]!.signature ??= reasoningOpaque
+              }
             }
 
             // enqueue reasoning before text deltas (Copilot uses reasoning_text):
             if (reasoningContent) {
-              if (isActiveText) {
-                controller.enqueue({ type: "text-end", id: `txt-${textIndex++}` })
-                isActiveText = false
-              }
               if (!isActiveReasoning) {
                 controller.enqueue({
                   type: "reasoning-start",
@@ -519,7 +538,7 @@ export class OpenAICompatibleChatLanguageModel implements LanguageModelV3 {
                 controller.enqueue({
                   type: "text-start",
                   id: `txt-${textIndex}`,
-                  providerMetadata: reasoningOpaque ? { copilot: { reasoningOpaque } } : undefined,
+                  providerMetadata: signatureMetadata(reasoningOpaque),
                 })
                 isActiveText = true
               }
@@ -565,7 +584,8 @@ export class OpenAICompatibleChatLanguageModel implements LanguageModelV3 {
                       arguments: toolCallDelta.function.arguments ?? "",
                     },
                     hasFinished: false,
-                    providerMetadata: reasoningOpaque ? { copilot: { reasoningOpaque } } : undefined,
+                    signature: delta.reasoning_opaque || undefined,
+                    fallback: reasoningOpaque,
                   }
 
                   const toolCall = toolCalls[index]
@@ -593,7 +613,7 @@ export class OpenAICompatibleChatLanguageModel implements LanguageModelV3 {
                         toolCallId: toolCall.id ?? generateId(),
                         toolName: toolCall.function.name,
                         input: toolCall.function.arguments,
-                        providerMetadata: toolCall.providerMetadata,
+                        providerMetadata: signatureMetadata(toolCall.signature ?? toolCall.fallback),
                       })
                       toolCall.hasFinished = true
                     }
@@ -610,7 +630,7 @@ export class OpenAICompatibleChatLanguageModel implements LanguageModelV3 {
                 }
 
                 if (delta.reasoning_opaque) {
-                  toolCall.providerMetadata ??= { copilot: { reasoningOpaque: delta.reasoning_opaque } }
+                  toolCall.signature ??= delta.reasoning_opaque
                 }
 
                 if (toolCallDelta.function?.arguments != null) {
@@ -640,7 +660,7 @@ export class OpenAICompatibleChatLanguageModel implements LanguageModelV3 {
                     toolCallId: toolCall.id ?? generateId(),
                     toolName: toolCall.function.name,
                     input: toolCall.function.arguments,
-                    providerMetadata: toolCall.providerMetadata,
+                    providerMetadata: signatureMetadata(toolCall.signature ?? toolCall.fallback),
                   })
                   toolCall.hasFinished = true
                 }
@@ -651,9 +671,7 @@ export class OpenAICompatibleChatLanguageModel implements LanguageModelV3 {
           flush(controller) {
             endReasoning(controller)
 
-            if (isActiveText) {
-              controller.enqueue({ type: "text-end", id: `txt-${textIndex}` })
-            }
+            endText(controller)
 
             // go through all tool calls and send the ones that are not finished
             for (const toolCall of toolCalls.filter((toolCall) => !toolCall.hasFinished)) {
@@ -667,7 +685,7 @@ export class OpenAICompatibleChatLanguageModel implements LanguageModelV3 {
                 toolCallId: toolCall.id ?? generateId(),
                 toolName: toolCall.function.name,
                 input: toolCall.function.arguments,
-                providerMetadata: toolCall.providerMetadata,
+                providerMetadata: signatureMetadata(toolCall.signature ?? toolCall.fallback),
               })
             }
 
