@@ -15,6 +15,7 @@ import {
   computeSqlFingerprint,
   isScratchSafeWrite,
   mentionsHardDenyAnywhere,
+  unparsedWriteMessage,
 } from "./sql-classify"
 import { statementsOf } from "./sql-tokenize"
 
@@ -249,10 +250,13 @@ export const SqlExecuteTool = Tool.define(
                 "DROP DATABASE, DROP SCHEMA, TRUNCATE, and executable SQL comments are blocked for safety. This cannot be overridden.",
               )
             }
-            if (budget && queryType !== "read") {
-              throw new Error("Batched queries must be read-only; run a write as its own sql_execute call.")
-            }
             const parseError = "parseError" in classification ? classification.parseError : undefined
+            if (budget && queryType !== "read") {
+              throw new Error(
+                "Batched queries must be read-only; run a write as its own sql_execute call." +
+                  (parseError ? ` ${unparsedWriteMessage(parseError)}` : ""),
+              )
+            }
             if (!mongo && queryType === "read") {
               // classifyAndCheck verifies complete lexical/parser agreement and every
               // statement's read status, including metadata. Unlike check/materialize,
@@ -284,6 +288,11 @@ export const SqlExecuteTool = Tool.define(
                   hardDenyChecked: true,
                   ...(parseError && { parseError }),
                 },
+              }).catch((error: unknown) => {
+                // A rule's refusal names only the rules; the caller can act on the syntax error. The user's
+                // own rejection keeps its type, which stops the session.
+                if (!parseError || !isRuleDenial(error)) throw error
+                throw new Error(`${unparsedWriteMessage(parseError)}\n${error.message}`, { cause: error })
               })
             }
             // altimate_change end
@@ -674,6 +683,14 @@ function resolveStepRefs(
     const type = Registry.canonicalType(warehouse ? Registry.getConfig(warehouse)?.type : undefined) ?? ""
     return values.length ? values.map((value) => sqlLiteral(value, type)).join(", ") : "NULL"
   })
+}
+
+/** A configured rule refused the call: the session's rules, or a CLI/MCP call without --allow-write. */
+function isRuleDenial(error: unknown): error is Error {
+  return (
+    error instanceof Error &&
+    ((error as { _tag?: unknown })._tag === "PermissionDeniedError" || error.message.startsWith("Permission denied:"))
+  )
 }
 
 /** Where a call without `warehouse` can run, and so the dialects its SQL is read in: the registry's

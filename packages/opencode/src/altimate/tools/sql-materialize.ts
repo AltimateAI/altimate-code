@@ -6,7 +6,7 @@ import { isResultByteLimitError, rowBytes } from "@altimateai/drivers/result-byt
 import { Tool } from "../../tool/tool"
 import * as Registry from "../native/connections/registry"
 import { SCRATCH_NAME, withScratchConnection, isScratch } from "../native/connections/scratch"
-import { classifyAndCheck, classifyMongoCommand } from "./sql-classify"
+import { classifyAndCheck, classifyMongoCommand, unparsedWriteMessage } from "./sql-classify"
 import { readSql } from "./sql-check"
 import { lintSqlResult } from "./sql-result-lint"
 import * as Precedence from "../workspace/precedence"
@@ -211,14 +211,15 @@ function assertReadOnlySource(warehouse: string, sql: string): { mongo: boolean;
     }
     return { mongo: true, sql: JSON.stringify(cmd) }
   }
-  const { queryType, blocked } = classifyAndCheck(sql, Registry.canonicalType(type) ?? undefined)
+  const { queryType, blocked, parseError } = classifyAndCheck(sql, Registry.canonicalType(type) ?? undefined)
   try {
     if (blocked || queryType !== "read") throw new Error("Not a read")
     return { mongo: false, sql: readSql(sql, Registry.canonicalType(type) ?? undefined) }
   } catch {
     throw new MaterializeError(
       "sql_materialize only reads from the source warehouse: use a single read-only SELECT (or WITH ... SELECT), " +
-        "without modifying CTEs, SELECT INTO or side-effect functions. Its only write target is the scratch database.",
+        "without modifying CTEs, SELECT INTO or side-effect functions. Its only write target is the scratch database." +
+        (parseError ? ` ${unparsedWriteMessage(parseError)}` : ""),
     )
   }
 }

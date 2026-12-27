@@ -549,6 +549,15 @@ export function classifyAndCheck(sql: string, dialect?: string): {
   return result
 }
 
+/** Why SQL that could not be parsed was handled as a write, for the caller who has to fix it. The parser's
+ * excerpt of the SQL is left out: this text reaches error telemetry, and the caller has the statement. */
+export function unparsedWriteMessage(parseError: string): string {
+  return (
+    `The SQL could not be parsed, so it was treated as a write (${parseError.replace(/ near \[[\s\S]*$/, "")}). ` +
+    "If it is meant to be a read, correct or simplify the syntax there and run it again."
+  )
+}
+
 /** Whether DROP DATABASE/SCHEMA/CATALOG/NAMESPACE or TRUNCATE appears anywhere in the text, read word by word
  * with quotes and comments ignored and escapes decoded (for text another layer renders, such as dbt's
  * Jinja). */
