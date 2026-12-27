@@ -36,6 +36,7 @@ import * as Registry from "../native/connections/registry"
 import { isScratch } from "../native/connections/scratch"
 // altimate_change end
 // altimate_change start — workspace precedence
+import { PermissionNext } from "../../permission/next"
 import * as Precedence from "../workspace/precedence"
 // altimate_change end
 // altimate_change start — never render a warehouse failure as an empty result
@@ -693,7 +694,9 @@ function resolveStepRefs(
 function isRuleDenial(error: unknown): error is Error {
   return (
     error instanceof Error &&
-    ((error as { _tag?: unknown })._tag === "PermissionDeniedError" || error.message.startsWith("Permission denied:"))
+    (error instanceof PermissionNext.DeniedError ||
+      (error as { _tag?: unknown })._tag === "PermissionDeniedError" ||
+      error.message.startsWith("Permission denied:"))
   )
 }
 

@@ -17,6 +17,7 @@ import * as SqlResultLint from "@/altimate/tools/sql-result-lint"
 import { PostConnectSuggestions } from "@/altimate/tools/post-connect-suggestions"
 import * as Precedence from "@/altimate/workspace/precedence"
 import { denied } from "@/altimate/tool-cli/permissions"
+import { PermissionNext } from "../../../src/permission/next"
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { initTool } from "../tool-fixture"
 import { testEffect } from "../../lib/effect"
@@ -112,6 +113,7 @@ describe("sql_execute parser read boundary", () => {
     const tool = await initTool(SqlExecuteTool)
     const denials = [
       new PermissionV1.DeniedError({ ruleset: [{ permission: "sql_execute_write", pattern: "*", action: "deny" }] }),
+      new PermissionNext.DeniedError([{ permission: "sql_execute_write", pattern: "*", action: "deny" }]),
       denied("sql_execute_write"),
     ]
     for (const denial of denials) {
