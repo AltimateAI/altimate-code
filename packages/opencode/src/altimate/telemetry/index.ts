@@ -477,7 +477,7 @@ export namespace Telemetry {
         session_id: string
         from_version: string
         to_version: string
-        method: "npm" | "bun" | "brew" | "other"
+        method: "npm" | "pnpm" | "bun" | "brew" | "curl" | "powershell" | "other"
         status: "success" | "error"
         error?: string
       }

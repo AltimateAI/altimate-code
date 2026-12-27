@@ -33,6 +33,7 @@ import { describe, test, expect, afterEach, spyOn } from "bun:test"
 import { readFileSync } from "node:fs"
 import { join } from "node:path"
 import { Effect, Layer, Stream } from "effect"
+import { PlatformError, systemError } from "effect/PlatformError"
 import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/unstable/http"
 import { ChildProcess, ChildProcessSpawner } from "effect/unstable/process"
 import { AppProcess } from "@opencode-ai/core/process"
@@ -62,7 +63,7 @@ function setPlatform(value: string) {
 
 type HttpHandler = (request: HttpClientRequest.HttpClientRequest) => Response | Effect.Effect<Response, unknown>
 
-type SpawnResult = string | { code: number; stdout?: string; stderr?: string }
+type SpawnResult = string | PlatformError | { code: number; stdout?: string; stderr?: string }
 type SpawnCall = { cmd: string; args: readonly string[]; env?: Record<string, string>; stdin?: unknown }
 
 function mockHttpClient(handler: HttpHandler) {
@@ -84,6 +85,7 @@ function mockSpawner(handler: (call: SpawnCall) => SpawnResult = () => "") {
       stdin: std?.options.stdin,
     }
     const result = handler(call)
+    if (result instanceof PlatformError) return Effect.fail(result)
     const output = typeof result === "string" ? { code: 0, stdout: result, stderr: "" } : result
     return Effect.succeed(
       ChildProcessSpawner.makeHandle({
@@ -106,6 +108,7 @@ function mockSpawner(handler: (call: SpawnCall) => SpawnResult = () => "") {
 
 function upgradeWith(input: {
   platform: string
+  method?: "curl" | "pnpm"
   target?: string
   http?: HttpHandler
   spawn?: (call: SpawnCall) => SpawnResult
@@ -116,7 +119,9 @@ function upgradeWith(input: {
     Layer.provide(mockHttpClient(input.http ?? (() => new Response("", { status: 200, statusText: "OK" })))),
     Layer.provide(appProcess),
   )
-  return Effect.runPromise(Installation.use.upgrade("curl", input.target ?? "1.2.3").pipe(Effect.provide(layer)))
+  return Effect.runPromise(
+    Installation.use.upgrade(input.method ?? "curl", input.target ?? "1.2.3").pipe(Effect.provide(layer)),
+  )
 }
 
 // ===========================================================================
@@ -184,6 +189,9 @@ describe("upgrade('curl', target) — platform dispatch", () => {
           return { code: 0, stdout: "done", stderr: "" }
         },
       })
+      expect(trackSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ type: "upgrade_attempted", method: "curl", status: "success" }),
+      )
     } finally {
       trackSpy.mockRestore()
     }
@@ -318,6 +326,46 @@ describe("upgradePowershell result shape is consumed by upgrade()", () => {
     expect(trackedStatus).toBe("success")
   })
 
+  test.each([
+    ["win32", "curl", "powershell", "spawn", "spawn"],
+    ["linux", "pnpm", "pnpm", "exitCode", "process"],
+  ] as const)(
+    "%s %s reports a bounded %s process failure without an exit status",
+    async (platform, method, installer, operation, category) => {
+      const tracked: unknown[] = []
+      const trackSpy = spyOn(Telemetry, "track").mockImplementation((event) => {
+        tracked.push(event)
+      })
+      try {
+        await expect(
+          upgradeWith({
+            platform,
+            method,
+            spawn: ({ cmd, args }) =>
+              cmd === installer && (cmd !== "pnpm" || args[0] === "install")
+                ? systemError({
+                    _tag: "NotFound",
+                    module: "ChildProcess",
+                    method: operation,
+                    pathOrDescriptor: "/private/example",
+                  })
+                : "",
+          }),
+        ).rejects.toBeInstanceOf(Installation.UpgradeFailedError)
+      } finally {
+        trackSpy.mockRestore()
+      }
+      expect(tracked).toHaveLength(1)
+      expect(tracked[0]).toMatchObject({
+        type: "upgrade_attempted",
+        method: installer,
+        status: "error",
+        error: category,
+      })
+      expect(JSON.stringify(tracked)).not.toContain("/private/example")
+    },
+  )
+
   test("failure: code:1 with stderr Buffer → UpgradeFailedError(stderr) + telemetry status 'error'", async () => {
     const tracked: any[] = []
     const trackSpy = spyOn(Telemetry, "track").mockImplementation((e: any) => tracked.push(e))
@@ -360,6 +408,7 @@ describe("upgradePowershell result shape is consumed by upgrade()", () => {
     // every failure, so causes could not be told apart on a dashboard. Redaction is
     // unchanged — the installer's stderr still never reaches the event.
     expect(tracked[0].error).toBe("unknown: exit 1")
+    expect(tracked[0].method).toBe("powershell")
     expect(tracked[0].error).not.toContain("powershell not found")
     // altimate_change end
   })
