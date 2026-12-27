@@ -298,11 +298,18 @@ async function installSecretForRegistration(expectedLogoutNonce: string | undefi
   return installSecret
 }
 
+function registrationSignal(signal?: AbortSignal) {
+  const deadline = AbortSignal.timeout(REGISTER_TIMEOUT_MS)
+  return signal ? AbortSignal.any([signal, deadline]) : deadline
+}
+
 async function registerOnce(
   configuredGateway: string,
   expectedLogoutNonce: string | undefined,
-  signal?: AbortSignal,
+  caller?: AbortSignal,
+  budget?: AbortSignal,
 ): Promise<Credentials> {
+  const signal = budget ?? caller
   signal?.throwIfAborted()
   const installSecret = await installSecretForRegistration(expectedLogoutNonce)
   signal?.throwIfAborted()
@@ -316,14 +323,12 @@ async function registerOnce(
         cli_version: sanitizeCliVersion(Installation.VERSION),
       }),
       redirect: "error",
-      signal: signal
-        ? AbortSignal.any([signal, AbortSignal.timeout(REGISTER_TIMEOUT_MS)])
-        : AbortSignal.timeout(REGISTER_TIMEOUT_MS),
+      signal: budget ?? registrationSignal(caller),
     })
   } catch (error) {
     // altimate_change start — first-run health: a caller abort is a cancellation, not a gateway
     // failure; keep the registration timeout classified as network.
-    if (signal?.aborted) {
+    if (caller?.aborted) {
       throw new RegistrationError("Altimate Base registration was cancelled.", "cancelled")
     }
     // altimate_change end
@@ -342,6 +347,7 @@ async function registerOnce(
   const body = (await response.json().catch(() => undefined)) as
     | { api_key?: unknown; base_url?: unknown; expires_at?: unknown; model?: unknown }
     | undefined
+  budget?.throwIfAborted()
   const apiKey = typeof body?.api_key === "string" ? body.api_key.trim() : ""
   const baseURL = typeof body?.base_url === "string" ? FreeTierUrl.normalizeGatewayUrl(body.base_url) : undefined
   const expiresAtPresent = body?.expires_at !== undefined
@@ -414,6 +420,7 @@ export async function register(
   const pending = explicitInflight.get(dedupeKey)
   if (pending) return pending
 
+  const signal = registrationSignal(input.signal)
   const started = (async () => {
     let expectedLogoutNonce: string | undefined
     try {
@@ -423,7 +430,7 @@ export async function register(
       // The repair path below owns malformed records.
     }
 
-    return Flock.withLock(LOCK_KEY, async () => {
+    const registerLocked = async () => {
       let fresh: Credentials | undefined
       try {
         const stored = await FreeTierStore.read()
@@ -448,7 +455,12 @@ export async function register(
       if (fresh && (fresh.rejected || credentialWasRejected(fresh))) {
         log.info("rotating a rejected Altimate Base credential")
       }
-      return registerOnce(configuredGateway, expectedLogoutNonce, input.signal)
+      return registerOnce(configuredGateway, expectedLogoutNonce, input.signal, signal)
+    }
+    return Flock.withLock(LOCK_KEY, registerLocked, { signal }).catch((error) => {
+      if (signal.aborted && error === signal.reason && !input.signal?.aborted)
+        throw new RegistrationError("Could not reach the Altimate Base gateway. Check your connection.", "network")
+      throw error
     })
   })().finally(() => {
     if (explicitInflight.get(dedupeKey) === started) explicitInflight.delete(dedupeKey)

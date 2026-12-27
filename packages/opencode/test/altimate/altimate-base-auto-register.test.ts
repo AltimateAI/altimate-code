@@ -60,6 +60,50 @@ afterEach(() => {
 })
 
 describe("FreeTier.autoRegister", () => {
+  test("server registration spends its deadline waiting for auto registration and can retry", async () => {
+    const entered = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const offline = async (_input: RequestInfo | URL, _init?: RequestInit): Promise<Response> => {
+      entered.resolve()
+      await release.promise
+      throw new Error("offline")
+    }
+    const slow = spyOn(globalThis, "fetch").mockImplementationOnce(offline as typeof fetch)
+    const auto = FreeTier.autoRegister()
+    await entered.promise
+    const deadline = new AbortController()
+    const timer = spyOn(AbortSignal, "timeout").mockReturnValueOnce(deadline.signal)
+    const server = FreeTier.register({ origin: "server" })
+    try {
+      expect(timer).toHaveBeenCalledWith(15_000)
+      deadline.abort(new DOMException("Timed out", "TimeoutError"))
+      await expect(server).rejects.toMatchObject({ kind: "network" })
+      expect(slow).toHaveBeenCalledTimes(1)
+    } finally {
+      timer.mockRestore()
+      release.resolve()
+      await Promise.allSettled([auto, server])
+    }
+    expect(gateway.registerCalls).toHaveLength(0)
+    gateway.registerNext({ kind: "ok" })
+    await FreeTier.register({ origin: "server" })
+    expect(gateway.registerCalls).toHaveLength(1)
+  })
+
+  test("starting the server POST does not restart the registration deadline", async () => {
+    const deadline = new AbortController()
+    const post = spyOn(globalThis, "fetch")
+    const timer = spyOn(AbortSignal, "timeout").mockReturnValueOnce(deadline.signal)
+    try {
+      const server = FreeTier.register({ origin: "server" })
+      expect(timer).toHaveBeenCalledTimes(1)
+      await server
+      expect(post.mock.calls[0]?.[1]?.signal).toBe(deadline.signal)
+    } finally {
+      timer.mockRestore()
+    }
+  })
+
   test("registers without a consent token and persists credentials", async () => {
     gateway.registerNext({ kind: "ok" })
     const result = await FreeTier.autoRegister()
