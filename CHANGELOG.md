@@ -5,6 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.17] - 2026-12-27
+
+**DuckDB reads fail less often for reasons unrelated to the query.** A keyword used as a column alias without `AS` is corrected and run again, SQL that cannot be parsed is refused with the reason, and an error that merely mentions the word "locked" is no longer reported as a locked database.
+
+**Heads-up for support:**
+- **A result may say that `AS` was added.** This happens only on a DuckDB connection, after DuckDB refused to parse the statement. `sql_check`, `sql_explain` and queries that run through dbt do not retry. (#2010)
+- **SQL that cannot be parsed is still treated as a write.** The refusal now says so and gives the position. More valid DuckDB and PostgreSQL reads parse than before, so they stop asking for write approval. (#2010)
+- **In a run with `--time-budget`, a DuckDB or SQLite query stopped by the budget now says the budget is used up.** Raising the query timeout does not help there. (#2010)
+
+### Fixed
+
+- **Keyword aliases on DuckDB** — `SELECT count(*) matched FROM t` now runs in `sql_execute` and `sql_materialize`, and the result says what was added. SQL that DuckDB accepts is never changed. (#2010)
+- **Refused SQL says where parsing stopped** — The message gives the line, column and kind of token, and never repeats your SQL. (#2010)
+- **False "locked by another process" errors on DuckDB** — A missing column or table named `locked`, or a value containing the word, was reported as a lock held by another process. DuckDB's own error is shown instead. (#2010)
+- **DuckDB and SQLite timeouts in time-budgeted runs** — Time spent waiting behind another query on the same connection no longer counts against a query's own timeout, and very long budgets no longer cancel queries at once. (#2010)
+- **`SHOW`, `DESCRIBE`, `SUMMARIZE` and `FROM t` on DuckDB** — These no longer mark a connection as holding session state, so reads queued behind a timed-out query still run. (#2010)
+
+### Changed
+
+- **`@altimateai/altimate-core` 0.12.0** — Adds the alias repair, and parses `both`, `leading`, `trailing` and `using` as aliases after `AS`, and DuckDB's `x IN (FROM t)`. (#2010)
+
 ## [0.12.16] - 2026-12-23
 
 **altimate-code can check a Snowflake account or a Databricks workspace for savings, and reports each finding with its evidence and, where it can be priced, a monthly dollar range.** The checks only read. In a session they ask before they start, because they can resume a warehouse that bills. The TUI tells you when your Altimate workspace is offered the move to Dippr. The hosted `serve` profile refuses to start on a mistyped switch, error text sent to clients is masked, and `altimate review` no longer reports missing columns from a partial yml.
