@@ -1,3 +1,4 @@
+import { PermissionNext } from "../../../src/permission/next"
 import { afterEach, describe, expect, spyOn, test } from "bun:test"
 import { classifyAndCheck, isSingleQuery, isScratchSafeWrite } from "../../../src/altimate/tools/sql-classify"
 import { readSql } from "../../../src/altimate/tools/sql-check"
@@ -238,7 +239,7 @@ test("on the dbt route, Jinja in a comment or literal is a write, and a hard-den
   Registry.setConfigs({ fallback: { type: "postgres" } })
   const dbt = spyOn(DbtAdapterType, "dbtProjectAdapterType").mockResolvedValue({ project: true, type: "postgres", targetTypes: ["postgres"] })
   const dispatch = spyOn(Dispatcher, "call").mockResolvedValue({ columns: ["x"], rows: [[1]], row_count: 1, truncated: false } as never)
-  const run = async (query: string) => {
+  const run = async (query: string, denial = new Error("write permission denied")) => {
     const asked: string[] = []
     const tool = await initTool(SqlExecuteTool)
     const result = tool.execute(
@@ -253,7 +254,7 @@ test("on the dbt route, Jinja in a comment or literal is a write, and a hard-den
         metadata: () => {},
         ask: async (request: { permission: string }) => {
           asked.push(request.permission)
-          throw new Error("write permission denied")
+          throw denial
         },
       },
     )
@@ -268,6 +269,10 @@ test("on the dbt route, Jinja in a comment or literal is a write, and a hard-den
     // A Jinja comment removes text, which can expose a statement the SQL lexing reads as a literal.
     const hidden = await run("SELECT 'x' /* {# */ || ' #} */) AS q ; DROP SCHEMA s CASCADE ; SELECT 1 -- '")
     await expect(hidden.result).rejects.toThrow("blocked for safety")
+    // Jinja is what makes it a write, so a refusal does not send the caller to fix the syntax.
+    const refusal = new PermissionNext.DeniedError([{ permission: "sql_execute_write", pattern: "*", action: "deny" }])
+    const templated = await run("SELECT * FROM {{ ref('orders') }}", refusal)
+    await expect(templated.result).rejects.toBe(refusal)
     // A Mongo default's command goes to dbt first as well.
     Registry.setConfigs({ fallback: { type: "mongodb" } })
     const mongo = await run(`{"command":"find","collection":"c","filter":{"x":"{% do run_query('DELETE FROM t') %}"}}`)

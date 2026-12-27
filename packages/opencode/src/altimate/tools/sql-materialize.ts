@@ -6,11 +6,12 @@ import { isResultByteLimitError, rowBytes } from "@altimateai/drivers/result-byt
 import { Tool } from "../../tool/tool"
 import * as Registry from "../native/connections/registry"
 import { SCRATCH_NAME, withScratchConnection, isScratch } from "../native/connections/scratch"
-import { classifyAndCheck, classifyMongoCommand } from "./sql-classify"
+import { classifyAndCheck, classifyMongoCommand, unparsedWriteMessage } from "./sql-classify"
 import { readSql } from "./sql-check"
 import { lintSqlResult } from "./sql-result-lint"
 import * as Precedence from "../workspace/precedence"
 import { executeQuery, type QueryContext } from "../native/query-execution"
+import { executeWithAliasRepair } from "../native/alias-repair"
 import { firstTime } from "./session-hints"
 
 /** Default and hard ceilings, see the tool description. */
@@ -178,6 +179,8 @@ export interface MaterializeResult {
   columns: { name: string; type: string }[]
   materialized: boolean
   warnings?: string[]
+  /** How the source query that ran differs from the one submitted. */
+  sql_note?: string
 }
 
 /** Refuse anything but a read on the source; returns the mongo flag. */
@@ -211,14 +214,15 @@ function assertReadOnlySource(warehouse: string, sql: string): { mongo: boolean;
     }
     return { mongo: true, sql: JSON.stringify(cmd) }
   }
-  const { queryType, blocked } = classifyAndCheck(sql, Registry.canonicalType(type) ?? undefined)
+  const { queryType, blocked, parseError } = classifyAndCheck(sql, Registry.canonicalType(type) ?? undefined)
   try {
     if (blocked || queryType !== "read") throw new Error("Not a read")
     return { mongo: false, sql: readSql(sql, Registry.canonicalType(type) ?? undefined) }
   } catch {
     throw new MaterializeError(
       "sql_materialize only reads from the source warehouse: use a single read-only SELECT (or WITH ... SELECT), " +
-        "without modifying CTEs, SELECT INTO or side-effect functions. Its only write target is the scratch database.",
+        "without modifying CTEs, SELECT INTO or side-effect functions. Its only write target is the scratch database." +
+        (parseError ? ` ${unparsedWriteMessage(parseError)}` : ""),
     )
   }
 }
@@ -245,7 +249,9 @@ async function executeSource(source: Connector, input: MaterializeInput, sql: st
     maxResultBytes: maxBytes,
     ...(type === "postgres" || context?.forceReadOnly ? { readOnly: true } : {}),
   }
-  return executeQuery(config, options, context, (bounded) => source.execute(sql, limit, undefined, bounded))
+  return executeQuery(config, options, context, (bounded) =>
+    executeWithAliasRepair(type, sql, (text) => source.execute(text, limit, undefined, bounded)),
+  )
 }
 
 export function materialize(input: MaterializeInput, context?: QueryContext): Promise<MaterializeResult> {
@@ -316,7 +322,7 @@ async function materializeWithinDeadline(input: MaterializeInput, context: Query
       }
     }
 
-    return { result, names, types: inferTypes(names.length, result.rows) }
+    return { result, names, types: inferTypes(names.length, result.rows), sqlNote: result.sql_note }
   }
 
   // Remote sources are read and buffered before taking the destination's transaction lock. A scratch
@@ -349,7 +355,7 @@ function inferTypes(width: number, rows: unknown[][]): ScratchType[] {
   return types
 }
 
-type Prepared = { result: { rows: unknown[][] }; names: string[]; types: ScratchType[] }
+type Prepared = { result: { rows: unknown[][] }; names: string[]; types: ScratchType[]; sqlNote?: string }
 
 /**
  * Store rows already in memory (a query result) as a new scratch table, typed the same way as
@@ -379,7 +385,8 @@ async function writeRows(
   {
     const warnings: string[] = []
     return withScratchConnection(async (scratch, directory) => {
-      const { result, names, types } = await load(scratch)
+      const { result, names, types, sqlNote } = await load(scratch)
+      const note = sqlNote ? { sql_note: sqlNote } : {}
       const run = (sql: string) => executeQuery(
         Registry.getConfig(SCRATCH_NAME),
         { noLimit: true, queryTimeoutMs: target.query_timeout_ms },
@@ -407,7 +414,7 @@ async function writeRows(
         } else if (mode === "append" && exists) {
           total = Number((await scratchRows(`SELECT count(*) FROM ${q}`))[0]?.[0] ?? 0)
         }
-        return { table, mode, rows: 0, total_rows: total, columns: [], materialized: false, warnings }
+        return { table, mode, rows: 0, total_rows: total, columns: [], materialized: false, warnings, ...note }
       }
 
       let insertNames = names
@@ -476,6 +483,7 @@ async function writeRows(
         columns: finalColumns,
         materialized: true,
         warnings,
+        ...note,
       }
     })
   }
@@ -543,7 +551,7 @@ export const SqlMaterializeTool = Tool.define("sql_materialize", {
     try {
       const r = await materialize(args, { signal: ctx.abort, sessionID: ctx.sessionID, ...(ctx.extra?.forceReadOnly === true ? { forceReadOnly: true } : {}) })
       const lint = await lintSqlResult(args.sql, args.source_warehouse, ctx.sessionID)
-      const checks = lint ? "\n\n" + lint.output : ""
+      const checks = (r.sql_note ? "\n\n" + r.sql_note : "") + (lint ? "\n\n" + lint.output : "")
       const lintMetadata = lint ? { lint_rules: lint.rules } : {}
       const label = `${SCRATCH_NAME}.${r.table}`
       const warning = r.warnings?.length ? `Warning: ${r.warnings.join("\n")}\n` : ""

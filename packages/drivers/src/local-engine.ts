@@ -84,7 +84,7 @@ interface Session {
 function isStatelessRead(sql: unknown): boolean {
   if (typeof sql !== "string") return false
   const statement = sql.trim().replace(/;$/, "")
-  return /^(SELECT|WITH|VALUES)\b/i.test(statement) &&
+  return /^(SELECT|WITH|VALUES|FROM|DESCRIBE|DESC|SHOW|SUMMARIZE)\b/i.test(statement) &&
     !statement.includes(";") &&
     !/\b(INSERT|UPDATE|DELETE|MERGE|CREATE|DROP|ALTER|COPY|CALL|EXECUTE|BEGIN|START|COMMIT|ROLLBACK|SAVEPOINT|RELEASE|SET|RESET|USE|ATTACH|DETACH|PRAGMA|INSTALL|LOAD|SETSEED|NEXTVAL|LOAD_EXTENSION)\b/i.test(statement)
 }

@@ -15,6 +15,7 @@ import {
   computeSqlFingerprint,
   isScratchSafeWrite,
   mentionsHardDenyAnywhere,
+  unparsedWriteMessage,
 } from "./sql-classify"
 import { statementsOf } from "./sql-tokenize"
 
@@ -35,6 +36,7 @@ import * as Registry from "../native/connections/registry"
 import { isScratch } from "../native/connections/scratch"
 // altimate_change end
 // altimate_change start — workspace precedence
+import { PermissionNext } from "../../permission/next"
 import * as Precedence from "../workspace/precedence"
 // altimate_change end
 // altimate_change start — never render a warehouse failure as an empty result
@@ -158,6 +160,7 @@ export const SqlExecuteTool = Tool.define(
               throw new Error("Provide exactly one of query or query_from.")
             }
             let sourcePrecedence: Precedence.Verdict | undefined
+            let sourceNote = ""
             if (queryFrom) {
               if (!queryFrom.warehouse.trim() || !queryFrom.sql.trim()) {
                 throw new Error("query_from requires non-empty warehouse and sql.")
@@ -205,6 +208,7 @@ export const SqlExecuteTool = Tool.define(
                   throw new Error("query_from generated SQL exceeds the 1 MiB limit.")
                 }
                 sql = generatedRead(value, args.warehouse, "result")
+                if (result.sql_note) sourceNote = `query_from source: ${result.sql_note}`
               } catch (error) {
                 if (!sourcePrecedence.notice) throw error
                 const message = error instanceof Error ? error.message : String(error)
@@ -249,10 +253,15 @@ export const SqlExecuteTool = Tool.define(
                 "DROP DATABASE, DROP SCHEMA, TRUNCATE, and executable SQL comments are blocked for safety. This cannot be overridden.",
               )
             }
-            if (budget && queryType !== "read") {
-              throw new Error("Batched queries must be read-only; run a write as its own sql_execute call.")
-            }
             const parseError = "parseError" in classification ? classification.parseError : undefined
+            // Jinja is a write whatever its syntax, so a parse explanation would mislead.
+            const unparsed = jinja ? undefined : parseError
+            if (budget && queryType !== "read") {
+              throw new Error(
+                "Batched queries must be read-only; run a write as its own sql_execute call." +
+                  (unparsed ? ` ${unparsedWriteMessage(unparsed)}` : ""),
+              )
+            }
             if (!mongo && queryType === "read") {
               // classifyAndCheck verifies complete lexical/parser agreement and every
               // statement's read status, including metadata. Unlike check/materialize,
@@ -284,6 +293,11 @@ export const SqlExecuteTool = Tool.define(
                   hardDenyChecked: true,
                   ...(parseError && { parseError }),
                 },
+              }).catch((error: unknown) => {
+                // A rule's refusal names only the rules; the caller can act on the syntax error. The user's
+                // own rejection keeps its type, which stops the session.
+                if (!unparsed || !isRuleDenial(error)) throw error
+                throw new Error(`${unparsedWriteMessage(unparsed)}\n${error.message}`, { cause: error })
               })
             }
             // altimate_change end
@@ -439,6 +453,8 @@ export const SqlExecuteTool = Tool.define(
                 notes: [
                   fullText ? "" : (precedence.notice ?? ""),
                   limitNote,
+                  sourceNote,
+                  result.sql_note ?? "",
                   lint?.output ?? "",
                   suggestion ?? "",
                 ].filter(Boolean),
@@ -674,6 +690,16 @@ function resolveStepRefs(
     const type = Registry.canonicalType(warehouse ? Registry.getConfig(warehouse)?.type : undefined) ?? ""
     return values.length ? values.map((value) => sqlLiteral(value, type)).join(", ") : "NULL"
   })
+}
+
+/** A configured rule refused the call: the session's rules, or a CLI/MCP call without --allow-write. */
+function isRuleDenial(error: unknown): error is Error {
+  return (
+    error instanceof Error &&
+    (error instanceof PermissionNext.DeniedError ||
+      (error as { _tag?: unknown })._tag === "PermissionDeniedError" ||
+      error.message.startsWith("Permission denied:"))
+  )
 }
 
 /** Where a call without `warehouse` can run, and so the dialects its SQL is read in: the registry's

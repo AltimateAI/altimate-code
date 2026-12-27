@@ -12,9 +12,13 @@ import * as Registry from "@/altimate/native/connections/registry"
 import { registerAll } from "@/altimate/native/connections/register"
 import type { Connector, ExecuteOptions } from "@altimateai/drivers/types"
 import { SqlExecuteTool } from "@/altimate/tools/sql-execute"
+import { unparsedWriteMessage } from "@/altimate/tools/sql-classify"
 import * as SqlResultLint from "@/altimate/tools/sql-result-lint"
 import { PostConnectSuggestions } from "@/altimate/tools/post-connect-suggestions"
 import * as Precedence from "@/altimate/workspace/precedence"
+import { denied } from "@/altimate/tool-cli/permissions"
+import { PermissionNext } from "../../../src/permission/next"
+import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { initTool } from "../tool-fixture"
 import { testEffect } from "../../lib/effect"
 import { TestConfig } from "../../fixture/config"
@@ -103,6 +107,75 @@ describe("sql_execute parser read boundary", () => {
     } finally {
       ask.mockRestore()
     }
+  })
+
+  test("a rule that refuses unparseable SQL also says where the SQL stopped parsing", async () => {
+    const tool = await initTool(SqlExecuteTool)
+    const denials = [
+      new PermissionV1.DeniedError({ ruleset: [{ permission: "sql_execute_write", pattern: "*", action: "deny" }] }),
+      new PermissionNext.DeniedError([{ permission: "sql_execute_write", pattern: "*", action: "deny" }]),
+      denied("sql_execute_write"),
+    ]
+    for (const denial of denials) {
+      const ask = spyOn(ctx, "ask").mockImplementation(() => Effect.die(denial))
+      try {
+        const error = await tool.execute({ query: "SELECT (" }, ctx).catch((error) => error)
+        expect(error.message).toContain("could not be parsed, so it was treated as a write")
+        expect(error.message).toContain("line 1, column 9")
+        expect(error.message).toContain(denial.message)
+        // SQL that parses as a write gets the rule alone.
+        const write = await tool.execute({ query: "DELETE FROM items" }, ctx).catch((error) => error)
+        expect(write.message).toBe(denial.message)
+        expect(dispatch).not.toHaveBeenCalled()
+      } finally {
+        ask.mockRestore()
+      }
+    }
+  })
+
+  test("a user's rejection of unparseable SQL keeps its type", async () => {
+    const tool = await initTool(SqlExecuteTool)
+    const rejection = new PermissionV1.RejectedError()
+    const ask = spyOn(ctx, "ask").mockImplementation(() => Effect.die(rejection))
+    try {
+      expect(await tool.execute({ query: "SELECT (" }, ctx).catch((error) => error)).toBe(rejection)
+    } finally {
+      ask.mockRestore()
+    }
+  })
+
+  test("the parse error in a refusal carries none of the SQL", async () => {
+    const tool = await initTool(SqlExecuteTool)
+    const denial = denied("sql_execute_write")
+    const ask = spyOn(ctx, "ask").mockImplementation(() => Effect.die(denial))
+    try {
+      for (const [query, reason] of [
+        ["SELECT a FROM t WHERE x IN (1 'it''s Jane Doe''s record')", "line 1, column 57: Expected RParen, got String)"],
+        ["SELECT a FROM t WHERE x IN (1 'Jane near [Doe')", "Expected RParen, got String)"],
+        ["SELECT Jane WHERE THEN Doe", "line 1, column"],
+        ["SELECT 'Jane Doe", "(SQL contains unterminated or unsupported quoted text or comments)"],
+      ]) {
+        const error = await tool.execute({ query }, ctx).catch((error) => error)
+        expect(error.message).toContain(reason)
+        expect(error.message).not.toMatch(/Jane|Doe/)
+      }
+    } finally {
+      ask.mockRestore()
+    }
+    // A message in a form the parser does not use today is dropped rather than repeated.
+    for (const other of [
+      "Parse error at line 1, column 3: Invalid number: Jane",
+      "Parse error at line 1, column 3: Unexpected token: Jane Doe",
+      "Jane Doe",
+    ]) expect(unparsedWriteMessage(other)).not.toMatch(/Jane|Doe/)
+  })
+
+  test("a batched query that cannot be parsed says so", async () => {
+    const tool = await initTool(SqlExecuteTool)
+    const result = await tool.execute({ queries: [{ query: "SELECT (" }, { query: "DELETE FROM items" }] }, ctx)
+    const [unparsed, write] = result.metadata.queries as { error: string }[]
+    expect(unparsed.error).toContain("could not be parsed")
+    expect(write.error).toBe("Batched queries must be read-only; run a write as its own sql_execute call.")
   })
 
   test.each([

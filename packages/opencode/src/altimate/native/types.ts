@@ -22,6 +22,8 @@ export interface SqlExecuteResult {
   row_count: number
   truncated: boolean
   error?: string
+  /** How the statement that ran differs from the one submitted. */
+  sql_note?: string
 }
 
 // --- SQL Analyze ---

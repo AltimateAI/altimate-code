@@ -120,6 +120,23 @@ describe.each(["sqlite", "duckdb"] as const)("%s query deadline", (engine) => {
     expect(results[2]).toMatchObject({ status: "fulfilled", value: { rows: [[8]] } })
   })
 
+  test.skipIf(engine !== "duckdb")("schema lookups do not count as session state", async () => {
+    const file = path.join(tmp, `${engine}-metadata-queue-${crypto.randomUUID()}.db`)
+    const writer = await make(engine, { path: file, create: true })
+    await writer.execute("CREATE TABLE kept AS SELECT 7 AS value")
+    await writer.close()
+    open.pop()
+
+    const reader = await make(engine, { path: file })
+    for (const lookup of ["SHOW TABLES", "DESCRIBE kept", "SUMMARIZE kept", "FROM kept"]) await reader.execute(lookup)
+    const [slow, queued] = await Promise.allSettled([
+      reader.execute(FOREVER[engine], 10, undefined, { queryTimeoutMs: 100 }),
+      reader.execute("SELECT value FROM kept"),
+    ])
+    expect(slow).toMatchObject({ status: "rejected", reason: { code: "QUERY_TIMEOUT" } })
+    expect(queued).toMatchObject({ status: "fulfilled", value: { rows: [[7]] } })
+  })
+
   test("state created after a stateless restart does not invalidate the remaining queue", async () => {
     const file = path.join(tmp, `${engine}-new-state-${crypto.randomUUID()}.db`)
     const c = await make(engine, { path: file, create: true })

@@ -40,6 +40,7 @@ import type {
 import type { ConnectionConfig, SchemaColumn } from "@altimateai/drivers"
 import { isQueryTimeoutError } from "@altimateai/drivers/types"
 import { executeQuery, type QueryContext } from "../query-execution"
+import { executeWithAliasRepair } from "../alias-repair"
 import { Telemetry } from "../../../telemetry"
 
 // ---------------------------------------------------------------------------
@@ -671,7 +672,9 @@ register("sql.execute", async (params: SqlExecuteParams, context): Promise<SqlEx
       async (options) => {
         const connector = await Registry.get(fallbackName)
         options.signal?.throwIfAborted()
-        return connector.execute(params.sql, params.limit, undefined, options)
+        return executeWithAliasRepair(fallbackType, params.sql, (sql) =>
+          connector.execute(sql, params.limit, undefined, options),
+        )
       },
     )
     try {

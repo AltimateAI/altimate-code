@@ -92,7 +92,7 @@ const DOCKER = isDockerAvailable()
 const CH_CONTAINER = "altimate-test-clickhouse"
 const CH_HOST = process.env.TEST_CLICKHOUSE_HOST || "127.0.0.1"
 const CH_PORT = Number(process.env.TEST_CLICKHOUSE_PORT) || 18123
-const CH_PASSWORD = process.env.TEST_CLICKHOUSE_PASSWORD || ""
+const CH_PASSWORD = process.env.TEST_CLICKHOUSE_PASSWORD || (process.env.TEST_CLICKHOUSE_HOST ? "" : "testpass123")
 const CH_USER = process.env.TEST_CLICKHOUSE_USER || "default"
 const CH_USE_CI = !!process.env.TEST_CLICKHOUSE_HOST
 
@@ -108,7 +108,7 @@ describe.skipIf(!DOCKER && !CH_USE_CI)("ClickHouse Driver E2E", () => {
           `-e CLICKHOUSE_DB=testdb ` +
           `-e CLICKHOUSE_USER=${CH_USER} ` +
           `-e CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1 ` +
-          (CH_PASSWORD ? `-e "CLICKHOUSE_PASSWORD=${CH_PASSWORD}" ` : "") +
+          `-e "CLICKHOUSE_PASSWORD=${CH_PASSWORD}" ` +
           `clickhouse/clickhouse-server:latest`,
       )
     }
@@ -695,7 +695,9 @@ describe.skipIf(!DOCKER && !CH_USE_CI)("ClickHouse Driver E2E — Connection Str
           `-d --name ${CH_CONTAINER} ` +
             `-p ${CH_PORT}:8123 ` +
             `-e CLICKHOUSE_DB=testdb ` +
+            `-e CLICKHOUSE_USER=${CH_USER} ` +
             `-e CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1 ` +
+            `-e "CLICKHOUSE_PASSWORD=${CH_PASSWORD}" ` +
             `clickhouse/clickhouse-server:latest`,
         )
       }
@@ -705,7 +707,7 @@ describe.skipIf(!DOCKER && !CH_USE_CI)("ClickHouse Driver E2E — Connection Str
     connector = await waitForDbReady(async () => {
       const c = await connect({
         type: "clickhouse",
-        connection_string: `http://${CH_HOST}:${CH_PORT}`,
+        connection_string: `http://${encodeURIComponent(CH_USER)}:${encodeURIComponent(CH_PASSWORD)}@${CH_HOST}:${CH_PORT}`,
         database: "testdb",
       })
       return { connector: c, testQuery: "SELECT 1" }
