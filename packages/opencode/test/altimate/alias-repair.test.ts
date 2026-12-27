@@ -116,6 +116,7 @@ describe("executeWithAliasRepair", () => {
     ["several statements", "CREATE TABLE made(i INT); SELECT 1 matched", scripted, "duckdb"],
     ["an error other than a syntax error", "SELECT absent FROM t", scripted, "duckdb"],
     ["a runtime error that quotes a syntax error", "SELECT error('syntax error at or near \"matched\"') AS a, 1 AS b, id matched_id FROM t", (() => ({ sql: "SELECT 1", aliases: ["x"] })) as Repair, "duckdb"],
+    ["a repair that adds nothing", "SELECT 1 matched", ((sql) => ({ sql, aliases: [] })) as Repair, "duckdb"],
     ["a repair that fails", "SELECT 1 matched", (() => { throw new Error("repair failed") }) as Repair, "duckdb"],
   ])("returns DuckDB's own error for %s", async (_name, sql, repair, type) => {
     const { sent, result } = await run(sql, repair, type)
