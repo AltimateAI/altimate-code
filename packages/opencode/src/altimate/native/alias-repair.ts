@@ -4,9 +4,6 @@ import { statementsOf } from "../tools/sql-tokenize"
 
 export type Repair = (sql: string, engineError: string, dialect: string) => { sql: string; aliases: string[] } | null
 
-// Absent from altimate-core 0.11.0 and earlier; without it DuckDB's error is returned as before.
-export const coreRepair = (core as { repairBareAliases?: Repair }).repairBareAliases ?? null
-
 /** Each retry fixes every alias spelled like the reported one, so this bounds distinct words. */
 const MAX_REPAIRS = 32
 
@@ -22,7 +19,7 @@ export async function executeWithAliasRepair(
   type: string | null | undefined,
   sql: string,
   execute: (sql: string) => Promise<ConnectorResult>,
-  repairWith: Repair | null = coreRepair,
+  repairWith: Repair = core.repairBareAliases,
 ): Promise<RepairedResult> {
   const added: string[] = []
   let current = sql
@@ -42,8 +39,8 @@ export async function executeWithAliasRepair(
   }
 }
 
-function repairAlias(sql: string, error: unknown, repairWith: Repair | null) {
-  if (!repairWith || !(error instanceof Error) || !error.message.startsWith("Parser Error: syntax error at")) return
+function repairAlias(sql: string, error: unknown, repairWith: Repair) {
+  if (!(error instanceof Error) || !error.message.startsWith("Parser Error: syntax error at")) return
   try {
     // An earlier statement may have run before a later one raised a nested query's syntax error.
     if (statementsOf(sql, "duckdb").length !== 1) return

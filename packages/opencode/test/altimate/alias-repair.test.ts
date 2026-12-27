@@ -11,7 +11,7 @@ import * as fs from "fs"
 import * as os from "os"
 import * as path from "path"
 import type { Connector } from "@altimateai/drivers/types"
-import { coreRepair, executeWithAliasRepair, type Repair } from "../../src/altimate/native/alias-repair"
+import { executeWithAliasRepair, type Repair } from "../../src/altimate/native/alias-repair"
 import * as Registry from "../../src/altimate/native/connections/registry"
 import { registerAll } from "../../src/altimate/native/connections/register"
 import { closeScratch } from "../../src/altimate/native/connections/scratch"
@@ -71,7 +71,7 @@ const scripted: Repair = (sql, error) => {
 }
 
 describe("executeWithAliasRepair", () => {
-  async function run(sql: string, repair: Repair | null = scripted, type = "duckdb") {
+  async function run(sql: string, repair: Repair = scripted, type = "duckdb") {
     const connector: Connector = await Registry.get("store")
     const sent: string[] = []
     const result = executeWithAliasRepair(
@@ -112,7 +112,6 @@ describe("executeWithAliasRepair", () => {
 
   test.each([
     ["another engine", "SELECT 1 matched", scripted, "sqlite"],
-    ["a core without the repair", "SELECT 1 matched", null, "duckdb"],
     ["several statements", "CREATE TABLE made(i INT); SELECT 1 matched", scripted, "duckdb"],
     ["an error other than a syntax error", "SELECT absent FROM t", scripted, "duckdb"],
     ["a runtime error that quotes a syntax error", "SELECT error('syntax error at or near \"matched\"') AS a, 1 AS b, id matched_id FROM t", (() => ({ sql: "SELECT 1", aliases: ["x"] })) as Repair, "duckdb"],
@@ -127,7 +126,7 @@ describe("executeWithAliasRepair", () => {
   })
 })
 
-describe.skipIf(!coreRepair)("tools with altimate-core's repair", () => {
+describe("tools with altimate-core's repair", () => {
   test("sql_execute returns the rows and tells the caller", async () => {
     const tool = await initTool(SqlExecuteTool)
     const query = "SELECT count(*) matched, max(note) \"days\" -- days\nFROM t WHERE note = 'days'"
@@ -139,7 +138,7 @@ describe.skipIf(!coreRepair)("tools with altimate-core's repair", () => {
 
   test("query_from says when the statement that generates the SQL was adjusted", async () => {
     const tool = await initTool(SqlExecuteTool)
-    const result = await tool.execute({ query_from: "SELECT 'SELECT 7 AS answer' matched", warehouse: "store" }, ctx as never)
+    const result = await tool.execute({ query_from: { warehouse: "store", sql: "SELECT 'SELECT 7 AS answer' matched" }, warehouse: "store" }, ctx as never)
     expect(result.metadata.error).toBeUndefined()
     expect(result.output).toContain("answer")
     expect(result.output).toContain("query_from source: Note: the SQL ran with AS added")
