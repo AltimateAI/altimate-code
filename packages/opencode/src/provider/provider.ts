@@ -1157,7 +1157,7 @@ export namespace Provider {
       if (auth?.type !== "oauth") {
         // Fall back to env-based config
         const host = Env.get("DATABRICKS_HOST")
-        const token = Env.get("DATABRICKS_TOKEN")
+        const token = Env.get("DATABRICKS_TOKEN") || (auth?.type === "api" ? auth.key : undefined)
         if (!host || !token) return { autoload: false }
         // altimate_change start — validate DATABRICKS_HOST env to prevent SSRF/CRLF injection
         if (!isValidDatabricksHost(host)) return { autoload: false }
@@ -2057,6 +2057,13 @@ export namespace Provider {
 
       // altimate_change start — use the sanitized config map that excludes Altimate Base
       const configProvider = configProviderMap[providerID]
+      if (providerID === ProviderID.databricks) {
+        const baseURL = provider.options.baseURL
+        if (typeof baseURL !== "string" || !baseURL.trim()) {
+          provider.options = omit(provider.options, ["baseURL"])
+          provider.models = pickBy(provider.models, (model) => Boolean(model.api.url?.trim()))
+        }
+      }
       // altimate_change end
 
       for (const [modelID, model] of Object.entries(provider.models)) {
