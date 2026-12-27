@@ -95,6 +95,15 @@ describe("executeWithAliasRepair", () => {
     expect(sent).toHaveLength(3)
   })
 
+  test("an error that quotes the word locked is not reported as a locked database", async () => {
+    const { result } = await run("SELECT count(*) locked FROM t")
+    expect((await result).sql_note).toContain('column alias "locked"')
+    for (const sql of ["SELECT locked FROM t", "SELECT CAST('locked' AS INT)", "SELECT * FROM locked"]) {
+      const error = await (await run(sql)).result.catch((error) => error)
+      expect(error.message).toMatch(/^(Binder|Conversion|Catalog) Error/)
+    }
+  })
+
   test("does not touch SQL that DuckDB accepts", async () => {
     const repair = spyOn({ scripted }, "scripted")
     const { sent, result } = await run("SELECT count(*) AS matched, 1 plain FROM t", repair)

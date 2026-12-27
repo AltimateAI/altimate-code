@@ -131,6 +131,9 @@ export async function connect(
   // the read-only retry never fired and concurrent readers just failed.
   function isLockError(err: unknown): boolean {
     const msg = (err instanceof Error ? err.message : String(err)).toLowerCase()
+    // DuckDB reports lock failures as `IO Error`. Its other errors can quote the caller's SQL or data, such as
+    // a column named "locked".
+    if (/^(?!io )[a-z ]+ error: /.test(msg)) return false
     return (
       msg.includes("locked") ||
       // Both halves, not either. "could not set lock" on its own also covers
