@@ -2,8 +2,7 @@
  * DuckDB rejects a keyword used as a column alias without AS. The statement is re-run with the AS,
  * and the caller is told, against a real DuckDB file.
  *
- * The repair itself lives in altimate-core. The first group scripts it, so it runs with any pinned
- * core; the tool group needs a core that exports `repairBareAliases` and is skipped without one.
+ * The repair itself lives in altimate-core. The first group scripts it; the tool group uses the real one.
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, spyOn, test } from "bun:test"
 import { Effect } from "effect"
