@@ -7,18 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.12.17] - 2026-12-27
 
-**DuckDB reads fail less often for reasons unrelated to the query.** A keyword used as a column alias without `AS` is corrected and run again, SQL that cannot be parsed is refused with the reason, and an error that merely mentions the word "locked" is no longer reported as a locked database.
+**DuckDB reads fail less often for reasons unrelated to the query.** A keyword used as a column alias without `AS` is corrected and run again, SQL that cannot be parsed is refused with the reason, and a query error that mentions the word "locked" is no longer reported as a locked database.
 
 **Heads-up for support:**
 - **A result may say that `AS` was added.** This happens only on a DuckDB connection, after DuckDB refused to parse the statement. `sql_check`, `sql_explain` and queries that run through dbt do not retry. (#2010)
-- **SQL that cannot be parsed is still treated as a write.** The refusal now says so and gives the position. More valid DuckDB and PostgreSQL reads parse than before, so they stop asking for write approval. (#2010)
+- **SQL that cannot be parsed is still treated as a write.** The refusal now says so and, when the parser reports it, gives the position. More valid DuckDB and PostgreSQL reads parse than before, so they stop asking for write approval. (#2010)
 - **In a run with `--time-budget`, a DuckDB or SQLite query stopped by the budget now says the budget is used up.** Raising the query timeout does not help there. (#2010)
 
 ### Fixed
 
 - **Keyword aliases on DuckDB** — `SELECT count(*) matched FROM t` now runs in `sql_execute` and `sql_materialize`, and the result says what was added. SQL that DuckDB accepts is never changed. (#2010)
-- **Refused SQL says where parsing stopped** — The message gives the line, column and kind of token, and never repeats your SQL. (#2010)
-- **False "locked by another process" errors on DuckDB** — A missing column or table named `locked`, or a value containing the word, was reported as a lock held by another process. DuckDB's own error is shown instead. (#2010)
+- **Refused SQL says where parsing stopped** — The message gives the line, the column and the kind of token when the parser reports them, and never repeats your SQL. (#2010)
+- **False "locked by another process" errors on DuckDB** — A missing column or table named `locked`, or a value containing the word, was reported as a lock held by another process. DuckDB's own error is shown instead. A missing file with the word in its name still gets the old message (#2019). (#2010)
 - **DuckDB and SQLite timeouts in time-budgeted runs** — Time spent waiting behind another query on the same connection no longer counts against a query's own timeout, and very long budgets no longer cancel queries at once. (#2010)
 - **`SHOW`, `DESCRIBE`, `SUMMARIZE` and `FROM t` on DuckDB** — These no longer mark a connection as holding session state, so reads queued behind a timed-out query still run. (#2010)
 
