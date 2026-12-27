@@ -19,7 +19,7 @@ import { SessionSummary } from "../../src/session/summary"
 import { Database } from "@opencode-ai/core/database/database"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { Telemetry } from "@/telemetry"
-import { testEffect } from "../lib/effect"
+import { pollWithTimeout, testEffect } from "../lib/effect"
 import { TestLLMServer, httpError, reply } from "../lib/llm-server"
 import { provideTmpdirServerLegacy } from "./legacy-instance"
 import { LSP } from "@/lsp/lsp"
@@ -262,6 +262,59 @@ it.live(
     ),
   { timeout: 90_000 },
 )
+
+for (const [status, errorClass, requests] of [
+  [400, "validation", 1],
+  [401, "auth", 1],
+  [429, "rate_limit", 3],
+  [503, "provider_error", 3],
+] as const) {
+  it.live(
+    `Copilot Enterprise title HTTP ${status} ${status === 400 ? "stops" : "retries"} on the next turn`,
+    () =>
+      provideTmpdirServerLegacy(
+        Effect.fnUntraced(function* ({ llm }) {
+          const { events } = yield* recordTitleFailures
+          const prompt = yield* SessionPrompt.Service
+          const sessions = yield* Session.Service
+          const session = yield* sessions.create({})
+          const message = status === 429 ? "Try later" : "Invalid request"
+          for (let i = 0; i < requests; i++) yield* llm.title(httpError(status, { error: { message } }))
+          for (const text of ["first", "second"]) {
+            yield* llm.text("answer")
+            yield* prompt.prompt({ sessionID: session.id, agent: "build", parts: [{ type: "text", text }] })
+            if (text === "first") {
+              const failure = yield* pollWithTimeout(Effect.sync(() => events[0]), "title did not fail", "20 seconds")
+              expect(failure).toMatchObject({
+                provider_id: "github-copilot-enterprise",
+                http_status: status,
+                error_class: errorClass,
+              })
+            }
+          }
+          if (status !== 400) expect(yield* titleAfter(session.id, (t) => t === "E2E Title")).toBe("E2E Title")
+          const hits = (yield* llm.hits).filter((hit) => JSON.stringify(hit.body).includes(TITLE_MARKER))
+          expect(hits).toHaveLength(status === 400 ? 1 : requests + 1)
+          expect(events).toHaveLength(1)
+        }),
+        {
+          git: true,
+          config: (url) => {
+            const cfg = providerCfg(url)
+            return {
+              ...cfg,
+              small_model: "github-copilot-enterprise/test-model",
+              provider: {
+                ...cfg.provider,
+                "github-copilot-enterprise": { ...cfg.provider.test, id: "github-copilot-enterprise" },
+              },
+            }
+          },
+        },
+      ),
+    { timeout: 60_000 },
+  )
+}
 
 /** The same provider, with a `small_model` it does not list. */
 const providerCfgBadSmallModel = (url: string) => ({ ...providerCfg(url), small_model: "test/does-not-exist" })

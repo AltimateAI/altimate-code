@@ -262,7 +262,8 @@ describe("session title retry (#1688)", () => {
     expect(title).not.toMatch(/log\.error\("failed to generate title", \{\s*error:/)
     expect(prompt).toMatch(/\^\[A-Za-z0-9_\.:-\]\{1,64\}\$/)
     expect(title).toMatch(/error_type: described\.name/)
-    expect(title).toMatch(/error_class: Telemetry\.classifyError\(described\.message\)/)
+    expect(title).toMatch(/const errorClass = errorKind\(status, Telemetry\.classifyError\(described\.message\)\)/)
+    expect(title).toMatch(/error_class: errorClass,/)
     expect(title).not.toMatch(/error_message/)
   })
 
