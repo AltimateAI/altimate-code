@@ -74,6 +74,7 @@ export function convertToOpenAICompatibleChatMessages(prompt: LanguageModelV3Pro
         let text = ""
         let reasoningText: string | undefined
         let reasoningOpaque: string | undefined
+        let ambiguousReasoning = false
         const toolCalls: Array<{
           id: string
           type: "function"
@@ -81,11 +82,9 @@ export function convertToOpenAICompatibleChatMessages(prompt: LanguageModelV3Pro
         }> = []
 
         for (const part of content) {
-          const partMetadata = getOpenAIMetadata(part)
-          // Check for reasoningOpaque on any part (may be attached to text/tool-call)
-          const partOpaque = (part.providerOptions as { copilot?: { reasoningOpaque?: string } })?.copilot
-            ?.reasoningOpaque
-          if (partOpaque && !reasoningOpaque) {
+          const { reasoningOpaque: partOpaque, ...partMetadata } = getOpenAIMetadata(part)
+          if (typeof partOpaque === "string" && partOpaque) {
+            if (reasoningOpaque && reasoningOpaque !== partOpaque) ambiguousReasoning = true
             reasoningOpaque = partOpaque
           }
 
@@ -95,7 +94,10 @@ export function convertToOpenAICompatibleChatMessages(prompt: LanguageModelV3Pro
               break
             }
             case "reasoning": {
-              if (part.text) reasoningText = part.text
+              if (part.text) {
+                if (reasoningText) ambiguousReasoning = true
+                reasoningText = part.text
+              }
               break
             }
             case "tool-call": {
@@ -113,6 +115,7 @@ export function convertToOpenAICompatibleChatMessages(prompt: LanguageModelV3Pro
           }
         }
 
+        if (ambiguousReasoning) reasoningOpaque = undefined
         messages.push({
           role: "assistant",
           content: text || null,

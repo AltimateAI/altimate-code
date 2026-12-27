@@ -394,6 +394,35 @@ describe("reasoning (copilot-specific)", () => {
     ])
   })
 
+  test("does not replay an ambiguous reasoning pair from multiple signed blocks", () => {
+    const messages = convertToCopilotMessages([
+      {
+        role: "assistant",
+        content: [
+          { type: "reasoning", text: "first", providerOptions: { copilot: { reasoningOpaque: "a" } } },
+          { type: "reasoning", text: "second", providerOptions: { copilot: { reasoningOpaque: "b" } } },
+          { type: "text", text: "answer" },
+        ],
+      },
+    ])
+    expect(messages).toMatchObject([{ content: "answer", reasoning_text: undefined, reasoning_opaque: undefined }])
+  })
+
+  test("replays a repeated signature once at assistant level, not inside tool calls", () => {
+    const providerOptions = { copilot: { reasoningOpaque: "a" } }
+    const messages = convertToCopilotMessages([
+      {
+        role: "assistant",
+        content: [
+          { type: "reasoning", text: "first", providerOptions },
+          { type: "tool-call", toolCallId: "call", toolName: "read", input: {}, providerOptions },
+        ],
+      },
+    ])
+    expect(messages).toMatchObject([{ reasoning_text: "first", reasoning_opaque: "a" }])
+    expect(messages[0]).not.toHaveProperty("tool_calls.0.reasoningOpaque")
+  })
+
   test("should include reasoning_opaque from providerOptions", () => {
     const result = convertToCopilotMessages([
       {
