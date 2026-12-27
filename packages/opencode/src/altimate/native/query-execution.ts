@@ -23,17 +23,19 @@ export async function executeQuery<T>(
   const remaining = cutoff === undefined ? undefined : Math.max(0, cutoff - Date.now())
   const configured = resolveQueryTimeout(config, options).ms
   const timeout = remaining === undefined ? configured : Math.min(configured ?? MAX_TIMER_MS, remaining)
-  const expired = () => new QueryTimeoutError({ engine: config?.type ?? "database", timeoutMs: timeout!, cancelled: false })
-  if (timeout === 0) throw expired()
+  // Local engines time execution themselves, from dispatch: time queued behind another query on the
+  // same connection does not count, and their timeout error says what the restart discarded. Only the
+  // run cutoff applies here; its signal also removes queued work before it can execute late.
+  const type = config?.type.toLowerCase()
+  const local = type === "sqlite" || type === "duckdb"
+  const outer = local ? remaining : timeout
+  const expired = () =>
+    new QueryTimeoutError({ engine: config?.type ?? "database", timeoutMs: outer!, cancelled: local })
+  if (outer === 0) throw expired()
 
   const controller = new AbortController()
   const abort = (event: Event) => controller.abort((event.target as AbortSignal).reason)
   for (const signal of parents) signal.addEventListener("abort", abort, { once: true })
-  // Without a run cutoff local engines own execution time and queue admission.
-  // With a cutoff the signal also removes queued work before it can execute late.
-  const type = config?.type.toLowerCase()
-  const local = type === "sqlite" || type === "duckdb"
-  const outer = local && remaining === undefined ? undefined : timeout
   let timer: ReturnType<typeof setTimeout> | undefined
   let stop: (() => void) | undefined
   try {
