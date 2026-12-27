@@ -101,6 +101,20 @@ function createModel(fetchFn: ReturnType<typeof mock>) {
 }
 
 describe("doStream", () => {
+  test("keeps each interleaved tool call's signature until its arguments complete", async () => {
+    const chunks = [
+      { reasoning_opaque: "a", tool_calls: [{ index: 0, id: "first", function: { name: "read", arguments: "{" } }] },
+      { reasoning_opaque: "b", tool_calls: [{ index: 1, id: "second", function: { name: "read", arguments: "{}" } }] },
+      { tool_calls: [{ index: 0, function: { arguments: "}" } }] },
+    ].map((delta) => `data: ${JSON.stringify({ choices: [{ index: 0, delta }] })}`)
+    const { stream } = await createModel(createMockFetch([...chunks, "data: [DONE]"])).doStream({ prompt: TEST_PROMPT })
+    const parts = await convertReadableStreamToArray(stream)
+    expect(parts.filter((p) => p.type === "tool-call")).toMatchObject([
+      { toolCallId: "second", providerMetadata: { copilot: { reasoningOpaque: "b" } } },
+      { toolCallId: "first", providerMetadata: { copilot: { reasoningOpaque: "a" } } },
+    ])
+  })
+
   test("keeps repeated opaque values intact across tool calls", async () => {
     const chunks = [...FIXTURES.reasoningOpaqueWithToolCallsNoReasoningText]
     chunks[1] = chunks[1]!.replace('"delta":{', '"delta":{"reasoning_opaque":"opaque-xyz",')

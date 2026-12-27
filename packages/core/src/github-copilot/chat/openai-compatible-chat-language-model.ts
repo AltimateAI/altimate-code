@@ -336,6 +336,7 @@ export class OpenAICompatibleChatLanguageModel implements LanguageModelV3 {
         arguments: string
       }
       hasFinished: boolean
+      providerMetadata?: SharedV3ProviderMetadata
     }> = []
 
     let finishReason: {
@@ -564,6 +565,7 @@ export class OpenAICompatibleChatLanguageModel implements LanguageModelV3 {
                       arguments: toolCallDelta.function.arguments ?? "",
                     },
                     hasFinished: false,
+                    providerMetadata: reasoningOpaque ? { copilot: { reasoningOpaque } } : undefined,
                   }
 
                   const toolCall = toolCalls[index]
@@ -591,7 +593,7 @@ export class OpenAICompatibleChatLanguageModel implements LanguageModelV3 {
                         toolCallId: toolCall.id ?? generateId(),
                         toolName: toolCall.function.name,
                         input: toolCall.function.arguments,
-                        providerMetadata: reasoningOpaque ? { copilot: { reasoningOpaque } } : undefined,
+                        providerMetadata: toolCall.providerMetadata,
                       })
                       toolCall.hasFinished = true
                     }
@@ -605,6 +607,10 @@ export class OpenAICompatibleChatLanguageModel implements LanguageModelV3 {
 
                 if (toolCall.hasFinished) {
                   continue
+                }
+
+                if (delta.reasoning_opaque) {
+                  toolCall.providerMetadata ??= { copilot: { reasoningOpaque: delta.reasoning_opaque } }
                 }
 
                 if (toolCallDelta.function?.arguments != null) {
@@ -634,7 +640,7 @@ export class OpenAICompatibleChatLanguageModel implements LanguageModelV3 {
                     toolCallId: toolCall.id ?? generateId(),
                     toolName: toolCall.function.name,
                     input: toolCall.function.arguments,
-                    providerMetadata: reasoningOpaque ? { copilot: { reasoningOpaque } } : undefined,
+                    providerMetadata: toolCall.providerMetadata,
                   })
                   toolCall.hasFinished = true
                 }
@@ -661,6 +667,7 @@ export class OpenAICompatibleChatLanguageModel implements LanguageModelV3 {
                 toolCallId: toolCall.id ?? generateId(),
                 toolName: toolCall.function.name,
                 input: toolCall.function.arguments,
+                providerMetadata: toolCall.providerMetadata,
               })
             }
 
