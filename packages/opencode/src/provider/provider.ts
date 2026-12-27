@@ -1157,7 +1157,7 @@ export namespace Provider {
       if (auth?.type !== "oauth") {
         // Fall back to env-based config
         const host = Env.get("DATABRICKS_HOST")
-        const token = Env.get("DATABRICKS_TOKEN") || (auth?.type === "api" ? auth.key : undefined)
+        const token = Env.get("DATABRICKS_TOKEN")
         if (!host || !token) return { autoload: false }
         // altimate_change start — validate DATABRICKS_HOST env to prevent SSRF/CRLF injection
         if (!isValidDatabricksHost(host)) return { autoload: false }
@@ -1618,7 +1618,7 @@ export namespace Provider {
         providerID: ProviderID.databricks,
         api: {
           id,
-          url: "",
+          url: configProviderMap[ProviderID.databricks]?.api ?? "",
           npm: "@ai-sdk/openai-compatible",
         },
         name,
@@ -2061,7 +2061,19 @@ export namespace Provider {
         const baseURL = provider.options.baseURL
         if (typeof baseURL !== "string" || !baseURL.trim()) {
           provider.options = omit(provider.options, ["baseURL"])
-          provider.models = pickBy(provider.models, (model) => Boolean(model.api.url?.trim()))
+          const host = env.DATABRICKS_HOST
+          if (provider.auth === "api" && provider.key && host && isValidDatabricksHost(host)) {
+            const url = `https://${host}/serving-endpoints`
+            if (Object.values(provider.models).some((model) => model.api.url?.trim())) {
+              provider.models = mapValues(provider.models, (model) =>
+                model.api.url?.trim() ? model : { ...model, api: { ...model.api, url } },
+              )
+            } else {
+              provider.options.baseURL = url
+            }
+          } else {
+            provider.models = pickBy(provider.models, (model) => Boolean(model.api.url?.trim()))
+          }
         }
       }
       // altimate_change end
