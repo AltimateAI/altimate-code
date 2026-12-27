@@ -530,6 +530,8 @@ jobs:
         env:
           CLICKHOUSE_DB: testdb
           CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
+          # Without a password the image listens only inside its own container.
+          CLICKHOUSE_PASSWORD: testpass123
         ports:
           - 18123:8123
         options: >-
@@ -619,6 +621,7 @@ jobs:
         env:
           TEST_CLICKHOUSE_HOST: 127.0.0.1
           TEST_CLICKHOUSE_PORT: "18123"
+          TEST_CLICKHOUSE_PASSWORD: testpass123
 
       # Cloud tests NOT included — they require real credentials
       # Run locally with:
