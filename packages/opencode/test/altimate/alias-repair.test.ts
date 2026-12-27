@@ -107,7 +107,7 @@ describe("executeWithAliasRepair", () => {
     const { result } = await run("SELECT absent matched FROM t")
     const error = await result.catch((error) => error)
     expect(error.message).toContain('Referenced column "absent" not found')
-    expect(error.message).toContain("AS added before the column alias matched")
+    expect(error.message).toContain("was retried with AS added before the column alias matched")
   })
 
   test.each([

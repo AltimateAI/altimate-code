@@ -142,11 +142,30 @@ describe("sql_execute parser read boundary", () => {
     }
   })
 
-  test("the parse error in a refusal carries no SQL excerpt", async () => {
-    const parseError = "Parse error at line 1, column 37: Expected End, got Then ('then') near [ssn = 'x' then 1 end]"
-    const message = unparsedWriteMessage(parseError)
-    expect(message).toContain("(Parse error at line 1, column 37: Expected End, got Then ('then'))")
-    expect(message).not.toContain("ssn")
+  test("the parse error in a refusal carries none of the SQL", async () => {
+    const tool = await initTool(SqlExecuteTool)
+    const denial = denied("sql_execute_write")
+    const ask = spyOn(ctx, "ask").mockImplementation(() => Effect.die(denial))
+    try {
+      for (const [query, reason] of [
+        ["SELECT a FROM t WHERE x IN (1 'it''s Jane Doe''s record')", "line 1, column 57: Expected RParen, got String)"],
+        ["SELECT a FROM t WHERE x IN (1 'Jane near [Doe')", "Expected RParen, got String)"],
+        ["SELECT Jane WHERE THEN Doe", "line 1, column"],
+        ["SELECT 'Jane Doe", "(SQL contains unterminated or unsupported quoted text or comments)"],
+      ]) {
+        const error = await tool.execute({ query }, ctx).catch((error) => error)
+        expect(error.message).toContain(reason)
+        expect(error.message).not.toMatch(/Jane|Doe/)
+      }
+    } finally {
+      ask.mockRestore()
+    }
+    // A message in a form the parser does not use today is dropped rather than repeated.
+    for (const other of [
+      "Parse error at line 1, column 3: Invalid number: Jane",
+      "Parse error at line 1, column 3: Unexpected token: Jane Doe",
+      "Jane Doe",
+    ]) expect(unparsedWriteMessage(other)).not.toMatch(/Jane|Doe/)
   })
 
   test("a batched query that cannot be parsed says so", async () => {

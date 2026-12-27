@@ -549,12 +549,26 @@ export function classifyAndCheck(sql: string, dialect?: string): {
   return result
 }
 
-/** Why SQL that could not be parsed was handled as a write, for the caller who has to fix it. The parser's
- * excerpt of the SQL is left out: this text reaches error telemetry, and the caller has the statement. */
+// The parser quotes the caller's SQL in most messages, so only its position and token kinds are repeated.
+const PARSE_POSITION = /^(?:Parse|Tokenization|Syntax) error at line \d+, column \d+/
+const PARSE_REASON =
+  /^: (?:Expected [A-Za-z]+, got (?:[A-Z][A-Za-z]*(?= \(')|"[A-Z][A-Za-z]*"(?=$| near \[))|Unexpected token: [A-Z][A-Za-z]*(?=$| near \[)|Invalid expression \/ Unexpected token(?=$| near \[)|Unterminated [a-z]+(?: [a-z]+)*(?=$| near \[))/
+const FIXED_PARSE_ERRORS = {
+  text: "SQL contains unterminated or unsupported quoted text or comments",
+  unavailable: "SQL parser is unavailable",
+  invalid: "SQL parser returned an invalid statement list",
+}
+
+/** Why SQL that could not be parsed was handled as a write, for the caller who has to fix it. This text
+ * reaches error telemetry, so it never carries any of the SQL. */
 export function unparsedWriteMessage(parseError: string): string {
+  const position = PARSE_POSITION.exec(parseError)?.[0]
+  const reason = position
+    ? position + (PARSE_REASON.exec(parseError.slice(position.length))?.[0] ?? "")
+    : Object.values(FIXED_PARSE_ERRORS).find((text) => text === parseError)
   return (
-    `The SQL could not be parsed, so it was treated as a write (${parseError.replace(/ near \[[\s\S]*$/, "")}). ` +
-    "If it is meant to be a read, correct or simplify the syntax there and run it again."
+    `The SQL could not be parsed, so it was treated as a write${reason ? ` (${reason})` : ""}. ` +
+    "If it is meant to be a read, correct or simplify the syntax and run it again."
   )
 }
 
@@ -573,13 +587,13 @@ function classifySql(sql: string, dialect: string | undefined, depth: number): {
   if (!sql || typeof sql !== "string") return { queryType: "read", blocked: false }
   const lexical = tokenizeSql(sql, dialect)
   if (!lexical.complete) {
-    return { ...classifyFallback(sql, dialect), parseError: "SQL contains unterminated or unsupported quoted text or comments" }
+    return { ...classifyFallback(sql, dialect), parseError: FIXED_PARSE_ERRORS.text }
   }
-  if (!getStatementTypes) return { ...classifyFallback(sql, dialect), parseError: "SQL parser is unavailable" }
+  if (!getStatementTypes) return { ...classifyFallback(sql, dialect), parseError: FIXED_PARSE_ERRORS.unavailable }
   try {
     const result = getStatementTypes(parserSql(sql, dialect), dialect)
     if (!Array.isArray(result?.statements) || result.statement_count !== result.statements.length) {
-      return { ...classifyFallback(sql, dialect), parseError: "SQL parser returned an invalid statement list" }
+      return { ...classifyFallback(sql, dialect), parseError: FIXED_PARSE_ERRORS.invalid }
     }
 
     // A generic parser can treat MySQL arithmetic (--2) as a comment and omit

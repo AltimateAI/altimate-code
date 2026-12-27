@@ -29,11 +29,11 @@ export async function executeWithAliasRepair(
   while (true) {
     try {
       const result = await execute(current)
-      return added.length ? { ...result, sql_note: describe(added) } : result
+      return added.length ? { ...result, sql_note: describe("ran", added) } : result
     } catch (error) {
       const repair = type === "duckdb" && added.length < MAX_REPAIRS ? repairAlias(current, error, repairWith) : undefined
       if (!repair) {
-        if (added.length && error instanceof Error) error.message += `\n${describe(added)}`
+        if (added.length && error instanceof Error) error.message += `\n${describe("was retried", added)}`
         throw error
       }
       added.push(...repair.aliases)
@@ -54,7 +54,7 @@ function repairAlias(sql: string, error: unknown, repairWith: Repair | null) {
   }
 }
 
-function describe(aliases: string[]): string {
+function describe(outcome: "ran" | "was retried", aliases: string[]): string {
   const names = [...new Set(aliases.map((alias) => alias.toLowerCase()))]
-  return `Note: the SQL ran with AS added before the column alias ${names.join(", ")}; DuckDB accepts a keyword as an alias only after AS.`
+  return `Note: the SQL ${outcome} with AS added before the column alias ${names.join(", ")}; DuckDB accepts a keyword as an alias only after AS.`
 }
