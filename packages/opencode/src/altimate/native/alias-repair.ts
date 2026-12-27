@@ -43,7 +43,7 @@ export async function executeWithAliasRepair(
 }
 
 function repairAlias(sql: string, error: unknown, repairWith: Repair | null) {
-  if (!repairWith || !(error instanceof Error) || !error.message.includes("syntax error at")) return
+  if (!repairWith || !(error instanceof Error) || !error.message.startsWith("Parser Error: syntax error at")) return
   // An earlier statement may have run before a later one raised a nested query's syntax error.
   if (statementsOf(sql, "duckdb").length !== 1) return
   try {

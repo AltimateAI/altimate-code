@@ -120,8 +120,7 @@ describe.each(["sqlite", "duckdb"] as const)("%s query deadline", (engine) => {
     expect(results[2]).toMatchObject({ status: "fulfilled", value: { rows: [[8]] } })
   })
 
-  test("schema lookups do not count as session state", async () => {
-    if (engine !== "duckdb") return
+  test.skipIf(engine !== "duckdb")("schema lookups do not count as session state", async () => {
     const file = path.join(tmp, `${engine}-metadata-queue-${crypto.randomUUID()}.db`)
     const writer = await make(engine, { path: file, create: true })
     await writer.execute("CREATE TABLE kept AS SELECT 7 AS value")

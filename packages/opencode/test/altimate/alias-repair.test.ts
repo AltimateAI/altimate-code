@@ -115,11 +115,12 @@ describe("executeWithAliasRepair", () => {
     ["a core without the repair", "SELECT 1 matched", null, "duckdb"],
     ["several statements", "CREATE TABLE made(i INT); SELECT 1 matched", scripted, "duckdb"],
     ["an error other than a syntax error", "SELECT absent FROM t", scripted, "duckdb"],
+    ["a runtime error that quotes a syntax error", "SELECT error('syntax error at or near \"matched\"') AS a, 1 AS b, id matched_id FROM t", (() => ({ sql: "SELECT 1", aliases: ["x"] })) as Repair, "duckdb"],
     ["a repair that fails", "SELECT 1 matched", (() => { throw new Error("repair failed") }) as Repair, "duckdb"],
   ])("returns DuckDB's own error for %s", async (_name, sql, repair, type) => {
     const { sent, result } = await run(sql, repair, type)
     const error = await result.catch((error) => error)
-    expect(error.message).toMatch(/^(Parser|Binder) Error/)
+    expect(error.message).toMatch(/^(Parser|Binder|Invalid Input) Error/)
     expect(error.message).not.toContain("AS added")
     expect(sent).toHaveLength(1)
   })
