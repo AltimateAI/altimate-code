@@ -20,9 +20,9 @@ export async function executeQuery<T>(
   const parents = [...new Set([context?.signal, options.signal].filter((signal): signal is AbortSignal => !!signal))]
   for (const signal of parents) signal.throwIfAborted()
   const cutoff = context?.sessionID ? RunBudget.queryDeadline(context.sessionID) : undefined
-  const remaining = cutoff === undefined ? undefined : Math.max(0, cutoff - Date.now())
+  const remaining = cutoff === undefined ? undefined : Math.min(MAX_TIMER_MS, Math.max(0, cutoff - Date.now()))
   const configured = resolveQueryTimeout(config, options).ms
-  const timeout = remaining === undefined ? configured : Math.min(configured ?? MAX_TIMER_MS, remaining)
+  const timeout = remaining === undefined ? configured : Math.min(configured ?? remaining, remaining)
   // Local engines time execution themselves, from dispatch: time queued behind another query on the
   // same connection does not count, and their timeout error says what the restart discarded. Only the
   // run cutoff applies here; its signal also removes queued work before it can execute late.

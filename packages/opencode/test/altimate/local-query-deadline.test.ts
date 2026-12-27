@@ -73,6 +73,15 @@ describe.each<Engine>(["sqlite", "duckdb"])("%s deadline inside a run budget", (
     await expect(run("SELECT x FROM staged", 5_000)).rejects.toThrow(/staged/)
   }, 30_000)
 
+  test("a run budget longer than a timer can hold does not cancel the query", async () => {
+    const run = await open(type)
+    dispose?.()
+    dispose = RunBudget.registerQueryDeadline(SESSION, Date.now() + 40 * 24 * 60 * 60 * 1000)
+    const error = await run(FOREVER[type], 700).catch((error) => error)
+    // The query's own deadline stopped it, not an overflowed run timer.
+    expect(error.message).toContain("700")
+  }, 30_000)
+
   test("the run cutoff still stops queued work before it executes", async () => {
     const run = await open(type)
     dispose?.()
