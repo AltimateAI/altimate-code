@@ -1989,6 +1989,11 @@ export namespace Telemetry {
     class: Telemetry.Event & { type: "core_failure" } extends { error_class: infer C } ? C : never
     keywords: string[]
   }> = [
+    // Before parse_error: a rule's refusal of SQL that cannot be parsed explains the parse problem first.
+    {
+      class: "permission",
+      keywords: ["which prevents you from using this specific tool call", "permission denied: sql_execute"],
+    },
     { class: "parse_error", keywords: ["parse", "syntax", "binder", "unexpected token", "sqlglot"] },
     {
       class: "connection",

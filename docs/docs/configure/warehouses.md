@@ -319,6 +319,9 @@ If you're already authenticated via `gcloud`, omit `credentials_path`:
 !!! note "Concurrent access"
     DuckDB does not support concurrent write access to the same file. If another process holds a write lock, Altimate Code automatically retries the connection in **read-only** mode so you can still query the data. A clear error message is shown if read-only access also fails.
 
+!!! note "Keywords as column aliases"
+    DuckDB accepts some words as a column alias only after `AS`, so `SELECT count(*) matched FROM t` is a syntax error. `sql_execute` and `sql_materialize` add the missing `AS`, run the statement again and say so in the result. SQL that DuckDB accepts is never changed. Queries that run through dbt are not adjusted.
+
 ## MySQL
 
 ```json

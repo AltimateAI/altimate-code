@@ -29,9 +29,17 @@ export async function executeQuery<T>(
   const type = config?.type.toLowerCase()
   const local = type === "sqlite" || type === "duckdb"
   const outer = local ? remaining : timeout
-  const expired = () =>
-    new QueryTimeoutError({ engine: config?.type ?? "database", timeoutMs: outer!, cancelled: local })
-  if (outer === 0) throw expired()
+  const runCutoff = remaining !== undefined && (local || configured === undefined || remaining <= configured)
+  const expired = (unsent = false) =>
+    new QueryTimeoutError({
+      engine: config?.type ?? "database",
+      timeoutMs: outer!,
+      cancelled: local,
+      unsent,
+      ...(local && !unsent && { detail: "Temporary tables, session settings and any open transaction may have been discarded." }),
+      ...(runCutoff && { advice: "The run's time budget is used up, so raising the query timeout will not help." }),
+    })
+  if (outer === 0) throw expired(true)
 
   const controller = new AbortController()
   const abort = (event: Event) => controller.abort((event.target as AbortSignal).reason)

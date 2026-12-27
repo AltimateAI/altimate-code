@@ -95,7 +95,7 @@ Rules are evaluated in order and the last matching rule wins, so put a `"*"` rul
 | `grep` | Yes | Search files |
 | `list` | Yes | List directories |
 | `bash` | Yes | Shell commands |
-| `sql_execute_write` | Yes | SQL write operations (INSERT, UPDATE, DELETE, etc.) |
+| `sql_execute_write` | Yes | SQL write operations (INSERT, UPDATE, DELETE, etc.) and SQL that cannot be parsed |
 | `finops_databricks_savings` | Yes | Databricks savings check; asks by default, since it can start a stopped warehouse. Patterns match the connection it runs on, the default one when the call names none |
 | `finops_snowflake_savings` | Yes | Snowflake savings check; asks by default, since it can resume a suspended warehouse. Patterns match the connection it runs on, the default one when the call names none |
 | `task` | Yes | Spawn subagents |

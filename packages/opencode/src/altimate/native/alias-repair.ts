@@ -56,6 +56,6 @@ function repairAlias(sql: string, error: unknown, repairWith: Repair | null) {
 }
 
 function describe(outcome: "ran" | "was retried", aliases: string[]): string {
-  const names = [...new Set(aliases.map((alias) => alias.toLowerCase()))]
-  return `Note: the SQL ${outcome} with AS added before the column alias ${names.join(", ")}; DuckDB accepts a keyword as an alias only after AS.`
+  const names = [...new Set(aliases.map((alias) => alias.toLowerCase()))].map((name) => `"${name}"`)
+  return `Note: the SQL ${outcome} with AS added before the column ${names.length > 1 ? "aliases" : "alias"} ${names.join(", ")}; DuckDB accepts a keyword as an alias only after AS.`
 }

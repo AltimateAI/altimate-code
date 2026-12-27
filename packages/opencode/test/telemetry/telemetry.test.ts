@@ -1,4 +1,7 @@
 // @ts-nocheck
+import { PermissionNext } from "../../src/permission/next"
+import { denied } from "../../src/altimate/tool-cli/permissions"
+import { unparsedWriteMessage } from "../../src/altimate/tools/sql-classify"
 import { describe, expect, test, mock, afterEach, beforeEach, spyOn } from "bun:test"
 import { Telemetry } from "../../src/telemetry"
 
@@ -1717,6 +1720,12 @@ describe("telemetry.classifyError", () => {
     expect(Telemetry.classifyError("ParseError: unexpected token")).toBe("parse_error")
     expect(Telemetry.classifyError("SyntaxError in SQL")).toBe("parse_error")
     expect(Telemetry.classifyError("binder error on column")).toBe("parse_error")
+    // A rule's refusal of SQL that cannot be parsed is still a refusal.
+    for (const denial of [
+      new PermissionNext.DeniedError([{ permission: "sql_execute_write", pattern: "*", action: "deny" }]),
+      denied("sql_execute_write"),
+    ])
+      expect(Telemetry.classifyError(`${unparsedWriteMessage("Parse error at line 1, column 9")}\n${denial.message}`)).toBe("permission")
     expect(Telemetry.classifyError("sqlglot transpilation failed")).toBe("parse_error")
   })
 

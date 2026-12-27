@@ -91,7 +91,7 @@ describe("executeWithAliasRepair", () => {
     const output = await result
     expect(output.columns).toEqual(["matched", "days"])
     expect(output.rows.map((row) => row.map(Number))).toEqual([[2, 2]])
-    expect(output.sql_note).toContain("AS added before the column alias matched, days")
+    expect(output.sql_note).toContain("AS added before the column aliases \"matched\", \"days\"")
     expect(sent).toHaveLength(3)
   })
 
@@ -107,7 +107,7 @@ describe("executeWithAliasRepair", () => {
     const { result } = await run("SELECT absent matched FROM t")
     const error = await result.catch((error) => error)
     expect(error.message).toContain('Referenced column "absent" not found')
-    expect(error.message).toContain("was retried with AS added before the column alias matched")
+    expect(error.message).toContain("was retried with AS added before the column alias \"matched\"")
   })
 
   test.each([
@@ -134,7 +134,15 @@ describe.skipIf(!coreRepair)("tools with altimate-core's repair", () => {
     const result = await tool.execute({ query, warehouse: "store" }, ctx as never)
     expect(result.metadata.error).toBeUndefined()
     expect(result.output).toContain("matched | days")
-    expect(result.output).toContain("AS added before the column alias matched")
+    expect(result.output).toContain("AS added before the column alias \"matched\"")
+  })
+
+  test("query_from says when the statement that generates the SQL was adjusted", async () => {
+    const tool = await initTool(SqlExecuteTool)
+    const result = await tool.execute({ query_from: "SELECT 'SELECT 7 AS answer' matched", warehouse: "store" }, ctx as never)
+    expect(result.metadata.error).toBeUndefined()
+    expect(result.output).toContain("answer")
+    expect(result.output).toContain("query_from source: Note: the SQL ran with AS added")
   })
 
   test("batched queries are adjusted one by one", async () => {
@@ -162,7 +170,7 @@ describe.skipIf(!coreRepair)("tools with altimate-core's repair", () => {
       ctx as never,
     )
     expect(stored.metadata.materialized).toBe(true)
-    expect(stored.output).toContain("AS added before the column alias ref, types")
+    expect(stored.output).toContain("AS added before the column aliases \"ref\", \"types\"")
     const execute = await initTool(SqlExecuteTool)
     const read = await execute.execute({ query: "SELECT sum(ref) nulls FROM kept", warehouse: "scratch" }, ctx as never)
     expect(read.metadata.error).toBeUndefined()

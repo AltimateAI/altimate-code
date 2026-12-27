@@ -328,6 +328,12 @@ describe("sql_materialize", () => {
     expect(Number((await scratchSql("SELECT count(*) FROM keep")).rows[0][0])).toBe(4)
   })
 
+  test("says where source SQL that cannot be parsed went wrong", async () => {
+    await expect(materialize({ source_warehouse: "ordersdb", sql: "SELECT (", target_table: "nope" })).rejects.toThrow(
+      /only reads.*could not be parsed.*line 1, column 9/,
+    )
+  })
+
   test("rejects unsafe target_table identifiers", async () => {
     for (const bad of ["a b", "x;DROP TABLE y", 'q"q', "main.t", "1abc", "", "a".repeat(64), "other.schema.t"]) {
       await expect(materialize({ source_warehouse: "ordersdb", sql: "SELECT 1", target_table: bad })).rejects.toThrow(

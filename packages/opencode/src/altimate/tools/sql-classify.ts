@@ -566,9 +566,12 @@ export function unparsedWriteMessage(parseError: string): string {
   const reason = position
     ? position + (PARSE_REASON.exec(parseError.slice(position.length))?.[0] ?? "")
     : Object.values(FIXED_PARSE_ERRORS).find((text) => text === parseError)
+  const next =
+    reason === FIXED_PARSE_ERRORS.unavailable
+      ? "Reinstall altimate-code to restore the parser."
+      : "If it is meant to be a read, correct or simplify the syntax and run it again."
   return (
-    `The SQL could not be parsed, so it was treated as a write${reason ? ` (${reason})` : ""}. ` +
-    "If it is meant to be a read, correct or simplify the syntax and run it again."
+    `The SQL could not be parsed, so it was treated as a write${reason ? ` (${reason})` : ""}. ` + next
   )
 }
 

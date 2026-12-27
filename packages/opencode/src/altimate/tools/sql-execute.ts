@@ -254,10 +254,12 @@ export const SqlExecuteTool = Tool.define(
               )
             }
             const parseError = "parseError" in classification ? classification.parseError : undefined
+            // Jinja is a write whatever its syntax, so a parse explanation would mislead.
+            const unparsed = jinja ? undefined : parseError
             if (budget && queryType !== "read") {
               throw new Error(
                 "Batched queries must be read-only; run a write as its own sql_execute call." +
-                  (parseError ? ` ${unparsedWriteMessage(parseError)}` : ""),
+                  (unparsed ? ` ${unparsedWriteMessage(unparsed)}` : ""),
               )
             }
             if (!mongo && queryType === "read") {
@@ -294,8 +296,8 @@ export const SqlExecuteTool = Tool.define(
               }).catch((error: unknown) => {
                 // A rule's refusal names only the rules; the caller can act on the syntax error. The user's
                 // own rejection keeps its type, which stops the session.
-                if (!parseError || !isRuleDenial(error)) throw error
-                throw new Error(`${unparsedWriteMessage(parseError)}\n${error.message}`, { cause: error })
+                if (!unparsed || !isRuleDenial(error)) throw error
+                throw new Error(`${unparsedWriteMessage(unparsed)}\n${error.message}`, { cause: error })
               })
             }
             // altimate_change end

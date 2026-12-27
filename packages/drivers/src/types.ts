@@ -81,6 +81,8 @@ export class QueryTimeoutError extends Error {
     stateLost?: boolean
     detail?: string
     unsent?: boolean
+    /** What to do next, when raising the query timeout would not help. */
+    advice?: string
   }) {
     const unsent = opts.unsent ?? false
     const cancelled = !unsent && (opts.cancelled ?? true)
@@ -92,8 +94,9 @@ export class QueryTimeoutError extends Error {
             ? "and was cancelled. "
             : "and was abandoned; it may still be running on the server. ") +
         (opts.detail ? `${opts.detail} ` : "") +
-        "Narrow the query (filters, a smaller sample, pre-aggregation) or set query_timeout_ms on the connection " +
-        "or ALTIMATE_SQL_QUERY_TIMEOUT_MS to allow longer runs.",
+        (opts.advice ??
+          "Narrow the query (filters, a smaller sample, pre-aggregation) or set query_timeout_ms on the connection " +
+            "or ALTIMATE_SQL_QUERY_TIMEOUT_MS to allow longer runs."),
     )
     this.name = "QueryTimeoutError"
     this.timeoutMs = opts.timeoutMs

@@ -82,16 +82,31 @@ describe.each<Engine>(["sqlite", "duckdb"])("%s deadline inside a run budget", (
     expect(error.message).toContain("700")
   }, 30_000)
 
+  test("a query that arrives after the budget is spent says it was never sent", async () => {
+    const run = await open(type)
+    dispose?.()
+    dispose = RunBudget.registerQueryDeadline(SESSION, Date.now() - 1)
+    const error = await run("SELECT 1", 60_000).catch((error) => error)
+    expect(error).toMatchObject({ code: "QUERY_TIMEOUT", unsent: true, cancelled: false, stateLost: false })
+    expect(error.message).toContain("before it was sent, so it did not run")
+    expect(error.message).toContain("time budget is used up")
+    expect(error.message).not.toContain("query_timeout_ms")
+  }, 30_000)
+
   test("the run cutoff still stops queued work before it executes", async () => {
     const run = await open(type)
     dispose?.()
-    dispose = RunBudget.registerQueryDeadline(SESSION, Date.now() + 1_500)
+    dispose = RunBudget.registerQueryDeadline(SESSION, Date.now() + 4_000)
     const dispatched = Promise.withResolvers<void>()
     const slow = run(FOREVER[type], 60_000, { onDispatch: dispatched.resolve }).catch((error) => error)
-    await dispatched.promise
+    await Promise.race([dispatched.promise, slow])
     const queued = await run("INSERT INTO committed VALUES (2)", 60_000).catch((error) => error)
     expect(queued.code).toBe("QUERY_TIMEOUT")
-    expect((await slow).code).toBe("QUERY_TIMEOUT")
+    const stopped = await slow
+    expect(stopped.code).toBe("QUERY_TIMEOUT")
+    expect(stopped.message).toContain("Temporary tables, session settings and any open transaction may have been discarded")
+    expect(stopped.message).toContain("time budget is used up")
+    expect(stopped.message).not.toContain("query_timeout_ms")
     dispose?.()
     dispose = undefined
     const rows = await connector!.execute("SELECT x FROM committed").catch(() => connector!.execute("SELECT x FROM committed"))
