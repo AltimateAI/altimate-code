@@ -253,7 +253,7 @@ import { MemoryStore } from "../../src/memory/store"
 import { MemoryBlockSchema, type MemoryBlock as StoredBlock, UNIFIED_INJECTION_BUDGET } from "../../src/memory/types"
 import { TrainingStore } from "../../src/altimate/training/store"
 import { TrainingPrompt } from "../../src/altimate/training/prompt"
-import { embedTrainingMeta } from "../../src/altimate/training/types"
+import { embedTrainingMeta, parseTrainingMeta } from "../../src/altimate/training/types"
 import { Telemetry } from "../../src/altimate/telemetry"
 
 const saved = (id: string, content = "saved content", extra: Partial<StoredBlock> = {}): StoredBlock => ({
@@ -385,6 +385,25 @@ describe("production knowledge overflow", () => {
   test("expired and disabled training entries are not reported as budget omissions", () => {
     const plan = planInjection([taught("off"), saved("expired", "old", { expires: "2020-01-01T00:00:00.000Z" })], 20000, { disableTraining: true })
     expect(plan).toEqual({ text: "", included: [], omitted: [] })
+  })
+
+  test("concurrent applications of one entry retain both increments", async () => {
+    let block = taught("shared")
+    const read = spyOn(MemoryStore, "read").mockImplementation(async () => block)
+    const write = spyOn(MemoryStore, "write").mockImplementation(async (next) => {
+      block = next
+      return { duplicates: [] }
+    })
+    try {
+      await Promise.all([
+        TrainingStore.incrementApplied("project", "rule", "shared"),
+        TrainingStore.incrementApplied("project", "rule", "shared"),
+      ])
+      expect(parseTrainingMeta(block.content)?.applied).toBe(2)
+    } finally {
+      read.mockRestore()
+      write.mockRestore()
+    }
   })
 
   test("follow-up turns and interleaved sessions count each training entry once per project and session", async () => {

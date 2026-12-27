@@ -1,5 +1,6 @@
 // altimate_change - Training store wrapping MemoryStore for learned knowledge
 import { MemoryStore, type MemoryBlock } from "../../memory"
+import { Lock } from "../../util/lock"
 import {
   TRAINING_META_COMMENT,
   TRAINING_TAG,
@@ -129,7 +130,9 @@ export namespace TrainingStore {
     kind: TrainingKind,
     name: string,
   ): Promise<void> {
-    const block = await MemoryStore.read(scope, trainingId(kind, name))
+    const id = trainingId(kind, name)
+    using _ = await Lock.write(`training:applied:${scope}:${id}`)
+    const block = await MemoryStore.read(scope, id)
     if (!block) return
     const meta = parseTrainingMeta(block.content)
     if (!meta) return

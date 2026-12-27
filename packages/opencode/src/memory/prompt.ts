@@ -252,8 +252,8 @@ export async function injectionPlan(budget = UNIFIED_INJECTION_BUDGET, ctx?: Inj
 // altimate_change end
 
 export namespace MemoryPrompt {
-  export function resetSession(sessionID?: string): void {
-    applications().delete(sessionID)
+  export function resetSession(): void {
+    applications().clear()
   }
 
   /** Format a non-training memory block for display. A block carried in from a
