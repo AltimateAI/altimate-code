@@ -1914,9 +1914,6 @@ export namespace SessionPrompt {
       }
 
       if (step === 1) {
-        // altimate_change start - reset training session tracking to avoid stale applied counts
-        MemoryPrompt.resetSession()
-        // altimate_change end
         // altimate_change start - workspace memory: one fetch per session, held as an
         // in-memory overlay merged at injection time. Started rather than awaited so
         // the turn proceeds immediately; MemoryPrompt.inject applies a bounded wait.

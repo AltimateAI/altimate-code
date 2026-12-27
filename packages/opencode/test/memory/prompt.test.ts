@@ -247,6 +247,8 @@ describe("MemoryPrompt", () => {
 // altimate_change start - exercise the production selector, injector and accounting (not the mirrors above).
 import { spyOn } from "bun:test"
 import { MemoryPrompt as RealMemoryPrompt, planInjection } from "../../src/memory/prompt"
+import { Instance } from "../../src/project/instance"
+import { tmpdir } from "../fixture/fixture"
 import { MemoryStore } from "../../src/memory/store"
 import { MemoryBlockSchema, type MemoryBlock as StoredBlock, UNIFIED_INJECTION_BUDGET } from "../../src/memory/types"
 import { TrainingStore } from "../../src/altimate/training/store"
@@ -383,6 +385,36 @@ describe("production knowledge overflow", () => {
   test("expired and disabled training entries are not reported as budget omissions", () => {
     const plan = planInjection([taught("off"), saved("expired", "old", { expires: "2020-01-01T00:00:00.000Z" })], 20000, { disableTraining: true })
     expect(plan).toEqual({ text: "", included: [], omitted: [] })
+  })
+
+  test("follow-up turns and interleaved sessions count each training entry once per project and session", async () => {
+    await using first = await tmpdir()
+    await using second = await tmpdir()
+    const list = spyOn(MemoryStore, "listAll").mockResolvedValue([taught("same")])
+    const increment = spyOn(TrainingStore, "incrementApplied").mockResolvedValue(undefined)
+    const track = spyOn(Telemetry, "track").mockImplementation(() => {})
+    const inject = (directory: string, sessionID: string, turn: number) =>
+      Instance.provide({ directory, fn: () => RealMemoryPrompt.inject(2000, { sessionID, turn }) })
+    try {
+      await inject(first.path, "ses_a", 1)
+      await inject(first.path, "ses_b", 1)
+      expect(increment).toHaveBeenCalledTimes(2)
+      await inject(first.path, "ses_a", 2)
+      await inject(first.path, "ses_b", 2)
+      expect(increment).toHaveBeenCalledTimes(2)
+      list.mockResolvedValue([taught("same"), taught("later")])
+      await inject(first.path, "ses_a", 3)
+      expect(increment.mock.calls.slice(2)).toEqual([["project", "rule", "later"]])
+      await inject(second.path, "ses_a", 1)
+      expect(increment).toHaveBeenCalledTimes(5)
+    } finally {
+      list.mockRestore()
+      increment.mockRestore()
+      track.mockRestore()
+      for (const directory of [first.path, second.path]) {
+        await Instance.provide({ directory, fn: () => Instance.dispose() })
+      }
+    }
   })
 
   test("only selected local training is applied once, independently for each scope", async () => {
