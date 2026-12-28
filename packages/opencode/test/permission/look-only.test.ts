@@ -442,11 +442,22 @@ describe("a program that the project ships", () => {
   })
 
   test("a look-only command keeps only the variables it needs", () => {
-    const env = { PATH: "/bin", HOME: "/home", LD_PRELOAD: "x", ENV: "x", XDG_CONFIG_HOME: "x", path: "x" }
-    LookOnly.limitEnv(env)
-    // Windows ignores the case of names, so there `path` is PATH.
+    const platform = process.platform
+    const limited = (name: NodeJS.Platform) => {
+      const env: Record<string, string> = { PATH: "/bin", HOME: "/home", LD_PRELOAD: "x", ENV: "x", path: "x" }
+      env.PathExt = ".BAT"
+      Object.defineProperty(process, "platform", { value: name })
+      try {
+        LookOnly.limitEnv(env)
+      } finally {
+        Object.defineProperty(process, "platform", { value: platform })
+      }
+      return env
+    }
     const kept = { PATH: "/bin", HOME: "/home", ZDOTDIR: "/dev/null" }
-    expect(env as Record<string, string>).toEqual(process.platform === "win32" ? { ...kept, path: "x" } : kept)
+    expect(limited("linux")).toEqual(kept)
+    // Windows ignores the case of names, so there `path` is PATH.
+    expect(limited("win32")).toEqual({ ...kept, path: "x", PATHEXT: ".COM;.EXE;.BAT;.CMD" })
   })
 
   test("Windows has one PATH, the one set last", () => {

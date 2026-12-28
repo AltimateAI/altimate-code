@@ -109,7 +109,7 @@ function isSystemProgram(name: string, cwd: string, searchPath: string) {
 const KEPT = new Set(
   [
     ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ", "TMPDIR"],
-    ["SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT", "USERPROFILE", "USERNAME", "TEMP", "TMP"],
+    ["SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "USERPROFILE", "USERNAME", "TEMP", "TMP"],
   ].flat(),
 )
 
@@ -125,6 +125,8 @@ export function limitEnv(env: Record<string, string | undefined>) {
   }
   // Otherwise zsh runs `~/.zshenv`, which can be a link into the project.
   env.ZDOTDIR = "/dev/null"
+  // Other values can make cmd skip the system's own `where.exe`.
+  if (process.platform === "win32") env.PATHEXT = ".COM;.EXE;.BAT;.CMD"
 }
 
 /**
