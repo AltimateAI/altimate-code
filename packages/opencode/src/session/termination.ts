@@ -263,6 +263,7 @@ export function replyAfterSilentTurn(failure?: { tool: string; error: string }):
 export const REPLY_BEFORE_TIME_BUDGET =
   "The run is nearing its time budget. Stop exploring and give your best current answer now, " +
   "using the information already obtained. Avoid further tool calls unless strictly needed to answer. " +
+  "If you were told to finish through a final-answer tool such as `answer_commit`, still call it, with your best current value. " +
   "State the limitations and any work that remains incomplete; do not guess missing values or claim unverified success."
 
 /** One best-effort response after the run has exhausted its work budget. */

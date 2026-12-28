@@ -2331,6 +2331,10 @@ export namespace Provider {
       const language = s.modelLoaders[model.providerID]
         ? await s.modelLoaders[model.providerID](sdk, model.api.id, { ...provider.options, ...model.options }, model)
         : sdk.languageModel(model.api.id)
+      // altimate_change start — Claude Agent: use the context window Claude Code reports, unless config sets one
+      const configured = (await Config.get()).provider?.[model.providerID]?.models?.[model.id]?.limit?.context
+      if (configured === undefined) ClaudeAgent.followContext(language, provider.models[model.id] ?? model)
+      // altimate_change end
       // altimate_change start — replay safety follows decoded model output, never SSE heartbeat bytes
       const wrapped: LanguageModelV2 = {
         get specificationVersion() {

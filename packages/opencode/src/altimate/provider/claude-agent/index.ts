@@ -157,11 +157,26 @@ export function createSDK(options: Record<string, any>) {
   const dependencies: ClaudeAgentLanguageModel.Dependencies = {
     run: async (request, signal) => {
       const { sessions } = await current
-      await Effect.runPromise(sessions.run(request), { signal })
+      const onContext = (contextWindow: number, resolvedModel: string | undefined) => {
+        request.onContext?.(contextWindow, resolvedModel)
+        ClaudeAgentCatalog.saveContext({ id: request.model, resolvedModel }, contextWindow, env).catch((error) =>
+          log.warn("failed to save a Claude Agent context window", { error }),
+        )
+      }
+      await Effect.runPromise(sessions.run({ ...request, onContext }), { signal })
     },
   }
   return {
     languageModel: (modelID: string) => new ClaudeAgentLanguageModel.Model(modelID, dependencies, env),
+  }
+}
+
+// The provider list is built once per instance, so a window learned by a running chat is set on the loaded
+// model its requests came from: the chat that learned it then compacts at the real limit.
+export function followContext(language: unknown, model: { readonly limit: { context: number } }) {
+  if (!(language instanceof ClaudeAgentLanguageModel.Model)) return
+  language.onContext = (contextWindow) => {
+    model.limit.context = contextWindow
   }
 }
 

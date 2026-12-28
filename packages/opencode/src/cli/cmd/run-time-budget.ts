@@ -3,12 +3,23 @@ export function isValidTimeBudget(value: unknown): boolean {
   return typeof value === "number" && Number.isFinite(value) && value > 0
 }
 
+// Both reserves are a fifth of the budget on short runs. The caps keep long runs working:
+// a fifth of an hour is far more than an answer needs.
+const RESERVE_FRACTION = 0.2
+const ANSWER_RESERVE_S = 300
+const INTERRUPT_RESERVE_S = 120
+
 /** The hard deadline takes precedence when a step crosses both boundaries. */
 export function deadline(elapsedS: number, budgetS: number | undefined): "soft" | "hard" | undefined {
   if (budgetS === undefined) return undefined
   if (elapsedS >= budgetS) return "hard"
-  if (elapsedS >= budgetS * 0.8) return "soft"
+  if (elapsedS >= budgetS - Math.min(ANSWER_RESERVE_S, budgetS * RESERVE_FRACTION)) return "soft"
   return undefined
+}
+
+/** Past the soft deadline a model step may still finish; past this point it is cut off to leave time to answer. */
+export function interruptDue(elapsedS: number, budgetS: number): boolean {
+  return elapsedS >= budgetS - Math.min(INTERRUPT_RESERVE_S, budgetS * RESERVE_FRACTION)
 }
 
 /** Leave answer time inside the work budget, scaling the reserve for short runs. */

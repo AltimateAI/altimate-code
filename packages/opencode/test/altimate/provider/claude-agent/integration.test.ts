@@ -5,8 +5,16 @@ import { ClaudeAgentCatalog } from "@/altimate/provider/claude-agent/catalog"
 import type { ClaudeProbe } from "@/altimate/provider/claude-agent/claude/probe"
 import { RequestKind } from "@/altimate/provider/claude-agent/language-model/request-kind"
 import { ClaudeSystemPrompt } from "@/altimate/provider/claude-agent/language-model/system-prompt"
-import type { Provider } from "@/provider/provider"
+import { ClaudeIO } from "@/altimate/provider/claude-agent/claude/io"
+import { ClaudeAgentStorage } from "@/altimate/provider/claude-agent/storage"
+import { Instance } from "@/project/instance"
+import { Provider as Providers, type Provider } from "@/provider/provider"
+import { ModelID, ProviderID } from "@/provider/schema"
 import { ProviderTransform } from "@/provider/transform"
+import { tmpdir } from "../../../fixture/fixture"
+import { FakeClaude } from "./lib/fake-claude"
+import { FakeIO } from "./lib/fake-io"
+import { TestSessions } from "./lib/sessions"
 
 const subscription: AccountInfo = { subscriptionType: "Claude Max", apiProvider: "firstParty" } as AccountInfo
 const apiKey: AccountInfo = { apiProvider: "firstParty", apiKeySource: "ANTHROPIC_API_KEY" } as AccountInfo
@@ -84,6 +92,99 @@ describe("Claude Agent catalog", () => {
     const catalog = await ClaudeAgentCatalog.load()
     expect(catalog.models[0]?.contextWindow).toBe(1_000_000)
   })
+
+  test("windows learned at the same time are all kept", async () => {
+    const connection = { ANTHROPIC_BASE_URL: "https://two-chats.example.com" }
+    const listed = probe(subscription, [
+      { value: "opus", displayName: "Opus", description: "" },
+      { value: "haiku", displayName: "Haiku", description: "" },
+    ])
+    await ClaudeAgentCatalog.update(listed, undefined, connection)
+    await Promise.all([
+      ClaudeAgentCatalog.saveContext({ id: "opus" }, 1_000_000, connection),
+      ClaudeAgentCatalog.update(listed, undefined, connection),
+      ClaudeAgentCatalog.saveContext({ id: "haiku" }, 500_000, connection),
+      ClaudeAgentCatalog.saveContext({ id: "not-listed" }, 1, connection),
+    ])
+    const catalog = await ClaudeAgentCatalog.load(connection)
+    expect(catalog.models.map((model) => model.contextWindow)).toEqual([1_000_000, 500_000])
+  })
+
+  test("a saved window is dropped when the alias moves to another model", async () => {
+    const connection = { ANTHROPIC_BASE_URL: "https://moved-alias.example.com" }
+    const listed = (resolvedModel: string) =>
+      probe(subscription, [{ value: "opus", displayName: "Opus", description: "", resolvedModel }])
+    await ClaudeAgentCatalog.update(listed("claude-opus-5-5"), undefined, connection)
+    const before = { id: "opus", resolvedModel: "claude-opus-5-5" }
+    await ClaudeAgentCatalog.saveContext(before, 1_000_000, connection)
+    expect((await ClaudeAgentCatalog.load(connection)).models[0]?.contextWindow).toBe(1_000_000)
+    await ClaudeAgentCatalog.update(listed("claude-opus-6"), undefined, connection)
+    // A process started before the move still reports the old model's window.
+    await ClaudeAgentCatalog.saveContext(before, 1_000_000, connection)
+    expect((await ClaudeAgentCatalog.load(connection)).models[0]?.contextWindow).toBeUndefined()
+  })
+
+  for (const configured of [undefined, 90_000]) {
+    test(`a headless chat ${configured ? "keeps a configured limit" : "learns its window and uses it at once"}`, async () => {
+      await ClaudeAgentStorage.remove("models")
+      const context = FakeClaude.replay("startup").find(
+        (step) => step.type === "exchange" && step.input.request?.subtype === "get_context_usage",
+      )!
+      const claude = FakeClaude.make([
+        FakeClaude.expectStartup(),
+        context,
+        FakeClaude.expectTurn(),
+        FakeClaude.expectInterrupt(),
+      ])
+      // The shipped wiring, down to the process it starts.
+      const real = { ...ClaudeIO.real }
+      Object.assign(ClaudeIO.real, FakeIO.make({ claude }))
+      const session = `ses_context_${configured}`
+      try {
+        const haiku = configured ? { limit: { context: configured, output: 8_000 } } : {}
+        // Another connection to the same Claude model, whose window this chat says nothing about.
+        const gateway = { id: "haiku", provider: { api: "https://gateway.example.com" } }
+        await using tmp = await tmpdir({
+          config: { provider: { "claude-agent": { models: { haiku, gateway } } } },
+        })
+        await Instance.provide({
+          directory: tmp.path,
+          fn: async () => {
+            try {
+              const id = ProviderID.make(ClaudeAgent.ID)
+              // The object a session already holds, so its next compaction check sees the change.
+              const running = await Providers.getModel(id, ModelID.make("haiku"))
+              const other = await Providers.getModel(id, ModelID.make("gateway"))
+              const before = other.limit.context
+              expect(running.limit.context).toBe(configured ?? 200_000)
+              const language = await Providers.getLanguage(running)
+              // The window is saved after it is set on the model, so the saved copy shows both are done.
+              const saved = async () =>
+                (await ClaudeAgentCatalog.load({})).models.find((model) => model.id === "haiku")?.contextWindow
+              const reply = await language.doStream({
+                prompt: TestSessions.prompt("Remember the marker COPPER-OTTER. Reply only with that marker."),
+                headers: { [RequestKind.SESSION_HEADER]: session, [RequestKind.HEADER]: "primary" },
+              } as Parameters<typeof language.doStream>[0])
+              const parts = await TestSessions.collect(reply.stream as never)
+              expect(TestSessions.text(parts)).toBe("COPPER-OTTER")
+              const giveUp = Date.now() + 3_000
+              while ((await saved()) !== 1_000_000 && Date.now() < giveUp) await Bun.sleep(5)
+              expect(await saved()).toBe(1_000_000)
+              expect(running.limit.context).toBe(configured ?? 1_000_000)
+              expect(other.limit.context).toBe(before)
+            } finally {
+              await ClaudeAgent.remove(session)
+              await Instance.dispose()
+            }
+          },
+        })
+        await claude.runs[0]!.closed
+        claude.check()
+      } finally {
+        Object.assign(ClaudeIO.real, { spawn: undefined }, real)
+      }
+    })
+  }
 
   test("variants come from the catalog, not the reasoning defaults", () => {
     const provider = ClaudeAgentCatalog.provider(

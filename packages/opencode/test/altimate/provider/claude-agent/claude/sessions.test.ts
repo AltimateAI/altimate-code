@@ -48,6 +48,60 @@ describe("Claude sessions", () => {
     }),
   )
 
+  for (const reported of [1_000_000, 0]) {
+    it.effect(`a new process is asked for its model's context window (${reported || "invalid reply"})`, () =>
+      Effect.gen(function* () {
+        const context = FakeClaude.replay("startup").find(
+          (step) => step.type === "exchange" && step.input.request?.subtype === "get_context_usage",
+        )
+        if (context?.type !== "exchange") throw new Error("Missing context recording")
+        context.replies[0].response.response.rawMaxTokens = reported
+        const claude = FakeClaude.make([
+          FakeClaude.expectStartup(),
+          context,
+          FakeClaude.expectTurn(),
+          ...(reported ? [FakeClaude.expectTurn({ index: 1 })] : []),
+          FakeClaude.expectInterrupt(),
+        ])
+        const test = yield* TestSessions.start(claude)
+        const learned: number[] = []
+        const told = Promise.withResolvers<void>()
+        test.model.onContext = (contextWindow) => {
+          learned.push(contextWindow)
+          told.resolve()
+        }
+        expect(TestSessions.text(yield* TestSessions.reply(test.model, first))).toBe("COPPER-OTTER")
+        // Known by now, so the second turn does not ask again.
+        if (reported) {
+          yield* Effect.promise(() => told.promise)
+          yield* TestSessions.reply(test.model, TestSessions.followup())
+        }
+        expect(learned).toEqual(reported ? [reported, reported] : [])
+        yield* test.registry.close()
+        yield* Effect.promise(() => claude.runs[0]!.closed)
+        claude.check()
+      }),
+    )
+  }
+
+  it.effect("a context window that never arrives does not hold up the reply", () =>
+    Effect.gen(function* () {
+      const context = FakeClaude.replay("startup").find(
+        (step) => step.type === "exchange" && step.input.request?.subtype === "get_context_usage",
+      )!
+      const claude = FakeClaude.make([
+        FakeClaude.expectStartup(),
+        { ...context, hold: new Promise<void>(() => {}) },
+        FakeClaude.expectTurn(),
+        FakeClaude.expectInterrupt(),
+      ])
+      const test = yield* TestSessions.start(claude)
+      test.model.onContext = () => {}
+      expect(TestSessions.text(yield* TestSessions.reply(test.model, first))).toBe("COPPER-OTTER")
+      yield* test.registry.close()
+    }),
+  )
+
   it.effect("deleting a chat stops its process and removes its Claude transcript and saved record", () =>
     Effect.gen(function* () {
       const claude = FakeClaude.make([FakeClaude.expectStartup(), FakeClaude.expectTurn(), FakeClaude.expectInterrupt()])

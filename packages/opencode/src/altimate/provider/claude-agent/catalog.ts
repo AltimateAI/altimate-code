@@ -8,6 +8,11 @@ import { ModelID, ProviderID } from "@/provider/schema"
 import type { ClaudeProbe } from "./claude/probe"
 import { ClaudeAgentID } from "./id"
 import { ClaudeAgentStorage } from "./storage"
+import { Flock } from "@/util/flock"
+
+// A save takes milliseconds, and a first turn waits for it, so give up soon. A lock left by a crashed run counts as
+// abandoned before the wait ends.
+const LOCK = { staleMs: 1_000, timeoutMs: 2_000, baseDelayMs: 20, maxDelayMs: 100 }
 
 // Ported from upstream `claude-agent/provider.ts`: the model list kept between starts, so the CLI
 // can list Claude models without running `claude`.
@@ -63,10 +68,43 @@ export async function load(connection: Readonly<Record<string, string>> = {}): P
 
 // Saves what a probe or a chat's startup reported. Returns whether the list changed, so the
 // caller knows the provider list needs a reload to show it.
-export async function update(
+export function update(
   probe: ClaudeProbe.Result,
   baseURL: string | undefined,
   connection: Readonly<Record<string, string>> = {},
+): Promise<boolean> {
+  return exclusive(connection, () => save(probe, baseURL, connection))
+}
+
+// Saves the window a running chat's process reported for its model.
+export function saveContext(
+  model: Pick<CatalogModel, "id" | "resolvedModel">,
+  contextWindow: number,
+  connection: Readonly<Record<string, string>> = {},
+) {
+  return exclusive(connection, async () => {
+    const current = await load(connection)
+    // Not matched: a model the user configured by its own ID, which Claude Code does not list, or an alias that
+    // has moved to another model since this process started.
+    const entry = current.models.find((item) => item.id === model.id && item.resolvedModel === model.resolvedModel)
+    if (!entry || entry.contextWindow === contextWindow) return
+    await ClaudeAgentStorage.write(key(connection), {
+      ...current,
+      models: current.models.map((item) => (item === entry ? { ...item, contextWindow } : item)),
+    })
+  })
+}
+
+// One at a time, across processes too: a chat and its title request start together, headless runs overlap, and
+// each read-modify-writes the same file.
+function exclusive<T>(connection: Readonly<Record<string, string>>, run: () => Promise<T>) {
+  return Flock.withLock(`claude-agent-catalog:${key(connection)}`, run, LOCK)
+}
+
+async function save(
+  probe: ClaudeProbe.Result,
+  baseURL: string | undefined,
+  connection: Readonly<Record<string, string>>,
 ) {
   const current = await load(connection)
   const source = priceSource(probe.account, baseURL)
@@ -95,15 +133,17 @@ export function provider(
   }
 }
 
-// Context windows only come from the full probe, so a chat's startup report keeps the saved ones.
+// A chat's startup report has no context windows, so it keeps the saved ones until the alias moves to
+// another model.
 function fromClaude(models: readonly ClaudeProbe.Model[], saved: readonly CatalogModel[]): CatalogModel[] {
-  const known = new Map<string, number | undefined>()
-  for (const model of saved) known.set(model.id, model.contextWindow)
+  const known = new Map(saved.map((model) => [model.id, model]))
   const result: CatalogModel[] = []
   for (const model of models) {
     // "default" follows Claude Code's own default, which can change under a running session.
     if (model.value === "default") continue
-    const contextWindow = model.contextWindow ?? known.get(model.value)
+    const before = known.get(model.value)
+    const contextWindow =
+      model.contextWindow ?? (before?.resolvedModel === model.resolvedModel ? before?.contextWindow : undefined)
     result.push({
       id: model.value,
       name: model.displayName,

@@ -20,10 +20,11 @@ import { ConvertToClaudeMessage } from "../language-model/convert-to-claude-mess
 import { PendingTools } from "../tools/pending"
 import { ToolNames } from "../tools/names"
 import { ToolResult } from "../tools/result"
-import { START_TIMEOUT_MESSAGE } from "./probe"
+import { START_TIMEOUT_MESSAGE, type ClaudeProbe } from "./probe"
 
 export const HANDOVER_MS = 10_000
 export const IDLE_MS = 5 * 60_000
+export const CONTEXT_MS = 30_000
 
 export interface Request {
   // Only primary calls have one. Side calls run in a throwaway process.
@@ -38,6 +39,8 @@ export interface Request {
   readonly prompt: LanguageModelV3Prompt
   readonly tools: readonly LanguageModelV3FunctionTool[]
   readonly emit: (message: SDKMessage) => void
+  // Told the model's context window once Claude Code reports it, and which model the alias stood for
+  readonly onContext?: (contextWindow: number, resolvedModel: string | undefined) => void
 }
 
 interface LiveProcess {
@@ -48,6 +51,8 @@ interface LiveProcess {
   // Settings that need a new process to change. Model and effort change on the running one.
   readonly launch: string
   waiting?: string[]
+  // What Claude Code reported for `model`
+  contextWindow?: number
 }
 
 interface ToolContinuation {
@@ -156,6 +161,36 @@ export function registry() {
       }),
     )
 
+    // Claude Code's startup report has no context windows, and a headless run never opens /connect, so each
+    // process is asked for its model's. The turn does not wait for the answer or need it to succeed.
+    const readContext = Effect.fn("ClaudeSessions.readContext")(function* (
+      process: LiveProcess,
+      request: Request,
+      probe: ClaudeProbe.Result,
+    ) {
+      const { onContext, model } = request
+      // A parked turn can continue on a process another connection started, which says nothing about this one.
+      if (!onContext || process.launch !== launch(request)) return
+      const resolvedModel = probe.models.find((item) => item.value === model)?.resolvedModel
+      if (process.contextWindow !== undefined) return onContext(process.contextWindow, resolvedModel)
+      yield* attempt(() => process.session.contextWindow()).pipe(
+        Effect.tap((contextWindow) =>
+          Effect.sync(() => {
+            // A later request can switch the process to another model before the answer arrives.
+            if (process.model !== model) return
+            process.contextWindow = contextWindow
+            onContext(contextWindow, resolvedModel)
+          }),
+        ),
+        Effect.timeoutOrElse({
+          duration: CONTEXT_MS,
+          orElse: () => Effect.fail(new Error("Claude Code did not report its context window in time")),
+        }),
+        Effect.catch((error) => Effect.logDebug("Claude Code context window not read", { cause: error })),
+        Effect.forkDetach({ startImmediately: true }),
+      )
+    })
+
     const open = Effect.fn("ClaudeSessions.open")(function* (entry: Entry, request: Request) {
       const starting = !entry.process
       // A cancel can only land while waiting for ready, so a started process is always recorded and stopped.
@@ -207,11 +242,13 @@ export function registry() {
       if (process.model !== request.model) {
         yield* attempt(() => process.session.setModel(request.model))
         process.model = request.model
+        process.contextWindow = undefined
       }
       if (process.effort !== request.effort) {
         yield* attempt(() => process.session.setEffort(request.effort))
         process.effort = request.effort
       }
+      yield* readContext(process, request, opened.probe)
       return process
     })
 
