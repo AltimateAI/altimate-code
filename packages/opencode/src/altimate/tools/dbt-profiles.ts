@@ -1,8 +1,7 @@
 import z from "zod"
 import { homedir } from "os"
-import path, { join } from "path"
+import { join } from "path"
 import { Tool } from "../../tool/tool"
-import { Instance } from "../../project/instance"
 import { Dispatcher } from "../native"
 import { isSensitiveField } from "../native/connections/credential-store"
 
@@ -13,13 +12,13 @@ export const DbtProfilesTool = Tool.define("dbt_profiles", {
     `Discover dbt profiles from profiles.yml and map them to warehouse connections. Auto-detects Snowflake, BigQuery, Databricks, Postgres, Redshift, MySQL, DuckDB configurations. Searches: explicit path > DBT_PROFILES_DIR env var > project-local profiles.yml > ${DEFAULT_DBT_PROFILES}.`,
   parameters: z.object({
     path: z.string().optional().describe(`Explicit path to profiles.yml. If omitted, checks DBT_PROFILES_DIR, then project directory, then ${DEFAULT_DBT_PROFILES}`),
-    projectDir: z.string().optional().describe("dbt project root directory, by default the current project. Used to find project-local profiles.yml next to dbt_project.yml"),
+    projectDir: z.string().optional().describe("dbt project root directory. Used to find project-local profiles.yml next to dbt_project.yml"),
   }),
   async execute(args, ctx) {
     try {
       const result = await Dispatcher.call("dbt.profiles", {
         path: args.path,
-        projectDir: path.resolve(Instance.directory, args.projectDir ?? "."),
+        projectDir: args.projectDir,
       })
 
       if (!result.success) {

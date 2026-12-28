@@ -126,29 +126,19 @@ export const GrepTool = Tool.define(
             permitted++
             return true
           }
-          const literalGlob = (relative: string) => `/${relative.replace(/[\\*?\[\]{}]/g, "\\$&")}`
           const result: Match[] = []
-          const exclusions = skipped.map((relative) => `!${literalGlob(relative)}`)
-          // The same argument budget as a batch below.
-          const exclusionsFit = exclusions.reduce((sum, glob) => sum + Buffer.byteLength(glob) + 64, 0) <= 16_384
-          if (!listedToLimit && exclusionsFit && approved.size + skipped.length === candidates.length) {
-            // Every candidate was listed and is approved or a skipped `.env` file: one content search that
-            // leaves the skipped files unopened. A listing cut at the cap may hide unlisted files, so it
-            // always takes the restricted path below.
-            const globs = skipped.length
-              ? [...(include ? [include] : []), ...exclusions]
-              : include
-            result.push(
-              ...(yield* ripgrep.grep({ cwd, pattern: params.pattern, file, include: globs, limit, scanLimit, filterPath })),
-            )
+          if (!listedToLimit && approved.size === candidates.length) {
+            // Every candidate was listed and approved: one content search, as before. A listing cut at
+            // the cap may hide unlisted files, so it always takes the restricted path below.
+            result.push(...(yield* ripgrep.grep({ cwd, pattern: params.pattern, file, include, limit, scanLimit, filterPath })))
           } else {
-            // Some candidates are denied or unapproved: restrict ripgrep to the approved files so a denied
+            // Some candidates are denied, skipped or unapproved: restrict ripgrep to the approved files so a denied
             // file with many matches neither gets read nor consumes the scan ceiling. Literal, rooted globs
             // are batched to keep each argument list bounded.
             const batches: string[][] = []
             let argumentBytes = 0
             for (const relative of approved) {
-              const literal = literalGlob(relative)
+              const literal = `/${relative.replace(/[\\*?\[\]{}]/g, "\\$&")}`
               const bytes = Buffer.byteLength(literal) + 64
               if (batches.length === 0 || argumentBytes + bytes > 16_384) {
                 batches.push([])

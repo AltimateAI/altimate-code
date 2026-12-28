@@ -136,7 +136,7 @@ test("which searches name .env files", () => {
     "*.{sql,env.production}", "{models/*.sql,.{env.staging,zshrc}}"])
     expect([glob, namesEnvFiles(undefined, glob)]).toEqual([glob, true])
   for (const glob of [undefined, "*", "**/*", ".*", "**/.*", "*.*", "*.sql", "*.{yml,yaml}", "!**/.env", "!*.env*",
-    "*e*", "*d*", ".e*", "**/.env-cache/*.js", ".envrc", "environment.yml", "env/**", ".env/*.js"])
+    "*e*", "*d*", ".e*", "**/.env-cache/*.js", ".envrc", "environment.yml", "env/**", "{env,src}/**", ".env/*.js"])
     expect([glob, namesEnvFiles(undefined, glob)]).toEqual([glob, false])
   expect(namesEnvFiles("/repo/.env.local")).toBe(true)
   expect(namesEnvFiles("/repo/models", "*.sql")).toBe(false)
@@ -201,8 +201,8 @@ for (const name of ["grep", "glob", "list"] as const) {
       expect(output).toContain("Left out 2 .env files")
       expect(output).not.toContain("secret")
       expect(output).not.toContain("[prod]")
-      // ripgrep is told not to open them, rather than having their matches dropped afterwards.
-      if (name === "grep") expect((searched[0] as string[]).toSorted()).toEqual(["!/.env", "!/app/\\[prod\\].env.local"])
+      // ripgrep is given only the checked files, rather than having the others' matches dropped afterwards.
+      if (name === "grep") expect((searched[0] as string[]).toSorted()).toEqual(["/.env.example", "/models/orders.sql"])
     }))
 
     it.instance("another file the user marked `ask` still asks", () => Effect.gen(function* () {
