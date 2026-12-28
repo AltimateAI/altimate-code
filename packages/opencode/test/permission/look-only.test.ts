@@ -301,32 +301,37 @@ describe("default rules", () => {
 })
 
 describe("a program that the project ships", () => {
-  test("only the system's own program counts, wherever another one is", async () => {
-    await using other = await tmpdir({ init: (dir) => Bun.write(path.join(dir, "ls"), "") })
-    await using tmp = await project()
-    await inside(tmp.path, async () => {
-      const check = (...entries: string[]) => LookOnly.isLookOnly("ls", tmp.path, "bash", entries.join(path.delimiter))
-      expect(check("/usr/bin", "/bin")).toBe(true)
-      expect(check("/missing", "/bin")).toBe(true)
-      expect(check("/bin", other.path)).toBe(true)
-      expect(check("/bin/")).toBe(true)
-      // On POSIX, `\\` is part of the folder's name.
-      await fs.mkdir(path.join(tmp.path, "bin\\"))
-      await Bun.write(path.join(tmp.path, "bin\\", "ls"), "")
-      expect(check(path.join(tmp.path, "bin\\"), "/bin")).toBe(false)
-      expect(check("/bin\\", other.path)).toBe(false)
-      expect(check(other.path, "/bin")).toBe(false)
-      expect(check(`${other.path}/x/../`, "/bin")).toBe(false)
-      expect(check("~/bin", "/bin")).toBe(false)
-      expect(check("", "/bin")).toBe(true)
-      await Bun.write(path.join(tmp.path, "ls"), "")
-      expect(check("", "/bin")).toBe(false)
-      expect(check(".", "/bin")).toBe(false)
-      await Bun.write(path.join(tmp.path, "pwd"), "")
-      expect(LookOnly.isLookOnly("pwd", tmp.path, "zsh", tmp.path)).toBe(true)
-      expect(LookOnly.isLookOnly("pwd", tmp.path, "fish", tmp.path)).toBe(false)
-    })
-  })
+  // Uses POSIX folders; "reads Windows paths" covers the Windows ones.
+  test.skipIf(process.platform === "win32")(
+    "only the system's own program counts, wherever another one is",
+    async () => {
+      await using other = await tmpdir({ init: (dir) => Bun.write(path.join(dir, "ls"), "") })
+      await using tmp = await project()
+      await inside(tmp.path, async () => {
+        const check = (...entries: string[]) =>
+          LookOnly.isLookOnly("ls", tmp.path, "bash", entries.join(path.delimiter))
+        expect(check("/usr/bin", "/bin")).toBe(true)
+        expect(check("/missing", "/bin")).toBe(true)
+        expect(check("/bin", other.path)).toBe(true)
+        expect(check("/bin/")).toBe(true)
+        // On POSIX, `\\` is part of the folder's name.
+        await fs.mkdir(path.join(tmp.path, "bin\\"))
+        await Bun.write(path.join(tmp.path, "bin\\", "ls"), "")
+        expect(check(path.join(tmp.path, "bin\\"), "/bin")).toBe(false)
+        expect(check("/bin\\", other.path)).toBe(false)
+        expect(check(other.path, "/bin")).toBe(false)
+        expect(check(`${other.path}/x/../`, "/bin")).toBe(false)
+        expect(check("~/bin", "/bin")).toBe(false)
+        expect(check("", "/bin")).toBe(true)
+        await Bun.write(path.join(tmp.path, "ls"), "")
+        expect(check("", "/bin")).toBe(false)
+        expect(check(".", "/bin")).toBe(false)
+        await Bun.write(path.join(tmp.path, "pwd"), "")
+        expect(LookOnly.isLookOnly("pwd", tmp.path, "zsh", tmp.path)).toBe(true)
+        expect(LookOnly.isLookOnly("pwd", tmp.path, "fish", tmp.path)).toBe(false)
+      })
+    },
+  )
 
   test("Windows has one PATH, the one set last", () => {
     expect(singlePath({ PATH: "system", A: "1", Path: "plugin" }, "win32")).toEqual({ A: "1", PATH: "plugin" })
