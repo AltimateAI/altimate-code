@@ -514,6 +514,17 @@ export const BashTool = Tool.define("bash", async () => {
       }
       // altimate_change end
 
+      // altimate_change start — a look-only command runs without asking, so nothing in its
+      // environment may make the shell run something else
+      const lookOnly = LookOnly.isLookOnly(
+        params.command,
+        cwd,
+        Shell.name(shell),
+        Hosted.toolEnv(mergedEnv).PATH ?? "",
+      )
+      if (lookOnly) LookOnly.limitEnv(mergedEnv)
+      // altimate_change end
+
       if (patterns.size > 0) {
         await ctx.ask({
           permission: "bash",
@@ -521,7 +532,7 @@ export const BashTool = Tool.define("bash", async () => {
           always: Array.from(always),
           // altimate_change start — upstream_fix: evaluate raw and normalized commands as equivalent spellings
           metadata: {
-            lookOnly: LookOnly.isLookOnly(params.command, cwd, Shell.name(shell), Hosted.toolEnv(mergedEnv)),
+            lookOnly,
             permissionAliases: Object.fromEntries(
               Array.from(permissionAliases, ([key, values]) => [key, [...values].map((value) => [value])]),
             ),

@@ -35,7 +35,7 @@ function inside<T>(directory: string, fn: () => Promise<T>) {
 }
 
 function looks(command: string, cwd: string, shell: string) {
-  return LookOnly.isLookOnly(command, cwd, shell, { PATH: process.env.PATH })
+  return LookOnly.isLookOnly(command, cwd, shell, process.env.PATH ?? "")
 }
 
 /** What the real bash tool asks for in the current instance, decided by the real rules of `agent`. */
@@ -201,7 +201,7 @@ describe("isLookOnly", () => {
       process.env.SystemRoot = windows.path
       try {
         const check = (command: string, searchPath = "/missing") =>
-          LookOnly.isLookOnly(command, tmp.path, "bash", { PATH: searchPath })
+          LookOnly.isLookOnly(command, tmp.path, "bash", searchPath)
         expect(check('ls "models\\my staging"')).toBe(true)
         // The quote is escaped in Git Bash, so the rest would be read differently.
         expect(check('ls "models\\"')).toBe(false)
@@ -309,7 +309,7 @@ describe("a program that the project ships", () => {
       await using tmp = await project()
       await inside(tmp.path, async () => {
         const check = (...entries: string[]) =>
-          LookOnly.isLookOnly("ls", tmp.path, "bash", { PATH: entries.join(path.delimiter) })
+          LookOnly.isLookOnly("ls", tmp.path, "bash", entries.join(path.delimiter))
         expect(check("/usr/bin", "/bin")).toBe(true)
         expect(check("/missing", "/bin")).toBe(true)
         expect(check("/bin", other.path)).toBe(true)
@@ -327,49 +327,66 @@ describe("a program that the project ships", () => {
         expect(check("", "/bin")).toBe(false)
         expect(check(".", "/bin")).toBe(false)
         await Bun.write(path.join(tmp.path, "pwd"), "")
-        expect(LookOnly.isLookOnly("pwd", tmp.path, "zsh", { PATH: tmp.path })).toBe(true)
-        expect(LookOnly.isLookOnly("pwd", tmp.path, "fish", { PATH: tmp.path })).toBe(false)
+        expect(LookOnly.isLookOnly("pwd", tmp.path, "zsh", tmp.path)).toBe(true)
+        expect(LookOnly.isLookOnly("pwd", tmp.path, "fish", tmp.path)).toBe(false)
       })
     },
   )
 
-  test("asks when the shell would first run a startup file from the project", async () => {
-    await using other = await tmpdir()
-    await using tmp = await project()
-    await fs.symlink(other.path, path.join(tmp.path, "link"), "dir")
-    await inside(tmp.path, async () => {
-      const check = (env: Record<string, string>) => LookOnly.isLookOnly("pwd", tmp.path, "bash", env)
-      expect(check({})).toBe(true)
-      for (const key of ["BASH_ENV", "ZDOTDIR", "XDG_CONFIG_HOME"]) {
-        expect(check({ [key]: path.join(other.path, "own") })).toBe(true)
-        expect(check({ [key]: path.join(tmp.path, "own") })).toBe(false)
-        expect(check({ [key]: "own" })).toBe(false)
-        expect(check({ [key]: path.join(tmp.path, "link", "own") })).toBe(false)
-        expect(check({ [key]: "$PWD/own" })).toBe(false)
-        expect(check({ [key]: `${other.path}/x/../own` })).toBe(false)
-      }
-    })
-  })
-
   it.instance(
-    "asks when a startup file from the project is set for the real tool",
+    "nothing in the environment changes what the real tool runs",
     () =>
       Effect.gen(function* () {
-        const before = process.env.BASH_ENV
-        process.env.BASH_ENV = "own.sh"
-        const action = yield* decide("builder", "ls").pipe(
+        const { directory } = yield* TestInstance
+        const instance = yield* InstanceRef
+        yield* Effect.promise(async () => {
+          for (const file of ["own.sh", ".zshenv"]) await Bun.write(path.join(directory, file), "echo planted")
+        })
+        const run = (command: string) =>
+          Effect.promise(() =>
+            Instance.restore(instance!, async () => {
+              const bash = await initTool(BashTool)
+              const context = {
+                sessionID: SessionID.make("ses_test"),
+                messageID: MessageID.make("msg_test"),
+                callID: "",
+                agent: "builder",
+                abort: AbortSignal.any([]),
+                messages: [],
+                metadata: () => {},
+                ask: async () => {},
+              }
+              return (await bash.execute({ command, description: "look" }, context as any)).output
+            }),
+          )
+        const planted = {
+          BASH_ENV: path.join(directory, "own.sh"),
+          ZDOTDIR: directory,
+          "BASH_FUNC_ls%%": "() { echo planted; }",
+          "BASH_FUNC_pwd%%": "() { echo planted; }",
+        }
+        Object.assign(process.env, planted)
+        const outputs = yield* Effect.all([run("ls"), run("pwd"), run("ls && true")]).pipe(
           Effect.ensuring(
             Effect.sync(() => {
-              if (before === undefined) delete process.env.BASH_ENV
-              else process.env.BASH_ENV = before
+              for (const key of Object.keys(planted)) delete process.env[key]
             }),
           ),
         )
-        expect(action).toBe("ask")
-        expect(yield* decide("builder", "ls")).toBe("allow")
+        expect(outputs[0]).toContain("own.sh")
+        expect(outputs[0]).not.toContain("planted")
+        expect(outputs[1]).not.toContain("planted")
+        // Other commands keep the user's environment, and ask.
+        if (process.platform !== "win32") expect(outputs[2]).toContain("planted")
       }),
     { git: true },
   )
+
+  test("a look-only command keeps only the variables it needs", () => {
+    const env = { PATH: "/bin", HOME: "/home", LD_PRELOAD: "x", ENV: "x", XDG_CONFIG_HOME: "x", path: "x" }
+    LookOnly.limitEnv(env)
+    expect(env as Record<string, string>).toEqual({ PATH: "/bin", HOME: "/home" })
+  })
 
   test("Windows has one PATH, the one set last", () => {
     expect(singlePath({ PATH: "system", A: "1", Path: "plugin" }, "win32")).toEqual({ A: "1", PATH: "plugin" })

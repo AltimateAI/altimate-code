@@ -104,32 +104,29 @@ function isSystemProgram(name: string, cwd: string, searchPath: string) {
   return true
 }
 
-// Shells run a startup file from these before any command: bash, zsh and fish, in this order.
-const STARTUP = ["BASH_ENV", "ZDOTDIR", "XDG_CONFIG_HOME"]
+// All that a look-only command needs. Other variables can make a shell run something first or
+// instead, such as `BASH_ENV`, `ZDOTDIR`, `LD_PRELOAD` and exported shell functions.
+const KEPT = new Set(
+  [
+    ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ", "TMPDIR"],
+    ["SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT", "USERPROFILE", "USERNAME", "TEMP", "TMP"],
+  ].flat(),
+)
 
-/** Whether the shell may first run a startup file that the project can write. */
-function startsFromProject(cwd: string, env: Environment) {
-  return STARTUP.some((key) => {
-    const value = env[key]
-    if (!value) return false
-    // The shell expands these, so where they lead is unknown.
-    if (/[$`~]|(^|[\\/])\.\.([\\/]|$)/.test(value)) return true
-    // Look at each parent too, because a project folder can link to another place.
-    for (let current = path.resolve(cwd, value); ; current = path.dirname(current)) {
-      if (Instance.containsPath(current)) return true
-      if (current === path.dirname(current)) return false
-    }
-  })
+/** Removes every variable that a look-only command does not need. */
+export function limitEnv(env: Record<string, string | undefined>) {
+  for (const key of Object.keys(env)) {
+    // Windows ignores the case of names.
+    if (!KEPT.has(process.platform === "win32" ? key.toUpperCase() : key)) delete env[key]
+  }
 }
-
-type Environment = Record<string, string | undefined>
 
 /**
  * Whether `command` does nothing but list project files or say where programs are.
- * `env` must be the environment it will run with, since that decides which program `ls` is and
- * what the shell runs first.
+ * `searchPath` must be the PATH it will run with, since that decides which program `ls` is. Run it
+ * with `limitEnv`, so that nothing else in the environment changes what runs.
  */
-export function isLookOnly(command: string, cwd: string, shell: string, env: Environment): boolean {
+export function isLookOnly(command: string, cwd: string, shell: string, searchPath: string): boolean {
   const [first, ...rest] = words(command) ?? []
   if (!first || first.quoted || !Instance.containsPath(cwd)) return false
   // PowerShell reads a quoted `"-r"` as a path, and other shells as an option.
@@ -155,10 +152,10 @@ export function isLookOnly(command: string, cwd: string, shell: string, env: Env
         return false
     }
   }
-  if (!allowed() || startsFromProject(cwd, env)) return false
+  if (!allowed()) return false
   // These shells never look for a `pwd` program.
   if (name === "pwd" && ["bash", "zsh", "sh", "dash", "ksh"].includes(shell)) return true
-  return isSystemProgram(name, cwd, env.PATH ?? "")
+  return isSystemProgram(name, cwd, searchPath)
 }
 
 export * as LookOnly from "./look-only"
