@@ -52,9 +52,10 @@ function insideProject(cwd: string, arg: string, shell: string) {
 
 /** Whether `dir` is in the project, or is reached through a link in it that the project controls. */
 function reachedThroughProject(dir: string): boolean {
-  if (Instance.containsPath(dir)) return true
-  const parent = path.dirname(dir)
-  return parent !== dir && reachedThroughProject(parent)
+  for (let current = dir; ; current = path.dirname(current)) {
+    if (Instance.containsPath(current)) return true
+    if (current === path.dirname(current)) return false
+  }
 }
 
 /** Whether running `name` could start a program that the project itself ships. */

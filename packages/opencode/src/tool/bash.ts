@@ -228,6 +228,22 @@ export function stripHostMarkers(
 }
 // altimate_change end
 
+// altimate_change start — one PATH, so that what is checked is what the child process uses
+/** Windows reads `Path` and `PATH` as one variable. Keep the one set last, which is a plugin's. */
+export function singlePath(
+  env: Record<string, string | undefined>,
+  platform: NodeJS.Platform = process.platform,
+) {
+  if (platform !== "win32") return env
+  const keys = Object.keys(env).filter((key) => key.toUpperCase() === "PATH")
+  if (!keys.length) return env
+  const value = env[keys[keys.length - 1]]
+  for (const key of keys) delete env[key]
+  env["PATH"] = value
+  return env
+}
+// altimate_change end
+
 const MAX_METADATA_LENGTH = 30_000
 const DEFAULT_TIMEOUT = Flag.OPENCODE_EXPERIMENTAL_BASH_DEFAULT_TIMEOUT_MS || 2 * 60 * 1000
 
@@ -453,7 +469,8 @@ export const BashTool = Tool.define("bash", async () => {
       stripRunModeMarkers(mergedEnv)
       // altimate_change end
       const sep = process.platform === "win32" ? ";" : ":"
-      const basePath = mergedEnv.PATH ?? mergedEnv.Path ?? ""
+      singlePath(mergedEnv)
+      const basePath = mergedEnv.PATH ?? ""
       const pathEntries = new Set(basePath.split(sep).filter(Boolean))
 
       // Collect directories to prepend (highest priority first)
@@ -505,7 +522,7 @@ export const BashTool = Tool.define("bash", async () => {
           always: Array.from(always),
           // altimate_change start — upstream_fix: evaluate raw and normalized commands as equivalent spellings
           metadata: {
-            lookOnly: LookOnly.isLookOnly(params.command, cwd, Shell.name(shell), childEnv.PATH ?? childEnv.Path ?? ""),
+            lookOnly: LookOnly.isLookOnly(params.command, cwd, Shell.name(shell), childEnv.PATH ?? ""),
             permissionAliases: Object.fromEntries(
               Array.from(permissionAliases, ([key, values]) => [key, [...values].map((value) => [value])]),
             ),

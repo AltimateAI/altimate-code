@@ -10,7 +10,7 @@ import { LookOnly } from "../../src/permission/look-only"
 import { InstanceRef } from "../../src/effect/instance-ref"
 import { PermissionEvaluate } from "../../src/permission/evaluate"
 import { Instance } from "../../src/project/instance"
-import { BashTool } from "../../src/tool/bash"
+import { BashTool, singlePath } from "../../src/tool/bash"
 import { MessageID, SessionID } from "../../src/session/schema"
 import { initTool } from "../altimate/tool-fixture"
 import { disposeAllInstances, provideTestInstance, TestInstance, tmpdir, tmpdirScoped } from "../fixture/fixture"
@@ -273,6 +273,13 @@ describe("default rules", () => {
 })
 
 describe("a program that the project ships", () => {
+  test("Windows has one PATH, the one set last", () => {
+    expect(singlePath({ PATH: "system", A: "1", Path: "plugin" }, "win32")).toEqual({ A: "1", PATH: "plugin" })
+    expect(singlePath({ Path: "system" }, "win32")).toEqual({ PATH: "system" })
+    expect(singlePath({ A: "1" }, "win32")).toEqual({ A: "1" })
+    expect(singlePath({ PATH: "a", Path: "b" }, "linux")).toEqual({ PATH: "a", Path: "b" })
+  })
+
   for (const file of [".altimate-code/tools/ls", ".opencode/tools/ls.sh"])
     it.instance(
       `asks for ${file}`,
