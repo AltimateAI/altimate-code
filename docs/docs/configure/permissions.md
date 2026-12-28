@@ -255,7 +255,7 @@ When prompted, you have three choices:
 
 ### Commands that run without a prompt
 
-By default, the `builder` agent and your own agents run a single `ls`, `dir`, `pwd`, `which` or `where` command without asking, as long as it only looks at your project or says where a program is installed. The `reviewer` agent still asks. Examples are `ls -la`, `ls models/staging` and `which dbt`.
+By default, the `builder`, `plan` and `general` agents and your own agents run a single `ls`, `dir`, `pwd`, `which` or `where` command without asking, as long as it only looks at your project or says where a program is installed. The `reviewer` agent still asks. Examples are `ls -la`, `ls models/staging` and `which dbt`.
 
 These commands still prompt when they are chained (`ls && cat file`), redirected (`ls > files.txt`), use wildcards or variables, or look outside your project. They also prompt if your shell would run a different program with that name instead of the one that comes with your system, for example one in `.altimate-code/tools` or in a virtual environment on your `PATH`.
 

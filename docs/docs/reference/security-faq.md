@@ -344,7 +344,7 @@ Altimate Code applies safe defaults so you don't have to configure anything for 
 | `DROP DATABASE *` | **Blocked** | Almost never intentional in an agent context. |
 | `DROP SCHEMA *` | **Blocked** | Almost never intentional in an agent context. |
 | `TRUNCATE *` | **Blocked** | Irreversible data deletion. |
-| `ls`, `dir`, `pwd`, `which`, `where` on their own, inside your project | **Allowed** for `builder` and your own agents | They only list files or say where a program is. Other agents may ask or refuse. See [the exact conditions](../configure/permissions.md#commands-that-run-without-a-prompt). |
+| `ls`, `dir`, `pwd`, `which`, `where` on their own, inside your project | **Allowed** for `builder`, `plan`, `general` and your own agents | They only list files or say where a program is. Other agents may ask or refuse. See [the exact conditions](../configure/permissions.md#commands-that-run-without-a-prompt). |
 | All other commands | **Prompted** | You approve each command before it runs. |
 
 **"Prompted"** means you'll see the command and can approve or reject it. **"Blocked"** means the agent cannot run it at all; you must override in config.

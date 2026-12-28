@@ -200,7 +200,8 @@ describe("isLookOnly", () => {
       Object.defineProperty(process, "platform", { value: "win32" })
       process.env.SystemRoot = windows.path
       try {
-        const check = (command: string, searchPath = "/missing") => LookOnly.isLookOnly(command, tmp.path, "bash", searchPath)
+        const check = (command: string, searchPath = "/missing") =>
+          LookOnly.isLookOnly(command, tmp.path, "bash", searchPath)
         expect(check('ls "models\\my staging"')).toBe(true)
         // The quote is escaped in Git Bash, so the rest would be read differently.
         expect(check('ls "models\\"')).toBe(false)
@@ -261,6 +262,18 @@ describe("default rules", () => {
   })
 
   it.instance(
+    "plan and general follow the defaults",
+    () =>
+      Effect.gen(function* () {
+        for (const agent of ["plan", "general"]) {
+          expect(yield* decide(agent, "ls -la")).toBe("allow")
+          expect(yield* decide(agent, "ls && rm x")).toBe("ask")
+        }
+      }),
+    { git: true },
+  )
+
+  it.instance(
     "stricter agents keep their own bash rule",
     () =>
       Effect.gen(function* () {
@@ -296,6 +309,7 @@ describe("a program that the project ships", () => {
       expect(check("/usr/bin", "/bin")).toBe(true)
       expect(check("/missing", "/bin")).toBe(true)
       expect(check("/bin", other.path)).toBe(true)
+      expect(check("/bin/")).toBe(true)
       expect(check(other.path, "/bin")).toBe(false)
       expect(check(`${other.path}/x/../`, "/bin")).toBe(false)
       expect(check("~/bin", "/bin")).toBe(false)
@@ -303,6 +317,9 @@ describe("a program that the project ships", () => {
       await Bun.write(path.join(tmp.path, "ls"), "")
       expect(check("", "/bin")).toBe(false)
       expect(check(".", "/bin")).toBe(false)
+      await Bun.write(path.join(tmp.path, "pwd"), "")
+      expect(LookOnly.isLookOnly("pwd", tmp.path, "zsh", tmp.path)).toBe(true)
+      expect(LookOnly.isLookOnly("pwd", tmp.path, "fish", tmp.path)).toBe(false)
     })
   })
 
