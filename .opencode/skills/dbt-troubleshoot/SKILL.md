@@ -34,7 +34,7 @@ The first time you name `altimate-dbt` to the user, say what it is: a command-li
 
 ### Step 1: Health Check
 
-Start with what needs no shell command: read the error you were given and the files it names, read `dbt_project.yml` and `packages.yml`, and call `dbt_profiles` for the connection. If the cause is already clear, fix it and skip `doctor`. Otherwise check the environment:
+Start with what needs no shell command: read the error you were given and the files it names, and read `dbt_project.yml` and `packages.yml`. If the cause is already clear, fix it and skip `doctor`. Otherwise check the environment:
 
 ```bash
 altimate-dbt doctor
