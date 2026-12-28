@@ -10,7 +10,8 @@ import { ClaudeAgentID } from "./id"
 import { ClaudeAgentStorage } from "./storage"
 import { Flock } from "@/util/flock"
 
-const LOCK_TIMEOUT_MS = 10_000
+// A save takes milliseconds. A lock left by a crashed run counts as abandoned well before the wait for it ends.
+const LOCK = { staleMs: 5_000, timeoutMs: 10_000, baseDelayMs: 20 }
 
 // Ported from upstream `claude-agent/provider.ts`: the model list kept between starts, so the CLI
 // can list Claude models without running `claude`.
@@ -96,7 +97,7 @@ export function saveContext(
 // One at a time, across processes too: a chat and its title request start together, headless runs overlap, and
 // each read-modify-writes the same file.
 function exclusive<T>(connection: Readonly<Record<string, string>>, run: () => Promise<T>) {
-  return Flock.withLock(`claude-agent-catalog:${key(connection)}`, run, { timeoutMs: LOCK_TIMEOUT_MS })
+  return Flock.withLock(`claude-agent-catalog:${key(connection)}`, run, LOCK)
 }
 
 async function save(

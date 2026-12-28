@@ -370,13 +370,18 @@ describe("Claude tool steps", () => {
       const claude = FakeClaude.make([startup!, context, ...tools])
       const test = yield* TestSessions.start(claude)
       const learned: string[] = []
-      test.model.onContext = () => void learned.push("first")
+      const told = Promise.withResolvers<void>()
+      test.model.onContext = () => {
+        learned.push("first")
+        told.resolve()
+      }
       const gateway = new ClaudeAgentLanguageModel.Model("haiku", test.model.dependencies, {
         ANTHROPIC_BASE_URL: "https://gateway.example.com",
       })
       gateway.onContext = () => void learned.push("gateway")
       const prompt = TestTools.prompt()
       TestTools.append(prompt, yield* TestTools.step(test.model, prompt), TestTools.output)
+      yield* Effect.promise(() => told.promise)
       TestTools.append(prompt, yield* TestTools.step(gateway, prompt), TestTools.output)
       yield* TestTools.step(gateway, prompt)
       expect(claude.runs).toHaveLength(1)
