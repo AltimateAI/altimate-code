@@ -512,7 +512,6 @@ export const BashTool = Tool.define("bash", async () => {
         const prefix = prependDirs.join(sep)
         mergedEnv.PATH = basePath ? `${prefix}${sep}${basePath}` : prefix
       }
-      const childEnv: Record<string, string | undefined> = Hosted.toolEnv(mergedEnv)
       // altimate_change end
 
       if (patterns.size > 0) {
@@ -522,7 +521,7 @@ export const BashTool = Tool.define("bash", async () => {
           always: Array.from(always),
           // altimate_change start — upstream_fix: evaluate raw and normalized commands as equivalent spellings
           metadata: {
-            lookOnly: LookOnly.isLookOnly(params.command, cwd, Shell.name(shell), childEnv.PATH ?? ""),
+            lookOnly: LookOnly.isLookOnly(params.command, cwd, Shell.name(shell), Hosted.toolEnv(mergedEnv).PATH ?? ""),
             permissionAliases: Object.fromEntries(
               Array.from(permissionAliases, ([key, values]) => [key, [...values].map((value) => [value])]),
             ),
@@ -534,7 +533,7 @@ export const BashTool = Tool.define("bash", async () => {
       const proc = spawn(params.command, {
         shell,
         cwd,
-        env: childEnv,
+        env: Hosted.toolEnv(mergedEnv),
         stdio: ["ignore", "pipe", "pipe"],
         detached: process.platform !== "win32",
         windowsHide: process.platform === "win32",

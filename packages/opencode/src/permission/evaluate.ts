@@ -79,7 +79,7 @@ function evaluatePatterns(
     .filter((rule) => Wildcard.match(permission, rule.permission))
     // The look-only rule applies to every look-only command and to nothing else.
     .flatMap((rule) => {
-      if (rule.pattern !== LookOnly.PATTERN) return [rule]
+      if (permission !== "bash" || rule.pattern !== LookOnly.PATTERN) return [rule]
       return lookOnly ? [{ ...rule, pattern: "*" }] : []
     })
   const rules = resolved && permission === "external_directory" ? withResolvedTwins(matching) : matching

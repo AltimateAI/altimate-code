@@ -16,7 +16,7 @@ const LIST_FLAGS = /^-[1AFRSadhlprt]+$/
 const CMD_LIST_FLAGS = /^\/[abdnqwx]$/i
 const PROGRAM = /^[\p{L}\p{N}_][\p{L}\p{N}_.+-]*$/u
 
-function words(command: string): string[] | undefined {
+function words(command: string) {
   // Only spaces: `trim()` also drops characters such as a no-break space, which shells keep as part
   // of the program's name.
   const text = command.replace(/^ +| +$/g, "")
@@ -29,7 +29,7 @@ function words(command: string): string[] | undefined {
     end = match.index + match[0].length
   }
   if (end !== text.length) return
-  return found.map((match) => match[1] ?? match[2])
+  return found.map((match) => ({ text: match[1] ?? match[2], quoted: match[1] !== undefined }))
 }
 
 function insideProject(cwd: string, arg: string, shell: string) {
@@ -50,33 +50,50 @@ function insideProject(cwd: string, arg: string, shell: string) {
   return Instance.containsPath(path.resolve(cwd, arg))
 }
 
-/** Whether `dir` is in the project, or is reached through a link in it that the project controls. */
-function reachedThroughProject(dir: string): boolean {
-  for (let current = dir; ; current = path.dirname(current)) {
-    if (Instance.containsPath(current)) return true
-    if (current === path.dirname(current)) return false
+// Folders that hold the system's own `ls`, `which` and `where`.
+function systemFolders() {
+  if (process.platform !== "win32")
+    return ["/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin", "/run/current-system/sw/bin"]
+  const git = path.join(process.env.ProgramFiles ?? "C:\\Program Files", "Git")
+  return [
+    path.join(process.env.SystemRoot ?? "C:\\Windows", "System32"),
+    path.join(git, "usr", "bin"),
+    path.join(git, "bin"),
+    path.join(git, "cmd"),
+  ]
+}
+
+function has(dir: string, name: string) {
+  if (process.platform !== "win32") return existsSync(path.join(dir, name))
+  // Windows adds extensions such as `.exe`, `.bat` and `.ps1`.
+  try {
+    return readdirSync(dir).some((file) => file.toLowerCase().split(".")[0] === name)
+  } catch (error) {
+    return !["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")
   }
 }
 
-/** Whether running `name` could start a program that the project itself ships. */
-function shippedByProject(name: string, cwd: string, searchPath: string) {
-  const dirs: string[] = []
+/**
+ * Whether the first `name` that a shell finds is the system's. If there is none, the shell has it
+ * built in or fails. The folder must be spelled exactly as listed, so where any other folder leads,
+ * and who put it on the path, does not matter.
+ */
+function isSystemProgram(name: string, cwd: string, searchPath: string) {
+  const windows = process.platform === "win32"
+  const same = (a: string, b: string) => (windows ? a.toLowerCase() === b.toLowerCase() : a === b)
   // Windows also searches the current directory.
-  if (process.platform === "win32") dirs.push(cwd)
-  for (const entry of searchPath.split(path.delimiter)) {
-    const dir = path.resolve(cwd, entry)
-    if (reachedThroughProject(dir)) dirs.push(dir)
-  }
-  return dirs.some((dir) => {
-    try {
-      // `existsSync` too, since the file system may treat more names as equal than `toLowerCase` does.
-      if (existsSync(path.join(dir, name))) return true
-      return readdirSync(dir).some((file) => file.toLowerCase().split(".")[0] === name)
-    } catch (error) {
-      // No such folder means no such program. If it cannot be read, assume there is one.
-      return !["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")
+  const entries = windows ? [cwd] : []
+  for (const entry of [...entries, ...searchPath.split(path.delimiter)]) {
+    const system = systemFolders().find((dir) => same(dir, entry))
+    if (system) {
+      if (has(system, name)) return true
+      continue
     }
-  })
+    // Shells may read these in their own way, so what they lead to is unknown.
+    if (/^~|"|(^|[\\/])\.\.([\\/]|$)/.test(entry)) return false
+    if (has(path.resolve(cwd, entry), name)) return false
+  }
+  return true
 }
 
 /**
@@ -84,8 +101,12 @@ function shippedByProject(name: string, cwd: string, searchPath: string) {
  * `searchPath` must be the PATH it will run with, since that decides which program `ls` is.
  */
 export function isLookOnly(command: string, cwd: string, shell: string, searchPath: string): boolean {
-  const [name, ...args] = words(command) ?? []
-  if (!name || !Instance.containsPath(cwd)) return false
+  const [first, ...rest] = words(command) ?? []
+  if (!first || first.quoted || !Instance.containsPath(cwd)) return false
+  // PowerShell reads a quoted `"-r"` as a path, and other shells as an option.
+  if (rest.some((arg) => arg.quoted && arg.text.startsWith("-"))) return false
+  const name = first.text
+  const args = rest.map((arg) => arg.text)
   const allowed = () => {
     switch (name) {
       case "pwd":
@@ -105,7 +126,7 @@ export function isLookOnly(command: string, cwd: string, shell: string, searchPa
         return false
     }
   }
-  return allowed() && !shippedByProject(name, cwd, searchPath)
+  return allowed() && isSystemProgram(name, cwd, searchPath)
 }
 
 export * as LookOnly from "./look-only"

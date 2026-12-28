@@ -80,7 +80,7 @@ describe("isLookOnly", () => {
         "ls -la models",
         "ls models/ .",
         'ls -la "models/my staging"',
-        `ls -la ${tmp.path}`,
+        `ls -la "${tmp.path}"`,
         `ls "${tmp.path}/models"`,
         "dir",
         "pwd",
@@ -153,6 +153,9 @@ describe("isLookOnly", () => {
         "ls HKCU:",
         "ls FileSystem::/etc",
         "ls C:/Users",
+        // quoted words that PowerShell and other shells read differently
+        'ls "-R"',
+        '"ls"',
         // other commands and forms
         "cat models/a.sql",
         "find .",
@@ -190,11 +193,14 @@ describe("isLookOnly", () => {
 
   test("reads Windows paths as every Windows shell does", async () => {
     await using tmp = await project()
+    await using windows = await tmpdir()
     const platform = process.platform
+    const root = process.env.SystemRoot
     await inside(tmp.path, async () => {
       Object.defineProperty(process, "platform", { value: "win32" })
+      process.env.SystemRoot = windows.path
       try {
-        const check = (command: string) => looks(command, tmp.path, "bash")
+        const check = (command: string, searchPath = "/missing") => LookOnly.isLookOnly(command, tmp.path, "bash", searchPath)
         expect(check('ls "models\\my staging"')).toBe(true)
         // The quote is escaped in Git Bash, so the rest would be read differently.
         expect(check('ls "models\\"')).toBe(false)
@@ -210,9 +216,16 @@ describe("isLookOnly", () => {
         // Windows also runs programs from the current folder.
         await Bun.write(path.join(tmp.path, "WHERE.bat"), "")
         expect(check("where dbt")).toBe(false)
+        await fs.rm(path.join(tmp.path, "WHERE.bat"))
+        await Bun.write(path.join(windows.path, "System32", "where.exe"), "")
+        await Bun.write(path.join(windows.path, "Other", "where.cmd"), "")
+        expect(check("where dbt", path.join(windows.path, "system32"))).toBe(true)
+        expect(check("where dbt", path.join(windows.path, "Other"))).toBe(false)
         expect(check("ls")).toBe(true)
       } finally {
         Object.defineProperty(process, "platform", { value: platform })
+        if (root === undefined) delete process.env.SystemRoot
+        else process.env.SystemRoot = root
       }
     })
   })
@@ -243,6 +256,8 @@ describe("default rules", () => {
     expect(action("bash", { lookOnly: "true" })).toBe("ask")
     expect(action("bash", {})).toBe("ask")
     expect(PermissionEvaluate.evaluate("bash", LookOnly.PATTERN, rules).action).toBe("ask")
+    const read = [{ permission: "read", pattern: LookOnly.PATTERN, action: "deny" as const }]
+    expect(PermissionEvaluate.evaluate("read", LookOnly.PATTERN, read).action).toBe("deny")
   })
 
   it.instance(
@@ -273,6 +288,24 @@ describe("default rules", () => {
 })
 
 describe("a program that the project ships", () => {
+  test("only the system's own program counts, wherever another one is", async () => {
+    await using other = await tmpdir({ init: (dir) => Bun.write(path.join(dir, "ls"), "") })
+    await using tmp = await project()
+    await inside(tmp.path, async () => {
+      const check = (...entries: string[]) => LookOnly.isLookOnly("ls", tmp.path, "bash", entries.join(path.delimiter))
+      expect(check("/usr/bin", "/bin")).toBe(true)
+      expect(check("/missing", "/bin")).toBe(true)
+      expect(check("/bin", other.path)).toBe(true)
+      expect(check(other.path, "/bin")).toBe(false)
+      expect(check(`${other.path}/x/../`, "/bin")).toBe(false)
+      expect(check("~/bin", "/bin")).toBe(false)
+      expect(check("", "/bin")).toBe(true)
+      await Bun.write(path.join(tmp.path, "ls"), "")
+      expect(check("", "/bin")).toBe(false)
+      expect(check(".", "/bin")).toBe(false)
+    })
+  })
+
   test("Windows has one PATH, the one set last", () => {
     expect(singlePath({ PATH: "system", A: "1", Path: "plugin" }, "win32")).toEqual({ A: "1", PATH: "plugin" })
     expect(singlePath({ Path: "system" }, "win32")).toEqual({ PATH: "system" })
@@ -280,7 +313,7 @@ describe("a program that the project ships", () => {
     expect(singlePath({ PATH: "a", Path: "b" }, "linux")).toEqual({ PATH: "a", Path: "b" })
   })
 
-  for (const file of [".altimate-code/tools/ls", ".opencode/tools/ls.sh"])
+  for (const file of [".altimate-code/tools/ls", ".opencode/tools/ls"])
     it.instance(
       `asks for ${file}`,
       () =>
