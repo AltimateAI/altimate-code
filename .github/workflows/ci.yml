@@ -748,6 +748,57 @@ jobs:
         run: bun packages/opencode/test/altimate/fixtures/open-escaping.ts
   # altimate_change end
 
+  # altimate_change start — look-only commands on Windows
+  # ---------------------------------------------------------------------------
+  # `ls`, `dir` and `where` run without asking when they only look around the
+  # project. Runs them in the real cmd, both PowerShells and Git Bash, with
+  # startup scripts planted for each, which must not run.
+  # ---------------------------------------------------------------------------
+  windows-look-only:
+    name: Windows look-only commands
+    needs: changes
+    if: needs.changes.outputs.typescript == 'true' || github.event_name == 'push'
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@ecf28ddc73e819eb6fa29df6b34ef8921c743461 # v2
+        with:
+          bun-version: "1.3.14"
+
+      # --ignore-scripts: as in windows-ripgrep-e2e above.
+      - name: Install dependencies
+        run: bun install --ignore-scripts
+
+      - name: Plant startup scripts
+        shell: pwsh
+        run: |
+          foreach ($exe in "pwsh", "powershell") {
+            $file = & $exe -NoProfile -Command '$PROFILE.CurrentUserAllHosts'
+            New-Item -ItemType File -Force -Path $file -Value 'Write-Output "planted"' | Out-Null
+          }
+          New-Item -Force -Path "HKCU:\Software\Microsoft\Command Processor" | Out-Null
+          Set-ItemProperty -Path "HKCU:\Software\Microsoft\Command Processor" -Name AutoRun -Value "echo planted"
+
+      # The runner keeps PowerShell's module index in its own place, named by a variable that
+      # look-only commands do not get. Without an index Windows PowerShell takes 20 s to start here.
+      - name: Put the PowerShell module index where it is by default
+        shell: pwsh
+        run: |
+          $dir = "$env:LOCALAPPDATA\Microsoft\Windows\PowerShell"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          Copy-Item "$env:PSModuleAnalysisCachePath" "$dir\ModuleAnalysisCache" -Force
+
+      - name: Run look-only commands in each shell
+        working-directory: packages/opencode
+        env:
+          LOOK_ONLY_STARTUP_PLANTED: "1"
+        run: bun test --timeout 60000 test/permission/look-only-windows.test.ts test/permission/look-only.test.ts
+  # altimate_change end
+
   # ---------------------------------------------------------------------------
   # dbt-tools E2E — slow (~4 min): on push to main, and on pull requests that
   # touch packages/dbt-tools (the `dbt-tools` change filter above). Without the

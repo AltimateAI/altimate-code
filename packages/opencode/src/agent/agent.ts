@@ -28,6 +28,9 @@ import { Log } from "../util/log"
 import { Wildcard } from "../util/wildcard"
 // altimate_change end
 import { Permission } from "@/permission"
+// altimate_change start — look-only commands need no prompt
+import { LookOnly } from "@/permission/look-only"
+// altimate_change end
 import { mergeDeep, pipe, sortBy, values } from "remeda"
 import { Global } from "@opencode-ai/core/global"
 import path from "path"
@@ -174,6 +177,8 @@ export const layer = Layer.effect(
           // Users can override any of these in altimate-code.json.
           bash: {
             "*": "ask",
+            // Commands that only list project files or locate programs, such as `ls -la` or `which dbt`.
+            [LookOnly.PATTERN]: "allow",
             "rm -rf *": "ask",
             "rm -fr *": "ask",
             "git push --force *": "ask",

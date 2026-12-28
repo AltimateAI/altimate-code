@@ -17,6 +17,9 @@ import { Flag } from "@/flag/flag.ts"
 import { Shell } from "@/shell/shell"
 
 import { BashArity } from "@/permission/arity"
+// altimate_change start — look-only commands need no prompt
+import { LookOnly } from "@/permission/look-only"
+// altimate_change end
 import { Truncate } from "./truncation"
 import { Plugin } from "@/plugin"
 import { Global } from "@/global"
@@ -221,6 +224,22 @@ export function stripHostMarkers(
   for (const key of Object.keys(env)) {
     if (HOST_MARKERS.has(platform === "win32" ? key.toUpperCase() : key)) delete env[key]
   }
+  return env
+}
+// altimate_change end
+
+// altimate_change start — one PATH, so that what is checked is what the child process uses
+/** Windows reads `Path` and `PATH` as one variable. Keep the one set last, which is a plugin's. */
+export function singlePath(
+  env: Record<string, string | undefined>,
+  platform: NodeJS.Platform = process.platform,
+) {
+  if (platform !== "win32") return env
+  const keys = Object.keys(env).filter((key) => key.toUpperCase() === "PATH")
+  if (!keys.length) return env
+  const value = env[keys[keys.length - 1]]
+  for (const key of keys) delete env[key]
+  env["PATH"] = value
   return env
 }
 // altimate_change end
@@ -432,26 +451,14 @@ export const BashTool = Tool.define("bash", async () => {
         })
       }
 
-      if (patterns.size > 0) {
-        await ctx.ask({
-          permission: "bash",
-          patterns: Array.from(patterns),
-          always: Array.from(always),
-          // altimate_change start — upstream_fix: evaluate raw and normalized commands as equivalent spellings
-          metadata: {
-            permissionAliases: Object.fromEntries(
-              Array.from(permissionAliases, ([key, values]) => [key, [...values].map((value) => [value])]),
-            ),
-          },
-          // altimate_change end
-        })
-      }
-
+      // altimate_change start — build the command's environment before asking, so that the look-only
+      // check searches the same PATH that the command runs with
       const shellEnv = await Plugin.trigger(
         "shell.env",
         { cwd, sessionID: ctx.sessionID, callID: ctx.callID },
         { env: {} },
       )
+      // altimate_change end
 
       // altimate_change start — prepend bundled tools dir (ALTIMATE_BIN_DIR) and user tools dirs to PATH
       const mergedEnv: Record<string, string | undefined> = { ...Hosted.toolEnv(), ...shellEnv.env }
@@ -462,7 +469,8 @@ export const BashTool = Tool.define("bash", async () => {
       stripRunModeMarkers(mergedEnv)
       // altimate_change end
       const sep = process.platform === "win32" ? ";" : ":"
-      const basePath = mergedEnv.PATH ?? mergedEnv.Path ?? ""
+      singlePath(mergedEnv)
+      const basePath = mergedEnv.PATH ?? ""
       const pathEntries = new Set(basePath.split(sep).filter(Boolean))
 
       // Collect directories to prepend (highest priority first)
@@ -506,10 +514,36 @@ export const BashTool = Tool.define("bash", async () => {
       }
       // altimate_change end
 
-      const proc = spawn(params.command, {
-        shell,
+      // altimate_change start — a look-only command runs without asking, so nothing in its
+      // environment may make the shell run something else. Nothing may change `child.env` after this.
+      const child = { env: Hosted.toolEnv(mergedEnv) }
+      const lookOnly = LookOnly.isLookOnly(params.command, cwd, Shell.name(shell), child.env.PATH ?? "")
+      if (lookOnly) LookOnly.limitEnv(child.env)
+      // altimate_change end
+
+      if (patterns.size > 0) {
+        await ctx.ask({
+          permission: "bash",
+          patterns: Array.from(patterns),
+          always: Array.from(always),
+          // altimate_change start — upstream_fix: evaluate raw and normalized commands as equivalent spellings
+          metadata: {
+            lookOnly,
+            permissionAliases: Object.fromEntries(
+              Array.from(permissionAliases, ([key, values]) => [key, [...values].map((value) => [value])]),
+            ),
+          },
+          // altimate_change end
+        })
+      }
+
+      // altimate_change start — PowerShell runs the user's profile first unless told not to
+      const skipProfile = lookOnly && ["powershell", "pwsh"].includes(Shell.name(shell))
+      const proc = spawn(skipProfile ? shell : params.command, skipProfile ? Shell.args(shell, params.command, cwd) : [], {
+        shell: skipProfile ? false : shell,
+        // altimate_change end
         cwd,
-        env: Hosted.toolEnv(mergedEnv),
+        ...child,
         stdio: ["ignore", "pipe", "pipe"],
         detached: process.platform !== "win32",
         windowsHide: process.platform === "win32",

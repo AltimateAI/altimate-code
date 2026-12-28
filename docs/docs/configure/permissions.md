@@ -253,6 +253,14 @@ When prompted, you have three choices:
 
 "Allow always" approvals persist for your current session only. They reset when you restart Altimate Code.
 
+### Commands that run without a prompt
+
+By default, the `builder`, `plan` and `general` agents and your own agents run a single `ls`, `dir`, `pwd`, `which` or `where` command without asking, as long as it only looks at your project or says where a program is installed. The `reviewer` agent still asks. Examples are `ls -la`, `ls models/staging` and `which dbt`. In PowerShell, `where` is a different command that filters output, so it finds no program there.
+
+These commands still prompt when they are chained (`ls && cat file`), redirected (`ls > files.txt`), use wildcards or variables, or look outside your project. They also prompt if your shell would run a different program with that name instead of the one that comes with your system, for example one in `.altimate-code/tools` or in a virtual environment on your `PATH`. They run with only basic environment variables, such as `PATH` and `HOME`.
+
+To be asked about these commands too, set `"bash": "ask"` in your config.
+
 ## Tips
 
 - **Start with `"ask"` and relax as you build confidence.** You can always approve patterns with "Allow always" during a session.

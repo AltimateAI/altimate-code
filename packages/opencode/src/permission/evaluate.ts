@@ -5,6 +5,7 @@ import { FSUtil } from "@opencode-ai/core/fs-util"
 import path from "path"
 import { Filesystem } from "@/util/filesystem"
 import { Log } from "@/util/log"
+import { LookOnly } from "./look-only"
 
 const log = Log.create({ service: "permission" })
 
@@ -70,9 +71,17 @@ function evaluatePatterns(
   pattern: string,
   aliases: string[],
   resolved: boolean,
+  lookOnly: boolean,
   ...rulesets: PermissionV1.Ruleset[]
 ): PermissionV1.Rule {
-  const matching = rulesets.flat().filter((rule) => Wildcard.match(permission, rule.permission))
+  const matching = rulesets
+    .flat()
+    .filter((rule) => Wildcard.match(permission, rule.permission))
+    // The look-only rule applies to every look-only command and to nothing else.
+    .flatMap((rule) => {
+      if (permission !== "bash" || rule.pattern !== LookOnly.PATTERN) return [rule]
+      return lookOnly ? [{ ...rule, pattern: "*" }] : []
+    })
   const rules = resolved && permission === "external_directory" ? withResolvedTwins(matching) : matching
   const authored = rules.findLast((rule) => matchPattern(permission, pattern, rule.pattern)) ?? {
     action: "ask" as const,
@@ -89,7 +98,7 @@ function evaluatePatterns(
 }
 
 export function evaluate(permission: string, pattern: string, ...rulesets: PermissionV1.Ruleset[]): PermissionV1.Rule {
-  return evaluatePatterns(permission, pattern, [], false, ...rulesets)
+  return evaluatePatterns(permission, pattern, [], false, false, ...rulesets)
 }
 
 // Evaluate a symlink-resolved external_directory pattern, as a request's resolved pattern is.
@@ -98,7 +107,7 @@ export function evaluateResolved(
   pattern: string,
   ...rulesets: PermissionV1.Ruleset[]
 ): PermissionV1.Rule {
-  return evaluatePatterns(permission, pattern, [], true, ...rulesets)
+  return evaluatePatterns(permission, pattern, [], true, false, ...rulesets)
 }
 
 export function evaluateRequest(
@@ -114,10 +123,13 @@ export function evaluateRequest(
       )
     : []
   const resolved = resolvedPatterns(request).includes(pattern)
-  if (!groups.length) return evaluatePatterns(request.permission, pattern, [], resolved, ...rulesets)
+  const lookOnly = request.permission === "bash" && request.metadata.lookOnly === true
+  if (!groups.length) return evaluatePatterns(request.permission, pattern, [], resolved, lookOnly, ...rulesets)
   // Preserve rule order within each access. Distinct invocations must all be allowed,
   // even when they normalize to the same command.
-  const rules = groups.map((group) => evaluatePatterns(request.permission, pattern, group, resolved, ...rulesets))
+  const rules = groups.map((group) =>
+    evaluatePatterns(request.permission, pattern, group, resolved, lookOnly, ...rulesets),
+  )
   return rules.find((rule) => rule.action === "deny") ?? rules.find((rule) => rule.action === "ask") ?? rules[0]!
 }
 

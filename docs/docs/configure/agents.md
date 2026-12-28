@@ -13,11 +13,11 @@ Agents define different AI personas with specific models, prompts, permissions, 
 |-------|------------|-------------|
 | `builder` | Create and modify dbt models, SQL pipelines, and data transformations | Full read/write. SQL mutations prompt for approval. |
 | `analyst` | Answer questions about your data — explore it, run SELECT queries, inspect schemas, generate insights | Read-only (enforced). SQL writes, file edits, shell, memory saves and other built-in write tools denied, even if config allows them. MCP and custom tools follow your config. Training entries and session scratch tables are still allowed. |
-| `plan` | Plan before acting — restricted to planning files only | Minimal — no edits, no bash, no SQL |
+| `plan` | Plan before acting — restricted to planning files only | Minimal — no edits, no SQL. Shell commands ask first, except [those that only look around your project](permissions.md#commands-that-run-without-a-prompt) |
 
 ### Builder
 
-Full access mode. Can read/write files, run any bash command (with approval), execute SQL, and modify dbt models. SQL write operations (`INSERT`, `UPDATE`, `DELETE`, `CREATE`, etc.) prompt for user approval. Destructive SQL (`DROP DATABASE`, `DROP SCHEMA`, `TRUNCATE`) is hard-blocked.
+Full access mode. Can read/write files, run any bash command (with approval, except [commands that only look around your project](permissions.md#commands-that-run-without-a-prompt)), execute SQL, and modify dbt models. SQL write operations (`INSERT`, `UPDATE`, `DELETE`, `CREATE`, etc.) prompt for user approval. Destructive SQL (`DROP DATABASE`, `DROP SCHEMA`, `TRUNCATE`) is hard-blocked.
 
 ### Analyst
 
@@ -38,7 +38,7 @@ The agent for asking questions about your data. Truly read-only mode for safe da
 
 ### Plan
 
-Planning mode with minimal permissions. Can only read files and edit plan files in `.opencode/plans/`. No SQL, no bash, no file modifications.
+Planning mode with minimal permissions. Can only read files and edit plan files in `.opencode/plans/`. No SQL and no other file modifications. Shell commands ask first, except [those that only look around your project](permissions.md#commands-that-run-without-a-prompt).
 
 ## SQL Write Access Control
 
