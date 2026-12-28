@@ -515,14 +515,10 @@ export const BashTool = Tool.define("bash", async () => {
       // altimate_change end
 
       // altimate_change start — a look-only command runs without asking, so nothing in its
-      // environment may make the shell run something else
-      const lookOnly = LookOnly.isLookOnly(
-        params.command,
-        cwd,
-        Shell.name(shell),
-        Hosted.toolEnv(mergedEnv).PATH ?? "",
-      )
-      if (lookOnly) LookOnly.limitEnv(mergedEnv)
+      // environment may make the shell run something else. Nothing may change `child.env` after this.
+      const child = { env: Hosted.toolEnv(mergedEnv) }
+      const lookOnly = LookOnly.isLookOnly(params.command, cwd, Shell.name(shell), child.env.PATH ?? "")
+      if (lookOnly) LookOnly.limitEnv(child.env)
       // altimate_change end
 
       if (patterns.size > 0) {
@@ -544,7 +540,7 @@ export const BashTool = Tool.define("bash", async () => {
       const proc = spawn(params.command, {
         shell,
         cwd,
-        env: Hosted.toolEnv(mergedEnv),
+        ...child,
         stdio: ["ignore", "pipe", "pipe"],
         detached: process.platform !== "win32",
         windowsHide: process.platform === "win32",
