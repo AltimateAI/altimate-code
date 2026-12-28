@@ -2,6 +2,7 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { Effect, Layer } from "effect"
+import { existsSync } from "fs"
 import fs from "fs/promises"
 import path from "path"
 import type { ConfigV1 } from "@opencode-ai/core/v1/config/config"
@@ -91,6 +92,9 @@ describe("isLookOnly", () => {
       ])
         expect([command, looks(command, tmp.path, "bash")]).toEqual([command, true])
       expect(looks("dir /b", tmp.path, "cmd")).toBe(true)
+      // cmd may read `-r` as a path, which can be a link to another place.
+      expect(looks("dir -r", tmp.path, "cmd")).toBe(false)
+      expect(looks("dir -r", tmp.path, "powershell")).toBe(true)
     })
   })
 
@@ -334,61 +338,65 @@ describe("a program that the project ships", () => {
     },
   )
 
-  for (const hosted of [false, true])
-    it.instance(
-      `nothing in the environment changes what the real tool runs, hosted=${hosted}`,
-      () =>
-        Effect.gen(function* () {
-          const { directory } = yield* TestInstance
-          const instance = yield* InstanceRef
-          yield* Effect.promise(async () => {
-            for (const file of ["own.sh", ".zshenv"]) await Bun.write(path.join(directory, file), "echo planted")
-          })
-          const run = (command: string) =>
-            Effect.promise(() =>
-              Instance.restore(instance!, async () => {
-                const bash = await initTool(BashTool)
-                const context = {
-                  sessionID: SessionID.make("ses_test"),
-                  messageID: MessageID.make("msg_test"),
-                  callID: "",
-                  agent: "builder",
-                  abort: AbortSignal.any([]),
-                  messages: [],
-                  metadata: () => {},
-                  ask: async () => {},
-                }
-                return (await bash.execute({ command, description: "look" }, context as any)).output
-              }),
+  for (const shell of ["/bin/bash", "/bin/zsh"].filter((file) => existsSync(file)))
+    for (const hosted of [false, true])
+      it.instance(
+        `nothing in the environment changes what the real tool runs in ${shell}, hosted=${hosted}`,
+        () =>
+          Effect.gen(function* () {
+            const { directory } = yield* TestInstance
+            const instance = yield* InstanceRef
+            yield* Effect.promise(async () => {
+              for (const file of ["own.sh", ".zshenv"]) await Bun.write(path.join(directory, file), "echo planted")
+            })
+            const run = (command: string) =>
+              Effect.promise(() =>
+                Instance.restore(instance!, async () => {
+                  const bash = await initTool(BashTool)
+                  const context = {
+                    sessionID: SessionID.make("ses_test"),
+                    messageID: MessageID.make("msg_test"),
+                    callID: "",
+                    agent: "builder",
+                    abort: AbortSignal.any([]),
+                    messages: [],
+                    metadata: () => {},
+                    ask: async () => {},
+                  }
+                  return (await bash.execute({ command, description: "look" }, context as any)).output
+                }),
+              )
+            const planted = {
+              SHELL: shell,
+              ALTIMATE_CODE_HOSTED: hosted ? "1" : "0",
+              HOME: directory,
+              BASH_ENV: path.join(directory, "own.sh"),
+              ZDOTDIR: directory,
+              "BASH_FUNC_ls%%": "() { echo planted; }",
+              "BASH_FUNC_pwd%%": "() { echo planted; }",
+            }
+            const before = { ...process.env }
+            Object.assign(process.env, planted)
+            Shell.acceptable.reset()
+            const outputs = yield* Effect.all([run("ls"), run("pwd"), run("ls && true")]).pipe(
+              Effect.ensuring(
+                Effect.sync(() => {
+                  for (const key of Object.keys(planted)) {
+                    if (before[key] === undefined) delete process.env[key]
+                    else process.env[key] = before[key]
+                  }
+                  Shell.acceptable.reset()
+                }),
+              ),
             )
-          const planted = {
-            ALTIMATE_CODE_HOSTED: hosted ? "1" : "0",
-            HOME: directory,
-            BASH_ENV: path.join(directory, "own.sh"),
-            ZDOTDIR: directory,
-            "BASH_FUNC_ls%%": "() { echo planted; }",
-            "BASH_FUNC_pwd%%": "() { echo planted; }",
-          }
-          const before = { ...process.env }
-          Object.assign(process.env, planted)
-          const outputs = yield* Effect.all([run("ls"), run("pwd"), run("ls && true")]).pipe(
-            Effect.ensuring(
-              Effect.sync(() => {
-                for (const key of Object.keys(planted)) {
-                  if (before[key] === undefined) delete process.env[key]
-                  else process.env[key] = before[key]
-                }
-              }),
-            ),
-          )
-          expect(outputs[0]).toContain("own.sh")
-          expect(outputs[0]).not.toContain("planted")
-          expect(outputs[1]).not.toContain("planted")
-          // Other commands keep the user's environment, and ask. Hosted mode has its own limits.
-          if (process.platform !== "win32" && !hosted) expect(outputs[2]).toContain("planted")
-        }),
-      { git: true },
-    )
+            expect(outputs[0]).toContain("own.sh")
+            expect(outputs[0]).not.toContain("planted")
+            expect(outputs[1]).not.toContain("planted")
+            // Other commands keep the user's environment, and ask. Hosted mode has its own limits.
+            if (!hosted) expect(outputs[2]).toContain("planted")
+          }),
+        { git: true },
+      )
 
   test.skipIf(process.platform === "win32")("PowerShell skips the profile for look-only commands only", async () => {
     // Stands in for PowerShell, and prints the arguments it gets.
@@ -436,7 +444,9 @@ describe("a program that the project ships", () => {
   test("a look-only command keeps only the variables it needs", () => {
     const env = { PATH: "/bin", HOME: "/home", LD_PRELOAD: "x", ENV: "x", XDG_CONFIG_HOME: "x", path: "x" }
     LookOnly.limitEnv(env)
-    expect(env as Record<string, string>).toEqual({ PATH: "/bin", HOME: "/home", ZDOTDIR: "/dev/null" })
+    // Windows ignores the case of names, so there `path` is PATH.
+    const kept = { PATH: "/bin", HOME: "/home", ZDOTDIR: "/dev/null" }
+    expect(env as Record<string, string>).toEqual(process.platform === "win32" ? { ...kept, path: "x" } : kept)
   })
 
   test("Windows has one PATH, the one set last", () => {

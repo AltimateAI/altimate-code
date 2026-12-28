@@ -147,8 +147,8 @@ export function isLookOnly(command: string, cwd: string, shell: string, searchPa
       case "dir":
         return args.every(
           (arg) =>
-            LIST_FLAGS.test(arg) ||
-            (shell === "cmd" && name === "dir" && CMD_LIST_FLAGS.test(arg)) ||
+            // The `dir` of cmd takes `/b`, and may read `-r` as a path.
+            (shell === "cmd" && name === "dir" ? CMD_LIST_FLAGS : LIST_FLAGS).test(arg) ||
             (!arg.startsWith("-") && insideProject(cwd, arg, shell)),
         )
       case "which":
