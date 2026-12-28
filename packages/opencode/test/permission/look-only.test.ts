@@ -35,7 +35,7 @@ function inside<T>(directory: string, fn: () => Promise<T>) {
 }
 
 function looks(command: string, cwd: string, shell: string) {
-  return LookOnly.isLookOnly(command, cwd, shell, process.env.PATH ?? "")
+  return LookOnly.isLookOnly(command, cwd, shell, { PATH: process.env.PATH })
 }
 
 /** What the real bash tool asks for in the current instance, decided by the real rules of `agent`. */
@@ -201,7 +201,7 @@ describe("isLookOnly", () => {
       process.env.SystemRoot = windows.path
       try {
         const check = (command: string, searchPath = "/missing") =>
-          LookOnly.isLookOnly(command, tmp.path, "bash", searchPath)
+          LookOnly.isLookOnly(command, tmp.path, "bash", { PATH: searchPath })
         expect(check('ls "models\\my staging"')).toBe(true)
         // The quote is escaped in Git Bash, so the rest would be read differently.
         expect(check('ls "models\\"')).toBe(false)
@@ -309,7 +309,7 @@ describe("a program that the project ships", () => {
       await using tmp = await project()
       await inside(tmp.path, async () => {
         const check = (...entries: string[]) =>
-          LookOnly.isLookOnly("ls", tmp.path, "bash", entries.join(path.delimiter))
+          LookOnly.isLookOnly("ls", tmp.path, "bash", { PATH: entries.join(path.delimiter) })
         expect(check("/usr/bin", "/bin")).toBe(true)
         expect(check("/missing", "/bin")).toBe(true)
         expect(check("/bin", other.path)).toBe(true)
@@ -327,10 +327,48 @@ describe("a program that the project ships", () => {
         expect(check("", "/bin")).toBe(false)
         expect(check(".", "/bin")).toBe(false)
         await Bun.write(path.join(tmp.path, "pwd"), "")
-        expect(LookOnly.isLookOnly("pwd", tmp.path, "zsh", tmp.path)).toBe(true)
-        expect(LookOnly.isLookOnly("pwd", tmp.path, "fish", tmp.path)).toBe(false)
+        expect(LookOnly.isLookOnly("pwd", tmp.path, "zsh", { PATH: tmp.path })).toBe(true)
+        expect(LookOnly.isLookOnly("pwd", tmp.path, "fish", { PATH: tmp.path })).toBe(false)
       })
     },
+  )
+
+  test("asks when the shell would first run a startup file from the project", async () => {
+    await using other = await tmpdir()
+    await using tmp = await project()
+    await fs.symlink(other.path, path.join(tmp.path, "link"), "dir")
+    await inside(tmp.path, async () => {
+      const check = (env: Record<string, string>) => LookOnly.isLookOnly("pwd", tmp.path, "bash", env)
+      expect(check({})).toBe(true)
+      for (const key of ["BASH_ENV", "ZDOTDIR", "XDG_CONFIG_HOME"]) {
+        expect(check({ [key]: path.join(other.path, "own") })).toBe(true)
+        expect(check({ [key]: path.join(tmp.path, "own") })).toBe(false)
+        expect(check({ [key]: "own" })).toBe(false)
+        expect(check({ [key]: path.join(tmp.path, "link", "own") })).toBe(false)
+        expect(check({ [key]: "$PWD/own" })).toBe(false)
+        expect(check({ [key]: `${other.path}/x/../own` })).toBe(false)
+      }
+    })
+  })
+
+  it.instance(
+    "asks when a startup file from the project is set for the real tool",
+    () =>
+      Effect.gen(function* () {
+        const before = process.env.BASH_ENV
+        process.env.BASH_ENV = "own.sh"
+        const action = yield* decide("builder", "ls").pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              if (before === undefined) delete process.env.BASH_ENV
+              else process.env.BASH_ENV = before
+            }),
+          ),
+        )
+        expect(action).toBe("ask")
+        expect(yield* decide("builder", "ls")).toBe("allow")
+      }),
+    { git: true },
   )
 
   test("Windows has one PATH, the one set last", () => {

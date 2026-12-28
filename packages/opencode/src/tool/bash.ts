@@ -521,7 +521,7 @@ export const BashTool = Tool.define("bash", async () => {
           always: Array.from(always),
           // altimate_change start — upstream_fix: evaluate raw and normalized commands as equivalent spellings
           metadata: {
-            lookOnly: LookOnly.isLookOnly(params.command, cwd, Shell.name(shell), Hosted.toolEnv(mergedEnv).PATH ?? ""),
+            lookOnly: LookOnly.isLookOnly(params.command, cwd, Shell.name(shell), Hosted.toolEnv(mergedEnv)),
             permissionAliases: Object.fromEntries(
               Array.from(permissionAliases, ([key, values]) => [key, [...values].map((value) => [value])]),
             ),
