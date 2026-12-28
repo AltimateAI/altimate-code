@@ -72,14 +72,20 @@ export function update(
 }
 
 // Saves the window a running chat's process reported for its model.
-export function saveContext(model: string, contextWindow: number, connection: Readonly<Record<string, string>> = {}) {
+export function saveContext(
+  model: Pick<CatalogModel, "id" | "resolvedModel">,
+  contextWindow: number,
+  connection: Readonly<Record<string, string>> = {},
+) {
   return exclusive(async () => {
     const current = await load(connection)
-    // A model the user configured by its own ID is not in Claude Code's list, so there is no entry to update.
-    if (!current.models.some((item) => item.id === model && item.contextWindow !== contextWindow)) return
+    // Not matched: a model the user configured by its own ID, which Claude Code does not list, or an alias that
+    // has moved to another model since this process started.
+    const entry = current.models.find((item) => item.id === model.id && item.resolvedModel === model.resolvedModel)
+    if (!entry || entry.contextWindow === contextWindow) return
     await ClaudeAgentStorage.write(key(connection), {
       ...current,
-      models: current.models.map((item) => (item.id === model ? { ...item, contextWindow } : item)),
+      models: current.models.map((item) => (item === entry ? { ...item, contextWindow } : item)),
     })
   })
 }

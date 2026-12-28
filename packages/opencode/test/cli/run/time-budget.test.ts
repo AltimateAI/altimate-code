@@ -147,17 +147,18 @@ describe("opencode run: interrupt in-flight generation at soft time deadline", (
 
 // altimate_change start — a long run lets the step in progress finish past the soft deadline
 describe("opencode run: a model step in progress at the soft deadline of a long run", () => {
-  // A 700 s budget turns soft at 560 s and cuts a step off at 580 s. The preload starts the process clock
-  // at 550 s, so a step held for 16 s streams across the soft deadline and ends before the cut-off.
-  // The hold is the workload crossing the deadline, not a synchronization wait.
-  const crossing = () => reply().wait(Bun.sleep(16_000))
+  // A 1000 s budget turns soft at 800 s and cuts a step off at 880 s. The preload starts the process clock at
+  // 785 s, leaving 15 s for a cold start. A step held for 18 s from its request then streams across the soft
+  // deadline and ends well before the cut-off. The hold is the workload, not a synchronization wait.
+  const crossing = () =>
+    reply().wait({ then: (resolve, reject) => Bun.sleep(18_000).then(() => undefined).then(resolve, reject) })
   const options = (home: string, extraArgs: string[] = []) =>
     Effect.promise(async () => {
       const preload = path.join(home, "clock.ts")
-      await Bun.write(preload, "const uptime = process.uptime.bind(process)\nprocess.uptime = () => uptime() + 550\n")
+      await Bun.write(preload, "const uptime = process.uptime.bind(process)\nprocess.uptime = () => uptime() + 785\n")
       return {
         format: "json" as const,
-        extraArgs: ["--time-budget", "700", "--output", path.join(home, "answer.md"), ...extraArgs],
+        extraArgs: ["--time-budget", "1000", "--output", path.join(home, "answer.md"), ...extraArgs],
         bunRun: true,
         env: { BUN_OPTIONS: `--preload=${preload}`, ALTIMATE_CLI_YOLO: "true" },
         timeoutMs: 60_000,
@@ -178,7 +179,7 @@ describe("opencode run: a model step in progress at the soft deadline of a long 
         expect(work(yield* llm.inputs)).toHaveLength(1)
         const termination = opencode.parseJsonEvents(result.stdout).find((event) => event.type === "termination")
         expect(termination).toMatchObject({ why_harness_stopped: "none", time_budget_deadline: "none" })
-        expect(termination!.elapsed_s).toBeGreaterThan(560)
+        expect(termination!.elapsed_s).toBeGreaterThan(800)
       }),
     90_000,
   )
@@ -207,7 +208,7 @@ describe("opencode run: a model step in progress at the soft deadline of a long 
         expect(
           events.filter((event) => event.type === "tool_use").map((event) => (event.part as any).state.status),
         ).toEqual(["completed"])
-        expect(events.find((event) => event.type === "termination")!.elapsed_s).toBeGreaterThan(560)
+        expect(events.find((event) => event.type === "termination")!.elapsed_s).toBeGreaterThan(800)
       }),
     90_000,
   )
@@ -233,7 +234,7 @@ describe("opencode run: a model step in progress at the soft deadline of a long 
         expect(events.filter((event) => event.type === "time_budget_warning")).toHaveLength(1)
         const termination = events.find((event) => event.type === "termination")!
         expect(termination).toMatchObject({ time_budget_deadline: "soft" })
-        expect(termination.elapsed_s).toBeLessThan(580)
+        expect(termination.elapsed_s).toBeLessThan(880)
       }),
     90_000,
   )

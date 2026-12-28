@@ -744,7 +744,10 @@ describe("opencode run: budget finalization subprocess", () => {
           committed,
         ])
         expect(yield* Effect.promise(() => Bun.file(outputPath).text())).toBe(committed)
+        // The run did reach the hard limit, and neither the reminder nor a finalization was sent.
+        expect(events.filter((event) => event.type === "budget_exhausted")).toMatchObject([{ limit_seconds: 10 }])
         expect(JSON.stringify(yield* llm.inputs)).not.toContain(SessionTermination.REPLY_BEFORE_TIME_BUDGET)
+        expect((yield* llm.inputs).filter(isFinalization)).toHaveLength(0)
       }),
     90_000,
   )

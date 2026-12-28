@@ -157,9 +157,9 @@ export function createSDK(options: Record<string, any>) {
   const dependencies: ClaudeAgentLanguageModel.Dependencies = {
     run: async (request, signal) => {
       const { sessions } = await current
-      const onContext = (contextWindow: number) => {
-        request.onContext?.(contextWindow)
-        ClaudeAgentCatalog.saveContext(request.model, contextWindow, env).catch((error) =>
+      const onContext = (contextWindow: number, resolvedModel: string | undefined) => {
+        request.onContext?.(contextWindow, resolvedModel)
+        ClaudeAgentCatalog.saveContext({ id: request.model, resolvedModel }, contextWindow, env).catch((error) =>
           log.warn("failed to save a Claude Agent context window", { error }),
         )
       }

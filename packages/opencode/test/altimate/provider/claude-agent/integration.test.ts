@@ -101,10 +101,10 @@ describe("Claude Agent catalog", () => {
     ])
     await ClaudeAgentCatalog.update(listed, undefined, connection)
     await Promise.all([
-      ClaudeAgentCatalog.saveContext("opus", 1_000_000, connection),
+      ClaudeAgentCatalog.saveContext({ id: "opus" }, 1_000_000, connection),
       ClaudeAgentCatalog.update(listed, undefined, connection),
-      ClaudeAgentCatalog.saveContext("haiku", 500_000, connection),
-      ClaudeAgentCatalog.saveContext("not-listed", 1, connection),
+      ClaudeAgentCatalog.saveContext({ id: "haiku" }, 500_000, connection),
+      ClaudeAgentCatalog.saveContext({ id: "not-listed" }, 1, connection),
     ])
     const catalog = await ClaudeAgentCatalog.load(connection)
     expect(catalog.models.map((model) => model.contextWindow)).toEqual([1_000_000, 500_000])
@@ -115,8 +115,12 @@ describe("Claude Agent catalog", () => {
     const listed = (resolvedModel: string) =>
       probe(subscription, [{ value: "opus", displayName: "Opus", description: "", resolvedModel }])
     await ClaudeAgentCatalog.update(listed("claude-opus-5-5"), undefined, connection)
-    await ClaudeAgentCatalog.saveContext("opus", 1_000_000, connection)
+    const before = { id: "opus", resolvedModel: "claude-opus-5-5" }
+    await ClaudeAgentCatalog.saveContext(before, 1_000_000, connection)
+    expect((await ClaudeAgentCatalog.load(connection)).models[0]?.contextWindow).toBe(1_000_000)
     await ClaudeAgentCatalog.update(listed("claude-opus-6"), undefined, connection)
+    // A process started before the move still reports the old model's window.
+    await ClaudeAgentCatalog.saveContext(before, 1_000_000, connection)
     expect((await ClaudeAgentCatalog.load(connection)).models[0]?.contextWindow).toBeUndefined()
   })
 
