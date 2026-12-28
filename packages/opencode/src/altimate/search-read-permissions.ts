@@ -38,6 +38,8 @@ const OTHER_NAMES = [".zzz", "zzz.zzz", "seven.csv"]
 function globNamesEnv(glob: string | undefined) {
   // A negated pattern leaves files out, so it is not a search for them.
   if (!glob || glob.startsWith("!")) return false
+  // Expansion multiplies with every group, so a pattern that could grow large is judged on its text.
+  if (glob.length > 200 || glob.split("{").length > 4 || glob.includes("..")) return /env/i.test(glob)
   // Each alternative counts by itself: `*.{sql,env.production}` names `.env.production`.
   return braceExpand(glob).some((alternative) => {
     const name = alternative.slice(alternative.lastIndexOf("/") + 1).toLowerCase()

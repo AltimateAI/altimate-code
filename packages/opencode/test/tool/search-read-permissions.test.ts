@@ -138,6 +138,10 @@ test("which searches name .env files", () => {
   for (const glob of [undefined, "*", "**/*", ".*", "**/.*", "*.*", "*.sql", "*.{yml,yaml}", "!**/.env", "!*.env*",
     "*e*", "**/.env-cache/*.js", ".envrc"])
     expect([glob, namesEnvFiles(undefined, glob)]).toEqual([glob, false])
+  // Too many alternatives to expand: 2^60 here, and a range.
+  expect(namesEnvFiles(undefined, "{a,b}".repeat(30))).toBe(false)
+  expect(namesEnvFiles(undefined, "{a,b}".repeat(30) + ".{sql,env}")).toBe(true)
+  expect(namesEnvFiles(undefined, "{1..99999999}.sql")).toBe(false)
   expect(namesEnvFiles("/repo/.env.local")).toBe(true)
   expect(namesEnvFiles("/repo/models", "*.sql")).toBe(false)
   expect(namesEnvFiles("/repo/.env-cache")).toBe(false)
