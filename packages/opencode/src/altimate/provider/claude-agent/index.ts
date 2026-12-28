@@ -50,24 +50,19 @@ async function saveCatalog(state: ClaudeStatus.State, connection: Readonly<Recor
   await ClaudeAgentCatalog.update(state.probe, baseURL, connection).catch((error) =>
     log.warn("failed to save Claude Agent models", { error }),
   )
-  await applyContextWindows(state.probe.models).catch((error) =>
-    log.warn("failed to apply Claude Agent context windows", { error }),
-  )
 }
 
 // The provider list is built once per instance, so a window learned by a running chat is set on the loaded
 // models too: the chat that learned it then compacts at the real limit. A limit set in config wins.
-export async function applyContextWindows(models: readonly ClaudeProbe.Model[]) {
-  const windows = new Map(models.flatMap((model) => (model.contextWindow ? [[model.value, model.contextWindow]] : [])))
-  if (windows.size === 0) return
+async function learnContext(model: string, contextWindow: number, connection: Readonly<Record<string, string>> = {}) {
+  await ClaudeAgentCatalog.saveContext(model, contextWindow, connection)
   // Imported here because the provider module imports this one.
   const { Provider } = await import("@/provider/provider")
   const configured = (await Config.get()).provider?.[ClaudeAgentID.ID]?.models
   const loaded = (await Provider.list())[ProviderID.make(ClaudeAgentID.ID)]?.models ?? {}
-  for (const [id, model] of Object.entries(loaded)) {
-    const context = windows.get(model.api.id)
-    if (context === undefined || configured?.[id]?.limit?.context !== undefined) continue
-    model.limit.context = context
+  for (const [id, item] of Object.entries(loaded)) {
+    if (item.api.id !== model || configured?.[id]?.limit?.context !== undefined) continue
+    item.limit.context = contextWindow
   }
 }
 
@@ -90,10 +85,8 @@ const instance = Instance.state(
           status,
           storage: ClaudeAgentStorage.sessions,
           directory: Instance.directory,
-          needsContext: async (model, connection) => {
-            const saved = (await ClaudeAgentCatalog.load(connection)).models.find((item) => item.id === model)
-            return saved?.contextWindow === undefined
-          },
+          // Bound because the answer arrives on a detached fiber, outside the instance's context.
+          onContext: Instance.bind(learnContext),
         })
         .pipe(Scope.provide(scope)),
     )

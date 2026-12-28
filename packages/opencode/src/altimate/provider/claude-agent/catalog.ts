@@ -68,13 +68,29 @@ export function update(
   baseURL: string | undefined,
   connection: Readonly<Record<string, string>> = {},
 ): Promise<boolean> {
-  // One at a time: a chat and its title request start together, and each saves the window it learned.
-  const next = pending.then(() => save(probe, baseURL, connection))
+  return exclusive(() => save(probe, baseURL, connection))
+}
+
+// Saves the window a running chat's process reported for its model.
+export function saveContext(model: string, contextWindow: number, connection: Readonly<Record<string, string>> = {}) {
+  return exclusive(async () => {
+    const current = await load(connection)
+    // A model the user configured by its own ID is not in Claude Code's list, so there is no entry to update.
+    if (!current.models.some((item) => item.id === model && item.contextWindow !== contextWindow)) return
+    await ClaudeAgentStorage.write(key(connection), {
+      ...current,
+      models: current.models.map((item) => (item.id === model ? { ...item, contextWindow } : item)),
+    })
+  })
+}
+
+// One at a time: a chat and its title request start together, and each read-modify-writes the same file.
+let pending: Promise<unknown> = Promise.resolve()
+function exclusive<T>(run: () => Promise<T>): Promise<T> {
+  const next = pending.then(run)
   pending = next.catch(() => {})
   return next
 }
-
-let pending: Promise<unknown> = Promise.resolve()
 
 async function save(
   probe: ClaudeProbe.Result,
@@ -108,15 +124,17 @@ export function provider(
   }
 }
 
-// Context windows only come from the full probe, so a chat's startup report keeps the saved ones.
+// A chat's startup report has no context windows, so it keeps the saved ones until the alias moves to
+// another model.
 function fromClaude(models: readonly ClaudeProbe.Model[], saved: readonly CatalogModel[]): CatalogModel[] {
-  const known = new Map<string, number | undefined>()
-  for (const model of saved) known.set(model.id, model.contextWindow)
+  const known = new Map(saved.map((model) => [model.id, model]))
   const result: CatalogModel[] = []
   for (const model of models) {
     // "default" follows Claude Code's own default, which can change under a running session.
     if (model.value === "default") continue
-    const contextWindow = model.contextWindow ?? known.get(model.value)
+    const before = known.get(model.value)
+    const contextWindow =
+      model.contextWindow ?? (before?.resolvedModel === model.resolvedModel ? before?.contextWindow : undefined)
     result.push({
       id: model.value,
       name: model.displayName,

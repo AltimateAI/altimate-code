@@ -148,35 +148,92 @@ describe("opencode run: interrupt in-flight generation at soft time deadline", (
 // altimate_change start — a long run lets the step in progress finish past the soft deadline
 describe("opencode run: a model step in progress at the soft deadline of a long run", () => {
   // A 700 s budget turns soft at 560 s and cuts a step off at 580 s. The preload starts the process clock
-  // at 550 s, so the step below streams across the soft deadline and ends before the cut-off.
-  cliIt.live(
+  // at 550 s, so a step held for 16 s streams across the soft deadline and ends before the cut-off.
+  // The hold is the workload crossing the deadline, not a synchronization wait.
+  const crossing = () => reply().wait(Bun.sleep(16_000))
+  const options = (home: string, extraArgs: string[] = []) =>
+    Effect.promise(async () => {
+      const preload = path.join(home, "clock.ts")
+      await Bun.write(preload, "const uptime = process.uptime.bind(process)\nprocess.uptime = () => uptime() + 550\n")
+      return {
+        format: "json" as const,
+        extraArgs: ["--time-budget", "700", "--output", path.join(home, "answer.md"), ...extraArgs],
+        bunRun: true,
+        env: { BUN_OPTIONS: `--preload=${preload}`, ALTIMATE_CLI_YOLO: "true" },
+        timeoutMs: 60_000,
+      }
+    })
+  const work = (inputs: Record<string, unknown>[]) =>
+    inputs.filter((body) => !JSON.stringify(body).includes("Generate a title for this conversation"))
+
+  cliIt.concurrent(
     "an answer that finishes is kept and gets no reminder",
     ({ llm, opencode, home }) =>
       Effect.gen(function* () {
-        const outputPath = path.join(home, "answer.md")
         const answer = "The answer took a long time to work out."
-        // The delay is the workload crossing the deadline, not a synchronization wait.
-        yield* llm.push(reply().wait(Bun.sleep(16_000)).text(answer).stop())
-        const preload = path.join(home, "clock.ts")
-        yield* Effect.promise(() =>
-          Bun.write(preload, "const uptime = process.uptime.bind(process)\nprocess.uptime = () => uptime() + 550\n"),
-        )
-        const result = yield* opencode.run("Give the best supported answer.", {
-          format: "json",
-          extraArgs: ["--time-budget", "700", "--output", outputPath],
-          bunRun: true,
-          env: { BUN_OPTIONS: `--preload=${preload}` },
-          timeoutMs: 60_000,
-        })
+        yield* llm.push(crossing().text(answer).stop())
+        const result = yield* opencode.run("Give the best supported answer.", yield* options(home))
         opencode.expectExit(result, 0)
-        expect(yield* Effect.promise(() => Bun.file(outputPath).text())).toBe(answer)
-        const requests = (yield* llm.inputs).filter(
-          (body) => !JSON.stringify(body).includes("Generate a title for this conversation"),
-        )
-        expect(requests).toHaveLength(1)
+        expect(yield* Effect.promise(() => Bun.file(path.join(home, "answer.md")).text())).toBe(answer)
+        expect(work(yield* llm.inputs)).toHaveLength(1)
         const termination = opencode.parseJsonEvents(result.stdout).find((event) => event.type === "termination")
         expect(termination).toMatchObject({ why_harness_stopped: "none", time_budget_deadline: "none" })
         expect(termination!.elapsed_s).toBeGreaterThan(560)
+      }),
+    90_000,
+  )
+
+  cliIt.concurrent(
+    "a committed answer is kept and gets no reminder",
+    ({ llm, opencode, home }) =>
+      Effect.gen(function* () {
+        yield* llm.push(
+          crossing().tool("answer_commit", {
+            fields: [{ name: "city", value: "Lisbon" }],
+            asked: ["city"],
+            basis: "The city the request names.",
+            answer_only: true,
+          }),
+        )
+        yield* llm.text("Lisbon")
+        const result = yield* opencode.run(
+          "Which city? Reply with only the city.",
+          yield* options(home, ["--agent", "analyst"]),
+        )
+        opencode.expectExit(result, 0)
+        expect(yield* Effect.promise(() => Bun.file(path.join(home, "answer.md")).text())).toBe("Lisbon")
+        expect(JSON.stringify(yield* llm.inputs)).not.toContain(SessionTermination.REPLY_BEFORE_TIME_BUDGET)
+        const events = opencode.parseJsonEvents(result.stdout)
+        expect(
+          events.filter((event) => event.type === "tool_use").map((event) => (event.part as any).state.status),
+        ).toEqual(["completed"])
+        expect(events.find((event) => event.type === "termination")!.elapsed_s).toBeGreaterThan(560)
+      }),
+    90_000,
+  )
+
+  cliIt.concurrent(
+    "a step that ends in a tool call keeps its result, then is asked for an answer",
+    ({ llm, opencode, home }) =>
+      Effect.gen(function* () {
+        const notes = path.join(home, "notes.txt")
+        const answer = "The notes contain the supported answer."
+        yield* Effect.promise(() => Bun.write(notes, "supported evidence\n"))
+        yield* llm.push(crossing().tool("read", { filePath: notes }))
+        yield* llm.textMatch(({ body }) => isSoftBudgetReply(body), answer)
+        // The next step is cut off as it starts, and its replacement carries the reminder.
+        yield* llm.pushMatch(({ body }) => !isSoftBudgetReply(body), reply().hang())
+        const result = yield* opencode.run("Read the notes and answer.", yield* options(home))
+        opencode.expectExit(result, 0)
+        expect(yield* Effect.promise(() => Bun.file(path.join(home, "answer.md")).text())).toBe(answer)
+        const asked = work(yield* llm.inputs).filter(isSoftBudgetReply)
+        expect(asked).toHaveLength(1)
+        expect(JSON.stringify(asked[0])).toContain("supported evidence")
+        const events = opencode.parseJsonEvents(result.stdout)
+        expect(events.filter((event) => event.type === "time_budget_warning")).toHaveLength(1)
+        const termination = events.find((event) => event.type === "termination")!
+        expect(termination).toMatchObject({ time_budget_deadline: "soft" })
+        expect(termination.elapsed_s).toBeLessThan(580)
       }),
     90_000,
   )

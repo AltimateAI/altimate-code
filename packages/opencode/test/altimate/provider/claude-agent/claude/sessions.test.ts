@@ -1,5 +1,5 @@
 import { describe, expect } from "bun:test"
-import { Effect, Fiber, SubscriptionRef } from "effect"
+import { Effect, Fiber } from "effect"
 import { TestClock } from "effect/testing"
 import { ClaudeSessions } from "@/altimate/provider/claude-agent/claude/sessions"
 import { ClaudeAgentLanguageModel } from "@/altimate/provider/claude-agent/language-model/claude-agent-language-model"
@@ -49,7 +49,7 @@ describe("Claude sessions", () => {
   )
 
   for (const reported of [1_000_000, 0]) {
-    it.effect(`a chat asks for a context window that is not known yet (${reported || "invalid reply"})`, () =>
+    it.effect(`a new process is asked for its model's context window (${reported || "invalid reply"})`, () =>
       Effect.gen(function* () {
         const context = FakeClaude.replay("startup").find(
           (step) => step.type === "exchange" && step.input.request?.subtype === "get_context_usage",
@@ -64,29 +64,39 @@ describe("Claude sessions", () => {
           FakeClaude.expectInterrupt(),
         ])
         const test = yield* TestSessions.start(claude)
-        const asked: string[] = []
+        const learned: unknown[] = []
         const sessions = yield* test.registry.attach({
           ...test.input,
-          needsContext: async (model) => {
-            asked.push(model)
-            return true
-          },
+          onContext: async (...args) => void learned.push(args),
         })
         const model = yield* TestSessions.model(sessions)
         expect(TestSessions.text(yield* TestSessions.reply(model, first))).toBe("COPPER-OTTER")
         yield* TestSessions.reply(model, TestSessions.followup())
-        // Once per process, for the model it started with.
-        expect(asked).toEqual(["haiku"])
-        const state = yield* SubscriptionRef.get(test.input.status.state)
-        if (state.type !== "ready") throw new Error("the chat did not report its startup")
-        const windows = Object.fromEntries(state.probe.models.map((item) => [item.value, item.contextWindow]))
-        expect(windows.haiku).toBe(reported || undefined)
-        expect(windows.opus).toBeUndefined()
+        expect(learned).toEqual(reported ? [["haiku", 1_000_000, expect.anything()]] : [])
         yield* test.registry.close()
         claude.check()
       }),
     )
   }
+
+  it.effect("a context window that never arrives does not hold up the reply", () =>
+    Effect.gen(function* () {
+      const context = FakeClaude.replay("startup").find(
+        (step) => step.type === "exchange" && step.input.request?.subtype === "get_context_usage",
+      )!
+      const claude = FakeClaude.make([
+        FakeClaude.expectStartup(),
+        { ...context, hold: new Promise<void>(() => {}) },
+        FakeClaude.expectTurn(),
+        FakeClaude.expectInterrupt(),
+      ])
+      const test = yield* TestSessions.start(claude)
+      const sessions = yield* test.registry.attach({ ...test.input, onContext: async () => {} })
+      const model = yield* TestSessions.model(sessions)
+      expect(TestSessions.text(yield* TestSessions.reply(model, first))).toBe("COPPER-OTTER")
+      yield* test.registry.close()
+    }),
+  )
 
   it.effect("deleting a chat stops its process and removes its Claude transcript and saved record", () =>
     Effect.gen(function* () {

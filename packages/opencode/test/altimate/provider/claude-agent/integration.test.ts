@@ -5,12 +5,16 @@ import { ClaudeAgentCatalog } from "@/altimate/provider/claude-agent/catalog"
 import type { ClaudeProbe } from "@/altimate/provider/claude-agent/claude/probe"
 import { RequestKind } from "@/altimate/provider/claude-agent/language-model/request-kind"
 import { ClaudeSystemPrompt } from "@/altimate/provider/claude-agent/language-model/system-prompt"
+import { ClaudeIO } from "@/altimate/provider/claude-agent/claude/io"
 import { ClaudeAgentStorage } from "@/altimate/provider/claude-agent/storage"
 import { Instance } from "@/project/instance"
 import { Provider as Providers, type Provider } from "@/provider/provider"
 import { ModelID, ProviderID } from "@/provider/schema"
 import { ProviderTransform } from "@/provider/transform"
 import { tmpdir } from "../../../fixture/fixture"
+import { FakeClaude } from "./lib/fake-claude"
+import { FakeIO } from "./lib/fake-io"
+import { TestSessions } from "./lib/sessions"
 
 const subscription: AccountInfo = { subscriptionType: "Claude Max", apiProvider: "firstParty" } as AccountInfo
 const apiKey: AccountInfo = { apiProvider: "firstParty", apiKeySource: "ANTHROPIC_API_KEY" } as AccountInfo
@@ -89,41 +93,79 @@ describe("Claude Agent catalog", () => {
     expect(catalog.models[0]?.contextWindow).toBe(1_000_000)
   })
 
-  test("a chat and its title request each keep the window they learned", async () => {
-    const opus = { value: "opus", displayName: "Opus", description: "" }
-    const haiku = { value: "haiku", displayName: "Haiku", description: "" }
+  test("windows learned at the same time are all kept", async () => {
     const connection = { ANTHROPIC_BASE_URL: "https://two-chats.example.com" }
+    const listed = probe(subscription, [
+      { value: "opus", displayName: "Opus", description: "" },
+      { value: "haiku", displayName: "Haiku", description: "" },
+    ])
+    await ClaudeAgentCatalog.update(listed, undefined, connection)
     await Promise.all([
-      ClaudeAgentCatalog.update(probe(subscription, [{ ...opus, contextWindow: 1_000_000 }, haiku]), undefined, connection),
-      ClaudeAgentCatalog.update(probe(subscription, [opus, { ...haiku, contextWindow: 500_000 }]), undefined, connection),
+      ClaudeAgentCatalog.saveContext("opus", 1_000_000, connection),
+      ClaudeAgentCatalog.update(listed, undefined, connection),
+      ClaudeAgentCatalog.saveContext("haiku", 500_000, connection),
+      ClaudeAgentCatalog.saveContext("not-listed", 1, connection),
     ])
     const catalog = await ClaudeAgentCatalog.load(connection)
     expect(catalog.models.map((model) => model.contextWindow)).toEqual([1_000_000, 500_000])
   })
 
-  test("a learned window reaches the running instance's models, and a configured limit wins", async () => {
-    await ClaudeAgentStorage.remove("models")
-    await using tmp = await tmpdir({
-      config: {
-        provider: { "claude-agent": { models: { haiku: { limit: { context: 90_000, output: 8_000 } } } } },
-      },
-    })
-    await Instance.provide({
-      directory: tmp.path,
-      fn: async () => {
-        const id = ProviderID.make(ClaudeAgent.ID)
-        const running = await Providers.getModel(id, ModelID.make("opus"))
-        expect(running.limit.context).toBe(200_000)
-        await ClaudeAgent.applyContextWindows(
-          ["opus", "haiku"].map((value) => ({ value, displayName: value, description: "", contextWindow: 1_000_000 })),
-        )
-        // The same object a session already holds, so its next compaction check uses the real limit.
-        expect(running.limit.context).toBe(1_000_000)
-        expect((await Providers.getModel(id, ModelID.make("haiku"))).limit.context).toBe(90_000)
-        expect((await Providers.getModel(id, ModelID.make("sonnet"))).limit.context).toBe(200_000)
-      },
-    })
+  test("a saved window is dropped when the alias moves to another model", async () => {
+    const connection = { ANTHROPIC_BASE_URL: "https://moved-alias.example.com" }
+    const listed = (resolvedModel: string) =>
+      probe(subscription, [{ value: "opus", displayName: "Opus", description: "", resolvedModel }])
+    await ClaudeAgentCatalog.update(listed("claude-opus-5-5"), undefined, connection)
+    await ClaudeAgentCatalog.saveContext("opus", 1_000_000, connection)
+    await ClaudeAgentCatalog.update(listed("claude-opus-6"), undefined, connection)
+    expect((await ClaudeAgentCatalog.load(connection)).models[0]?.contextWindow).toBeUndefined()
   })
+
+  for (const configured of [undefined, 90_000]) {
+    test(`a headless chat ${configured ? "keeps a configured limit" : "learns its window and uses it at once"}`, async () => {
+      await ClaudeAgentStorage.remove("models")
+      const context = FakeClaude.replay("startup").find(
+        (step) => step.type === "exchange" && step.input.request?.subtype === "get_context_usage",
+      )!
+      const claude = FakeClaude.make([
+        FakeClaude.expectStartup(),
+        context,
+        FakeClaude.expectTurn(),
+        FakeClaude.expectInterrupt(),
+      ])
+      // The shipped wiring, down to the process it starts.
+      const real = { ...ClaudeIO.real }
+      Object.assign(ClaudeIO.real, FakeIO.make({ claude }))
+      try {
+        const limit = configured ? { limit: { context: configured, output: 8_000 } } : {}
+        await using tmp = await tmpdir({ config: { provider: { "claude-agent": { models: { haiku: limit } } } } })
+        await Instance.provide({
+          directory: tmp.path,
+          fn: async () => {
+            const id = ProviderID.make(ClaudeAgent.ID)
+            // The object a session already holds, so its next compaction check sees the change.
+            const running = await Providers.getModel(id, ModelID.make("haiku"))
+            expect(running.limit.context).toBe(configured ?? 200_000)
+            const model = ClaudeAgent.createSDK({ apiKey: ClaudeAgent.AUTH_KEY }).languageModel("haiku")
+            const reply = await model.doStream({
+              prompt: TestSessions.prompt("Remember the marker COPPER-OTTER. Reply only with that marker."),
+              headers: { [RequestKind.SESSION_HEADER]: `ses_context_${configured}`, [RequestKind.HEADER]: "primary" },
+            })
+            expect(TestSessions.text(await TestSessions.collect(reply.stream))).toBe("COPPER-OTTER")
+            const saved = async () =>
+              (await ClaudeAgentCatalog.load()).models.find((item) => item.id === "haiku")?.contextWindow
+            const deadline = Date.now() + 5_000
+            while ((await saved()) === undefined && Date.now() < deadline) await Bun.sleep(5)
+            expect(await saved()).toBe(1_000_000)
+            while (!configured && running.limit.context === 200_000 && Date.now() < deadline) await Bun.sleep(5)
+            expect(running.limit.context).toBe(configured ?? 1_000_000)
+            await ClaudeAgent.remove(`ses_context_${configured}`)
+          },
+        })
+      } finally {
+        Object.assign(ClaudeIO.real, { spawn: undefined }, real)
+      }
+    })
+  }
 
   test("variants come from the catalog, not the reasoning defaults", () => {
     const provider = ClaudeAgentCatalog.provider(

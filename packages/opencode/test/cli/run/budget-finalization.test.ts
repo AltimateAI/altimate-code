@@ -717,38 +717,34 @@ describe("opencode run: budget finalization subprocess", () => {
     90_000,
   )
   cliIt.concurrent(
-    "a soft-time reminder clears the committed answer turn exemption for its new request",
-    ({ llm, opencode }) =>
+    "a committed answer whose echo stalls is delivered at the time limit, without a new request",
+    ({ llm, opencode, home }) =>
       Effect.gen(function* () {
+        const outputPath = path.join(home, "answer.md")
+        const committed = "The original committed answer."
         yield* llm.tool("answer_commit", {
-          fields: [{ name: "", value: "The original committed answer." }],
+          fields: [{ name: "", value: committed }],
           answer_only: true,
           basis: "Summed orders.amount over all orders at order grain.",
         })
         yield* llm.push(reply().reason("Waiting to publish the committed echo.").hang())
-        yield* llm.textMatch(({ body }) => isFinalization(body), "The new request exhausted its turn budget.")
-        yield* llm.pushMatch(({ body }) => !isFinalization(body), reply().reason("Working on the new request.").hang())
 
         const result = yield* opencode.run("Commit the revenue answer.", {
           agent: "analyst",
           format: "json",
-          extraArgs: ["--max-turns", "1", "--time-budget", "10"],
+          extraArgs: ["--max-turns", "1", "--time-budget", "10", "--output", outputPath],
           env: { ALTIMATE_ANSWER_COMMIT: "1" },
           timeoutMs: 60_000,
           bunRun: true,
         })
-        opencode.expectExit(result, 1)
+        opencode.expectExit(result, 0)
         const events = opencode.parseJsonEvents(result.stdout)
-        expect(events.filter((event) => event.type === "time_budget_warning")).toHaveLength(1)
-        expect(events.filter((event) => event.type === "budget_exhausted")).toMatchObject([{ limit: 1 }])
-        const budgetIndex = events.findIndex((event) => event.type === "budget_exhausted")
-        expect(events.slice(0, budgetIndex).filter((event) => event.type === "step_start")).toHaveLength(2)
-        // The commit belongs to the first request and is delivered before the reminder request is answered.
+        expect(events.filter((event) => event.type === "time_budget_warning")).toHaveLength(0)
         expect(events.filter((event) => event.type === "text").map((event) => (event.part as { text: string }).text)).toEqual([
-          "The original committed answer.",
-          "The new request exhausted its turn budget.",
+          committed,
         ])
-        expect((yield* llm.inputs).filter(isFinalization)).toHaveLength(1)
+        expect(yield* Effect.promise(() => Bun.file(outputPath).text())).toBe(committed)
+        expect(JSON.stringify(yield* llm.inputs)).not.toContain(SessionTermination.REPLY_BEFORE_TIME_BUDGET)
       }),
     90_000,
   )

@@ -860,8 +860,8 @@ You are speaking to a non-technical business executive. Follow these rules stric
       let timeBudgetReminder = Promise.resolve()
       let timeBudgetAbort = Promise.resolve()
       let timeAbortRequested = false
-      // altimate_change start — a model step in progress, whose thinking an interruption would discard
-      let generating = false
+      // altimate_change start — the request the current step works on, to leave its committed answer alone
+      let activeRequest: string | undefined
       // altimate_change end
       const timeExhausted = () => timeBudgetDeadline === "hard"
       const elapsedSeconds = () => timeStarted === undefined ? 0 : (performance.now() - timeStarted) / 1000
@@ -895,7 +895,9 @@ You are speaking to a non-technical business executive. Follow these rules stric
         })
         // altimate_change end
       }
-      const checkTimeBudget = () => {
+      // altimate_change start — asking as a step starts discards almost nothing, and the request it interrupts exists
+      const checkTimeBudget = (stepStarted = false) => {
+        // altimate_change end
         if (!sessionID || !workActive || timeExhausted()) return
         const deadline = RunTimeBudget.deadline(elapsedSeconds(), timeBudget)
         if (deadline === "hard") {
@@ -916,8 +918,9 @@ You are speaking to a non-technical business executive. Follow these rules stric
         }
         // altimate_change start — partial emitted text is not proof that an active request finished
         if (deadline !== "soft" || timeBudgetDeadline !== "none") return
-        // The next tick asks for an answer as soon as this step hands over to a tool.
-        if (generating && timeBudget !== undefined && !RunTimeBudget.interruptDue(elapsedSeconds(), timeBudget)) return
+        if (!stepStarted && timeBudget !== undefined && !RunTimeBudget.interruptDue(elapsedSeconds(), timeBudget)) return
+        // The answer is in; what is left of the run only repeats it.
+        if (activeRequest !== undefined && committedRequests.has(activeRequest)) return
         // altimate_change end
         timeBudgetDeadline = "soft"
         tracer?.setRunBudget(budgetMetadata())
@@ -966,7 +969,7 @@ You are speaking to a non-technical business executive. Follow these rules stric
         queryDeadline = RunTimeBudget.queryDeadline(Date.now() - process.uptime() * 1000, timeBudget)
         tracer?.setRunBudget(budgetMetadata())
         // Fixed short ticks avoid the signed-32-bit timeout overflow for large budgets.
-        if (timeBudget !== undefined) timeBudgetTimer = setInterval(checkTimeBudget, 25)
+        if (timeBudget !== undefined) timeBudgetTimer = setInterval(() => checkTimeBudget(), 25)
       }
       // altimate_change end
 
@@ -1140,10 +1143,11 @@ You are speaking to a non-technical business executive. Follow these rules stric
               toggles.set(part.id, true)
             }
 
-            // altimate_change start — a step ending without tool calls is an answer, so it needs no reminder
-            if (part.type === "step-start") generating = true
-            if (part.type === "tool" && part.state.status === "running") generating = false
-            if (part.type === "step-finish" && part.reason === "tool-calls") generating = false
+            // altimate_change start — past the soft deadline, the first new step is asked for the answer instead
+            if (part.type === "step-start" && !accounting.isCompactionStep(part.messageID)) {
+              activeRequest = requestOwnership.ownerOf(part.messageID)
+              checkTimeBudget(true)
+            }
             // altimate_change end
 
             if (part.type === "step-start") {

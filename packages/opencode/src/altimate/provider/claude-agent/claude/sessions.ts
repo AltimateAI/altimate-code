@@ -20,11 +20,10 @@ import { ConvertToClaudeMessage } from "../language-model/convert-to-claude-mess
 import { PendingTools } from "../tools/pending"
 import { ToolNames } from "../tools/names"
 import { ToolResult } from "../tools/result"
-import { START_TIMEOUT_MESSAGE, type ClaudeProbe } from "./probe"
+import { START_TIMEOUT_MESSAGE } from "./probe"
 
 export const HANDOVER_MS = 10_000
 export const IDLE_MS = 5 * 60_000
-export const CONTEXT_MS = 5_000
 
 export interface Request {
   // Only primary calls have one. Side calls run in a throwaway process.
@@ -144,11 +143,12 @@ export function registry() {
     readonly status: ClaudeStatus.Interface
     readonly storage: SessionRecord.Storage
     readonly directory: string
-    // Whether this model's context window still has to be read. Absent means it never is.
-    readonly needsContext?: (
+    // Told the context window Claude Code reports for the model a new process starts with
+    readonly onContext?: (
       model: string,
+      contextWindow: number,
       connection: Readonly<Record<string, string>> | undefined,
-    ) => Promise<boolean>
+    ) => Promise<void>
   }) {
     const records = SessionRecord.make(input.storage)
     owners++
@@ -162,30 +162,20 @@ export function registry() {
       }),
     )
 
-    // Claude Code's startup report has no context windows, and a headless run never opens /connect, so the
-    // chat's own process is asked once. Without it the catalog assumes a small window and compacts early.
-    const withContext = Effect.fn("ClaudeSessions.withContext")(
-      function* (session: ClaudeSession.Interface, probe: ClaudeProbe.Result, request: Request) {
-        const needed = yield* attempt(async () => input.needsContext?.(request.model, request.connection) ?? false)
-        if (!needed) return probe
-        const contextWindow = yield* attempt(() => session.contextWindow())
-        return {
-          ...probe,
-          models: probe.models.map((model) => (model.value === request.model ? { ...model, contextWindow } : model)),
-        }
-      },
-      (effect, _session, probe) =>
-        effect.pipe(
-          Effect.timeoutOrElse({
-            duration: CONTEXT_MS,
-            orElse: () => Effect.fail(new Error("Claude Code did not report its context window in time")),
-          }),
-          // The chat works without it, on the conservative limit.
-          Effect.catch((error) =>
-            Effect.logWarning("Claude Code context window not read", { cause: error }).pipe(Effect.as(probe)),
-          ),
-        ),
-    )
+    // Claude Code's startup report has no context windows, and a headless run never opens /connect, so each
+    // new process is asked for its model's. The turn does not wait for the answer or need it to succeed.
+    const readContext = Effect.fn("ClaudeSessions.readContext")(function* (process: LiveProcess, request: Request) {
+      const onContext = input.onContext
+      if (!onContext) return
+      yield* attempt(async () => {
+        const contextWindow = await process.session.contextWindow()
+        // A later request can switch the process to another model before the answer arrives.
+        if (process.model === request.model) await onContext(request.model, contextWindow, request.connection)
+      }).pipe(
+        Effect.catch((error) => Effect.logDebug("Claude Code context window not read", { cause: error })),
+        Effect.forkDetach({ startImmediately: true }),
+      )
+    })
 
     const open = Effect.fn("ClaudeSessions.open")(function* (entry: Entry, request: Request) {
       const starting = !entry.process
@@ -233,11 +223,10 @@ export function registry() {
       )
       const process = opened.process
       // A new process reports its version, login and models, which keeps the model list current without a separate check.
-      if (starting)
-        yield* input.status.report({
-          type: "ready",
-          probe: yield* withContext(process.session, opened.probe, request),
-        })
+      if (starting) {
+        yield* input.status.report({ type: "ready", probe: opened.probe })
+        yield* readContext(process, request)
+      }
       // Apply controls before sending input or releasing parked tool results.
       if (process.model !== request.model) {
         yield* attempt(() => process.session.setModel(request.model))
