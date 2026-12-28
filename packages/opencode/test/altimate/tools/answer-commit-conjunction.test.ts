@@ -8,17 +8,17 @@ import type { Tool } from "../../../src/tool/tool"
 import { initTool } from "../tool-fixture"
 
 const singles = [
-  "Which repository has the most stars?",
+  "Which store has the most stars?",
   "How many films were released between 2010 and 2015?",
   "Which artist sold the most Rock and Roll albums?",
   "Which artist sold the most rock and roll albums?",
   "Which customer from Trinidad and Tobago spent the most?",
   "List the top product, and only consider active stores.",
 ]
-const compound = "Which repository and its most copied file?"
-const basis = "Selected repositories at repository grain from repositories.name."
-const payload = { basis, fields: [{ name: "repository", value: "repo-a" }] }
-const complete = { basis, fields: [...payload.fields, { name: "most copied file", value: "main.swift" }] }
+const compound = "Which store and its best-selling product?"
+const basis = "Selected stores at store grain from stores.name."
+const payload = { basis, fields: [{ name: "store", value: "store-a" }] }
+const complete = { basis, fields: [...payload.fields, { name: "best-selling product", value: "Lamp" }] }
 function user(text: string) {
   return { info: { role: "user" }, parts: [{ type: "text", text }] }
 }
@@ -45,11 +45,11 @@ describe("requestedItems", () => {
     expect(requestedItems(request)).toEqual({ count: 1, joins: [] })
   })
   test("counts and quotes the connective that introduces each extra item", () => {
-    expect(requestedItems(compound)).toEqual({ count: 2, joins: ["and its most copied file"] })
-    expect(requestedItems("Identify the repository and the most copied file.").joins).toEqual([
-      "and the most copied file",
+    expect(requestedItems(compound)).toEqual({ count: 2, joins: ["and its best-selling product"] })
+    expect(requestedItems("Identify the store and the best-selling product.").joins).toEqual([
+      "and the best-selling product",
     ])
-    expect(requestedItems("Which repository contains Swift code and its most copied file?").count).toBe(2)
+    expect(requestedItems("Which store sells furniture and its best-selling product?").count).toBe(2)
   })
   test("takes the sentence with the most items and ignores later paragraphs", () => {
     const request =
@@ -66,8 +66,8 @@ describe("answer_commit conjunction check", () => {
     expect(first.status).toBe("error")
     expect(first.title).toBe("Answer not committed")
     expect(first.output.startsWith(CONJUNCTION_REJECTION_MARKER)).toBe(true)
-    expect(first.output).toContain('"and its most copied file"')
-    expect(first.output).toContain('["repository"]')
+    expect(first.output).toContain('"and its best-selling product"')
+    expect(first.output).toContain('["store"]')
     expect(first.metadata).not.toHaveProperty("committed_text")
     expect(first.metadata).toHaveProperty("failure_kind", "conjunction_check")
     const second = await tool.execute(payload, context([user(compound), rejectedCommit(first.output)], session))
@@ -102,7 +102,7 @@ describe("answer_commit conjunction check", () => {
     const tool = await initTool(AnswerCommitTool)
     const result = await tool.execute(
       { ...payload, answer_only: true },
-      context([user("Identify the repository and the most copied file.")]),
+      context([user("Identify the store and the best-selling product.")]),
     )
     expect(result.status).toBe("error")
   })
@@ -120,7 +120,7 @@ describe("answer_commit conjunction check", () => {
   test("accepts complete fields, rows, unresolved and commits without a user message", async () => {
     const tool = await initTool(AnswerCommitTool)
     expect((await tool.execute(complete, context([user(compound)]))).output).toBe(renderAnswer(complete))
-    const rows = { basis, rows: { columns: ["repository"], values: [["repo-a"]] } }
+    const rows = { basis, rows: { columns: ["store"], values: [["store-a"]] } }
     expect((await tool.execute(rows, context([user(compound)]))).output).toBe(renderAnswer(rows))
     const unresolved = { basis, unresolved: { reason: "No matching records." } }
     expect((await tool.execute(unresolved, context([user(compound)]))).output).toBe(renderAnswer(unresolved))
@@ -128,19 +128,19 @@ describe("answer_commit conjunction check", () => {
   })
   test("counts non-blank asked labels, so a rows commit is checked too; blank labels fall back to fields", async () => {
     const tool = await initTool(AnswerCommitTool)
-    const rows = { basis, rows: { columns: ["repository"], values: [["repo-a"]] } }
-    const underAsked = await tool.execute({ ...rows, asked: ["repository"] }, context([user(compound)]))
+    const rows = { basis, rows: { columns: ["store"], values: [["store-a"]] } }
+    const underAsked = await tool.execute({ ...rows, asked: ["store"] }, context([user(compound)]))
     expect(underAsked.status).toBe("error")
-    expect(underAsked.output).toContain('1 asked item (["repository"])')
+    expect(underAsked.output).toContain('1 asked item (["store"])')
     expect((await tool.execute({ ...payload, asked: [" "] }, context([user(compound)]))).status).toBe("error")
-    const both = { ...complete, asked: ["repository", "most copied file"] }
+    const both = { ...complete, asked: ["store", "best-selling product"] }
     const accepted = await tool.execute(both, context([user(compound)]))
     expect(accepted.metadata.asked).toEqual(both.asked)
     expect(accepted.output).toBe(renderAnswer({ ...both, asked: undefined }))
   })
   test("an unresolved commit with asked labels is accepted", async () => {
     const tool = await initTool(AnswerCommitTool)
-    const unresolved = { basis, unresolved: { reason: "No matching records." }, asked: ["repository"] }
+    const unresolved = { basis, unresolved: { reason: "No matching records." }, asked: ["store"] }
     expect((await tool.execute(unresolved, context([user(compound)]))).output).toBe(renderAnswer(unresolved))
   })
 })
@@ -184,19 +184,19 @@ describe("committed answer layout", () => {
   const answerLine = (text: string) => text.slice(text.indexOf("**Answer:**"))
   test("a complete fields commit keeps the basis off the answer line", () => {
     const text = renderAnswer(complete)
-    expect(text).toBe(`${basis}\n\n**Answer:** repository: repo-a; most copied file: main.swift`)
+    expect(text).toBe(`${basis}\n\n**Answer:** store: store-a; best-selling product: Lamp`)
     expect(answerLine(text)).not.toContain(basis)
   })
   test("a rows commit keeps the basis off the answer", () => {
-    const text = renderAnswer({ basis, rows: { columns: ["repository"], values: [["repo-a"]] } })
+    const text = renderAnswer({ basis, rows: { columns: ["store"], values: [["store-a"]] } })
     expect(text.startsWith(`${basis}\n\n**Answer:**\n`)).toBe(true)
     expect(answerLine(text)).not.toContain(basis)
   })
   test("an accepted under-asked commit keeps the basis in the reply", async () => {
     const tool = await initTool(AnswerCommitTool)
-    const withItem = { ...payload, basis: `${basis} Its most copied file is main.swift.` }
+    const withItem = { ...payload, basis: `${basis} Its best-selling product is Lamp.` }
     const first = await tool.execute(withItem, context([user(compound)]))
     const accepted = await tool.execute(withItem, context([user(compound), rejectedCommit(first.output)]))
-    expect(accepted.metadata.committed_text).toBe(`${withItem.basis}\n\n**Answer:** repository: repo-a`)
+    expect(accepted.metadata.committed_text).toBe(`${withItem.basis}\n\n**Answer:** store: store-a`)
   })
 })

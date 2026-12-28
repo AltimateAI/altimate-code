@@ -40,23 +40,23 @@ describe("finalAnswerText", () => {
   test("a complete fields commit for a two-item request gets the answer-only line", () => {
     const args = {
       fields: [
-        { name: "repository", value: "repo-a" },
-        { name: "most copied file", value: "main.swift" },
+        { name: "store", value: "store-a" },
+        { name: "best-selling product", value: "Lamp" },
       ],
-      asked: ["repository", "most copied file"],
+      asked: ["store", "best-selling product"],
       basis,
     }
-    const out = finalAnswerText(args, "unused", "Which repository and its most copied file?")
+    const out = finalAnswerText(args, "unused", "Which store and its best-selling product?")
     expect(out.startsWith(`Basis: ${basis}\n\nFINAL ANSWER: `)).toBe(true)
     expect(out.slice(out.indexOf("FINAL ANSWER: "))).not.toContain("**Answer:**")
   })
 
   test("an under-asked fields commit for a two-item request keeps the committed text on the line", () => {
-    const committed = `${basis} The top file is main.swift.\n\n**Answer:** repository: repo-a`
+    const committed = `${basis} The top product is Lamp.\n\n**Answer:** store: store-a`
     const out = finalAnswerText(
-      { fields: [{ name: "repository", value: "repo-a" }], asked: ["repository"], basis },
+      { fields: [{ name: "store", value: "store-a" }], asked: ["store"], basis },
       committed,
-      "Which repository and its most copied file?",
+      "Which store and its best-selling product?",
     )
     expect(out).toBe(`FINAL ANSWER: ${committed}`)
   })

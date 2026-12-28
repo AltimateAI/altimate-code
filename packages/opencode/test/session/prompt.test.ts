@@ -1288,10 +1288,10 @@ noLLMServer.instance(
       const { prompt, chat, sessions } = yield* boot()
       const requests: Record<string, unknown>[] = []
       const args = {
-        fields: [{ name: "repository", value: "repo-a" }],
-        basis: "Selected repositories at repository grain from repositories.name.",
+        fields: [{ name: "store", value: "store-a" }],
+        basis: "Selected stores at store grain from stores.name.",
       }
-      const committed = `${args.basis}\n\n**Answer:** repository: repo-a`
+      const committed = `${args.basis}\n\n**Answer:** store: store-a`
       const language = createOpenAICompatible({
         name: "test",
         baseURL: "https://unused.invalid/v1",
@@ -1322,7 +1322,7 @@ noLLMServer.instance(
           sessionID: chat.id,
           agent: "analyst",
           model: promptRef,
-          parts: [{ type: "text", text: "Which repository has the most forks, and its most copied file?" }],
+          parts: [{ type: "text", text: "Which store has the most orders, and its best-selling product?" }],
         })
         expect(result.info).not.toHaveProperty("error")
         expect(requests).toHaveLength(3)
@@ -1332,7 +1332,7 @@ noLLMServer.instance(
         expect(commits.map((part) => part.state.status)).toEqual(["error", "completed"])
         const rejection = commits[0]!.state.status === "error" ? commits[0]!.state.error : ""
         expect(rejection).toContain("answer_commit conjunction check:")
-        expect(rejection).toContain('"and its most copied file"')
+        expect(rejection).toContain('"and its best-selling product"')
         expect(JSON.stringify(requests[1]!.messages)).toContain("answer_commit conjunction check:")
         expect(commits[1]!.state.status === "completed" && commits[1]!.state.metadata.committed_text).toBe(committed)
         expect(
