@@ -16,7 +16,7 @@ altimate-dbt init --python-path /path      # Override Python
 altimate-dbt doctor                        # Verify setup
 ```
 
-No command is needed for the project's name, profile and paths: read `dbt_project.yml`, and call `dbt_profiles` for the connections. It lists every output without saying which one dbt uses; if that matters and there are several, ask the user.
+No command is needed for the project's name, profile and paths: read `dbt_project.yml`, and call `dbt_profiles` for the connections, with `projectDir` if the project is in a subfolder. It lists every output without saying which one dbt uses; if that matters and there are several, ask the user.
 
 ## Build & Run
 
