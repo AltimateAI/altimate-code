@@ -860,7 +860,7 @@ You are speaking to a non-technical business executive. Follow these rules stric
       let timeBudgetReminder = Promise.resolve()
       let timeBudgetAbort = Promise.resolve()
       let timeAbortRequested = false
-      // altimate_change start — the request the current step works on, to leave its committed answer alone
+      // altimate_change start — the request the current reply works on, to leave its committed answer alone
       let activeRequest: string | undefined
       // altimate_change end
       const timeExhausted = () => timeBudgetDeadline === "hard"
@@ -1055,7 +1055,9 @@ You are speaking to a non-technical business executive. Follow these rules stric
             accounting.onAssistantMessage(event.properties.info)
             // Keep the request that owned the assistant's creation, even if an older
             // tool finishes after another attached client persists a new request.
-            requestOwnership.onAssistantMessage(event.properties.info)
+            // A new reply, compaction included, moves the run on to its request; updates to an older one do not.
+            if (requestOwnership.onAssistantMessage(event.properties.info))
+              activeRequest = requestOwnership.ownerOf(event.properties.info.id)
             assistantStarted = true
             // Enrich only from this run's assistant, independently of presentation.
             const info = event.properties.info
@@ -1144,10 +1146,7 @@ You are speaking to a non-technical business executive. Follow these rules stric
             }
 
             // altimate_change start — past the soft deadline, the first new step is asked for the answer instead
-            if (part.type === "step-start") {
-              activeRequest = requestOwnership.ownerOf(part.messageID)
-              if (!accounting.isCompactionStep(part.messageID)) checkTimeBudget(true)
-            }
+            if (part.type === "step-start" && !accounting.isCompactionStep(part.messageID)) checkTimeBudget(true)
             // altimate_change end
 
             if (part.type === "step-start") {

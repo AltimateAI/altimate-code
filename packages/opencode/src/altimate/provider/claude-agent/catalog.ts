@@ -10,8 +10,9 @@ import { ClaudeAgentID } from "./id"
 import { ClaudeAgentStorage } from "./storage"
 import { Flock } from "@/util/flock"
 
-// A save takes milliseconds. A lock left by a crashed run counts as abandoned well before the wait for it ends.
-const LOCK = { staleMs: 5_000, timeoutMs: 10_000, baseDelayMs: 20 }
+// A save takes milliseconds, and a first turn waits for it, so give up soon. A lock left by a crashed run counts as
+// abandoned before the wait ends.
+const LOCK = { staleMs: 1_000, timeoutMs: 2_000, baseDelayMs: 20, maxDelayMs: 100 }
 
 // Ported from upstream `claude-agent/provider.ts`: the model list kept between starts, so the CLI
 // can list Claude models without running `claude`.

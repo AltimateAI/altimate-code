@@ -59,8 +59,9 @@ export function createRequestOwnership() {
       else if (!users.has(messageID)) users.set(messageID, activeRequestID)
     },
     onAssistantMessage(info: { id: string; parentID: string }) {
-      if (assistants.has(info.id)) return
+      if (assistants.has(info.id)) return false
       assistants.set(info.id, users.get(info.parentID))
+      return true
     },
     ownerOf(messageID: string) {
       return assistants.get(messageID)
