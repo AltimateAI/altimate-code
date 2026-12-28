@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.18] - 2026-12-27
+
+**Long `altimate run` sessions keep working longer.** Claude models used through your Claude Code login get their real context window instead of an assumed 200,000 tokens, a time budget no longer throws away the step in progress, and an answer that is already committed is kept.
+
+**Heads-up for support:**
+- **Long Claude Agent chats now compact later, so they can use more of your plan, or cost more on an API key.** This applies to a model first used through `altimate run`; after `/connect` the real window was already used. To compact earlier, or when your gateway accepts smaller requests than the model does, set both `context` and `output` in the model's `limit` (see "Claude Agent context limit" in the providers docs). (#2023)
+- **With `--time-budget` over 10 minutes, a run can have less time left to write its answer.** A model step in progress may now finish until 2 minutes before the end. Over 25 minutes, the request for an answer also comes later: 5 minutes before the end instead of at 80%. Leave room for long builds, because a running command finishes first. The hard limit is unchanged. (#2023)
+- **`time_budget_warning` can arrive later than before, or not at all** if the run finishes or has already committed its answer. (#2023)
+- **The context percentage in an open TUI can read too high** after a model's window is learned, until you restart it. Compaction uses the right size (#2024).
+
+### Fixed
+
+- **Claude Agent context window in `altimate run`** — Each new Claude Code process is asked for its model's window, which is saved and used by the running chat. A `limit` in config still wins, and if the window cannot be read the old limit stays. (#2023)
+- **Time budget cutting off work** — Past the soft deadline, the step in progress is no longer aborted. The next step is asked for the answer instead. Budgets of 10 minutes or less keep their timing. (#2023)
+- **Committed answers in time-budgeted runs** — A run that has committed its answer with `answer_commit` is not asked again. If it stalls after that, the committed answer is delivered at the time limit. (#2023)
+- **Reminder near the end of a time budget** — It now tells the model to still use its final-answer tool, so fewer runs end without a committed answer. (#2023)
+
 ## [0.12.17] - 2026-12-27
 
 **DuckDB reads fail less often for reasons unrelated to the query.** A keyword used as a column alias without `AS` is corrected and run again, SQL that cannot be parsed is refused with the reason, and a query error that mentions the word "locked" is no longer reported as a locked database.
