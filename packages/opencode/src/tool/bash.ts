@@ -435,6 +435,16 @@ export const BashTool = Tool.define("bash", async () => {
         })
       }
 
+      // altimate_change start — read the plugins' environment before asking, not after: the look-only
+      // check must search the PATH that the command will run with
+      const shellEnv = await Plugin.trigger(
+        "shell.env",
+        { cwd, sessionID: ctx.sessionID, callID: ctx.callID },
+        { env: {} },
+      )
+      const childEnv: Record<string, string | undefined> = { ...Hosted.toolEnv(), ...shellEnv.env }
+      const childPath = childEnv.PATH ?? childEnv.Path ?? ""
+      // altimate_change end
       if (patterns.size > 0) {
         await ctx.ask({
           permission: "bash",
@@ -442,7 +452,7 @@ export const BashTool = Tool.define("bash", async () => {
           always: Array.from(always),
           // altimate_change start — upstream_fix: evaluate raw and normalized commands as equivalent spellings
           metadata: {
-            lookOnly: LookOnly.isLookOnly(params.command, cwd, Shell.name(shell)),
+            lookOnly: LookOnly.isLookOnly(params.command, cwd, Shell.name(shell), childPath),
             permissionAliases: Object.fromEntries(
               Array.from(permissionAliases, ([key, values]) => [key, [...values].map((value) => [value])]),
             ),
@@ -450,12 +460,6 @@ export const BashTool = Tool.define("bash", async () => {
           // altimate_change end
         })
       }
-
-      const shellEnv = await Plugin.trigger(
-        "shell.env",
-        { cwd, sessionID: ctx.sessionID, callID: ctx.callID },
-        { env: {} },
-      )
 
       // altimate_change start — prepend bundled tools dir (ALTIMATE_BIN_DIR) and user tools dirs to PATH
       const mergedEnv: Record<string, string | undefined> = { ...Hosted.toolEnv(), ...shellEnv.env }

@@ -17,7 +17,7 @@ Agents define different AI personas with specific models, prompts, permissions, 
 
 ### Builder
 
-Full access mode. Can read/write files, run any bash command (with approval), execute SQL, and modify dbt models. SQL write operations (`INSERT`, `UPDATE`, `DELETE`, `CREATE`, etc.) prompt for user approval. Destructive SQL (`DROP DATABASE`, `DROP SCHEMA`, `TRUNCATE`) is hard-blocked.
+Full access mode. Can read/write files, run any bash command (with approval, except [commands that only look around your project](permissions.md#commands-that-run-without-a-prompt)), execute SQL, and modify dbt models. SQL write operations (`INSERT`, `UPDATE`, `DELETE`, `CREATE`, etc.) prompt for user approval. Destructive SQL (`DROP DATABASE`, `DROP SCHEMA`, `TRUNCATE`) is hard-blocked.
 
 ### Analyst
 

@@ -51,14 +51,14 @@ function insideProject(cwd: string, arg: string, shell: string) {
 }
 
 /** Whether running `name` could start a program that the project itself ships. */
-function shippedByProject(name: string, cwd: string) {
+function shippedByProject(name: string, cwd: string, searchPath: string) {
   // The bash tool puts these project folders first on PATH.
   const dirs = [Instance.directory, Instance.worktree].flatMap((root) =>
     [".altimate-code", ".opencode"].map((variant) => path.join(root, variant, "tools")),
   )
   // Windows also searches the current directory.
   if (process.platform === "win32") dirs.push(cwd)
-  for (const entry of (process.env.PATH ?? "").split(path.delimiter)) {
+  for (const entry of searchPath.split(path.delimiter)) {
     const dir = path.resolve(cwd, entry)
     if (Instance.containsPath(dir)) dirs.push(dir)
   }
@@ -74,8 +74,11 @@ function shippedByProject(name: string, cwd: string) {
   })
 }
 
-/** Whether `command` does nothing but list project files or say where programs are. */
-export function isLookOnly(command: string, cwd: string, shell: string): boolean {
+/**
+ * Whether `command` does nothing but list project files or say where programs are.
+ * `searchPath` is the PATH it will run with.
+ */
+export function isLookOnly(command: string, cwd: string, shell: string, searchPath: string): boolean {
   const [name, ...args] = words(command) ?? []
   if (!name || !Instance.containsPath(cwd)) return false
   const allowed = () => {
@@ -97,7 +100,7 @@ export function isLookOnly(command: string, cwd: string, shell: string): boolean
         return false
     }
   }
-  return allowed() && !shippedByProject(name, cwd)
+  return allowed() && !shippedByProject(name, cwd, searchPath)
 }
 
 export * as LookOnly from "./look-only"

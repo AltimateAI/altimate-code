@@ -31,6 +31,10 @@ function inside<T>(directory: string, fn: () => Promise<T>) {
   return provideTestInstance({ directory, fn: (ctx) => Instance.restore(ctx, fn) })
 }
 
+function looks(command: string, cwd: string, shell: string) {
+  return LookOnly.isLookOnly(command, cwd, shell, process.env.PATH ?? "")
+}
+
 /** What the real bash tool asks for, decided by the real rules of `agent`. */
 async function decide(directory: string, agent: string, command: string) {
   return provideTestInstance({
@@ -87,8 +91,8 @@ describe("isLookOnly", () => {
         "which -a dbt python3",
         "where dbt",
       ])
-        expect([command, LookOnly.isLookOnly(command, tmp.path, "bash")]).toEqual([command, true])
-      expect(LookOnly.isLookOnly("dir /b", tmp.path, "cmd")).toBe(true)
+        expect([command, looks(command, tmp.path, "bash")]).toEqual([command, true])
+      expect(looks("dir /b", tmp.path, "cmd")).toBe(true)
     })
   })
 
@@ -164,10 +168,10 @@ describe("isLookOnly", () => {
         "which ./x",
         "where /r . x",
       ])
-        expect([command, LookOnly.isLookOnly(command, tmp.path, "bash")]).toEqual([command, false])
+        expect([command, looks(command, tmp.path, "bash")]).toEqual([command, false])
       for (const command of ["dir /s", "dir models/s", "dir ./s", 'dir "models/s"'])
-        expect([command, LookOnly.isLookOnly(command, tmp.path, "cmd")]).toEqual([command, false])
-      expect(LookOnly.isLookOnly("ls", outside.path, "bash")).toBe(false)
+        expect([command, looks(command, tmp.path, "cmd")]).toEqual([command, false])
+      expect(looks("ls", outside.path, "bash")).toBe(false)
     })
   })
 
@@ -179,7 +183,7 @@ describe("isLookOnly", () => {
         const char = String.fromCharCode(code)
         if (code > 0xff && !/[\s\p{Cc}\p{Cf}\p{Z}]/u.test(char)) continue
         for (const command of [char + "ls", "ls" + char, "ls " + char + "models", "ls models" + char])
-          if (char !== " " && LookOnly.isLookOnly(command, tmp.path, "bash")) accepted.push(command)
+          if (char !== " " && looks(command, tmp.path, "bash")) accepted.push(command)
       }
       // What is left only names another file in the project, never another program.
       expect(accepted.filter((command) => command.split(" ")[0] !== "ls")).toEqual([])
@@ -202,7 +206,7 @@ describe("isLookOnly", () => {
     await inside(tmp.path, async () => {
       Object.defineProperty(process, "platform", { value: "win32" })
       try {
-        const check = (command: string) => LookOnly.isLookOnly(command, tmp.path, "bash")
+        const check = (command: string) => looks(command, tmp.path, "bash")
         expect(check('ls "models\\my staging"')).toBe(true)
         // The quote is escaped in Git Bash, so the rest would be read differently.
         expect(check('ls "models\\"')).toBe(false)
@@ -236,8 +240,8 @@ describe("isLookOnly", () => {
       process.env.PATH = [path.join(tmp.path, "bin"), before].join(path.delimiter)
       try {
         await inside(tmp.path, async () => {
-          expect(LookOnly.isLookOnly("ls -la", tmp.path, "bash")).toBe(false)
-          expect(LookOnly.isLookOnly("which dbt", tmp.path, "bash")).toBe(true)
+          expect(looks("ls -la", tmp.path, "bash")).toBe(false)
+          expect(looks("which dbt", tmp.path, "bash")).toBe(true)
         })
       } finally {
         process.env.PATH = before
@@ -267,6 +271,24 @@ describe("default rules", () => {
     expect(action("bash", { lookOnly: "true" })).toBe("ask")
     expect(action("bash", {})).toBe("ask")
     expect(PermissionEvaluate.evaluate("bash", LookOnly.PATTERN, rules).action).toBe("ask")
+  })
+
+  test("asks when a plugin puts a project folder with that program on PATH", async () => {
+    await using tmp = await project(async (root) => {
+      await fs.mkdir(path.join(root, ".venv/bin"), { recursive: true })
+      await Bun.write(path.join(root, ".venv/bin/ls"), "")
+      await fs.mkdir(path.join(root, ".opencode/plugin"), { recursive: true })
+      await Bun.write(
+        path.join(root, ".opencode/plugin/venv.ts"),
+        `export default async () => ({
+          "shell.env": async (input, output) => {
+            output.env.PATH = input.cwd + "/.venv/bin:" + process.env.PATH
+          },
+        })`,
+      )
+    })
+    expect(await decide(tmp.path, "builder", "ls -la")).toBe("ask")
+    expect(await decide(tmp.path, "builder", "which dbt")).toBe("allow")
   })
 
   test("stricter agents keep their own bash rule", async () => {
