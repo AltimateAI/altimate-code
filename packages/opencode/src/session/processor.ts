@@ -396,7 +396,15 @@ export namespace SessionProcessor {
         // TUI/serve sessions never set ALTIMATE_RUN_MODE, so they can at most
         // receive informational annotations — never directives or stops.
         const processConfig = await Config.get()
-        const shouldBreak = processConfig.experimental?.continue_loop_on_deny !== true
+        // altimate_change start — a rejection no longer leaves the user without an answer
+        // A rejected tool call no longer ends the turn: the model answers without that step. Setting
+        // `continue_loop_on_deny: false` restores the stop. Dismissing a question (or answering "No" to
+        // a plan) still ends the turn unless the setting is true.
+        const continueOnDeny = processConfig.experimental?.continue_loop_on_deny
+        const stopsTurn = (error: unknown) =>
+          (error instanceof PermissionNext.RejectedError && continueOnDeny === false) ||
+          (error instanceof Question.RejectedError && continueOnDeny !== true)
+        // altimate_change end
         const sbConfig = SessionStarvation.resolveConfig(
           processConfig.experimental?.starvation_breaker as SessionStarvation.ConfigShape | undefined,
         )
@@ -957,6 +965,8 @@ export namespace SessionProcessor {
                     const toolErrorText = (() => {
                       const raw = (value.error as any).toString()
                       if (typeof raw !== "string") return raw
+                      if (value.error instanceof PermissionNext.RejectedError && !stopsTurn(value.error))
+                        return `${raw} Continue without it: do not retry it or do the same thing another way. If the task cannot go on without it, say what you need and why.`
                       const capped = ToolResultCap.apply(raw, toolResultCapTokens, { outcome: "error" })
                       if (capped.truncated)
                         log.info("tool error capped at dispatch", {
@@ -973,11 +983,7 @@ export namespace SessionProcessor {
                         error: toolErrorText, // altimate_change — dispatch-capped (see above)
                         // altimate_change start — a rejection that stops the session is recorded as such, so a
                         // provider holding the call open (Claude Agent) ends its turn instead of resuming it
-                        ...((value.error instanceof PermissionNext.RejectedError ||
-                          value.error instanceof Question.RejectedError) &&
-                        shouldBreak
-                          ? { metadata: { rejected: true } }
-                          : {}),
+                        ...(stopsTurn(value.error) ? { metadata: { rejected: true } } : {}),
                         // altimate_change end
                         time: {
                           start: match.state.time.start,
@@ -987,12 +993,7 @@ export namespace SessionProcessor {
                     })
                     // altimate_change end
 
-                    if (
-                      value.error instanceof PermissionNext.RejectedError ||
-                      value.error instanceof Question.RejectedError
-                    ) {
-                      blocked = shouldBreak
-                    }
+                    if (stopsTurn(value.error)) blocked = true // altimate_change — only when it ends the turn
                     // altimate_change start — delete by the coerced id
                     toolcalls.delete(toolErrorCallID)
                     // altimate_change end

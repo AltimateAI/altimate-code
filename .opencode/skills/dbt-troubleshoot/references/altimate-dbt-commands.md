@@ -14,7 +14,6 @@ altimate-dbt init                          # Auto-detect project root
 altimate-dbt init --project-root /path     # Explicit root
 altimate-dbt init --python-path /path      # Override Python
 altimate-dbt doctor                        # Verify setup
-altimate-dbt info                          # Project name, adapter, root
 ```
 
 ## Build & Run

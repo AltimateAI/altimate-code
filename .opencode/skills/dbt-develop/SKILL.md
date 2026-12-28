@@ -29,7 +29,7 @@ description: |
 
 # dbt Model Development
 
-The first time you name `altimate-dbt` to the user, say what it is: a command-line tool for dbt tasks, installed with altimate-code.
+The first time you name `altimate-dbt` to the user, say what it is: a command-line tool for dbt tasks, installed with altimate-code. It is always installed, so do not run a command to look for it.
 
 ## Requirements
 **Agent:** builder or migrator (requires file write access)
@@ -67,8 +67,9 @@ Before writing any SQL:
 - Check existing models for naming conventions and patterns
 - **Check dependencies:** If `packages.yml` exists, check for `dbt_packages/` or `package-lock.yml`. Only run `dbt deps` if packages are declared but not yet installed.
 
+Read `dbt_project.yml` for the project name and profile, then:
+
 ```bash
-altimate-dbt info                           # project name, adapter type
 altimate-dbt parents --model <upstream>     # understand what feeds this model
 altimate-dbt children --model <downstream>  # understand what consumes it
 ```
@@ -158,15 +159,13 @@ edits.
 
 Walk the checklist you wrote in the Plan step. For each model the task asked
 for, confirm: (1) the `.sql` file exists in the project, (2) it appears in
-`altimate-dbt info` / the manifest, (3) `altimate-dbt columns --model <name>`
+`target/manifest.json` (read it with the `dbt_manifest` tool), (3) `altimate-dbt columns --model <name>`
 returns the expected columns, (4) the materialization config matches the
 spec. A task that asked for N models is not complete with N-1 files on disk,
 even if those N-1 build cleanly. Use:
 
-```bash
-ls models/                                                   # confirm every requested file exists
-altimate-dbt info                                            # confirm every requested model is in the project
-```
+- `glob` with `models/**/*.sql` to confirm every requested file exists
+- `dbt_manifest` on `target/manifest.json` to confirm every requested model is in the project
 
 **Diff column shape against the spec — use the `dbt-schema-verify` skill.**
 For each model the task touched, run `altimate-dbt schema-verify --model

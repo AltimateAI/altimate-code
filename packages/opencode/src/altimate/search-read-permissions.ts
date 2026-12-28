@@ -27,6 +27,26 @@ export function searchReadApproval(
   }
 }
 
+// The same files as the default `*.env` and `*.env.*` read rules.
+const ENV_FILE = /\.env(\.[^]*)?$/i
+
+/** Whether a search names `.env` files, in its path or file pattern, rather than merely passing over them. */
+export function namesEnvFiles(...inputs: (string | undefined)[]) {
+  return inputs.some((input) => input !== undefined && /\.env/i.test(input))
+}
+
+/**
+ * Whether a search that does not name `.env` files should leave this one out instead of asking to
+ * read it. The question would interrupt a search for something else, and it asks for secrets.
+ */
+export function skipsEnvFile(patterns: string[]) {
+  return patterns.length > 0 && patterns.every((pattern) => ENV_FILE.test(pattern))
+}
+
+export function skippedEnvNote(count: number) {
+  return `(Skipped ${count} .env file${count === 1 ? "" : "s"}, which need the user's approval to read. Name one in the search only if the task is about it.)`
+}
+
 /** Select readable candidates before the result cap or any output is applied. */
 export function readableSearchResults(files: string[], worktree: string, permissions: PermissionV1.Ruleset = []) {
   const allowed = new Set<string>()

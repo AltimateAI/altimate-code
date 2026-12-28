@@ -5,7 +5,7 @@ description: Document dbt models and columns in schema.yml with business context
 
 # dbt Documentation
 
-The first time you name `altimate-dbt` to the user, say what it is: a command-line tool for dbt tasks, installed with altimate-code.
+The first time you name `altimate-dbt` to the user, say what it is: a command-line tool for dbt tasks, installed with altimate-code. It is always installed, so do not run a command to look for it.
 
 ## Requirements
 **Agent:** builder or migrator (requires file write access)

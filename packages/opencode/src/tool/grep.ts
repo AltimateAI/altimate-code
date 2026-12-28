@@ -8,7 +8,13 @@ import DESCRIPTION from "./grep.txt"
 import * as Tool from "./tool"
 // altimate_change start — enforce read permissions on bounded search results
 import type { Match } from "@opencode-ai/core/filesystem/schema"
-import { readableSearchResults, searchReadApproval } from "@/altimate/search-read-permissions"
+import {
+  namesEnvFiles,
+  readableSearchResults,
+  searchReadApproval,
+  skippedEnvNote,
+  skipsEnvFile,
+} from "@/altimate/search-read-permissions"
 // altimate_change end
 
 export const Parameters = Schema.Struct({
@@ -90,9 +96,15 @@ export const GrepTool = Tool.define(
             limit: scanLimit,
           })).map((entry) => entry.path)
           const listedToLimit = !file && candidates.length >= scanLimit
+          const skipEnv = !namesEnvFiles(params.path, params.include)
+          const skipped: string[] = []
           const readableCandidates = candidates.filter((relative) => {
             const checked = readable(relative)
             if (!checked) return false
+            if (skipEnv && skipsEnvFile(checked.patterns)) {
+              skipped.push(relative)
+              return false
+            }
             for (const pattern of checked.patterns) readPatterns.add(pattern)
             return true
           })
@@ -113,11 +125,18 @@ export const GrepTool = Tool.define(
             permitted++
             return true
           }
+          const literalGlob = (relative: string) => `/${relative.replace(/[\\*?\[\]{}]/g, "\\$&")}`
           const result: Match[] = []
-          if (!listedToLimit && approved.size === candidates.length) {
-            // Every candidate was listed and approved: one content search, as before. A listing cut at
-            // the cap may hide unlisted files, so it always takes the restricted path below.
-            result.push(...(yield* ripgrep.grep({ cwd, pattern: params.pattern, file, include, limit, scanLimit, filterPath })))
+          if (!listedToLimit && skipped.length <= 100 && approved.size + skipped.length === candidates.length) {
+            // Every candidate was listed and is approved or a skipped `.env` file: one content search that
+            // leaves the skipped files unopened. A listing cut at the cap may hide unlisted files, so it
+            // always takes the restricted path below.
+            const globs = skipped.length
+              ? [...(include ? [include] : []), ...skipped.map((relative) => `!${literalGlob(relative)}`)]
+              : include
+            result.push(
+              ...(yield* ripgrep.grep({ cwd, pattern: params.pattern, file, include: globs, limit, scanLimit, filterPath })),
+            )
           } else {
             // Some candidates are denied or unapproved: restrict ripgrep to the approved files so a denied
             // file with many matches neither gets read nor consumes the scan ceiling. Literal, rooted globs
@@ -125,7 +144,7 @@ export const GrepTool = Tool.define(
             const batches: string[][] = []
             let argumentBytes = 0
             for (const relative of approved) {
-              const literal = `/${relative.replace(/[\\*?\[\]{}]/g, "\\$&")}`
+              const literal = literalGlob(relative)
               const bytes = Buffer.byteLength(literal) + 64
               if (batches.length === 0 || argumentBytes + bytes > 16_384) {
                 batches.push([])
@@ -149,12 +168,13 @@ export const GrepTool = Tool.define(
           }
 
           const truncated = listedToLimit || permitted > limit || scanned >= scanLimit
+          const note = skipped.length ? `\n\n${skippedEnvNote(skipped.length)}` : ""
           if (result.length === 0) {
-            if (!truncated) return empty
+            if (!truncated) return { ...empty, output: empty.output + note }
             return {
               ...empty,
               metadata: { matches: 0, truncated: true },
-              output: "No permitted matches found before the search scan limit.\n\n(Results truncated. Consider using a more specific path or pattern.)",
+              output: "No permitted matches found before the search scan limit.\n\n(Results truncated. Consider using a more specific path or pattern.)" + note,
             }
           }
           const final = result.map((item) => ({
@@ -188,7 +208,7 @@ export const GrepTool = Tool.define(
               matches: total,
               truncated,
             },
-            output: output.join("\n"),
+            output: output.join("\n") + note, // altimate_change — say when `.env` files were left out
           }
         }).pipe(Effect.orDie),
     }

@@ -5,7 +5,7 @@ description: Add schema tests, unit tests, and data quality checks to dbt models
 
 # dbt Testing
 
-The first time you name `altimate-dbt` to the user, say what it is: a command-line tool for dbt tasks, installed with altimate-code.
+The first time you name `altimate-dbt` to the user, say what it is: a command-line tool for dbt tasks, installed with altimate-code. It is always installed, so do not run a command to look for it.
 
 ## Requirements
 **Agent:** builder or migrator (requires file write access)
