@@ -8,6 +8,9 @@ import { ModelID, ProviderID } from "@/provider/schema"
 import type { ClaudeProbe } from "./claude/probe"
 import { ClaudeAgentID } from "./id"
 import { ClaudeAgentStorage } from "./storage"
+import { Flock } from "@/util/flock"
+
+const LOCK_TIMEOUT_MS = 10_000
 
 // Ported from upstream `claude-agent/provider.ts`: the model list kept between starts, so the CLI
 // can list Claude models without running `claude`.
@@ -68,7 +71,7 @@ export function update(
   baseURL: string | undefined,
   connection: Readonly<Record<string, string>> = {},
 ): Promise<boolean> {
-  return exclusive(() => save(probe, baseURL, connection))
+  return exclusive(connection, () => save(probe, baseURL, connection))
 }
 
 // Saves the window a running chat's process reported for its model.
@@ -77,7 +80,7 @@ export function saveContext(
   contextWindow: number,
   connection: Readonly<Record<string, string>> = {},
 ) {
-  return exclusive(async () => {
+  return exclusive(connection, async () => {
     const current = await load(connection)
     // Not matched: a model the user configured by its own ID, which Claude Code does not list, or an alias that
     // has moved to another model since this process started.
@@ -90,12 +93,10 @@ export function saveContext(
   })
 }
 
-// One at a time: a chat and its title request start together, and each read-modify-writes the same file.
-let pending: Promise<unknown> = Promise.resolve()
-function exclusive<T>(run: () => Promise<T>): Promise<T> {
-  const next = pending.then(run)
-  pending = next.catch(() => {})
-  return next
+// One at a time, across processes too: a chat and its title request start together, headless runs overlap, and
+// each read-modify-writes the same file.
+function exclusive<T>(connection: Readonly<Record<string, string>>, run: () => Promise<T>) {
+  return Flock.withLock(`claude-agent-catalog:${key(connection)}`, run, { timeoutMs: LOCK_TIMEOUT_MS })
 }
 
 async function save(

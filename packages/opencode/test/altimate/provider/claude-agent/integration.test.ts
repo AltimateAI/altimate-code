@@ -167,7 +167,9 @@ describe("Claude Agent catalog", () => {
               } as Parameters<typeof language.doStream>[0])
               const parts = await TestSessions.collect(reply.stream as never)
               expect(TestSessions.text(parts)).toBe("COPPER-OTTER")
-              while ((await saved()) !== 1_000_000) await Bun.sleep(5)
+              const giveUp = Date.now() + 3_000
+              while ((await saved()) !== 1_000_000 && Date.now() < giveUp) await Bun.sleep(5)
+              expect(await saved()).toBe(1_000_000)
               expect(running.limit.context).toBe(configured ?? 1_000_000)
               expect(other.limit.context).toBe(before)
             } finally {

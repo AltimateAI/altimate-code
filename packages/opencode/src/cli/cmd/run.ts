@@ -1144,9 +1144,9 @@ You are speaking to a non-technical business executive. Follow these rules stric
             }
 
             // altimate_change start — past the soft deadline, the first new step is asked for the answer instead
-            if (part.type === "step-start" && !accounting.isCompactionStep(part.messageID)) {
+            if (part.type === "step-start") {
               activeRequest = requestOwnership.ownerOf(part.messageID)
-              checkTimeBudget(true)
+              if (!accounting.isCompactionStep(part.messageID)) checkTimeBudget(true)
             }
             // altimate_change end
 

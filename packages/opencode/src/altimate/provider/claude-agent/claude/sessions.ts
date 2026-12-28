@@ -169,7 +169,8 @@ export function registry() {
       probe: ClaudeProbe.Result,
     ) {
       const { onContext, model } = request
-      if (!onContext) return
+      // A parked turn can continue on a process another connection started, which says nothing about this one.
+      if (!onContext || process.launch !== launch(request)) return
       const resolvedModel = probe.models.find((item) => item.value === model)?.resolvedModel
       if (process.contextWindow !== undefined) return onContext(process.contextWindow, resolvedModel)
       yield* attempt(() => process.session.contextWindow()).pipe(

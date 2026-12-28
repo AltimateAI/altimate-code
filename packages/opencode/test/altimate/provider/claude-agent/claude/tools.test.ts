@@ -2,6 +2,7 @@ import { describe, expect } from "bun:test"
 import { Effect, Exit, Fiber, Scope } from "effect"
 import { TestClock } from "effect/testing"
 import { ClaudeSessions } from "@/altimate/provider/claude-agent/claude/sessions"
+import { ClaudeAgentLanguageModel } from "@/altimate/provider/claude-agent/language-model/claude-agent-language-model"
 import { it } from "../../../../lib/effect"
 import { FakeClaude } from "../lib/fake-claude"
 import { TestSessions } from "../lib/sessions"
@@ -355,6 +356,31 @@ describe("Claude tool steps", () => {
         isError: true,
         content: [{ type: "text", text: "This tool is no longer available." }],
       })
+      yield* test.registry.close()
+      claude.check()
+    }),
+  )
+
+  it.effect("a parked turn that continues through another connection does not report its context window to it", () =>
+    Effect.gen(function* () {
+      const [startup, ...tools] = FakeClaude.replay("tools")
+      const context = FakeClaude.replay("startup").find(
+        (step) => step.type === "exchange" && step.input.request?.subtype === "get_context_usage",
+      )!
+      const claude = FakeClaude.make([startup!, context, ...tools])
+      const test = yield* TestSessions.start(claude)
+      const learned: string[] = []
+      test.model.onContext = () => void learned.push("first")
+      const gateway = new ClaudeAgentLanguageModel.Model("haiku", test.model.dependencies, {
+        ANTHROPIC_BASE_URL: "https://gateway.example.com",
+      })
+      gateway.onContext = () => void learned.push("gateway")
+      const prompt = TestTools.prompt()
+      TestTools.append(prompt, yield* TestTools.step(test.model, prompt), TestTools.output)
+      TestTools.append(prompt, yield* TestTools.step(gateway, prompt), TestTools.output)
+      yield* TestTools.step(gateway, prompt)
+      expect(claude.runs).toHaveLength(1)
+      expect(learned).toEqual(["first"])
       yield* test.registry.close()
       claude.check()
     }),
