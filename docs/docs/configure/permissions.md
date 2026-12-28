@@ -251,6 +251,8 @@ When prompted, you have three choices:
 | **Allow always** | Approves this pattern for the rest of the session |
 | **Reject** | Blocks the action (optionally with feedback for the agent). The agent carries on without it and answers with what it has |
 
+To stop the agent instead, press **Esc** or **Ctrl+C** at the prompt in the TUI, or **Stop** in the VS Code extension.
+
 To end the turn when you reject an action, set `"continue_loop_on_deny": false` under `"experimental"` in your config.
 
 "Allow always" approvals persist for your current session only. They reset when you restart Altimate Code.

@@ -96,7 +96,8 @@ export const GrepTool = Tool.define(
             limit: scanLimit,
           })).map((entry) => entry.path)
           const listedToLimit = !file && candidates.length >= scanLimit
-          const skipEnv = !namesEnvFiles(params.path, params.include)
+          // A search of one file is for that file, even through a link whose own name says nothing.
+          const skipEnv = !file && !namesEnvFiles(params.path, params.include)
           const skipped: string[] = []
           const readableCandidates = candidates.filter((relative) => {
             const checked = readable(relative)

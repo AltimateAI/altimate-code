@@ -1,6 +1,7 @@
 // altimate_change start — canonical and lexical read rules for search candidates
 import path from "path"
 import { FSUtil } from "@opencode-ai/core/fs-util"
+import { Glob } from "@opencode-ai/core/util/glob"
 import { Wildcard } from "@opencode-ai/core/util/wildcard"
 import { Permission } from "@/permission"
 import type { PermissionV1 } from "@opencode-ai/core/v1/permission"
@@ -27,12 +28,25 @@ export function searchReadApproval(
   }
 }
 
-// The same files as the default `*.env` and `*.env.*` read rules.
-const ENV_FILE = /\.env(\.[^]*)?$/i
+// The files the default `*.env` and `*.env.*` read rules ask about; `.env.example` is allowed there.
+const ENV_FILE = /\.env(?!\.example$)(\.[^]*)?$/i
+const ENV_NAMES = [".env", "prod.env", ".env.local"]
+// A file pattern that matches any of these is a broad search, not one for `.env` files.
+const OTHER_NAMES = [".zzz", "zzz.zzz"]
 
-/** Whether a search names `.env` files, in its path or file pattern, rather than merely passing over them. */
-export function namesEnvFiles(...inputs: (string | undefined)[]) {
-  return inputs.some((input) => input !== undefined && /\.env/i.test(input))
+function globNamesEnv(glob: string | undefined) {
+  // A negated pattern leaves files out, so it is not a search for them.
+  if (!glob || glob.startsWith("!")) return false
+  if (/\.env/i.test(glob)) return true
+  const name = glob.slice(glob.lastIndexOf("/") + 1).toLowerCase()
+  return (
+    ENV_NAMES.some((file) => Glob.match(name, file)) && !OTHER_NAMES.some((file) => Glob.match(name, file))
+  )
+}
+
+/** Whether a search is for `.env` files, by its path or its file pattern, rather than merely passing over them. */
+export function namesEnvFiles(target: string | undefined, glob?: string) {
+  return (target !== undefined && /\.env/i.test(target)) || globNamesEnv(glob)
 }
 
 /**
@@ -44,7 +58,7 @@ export function skipsEnvFile(patterns: string[]) {
 }
 
 export function skippedEnvNote(count: number) {
-  return `(Skipped ${count} .env file${count === 1 ? "" : "s"}, which need the user's approval to read. Name one in the search only if the task is about it.)`
+  return `(Left out ${count} .env file${count === 1 ? "" : "s"}: searches skip them unless they name one. Do that only if the task is about it.)`
 }
 
 /** Select readable candidates before the result cap or any output is applied. */

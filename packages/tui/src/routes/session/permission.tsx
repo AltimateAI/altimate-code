@@ -122,6 +122,19 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
 
   const session = createMemo(() => sync.data.session.find((s) => s.id === props.request.sessionID))
 
+  // altimate_change start — esc and ctrl+c end the turn; Reject alone lets the agent continue
+  const stop = async () => {
+    const workspace = project.workspace.current()
+    // Aborted first, so the rejection below does not start the agent's next step.
+    await sdk.client.session
+      .abort({ sessionID: props.request.sessionID, directory: props.directory, workspace })
+      .catch(() => undefined)
+    await sdk.client.permission
+      .reply({ reply: "reject", requestID: props.request.id, directory: props.directory, workspace })
+      .catch(() => undefined)
+  }
+  // altimate_change end
+
   const input = createMemo(() => {
     const tool = props.request.tool
     if (!tool) return {}
@@ -424,6 +437,9 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
               body={current.body}
               options={{ once: "Allow once", always: "Allow always", reject: "Reject" }}
               escapeKey="reject"
+              // altimate_change start — a rejection no longer ends the turn, so esc and ctrl+c still must
+              onStop={session()?.parentID ? undefined : stop}
+              // altimate_change end
               fullscreen
               onSelect={(option) => {
                 if (option === "always") {
@@ -547,6 +563,9 @@ function Prompt<const T extends Record<string, string>>(props: {
   body: JSX.Element
   options: T
   escapeKey?: keyof T
+  // altimate_change start — what esc and ctrl+c do instead of `escapeKey`
+  onStop?: () => void
+  // altimate_change end
   fullscreen?: boolean
   onSelect: (option: keyof T) => void
 }) {
@@ -569,6 +588,7 @@ function Prompt<const T extends Record<string, string>>(props: {
         title: "Reject permission",
         category: "Permission",
         run() {
+          if (props.onStop) return props.onStop() // altimate_change — stop the turn
           if (!props.escapeKey) return
           props.onSelect(props.escapeKey)
         },
@@ -634,9 +654,11 @@ function Prompt<const T extends Record<string, string>>(props: {
         ? [
             {
               key: "escape",
-              desc: "Reject permission",
+              // altimate_change start — stop the turn
+              desc: props.onStop ? "Stop" : "Reject permission",
               group: "Permission",
-              cmd: () => props.onSelect(props.escapeKey!),
+              cmd: () => (props.onStop ? props.onStop() : props.onSelect(props.escapeKey!)),
+              // altimate_change end
             },
           ]
         : []),
@@ -725,6 +747,13 @@ function Prompt<const T extends Record<string, string>>(props: {
           <text fg={theme.text}>
             enter <span style={{ fg: theme.textMuted }}>confirm</span>
           </text>
+          {/* altimate_change start — say that esc stops, now that Reject does not */}
+          <Show when={props.onStop}>
+            <text fg={theme.text}>
+              esc <span style={{ fg: theme.textMuted }}>stop</span>
+            </text>
+          </Show>
+          {/* altimate_change end */}
         </box>
       </box>
     </box>
