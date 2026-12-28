@@ -158,13 +158,16 @@ describe("Claude Agent catalog", () => {
               const before = other.limit.context
               expect(running.limit.context).toBe(configured ?? 200_000)
               const language = await Providers.getLanguage(running)
+              // The window is saved after it is set on the model, so the saved copy shows both are done.
+              const saved = async () =>
+                (await ClaudeAgentCatalog.load({})).models.find((model) => model.id === "haiku")?.contextWindow
               const reply = await language.doStream({
                 prompt: TestSessions.prompt("Remember the marker COPPER-OTTER. Reply only with that marker."),
                 headers: { [RequestKind.SESSION_HEADER]: session, [RequestKind.HEADER]: "primary" },
               } as Parameters<typeof language.doStream>[0])
               const parts = await TestSessions.collect(reply.stream as never)
               expect(TestSessions.text(parts)).toBe("COPPER-OTTER")
-              // The window arrives before the turn the fake answers after it.
+              while ((await saved()) !== 1_000_000) await Bun.sleep(5)
               expect(running.limit.context).toBe(configured ?? 1_000_000)
               expect(other.limit.context).toBe(before)
             } finally {
@@ -173,6 +176,8 @@ describe("Claude Agent catalog", () => {
             }
           },
         })
+        await claude.runs[0]!.closed
+        claude.check()
       } finally {
         Object.assign(ClaudeIO.real, { spawn: undefined }, real)
       }

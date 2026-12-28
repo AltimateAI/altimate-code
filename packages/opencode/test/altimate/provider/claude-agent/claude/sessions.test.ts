@@ -65,12 +65,20 @@ describe("Claude sessions", () => {
         ])
         const test = yield* TestSessions.start(claude)
         const learned: number[] = []
-        test.model.onContext = (contextWindow) => void learned.push(contextWindow)
+        const told = Promise.withResolvers<void>()
+        test.model.onContext = (contextWindow) => {
+          learned.push(contextWindow)
+          told.resolve()
+        }
         expect(TestSessions.text(yield* TestSessions.reply(test.model, first))).toBe("COPPER-OTTER")
         // Known by now, so the second turn does not ask again.
-        if (reported) yield* TestSessions.reply(test.model, TestSessions.followup())
+        if (reported) {
+          yield* Effect.promise(() => told.promise)
+          yield* TestSessions.reply(test.model, TestSessions.followup())
+        }
         expect(learned).toEqual(reported ? [reported, reported] : [])
         yield* test.registry.close()
+        yield* Effect.promise(() => claude.runs[0]!.closed)
         claude.check()
       }),
     )
