@@ -17,6 +17,9 @@ import { Flag } from "@/flag/flag.ts"
 import { Shell } from "@/shell/shell"
 
 import { BashArity } from "@/permission/arity"
+// altimate_change start — look-only commands need no prompt
+import { LookOnly } from "@/permission/look-only"
+// altimate_change end
 import { Truncate } from "./truncation"
 import { Plugin } from "@/plugin"
 import { Global } from "@/global"
@@ -439,6 +442,7 @@ export const BashTool = Tool.define("bash", async () => {
           always: Array.from(always),
           // altimate_change start — upstream_fix: evaluate raw and normalized commands as equivalent spellings
           metadata: {
+            lookOnly: LookOnly.isLookOnly(params.command, cwd, Shell.name(shell)),
             permissionAliases: Object.fromEntries(
               Array.from(permissionAliases, ([key, values]) => [key, [...values].map((value) => [value])]),
             ),
