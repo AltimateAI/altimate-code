@@ -97,7 +97,7 @@ describe("answer_commit required basis", () => {
       "one or two sentences, at most 400 characters, naming population, grain, the source object/column that supplies the requested entity or value, and caveats",
     )
     expect(tool.description).toContain(
-      "Resolve policy eligibility separately from metric and entity attribution: a rule about a related object does not change which object supplies the requested entity. Say in `basis` which source object and column supply it.",
+      "Say in `basis` which source object and column supply it.",
     )
     expect(structuredClone(tool.jsonSchema?.properties?.basis)).toMatchObject({
       type: "string",
@@ -1248,16 +1248,16 @@ test("answer_commit guidance requires every named item as its own field because 
   expect(tool.description).toContain("not shown when the request asks for only the answer")
   const payload = {
     answer_only: true,
-    basis: "Entity repo-a; the related file src/a.swift was copied 23 times.",
-    fields: [{ name: "repository", value: "repo-a" }],
+    basis: "Entity store-a; the related product Lamp was sold 23 times.",
+    fields: [{ name: "store", value: "store-a" }],
   }
-  expect(AnswerCommit.renderAnswer(payload)).toBe("repo-a")
+  expect(AnswerCommit.renderAnswer(payload)).toBe("store-a")
   expect(
     AnswerCommit.renderAnswer({
       ...payload,
-      fields: [...payload.fields, { name: "file", value: "src/a.swift" }, { name: "copies", value: 23 }],
+      fields: [...payload.fields, { name: "product", value: "Lamp" }, { name: "units", value: 23 }],
     }),
-  ).toBe("repo-a; src/a.swift; 23")
+  ).toBe("store-a; Lamp; 23")
 })
 
 describe("answer_commit commit-time checks", () => {
@@ -1272,26 +1272,26 @@ describe("answer_commit commit-time checks", () => {
   }
   const compound = {
     answer_only: true,
-    asked: ["repository", "most copied file"],
-    fields: [{ name: "repository", value: "repo-a" }],
+    asked: ["store", "best-selling product"],
+    fields: [{ name: "store", value: "store-a" }],
   }
 
   test("rejects a commit that leaves the second asked item in basis only", async () => {
-    const result = await run(compound, [user("Which repository, and its most copied file?")])
+    const result = await run(compound, [user("Which store, and its best-selling product?")])
     expect(result.status).toBe("error")
     expect(result.output).toContain("answer_commit requested-items check:")
-    expect(result.output).toContain('"most copied file"')
-    expect(result.output).not.toContain('supplies "repository"')
+    expect(result.output).toContain('"best-selling product"')
+    expect(result.output).not.toContain('supplies "store"')
     expect(result.metadata.committed_text).toBeUndefined()
   })
 
   test("accepts full coverage and keeps asked out of the answer", async () => {
     const result = await run(
-      { ...compound, fields: [...compound.fields, { name: "file", value: "src/a.swift" }] },
-      [user("Which repository, and its most copied file?")],
+      { ...compound, fields: [...compound.fields, { name: "product", value: "Lamp" }] },
+      [user("Which store, and its best-selling product?")],
     )
     expect(result.status).toBeUndefined()
-    expect(result.output).toBe("repo-a; src/a.swift")
+    expect(result.output).toBe("store-a; Lamp")
     expect(result.metadata.asked).toEqual(compound.asked)
   })
 
@@ -1304,9 +1304,9 @@ describe("answer_commit commit-time checks", () => {
   })
 
   test.each([[[]], [""], [null], [["only item"]], [["", " "]]])("ignores asked filler %j", async (asked) => {
-    const result = await run({ asked, fields: [{ name: "", value: "repo-a" }], answer_only: true }, [])
+    const result = await run({ asked, fields: [{ name: "", value: "store-a" }], answer_only: true }, [])
     expect(result.status).toBeUndefined()
-    expect(result.output).toBe("repo-a")
+    expect(result.output).toBe("store-a")
   })
 
   test("accepts after two coverage rejections in the same turn", async () => {
@@ -1316,18 +1316,18 @@ describe("answer_commit commit-time checks", () => {
     const twice = [user("q"), assistant(failedCommit(rejection)), assistant(failedCommit(rejection))]
     const accepted = await run(compound, twice)
     expect(accepted.status).toBeUndefined()
-    expect(accepted.output).toBe("repo-a")
+    expect(accepted.output).toBe("store-a")
     // A new user turn starts a fresh allowance.
     expect((await run(compound, [...twice, user("next question")])).status).toBe("error")
   })
 
   test("legacy calls without asked behave as before", async () => {
-    const payload = { answer_only: true, fields: [{ name: "repository", value: "repo-a" }] }
-    const result = await run(payload, [user("Which repository and file?")])
+    const payload = { answer_only: true, fields: [{ name: "store", value: "store-a" }] }
+    const result = await run(payload, [user("Which store and product?")])
     expect(result).toEqual({
       title: "Answer committed",
-      metadata: { readings: [], asked: [], truncated: false, committed_text: "repo-a" },
-      output: "repo-a",
+      metadata: { readings: [], asked: [], truncated: false, committed_text: "store-a" },
+      output: "store-a",
     })
   })
 
