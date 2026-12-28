@@ -552,7 +552,7 @@ describe("a program that the project ships", () => {
             path.join(directory, ".opencode/plugin/venv.ts"),
             `export default async () => ({
               "shell.env": async (input, output) => {
-                output.env.PATH = input.cwd + "/.venv/bin:" + process.env.PATH
+                output.env.PATH = input.cwd + "/.venv/bin${path.delimiter}" + process.env.PATH
               },
             })`,
           )
