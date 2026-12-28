@@ -2,9 +2,7 @@ import { Hosted } from "@opencode-ai/core/flag/hosted"
 export * as ClaudeAgent from "./index"
 
 import { Effect, Exit, Scope, SubscriptionRef } from "effect"
-import { Config } from "@/config/config"
 import { Instance } from "@/project/instance"
-import { ProviderID } from "@/provider/schema"
 import { Log } from "@/util/log"
 import { ClaudeIO } from "./claude/io"
 import { ClaudeProbe } from "./claude/probe"
@@ -52,20 +50,6 @@ async function saveCatalog(state: ClaudeStatus.State, connection: Readonly<Recor
   )
 }
 
-// The provider list is built once per instance, so a window learned by a running chat is set on the loaded
-// models too: the chat that learned it then compacts at the real limit. A limit set in config wins.
-async function learnContext(model: string, contextWindow: number, connection: Readonly<Record<string, string>> = {}) {
-  await ClaudeAgentCatalog.saveContext(model, contextWindow, connection)
-  // Imported here because the provider module imports this one.
-  const { Provider } = await import("@/provider/provider")
-  const configured = (await Config.get()).provider?.[ClaudeAgentID.ID]?.models
-  const loaded = (await Provider.list())[ProviderID.make(ClaudeAgentID.ID)]?.models ?? {}
-  for (const [id, item] of Object.entries(loaded)) {
-    if (item.api.id !== model || configured?.[id]?.limit?.context !== undefined) continue
-    item.limit.context = contextWindow
-  }
-}
-
 // Per instance: this project's connection settings, login status and registry attachment. Disposing the
 // instance closes the attachment, and its processes get the registry's handover window.
 const instance = Instance.state(
@@ -80,14 +64,7 @@ const instance = Instance.state(
     const scope = Scope.makeUnsafe()
     const sessions = await Effect.runPromise(
       registry
-        .attach({
-          io,
-          status,
-          storage: ClaudeAgentStorage.sessions,
-          directory: Instance.directory,
-          // Bound because the answer arrives on a detached fiber, outside the instance's context.
-          onContext: Instance.bind(learnContext),
-        })
+        .attach({ io, status, storage: ClaudeAgentStorage.sessions, directory: Instance.directory })
         .pipe(Scope.provide(scope)),
     )
     return { settings, status, sessions, scope }
@@ -180,11 +157,26 @@ export function createSDK(options: Record<string, any>) {
   const dependencies: ClaudeAgentLanguageModel.Dependencies = {
     run: async (request, signal) => {
       const { sessions } = await current
-      await Effect.runPromise(sessions.run(request), { signal })
+      const onContext = (contextWindow: number) => {
+        request.onContext?.(contextWindow)
+        ClaudeAgentCatalog.saveContext(request.model, contextWindow, env).catch((error) =>
+          log.warn("failed to save a Claude Agent context window", { error }),
+        )
+      }
+      await Effect.runPromise(sessions.run({ ...request, onContext }), { signal })
     },
   }
   return {
     languageModel: (modelID: string) => new ClaudeAgentLanguageModel.Model(modelID, dependencies, env),
+  }
+}
+
+// The provider list is built once per instance, so a window learned by a running chat is set on the loaded
+// model its requests came from: the chat that learned it then compacts at the real limit.
+export function followContext(language: unknown, model: { readonly limit: { context: number } }) {
+  if (!(language instanceof ClaudeAgentLanguageModel.Model)) return
+  language.onContext = (contextWindow) => {
+    model.limit.context = contextWindow
   }
 }
 

@@ -38,6 +38,8 @@ export interface Request {
   readonly prompt: LanguageModelV3Prompt
   readonly tools: readonly LanguageModelV3FunctionTool[]
   readonly emit: (message: SDKMessage) => void
+  // Told the model's context window once Claude Code reports it
+  readonly onContext?: (contextWindow: number) => void
 }
 
 interface LiveProcess {
@@ -48,6 +50,8 @@ interface LiveProcess {
   // Settings that need a new process to change. Model and effort change on the running one.
   readonly launch: string
   waiting?: string[]
+  // What Claude Code reported for `model`
+  contextWindow?: number
 }
 
 interface ToolContinuation {
@@ -143,12 +147,6 @@ export function registry() {
     readonly status: ClaudeStatus.Interface
     readonly storage: SessionRecord.Storage
     readonly directory: string
-    // Told the context window Claude Code reports for the model a new process starts with
-    readonly onContext?: (
-      model: string,
-      contextWindow: number,
-      connection: Readonly<Record<string, string>> | undefined,
-    ) => Promise<void>
   }) {
     const records = SessionRecord.make(input.storage)
     owners++
@@ -163,15 +161,20 @@ export function registry() {
     )
 
     // Claude Code's startup report has no context windows, and a headless run never opens /connect, so each
-    // new process is asked for its model's. The turn does not wait for the answer or need it to succeed.
+    // process is asked for its model's. The turn does not wait for the answer or need it to succeed.
     const readContext = Effect.fn("ClaudeSessions.readContext")(function* (process: LiveProcess, request: Request) {
-      const onContext = input.onContext
+      const { onContext, model } = request
       if (!onContext) return
-      yield* attempt(async () => {
-        const contextWindow = await process.session.contextWindow()
-        // A later request can switch the process to another model before the answer arrives.
-        if (process.model === request.model) await onContext(request.model, contextWindow, request.connection)
-      }).pipe(
+      if (process.contextWindow !== undefined) return onContext(process.contextWindow)
+      yield* attempt(() => process.session.contextWindow()).pipe(
+        Effect.tap((contextWindow) =>
+          Effect.sync(() => {
+            // A later request can switch the process to another model before the answer arrives.
+            if (process.model !== model) return
+            process.contextWindow = contextWindow
+            onContext(contextWindow)
+          }),
+        ),
         Effect.catch((error) => Effect.logDebug("Claude Code context window not read", { cause: error })),
         Effect.forkDetach({ startImmediately: true }),
       )
@@ -223,19 +226,18 @@ export function registry() {
       )
       const process = opened.process
       // A new process reports its version, login and models, which keeps the model list current without a separate check.
-      if (starting) {
-        yield* input.status.report({ type: "ready", probe: opened.probe })
-        yield* readContext(process, request)
-      }
+      if (starting) yield* input.status.report({ type: "ready", probe: opened.probe })
       // Apply controls before sending input or releasing parked tool results.
       if (process.model !== request.model) {
         yield* attempt(() => process.session.setModel(request.model))
         process.model = request.model
+        process.contextWindow = undefined
       }
       if (process.effort !== request.effort) {
         yield* attempt(() => process.session.setEffort(request.effort))
         process.effort = request.effort
       }
+      yield* readContext(process, request)
       return process
     })
 

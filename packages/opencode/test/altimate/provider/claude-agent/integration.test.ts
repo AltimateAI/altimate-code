@@ -135,30 +135,38 @@ describe("Claude Agent catalog", () => {
       // The shipped wiring, down to the process it starts.
       const real = { ...ClaudeIO.real }
       Object.assign(ClaudeIO.real, FakeIO.make({ claude }))
+      const session = `ses_context_${configured}`
       try {
-        const limit = configured ? { limit: { context: configured, output: 8_000 } } : {}
-        await using tmp = await tmpdir({ config: { provider: { "claude-agent": { models: { haiku: limit } } } } })
+        const haiku = configured ? { limit: { context: configured, output: 8_000 } } : {}
+        // Another connection to the same Claude model, whose window this chat says nothing about.
+        const gateway = { id: "haiku", provider: { api: "https://gateway.example.com" } }
+        await using tmp = await tmpdir({
+          config: { provider: { "claude-agent": { models: { haiku, gateway } } } },
+        })
         await Instance.provide({
           directory: tmp.path,
           fn: async () => {
-            const id = ProviderID.make(ClaudeAgent.ID)
-            // The object a session already holds, so its next compaction check sees the change.
-            const running = await Providers.getModel(id, ModelID.make("haiku"))
-            expect(running.limit.context).toBe(configured ?? 200_000)
-            const model = ClaudeAgent.createSDK({ apiKey: ClaudeAgent.AUTH_KEY }).languageModel("haiku")
-            const reply = await model.doStream({
-              prompt: TestSessions.prompt("Remember the marker COPPER-OTTER. Reply only with that marker."),
-              headers: { [RequestKind.SESSION_HEADER]: `ses_context_${configured}`, [RequestKind.HEADER]: "primary" },
-            })
-            expect(TestSessions.text(await TestSessions.collect(reply.stream))).toBe("COPPER-OTTER")
-            const saved = async () =>
-              (await ClaudeAgentCatalog.load()).models.find((item) => item.id === "haiku")?.contextWindow
-            const deadline = Date.now() + 5_000
-            while ((await saved()) === undefined && Date.now() < deadline) await Bun.sleep(5)
-            expect(await saved()).toBe(1_000_000)
-            while (!configured && running.limit.context === 200_000 && Date.now() < deadline) await Bun.sleep(5)
-            expect(running.limit.context).toBe(configured ?? 1_000_000)
-            await ClaudeAgent.remove(`ses_context_${configured}`)
+            try {
+              const id = ProviderID.make(ClaudeAgent.ID)
+              // The object a session already holds, so its next compaction check sees the change.
+              const running = await Providers.getModel(id, ModelID.make("haiku"))
+              const other = await Providers.getModel(id, ModelID.make("gateway"))
+              const before = other.limit.context
+              expect(running.limit.context).toBe(configured ?? 200_000)
+              const language = await Providers.getLanguage(running)
+              const reply = await language.doStream({
+                prompt: TestSessions.prompt("Remember the marker COPPER-OTTER. Reply only with that marker."),
+                headers: { [RequestKind.SESSION_HEADER]: session, [RequestKind.HEADER]: "primary" },
+              } as Parameters<typeof language.doStream>[0])
+              const parts = await TestSessions.collect(reply.stream as never)
+              expect(TestSessions.text(parts)).toBe("COPPER-OTTER")
+              // The window arrives before the turn the fake answers after it.
+              expect(running.limit.context).toBe(configured ?? 1_000_000)
+              expect(other.limit.context).toBe(before)
+            } finally {
+              await ClaudeAgent.remove(session)
+              await Instance.dispose()
+            }
           },
         })
       } finally {

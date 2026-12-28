@@ -60,19 +60,16 @@ describe("Claude sessions", () => {
           FakeClaude.expectStartup(),
           context,
           FakeClaude.expectTurn(),
-          FakeClaude.expectTurn({ index: 1 }),
+          ...(reported ? [FakeClaude.expectTurn({ index: 1 })] : []),
           FakeClaude.expectInterrupt(),
         ])
         const test = yield* TestSessions.start(claude)
-        const learned: unknown[] = []
-        const sessions = yield* test.registry.attach({
-          ...test.input,
-          onContext: async (...args) => void learned.push(args),
-        })
-        const model = yield* TestSessions.model(sessions)
-        expect(TestSessions.text(yield* TestSessions.reply(model, first))).toBe("COPPER-OTTER")
-        yield* TestSessions.reply(model, TestSessions.followup())
-        expect(learned).toEqual(reported ? [["haiku", 1_000_000, expect.anything()]] : [])
+        const learned: number[] = []
+        test.model.onContext = (contextWindow) => void learned.push(contextWindow)
+        expect(TestSessions.text(yield* TestSessions.reply(test.model, first))).toBe("COPPER-OTTER")
+        // Known by now, so the second turn does not ask again.
+        if (reported) yield* TestSessions.reply(test.model, TestSessions.followup())
+        expect(learned).toEqual(reported ? [reported, reported] : [])
         yield* test.registry.close()
         claude.check()
       }),
@@ -91,9 +88,8 @@ describe("Claude sessions", () => {
         FakeClaude.expectInterrupt(),
       ])
       const test = yield* TestSessions.start(claude)
-      const sessions = yield* test.registry.attach({ ...test.input, onContext: async () => {} })
-      const model = yield* TestSessions.model(sessions)
-      expect(TestSessions.text(yield* TestSessions.reply(model, first))).toBe("COPPER-OTTER")
+      test.model.onContext = () => {}
+      expect(TestSessions.text(yield* TestSessions.reply(test.model, first))).toBe("COPPER-OTTER")
       yield* test.registry.close()
     }),
   )

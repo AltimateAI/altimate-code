@@ -28,6 +28,8 @@ export class Model implements LanguageModelV3 {
   readonly specificationVersion = "v3"
   readonly provider = ClaudeAgentID.ID
   readonly supportedUrls = {}
+  // altimate_change — told the model's context window once Claude Code reports it
+  onContext?: (contextWindow: number) => void
 
   constructor(
     readonly modelId: string,
@@ -137,6 +139,7 @@ export class Model implements LanguageModelV3 {
               sessionID,
               sourceID,
               model: this.modelId,
+              onContext: this.onContext,
               effort,
               maxOutputTokens: options.maxOutputTokens,
               connection: this.connection,
