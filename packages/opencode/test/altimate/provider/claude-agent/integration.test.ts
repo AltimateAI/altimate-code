@@ -5,8 +5,12 @@ import { ClaudeAgentCatalog } from "@/altimate/provider/claude-agent/catalog"
 import type { ClaudeProbe } from "@/altimate/provider/claude-agent/claude/probe"
 import { RequestKind } from "@/altimate/provider/claude-agent/language-model/request-kind"
 import { ClaudeSystemPrompt } from "@/altimate/provider/claude-agent/language-model/system-prompt"
-import type { Provider } from "@/provider/provider"
+import { ClaudeAgentStorage } from "@/altimate/provider/claude-agent/storage"
+import { Instance } from "@/project/instance"
+import { Provider as Providers, type Provider } from "@/provider/provider"
+import { ModelID, ProviderID } from "@/provider/schema"
 import { ProviderTransform } from "@/provider/transform"
+import { tmpdir } from "../../../fixture/fixture"
 
 const subscription: AccountInfo = { subscriptionType: "Claude Max", apiProvider: "firstParty" } as AccountInfo
 const apiKey: AccountInfo = { apiProvider: "firstParty", apiKeySource: "ANTHROPIC_API_KEY" } as AccountInfo
@@ -83,6 +87,42 @@ describe("Claude Agent catalog", () => {
     expect(changed).toBe(true)
     const catalog = await ClaudeAgentCatalog.load()
     expect(catalog.models[0]?.contextWindow).toBe(1_000_000)
+  })
+
+  test("a chat and its title request each keep the window they learned", async () => {
+    const opus = { value: "opus", displayName: "Opus", description: "" }
+    const haiku = { value: "haiku", displayName: "Haiku", description: "" }
+    const connection = { ANTHROPIC_BASE_URL: "https://two-chats.example.com" }
+    await Promise.all([
+      ClaudeAgentCatalog.update(probe(subscription, [{ ...opus, contextWindow: 1_000_000 }, haiku]), undefined, connection),
+      ClaudeAgentCatalog.update(probe(subscription, [opus, { ...haiku, contextWindow: 500_000 }]), undefined, connection),
+    ])
+    const catalog = await ClaudeAgentCatalog.load(connection)
+    expect(catalog.models.map((model) => model.contextWindow)).toEqual([1_000_000, 500_000])
+  })
+
+  test("a learned window reaches the running instance's models, and a configured limit wins", async () => {
+    await ClaudeAgentStorage.remove("models")
+    await using tmp = await tmpdir({
+      config: {
+        provider: { "claude-agent": { models: { haiku: { limit: { context: 90_000, output: 8_000 } } } } },
+      },
+    })
+    await Instance.provide({
+      directory: tmp.path,
+      fn: async () => {
+        const id = ProviderID.make(ClaudeAgent.ID)
+        const running = await Providers.getModel(id, ModelID.make("opus"))
+        expect(running.limit.context).toBe(200_000)
+        await ClaudeAgent.applyContextWindows(
+          ["opus", "haiku"].map((value) => ({ value, displayName: value, description: "", contextWindow: 1_000_000 })),
+        )
+        // The same object a session already holds, so its next compaction check uses the real limit.
+        expect(running.limit.context).toBe(1_000_000)
+        expect((await Providers.getModel(id, ModelID.make("haiku"))).limit.context).toBe(90_000)
+        expect((await Providers.getModel(id, ModelID.make("sonnet"))).limit.context).toBe(200_000)
+      },
+    })
   })
 
   test("variants come from the catalog, not the reasoning defaults", () => {

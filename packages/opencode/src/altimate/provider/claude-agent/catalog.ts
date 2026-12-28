@@ -63,10 +63,23 @@ export async function load(connection: Readonly<Record<string, string>> = {}): P
 
 // Saves what a probe or a chat's startup reported. Returns whether the list changed, so the
 // caller knows the provider list needs a reload to show it.
-export async function update(
+export function update(
   probe: ClaudeProbe.Result,
   baseURL: string | undefined,
   connection: Readonly<Record<string, string>> = {},
+): Promise<boolean> {
+  // One at a time: a chat and its title request start together, and each saves the window it learned.
+  const next = pending.then(() => save(probe, baseURL, connection))
+  pending = next.catch(() => {})
+  return next
+}
+
+let pending: Promise<unknown> = Promise.resolve()
+
+async function save(
+  probe: ClaudeProbe.Result,
+  baseURL: string | undefined,
+  connection: Readonly<Record<string, string>>,
 ) {
   const current = await load(connection)
   const source = priceSource(probe.account, baseURL)

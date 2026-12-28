@@ -860,6 +860,9 @@ You are speaking to a non-technical business executive. Follow these rules stric
       let timeBudgetReminder = Promise.resolve()
       let timeBudgetAbort = Promise.resolve()
       let timeAbortRequested = false
+      // altimate_change start — a model step in progress, whose thinking an interruption would discard
+      let generating = false
+      // altimate_change end
       const timeExhausted = () => timeBudgetDeadline === "hard"
       const elapsedSeconds = () => timeStarted === undefined ? 0 : (performance.now() - timeStarted) / 1000
       const budgetMetadata = () => ({
@@ -913,6 +916,8 @@ You are speaking to a non-technical business executive. Follow these rules stric
         }
         // altimate_change start — partial emitted text is not proof that an active request finished
         if (deadline !== "soft" || timeBudgetDeadline !== "none") return
+        // The next tick asks for an answer as soon as this step hands over to a tool.
+        if (generating && timeBudget !== undefined && !RunTimeBudget.interruptDue(elapsedSeconds(), timeBudget)) return
         // altimate_change end
         timeBudgetDeadline = "soft"
         tracer?.setRunBudget(budgetMetadata())
@@ -1134,6 +1139,12 @@ You are speaking to a non-technical business executive. Follow these rules stric
               task(props<typeof TaskTool>(part))
               toggles.set(part.id, true)
             }
+
+            // altimate_change start — a step ending without tool calls is an answer, so it needs no reminder
+            if (part.type === "step-start") generating = true
+            if (part.type === "tool" && part.state.status === "running") generating = false
+            if (part.type === "step-finish" && part.reason === "tool-calls") generating = false
+            // altimate_change end
 
             if (part.type === "step-start") {
               // altimate_change start — `--output` keeps only the last step's text (see run-output.ts)

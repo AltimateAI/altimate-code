@@ -36,8 +36,27 @@ describe("run time budget", () => {
 
   test("handles a large finite budget without overflowing deadline arithmetic", () => {
     expect(RunTimeBudget.deadline(Number.MAX_VALUE * 0.5, Number.MAX_VALUE)).toBeUndefined()
-    expect(RunTimeBudget.deadline(Number.MAX_VALUE * 0.8, Number.MAX_VALUE)).toBe("soft")
+    expect(RunTimeBudget.deadline(Number.MAX_VALUE * 0.8, Number.MAX_VALUE)).toBeUndefined()
     expect(RunTimeBudget.deadline(Number.MAX_VALUE, Number.MAX_VALUE)).toBe("hard")
+  })
+})
+
+describe("long-run reserves", () => {
+  test("the soft deadline leaves at most five minutes to answer", () => {
+    expect(RunTimeBudget.deadline(1499, 1800)).toBeUndefined()
+    expect(RunTimeBudget.deadline(1500, 1800)).toBe("soft")
+    expect(RunTimeBudget.deadline(3299, 3600)).toBeUndefined()
+    expect(RunTimeBudget.deadline(3300, 3600)).toBe("soft")
+  })
+
+  test("a model step in progress is cut off two minutes before the end of a long run", () => {
+    expect(RunTimeBudget.interruptDue(1679, 1800)).toBe(false)
+    expect(RunTimeBudget.interruptDue(1680, 1800)).toBe(true)
+  })
+
+  test("short runs cut it off at the soft deadline", () => {
+    expect(RunTimeBudget.deadline(8, 10)).toBe("soft")
+    expect(RunTimeBudget.interruptDue(8, 10)).toBe(true)
   })
 })
 
@@ -123,5 +142,43 @@ describe("opencode run: interrupt in-flight generation at soft time deadline", (
       60_000,
     )
   }
+})
+// altimate_change end
+
+// altimate_change start — a long run lets the step in progress finish past the soft deadline
+describe("opencode run: a model step in progress at the soft deadline of a long run", () => {
+  // A 700 s budget turns soft at 560 s and cuts a step off at 580 s. The preload starts the process clock
+  // at 550 s, so the step below streams across the soft deadline and ends before the cut-off.
+  cliIt.live(
+    "an answer that finishes is kept and gets no reminder",
+    ({ llm, opencode, home }) =>
+      Effect.gen(function* () {
+        const outputPath = path.join(home, "answer.md")
+        const answer = "The answer took a long time to work out."
+        // The delay is the workload crossing the deadline, not a synchronization wait.
+        yield* llm.push(reply().wait(Bun.sleep(16_000)).text(answer).stop())
+        const preload = path.join(home, "clock.ts")
+        yield* Effect.promise(() =>
+          Bun.write(preload, "const uptime = process.uptime.bind(process)\nprocess.uptime = () => uptime() + 550\n"),
+        )
+        const result = yield* opencode.run("Give the best supported answer.", {
+          format: "json",
+          extraArgs: ["--time-budget", "700", "--output", outputPath],
+          bunRun: true,
+          env: { BUN_OPTIONS: `--preload=${preload}` },
+          timeoutMs: 60_000,
+        })
+        opencode.expectExit(result, 0)
+        expect(yield* Effect.promise(() => Bun.file(outputPath).text())).toBe(answer)
+        const requests = (yield* llm.inputs).filter(
+          (body) => !JSON.stringify(body).includes("Generate a title for this conversation"),
+        )
+        expect(requests).toHaveLength(1)
+        const termination = opencode.parseJsonEvents(result.stdout).find((event) => event.type === "termination")
+        expect(termination).toMatchObject({ why_harness_stopped: "none", time_budget_deadline: "none" })
+        expect(termination!.elapsed_s).toBeGreaterThan(560)
+      }),
+    90_000,
+  )
 })
 // altimate_change end

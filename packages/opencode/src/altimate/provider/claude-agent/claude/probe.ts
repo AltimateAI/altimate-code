@@ -98,6 +98,16 @@ export const run = Effect.fn("ClaudeProbe.run")(function* (options: Options) {
   )
 })
 
+// The capacity of the session's current model. No prompt is sent, so no tokens are used.
+export async function contextWindow(session: Pick<Query, "getContextUsage">) {
+  const usage = await session.getContextUsage({ detail: "summary" })
+  // rawMaxTokens is capacity; maxTokens can reflect Claude's own compaction window.
+  if (!Number.isSafeInteger(usage.rawMaxTokens) || usage.rawMaxTokens <= 0) {
+    throw new Error("Claude Code did not report a valid context window")
+  }
+  return usage.rawMaxTokens
+}
+
 // Sets each model's context window in place, so models discovered before a timeout keep theirs.
 const discoverContext = Effect.fn("ClaudeProbe.discoverContext")(
   function* (session: Query, models: readonly Model[]) {
@@ -105,12 +115,7 @@ const discoverContext = Effect.fn("ClaudeProbe.discoverContext")(
       if (model.value === "default") continue
       yield* Effect.tryPromise(async () => {
         await session.setModel(model.value)
-        const usage = await session.getContextUsage({ detail: "summary" })
-        // rawMaxTokens is capacity; maxTokens can reflect Claude's own compaction window.
-        if (!Number.isSafeInteger(usage.rawMaxTokens) || usage.rawMaxTokens <= 0) {
-          throw new Error("Claude Code did not report a valid context window")
-        }
-        model.contextWindow = usage.rawMaxTokens
+        model.contextWindow = await contextWindow(session)
       }).pipe(
         Effect.catch((error) =>
           Effect.logWarning("Claude Code context discovery failed", {

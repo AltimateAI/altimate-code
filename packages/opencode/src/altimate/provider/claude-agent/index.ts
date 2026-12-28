@@ -2,7 +2,9 @@ import { Hosted } from "@opencode-ai/core/flag/hosted"
 export * as ClaudeAgent from "./index"
 
 import { Effect, Exit, Scope, SubscriptionRef } from "effect"
+import { Config } from "@/config/config"
 import { Instance } from "@/project/instance"
+import { ProviderID } from "@/provider/schema"
 import { Log } from "@/util/log"
 import { ClaudeIO } from "./claude/io"
 import { ClaudeProbe } from "./claude/probe"
@@ -48,6 +50,25 @@ async function saveCatalog(state: ClaudeStatus.State, connection: Readonly<Recor
   await ClaudeAgentCatalog.update(state.probe, baseURL, connection).catch((error) =>
     log.warn("failed to save Claude Agent models", { error }),
   )
+  await applyContextWindows(state.probe.models).catch((error) =>
+    log.warn("failed to apply Claude Agent context windows", { error }),
+  )
+}
+
+// The provider list is built once per instance, so a window learned by a running chat is set on the loaded
+// models too: the chat that learned it then compacts at the real limit. A limit set in config wins.
+export async function applyContextWindows(models: readonly ClaudeProbe.Model[]) {
+  const windows = new Map(models.flatMap((model) => (model.contextWindow ? [[model.value, model.contextWindow]] : [])))
+  if (windows.size === 0) return
+  // Imported here because the provider module imports this one.
+  const { Provider } = await import("@/provider/provider")
+  const configured = (await Config.get()).provider?.[ClaudeAgentID.ID]?.models
+  const loaded = (await Provider.list())[ProviderID.make(ClaudeAgentID.ID)]?.models ?? {}
+  for (const [id, model] of Object.entries(loaded)) {
+    const context = windows.get(model.api.id)
+    if (context === undefined || configured?.[id]?.limit?.context !== undefined) continue
+    model.limit.context = context
+  }
 }
 
 // Per instance: this project's connection settings, login status and registry attachment. Disposing the
@@ -64,7 +85,16 @@ const instance = Instance.state(
     const scope = Scope.makeUnsafe()
     const sessions = await Effect.runPromise(
       registry
-        .attach({ io, status, storage: ClaudeAgentStorage.sessions, directory: Instance.directory })
+        .attach({
+          io,
+          status,
+          storage: ClaudeAgentStorage.sessions,
+          directory: Instance.directory,
+          needsContext: async (model, connection) => {
+            const saved = (await ClaudeAgentCatalog.load(connection)).models.find((item) => item.id === model)
+            return saved?.contextWindow === undefined
+          },
+        })
         .pipe(Scope.provide(scope)),
     )
     return { settings, status, sessions, scope }
