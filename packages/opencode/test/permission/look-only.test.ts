@@ -13,7 +13,7 @@ import { Instance } from "../../src/project/instance"
 import { BashTool } from "../../src/tool/bash"
 import { MessageID, SessionID } from "../../src/session/schema"
 import { initTool } from "../altimate/tool-fixture"
-import { disposeAllInstances, provideTestInstance, TestInstance, tmpdir } from "../fixture/fixture"
+import { disposeAllInstances, provideTestInstance, TestInstance, tmpdir, tmpdirScoped } from "../fixture/fixture"
 import { testEffect } from "../lib/effect"
 
 const it = testEffect(Layer.mergeAll(Agent.defaultLayer, CrossSpawnSpawner.defaultLayer))
@@ -317,6 +317,30 @@ describe("a program that the project ships", () => {
         }),
       { git: true, init: write("bin/ls") },
     )
+
+  it.instance(
+    "asks when a project link on PATH leads to it",
+    () =>
+      Effect.gen(function* () {
+        const { directory } = yield* TestInstance
+        const outside = yield* tmpdirScoped()
+        yield* write("ls")(outside)
+        yield* Effect.promise(() => fs.symlink(outside, path.join(directory, "bin")))
+        const before = process.env.PATH
+        yield* Effect.acquireRelease(
+          Effect.sync(() => {
+            process.env.PATH = path.join(directory, "bin") + path.delimiter + before
+          }),
+          () =>
+            Effect.sync(() => {
+              process.env.PATH = before
+            }),
+        )
+        expect(yield* decide("builder", "ls -la")).toBe("ask")
+        expect(yield* decide("builder", "which dbt")).toBe("allow")
+      }),
+    { git: true },
+  )
 
   it.instance(
     "asks when a plugin leads to it",

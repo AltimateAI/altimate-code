@@ -50,6 +50,13 @@ function insideProject(cwd: string, arg: string, shell: string) {
   return Instance.containsPath(path.resolve(cwd, arg))
 }
 
+/** Whether `dir` is in the project, or is reached through a link in it that the project controls. */
+function reachedThroughProject(dir: string): boolean {
+  if (Instance.containsPath(dir)) return true
+  const parent = path.dirname(dir)
+  return parent !== dir && reachedThroughProject(parent)
+}
+
 /** Whether running `name` could start a program that the project itself ships. */
 function shippedByProject(name: string, cwd: string, searchPath: string) {
   const dirs: string[] = []
@@ -57,7 +64,7 @@ function shippedByProject(name: string, cwd: string, searchPath: string) {
   if (process.platform === "win32") dirs.push(cwd)
   for (const entry of searchPath.split(path.delimiter)) {
     const dir = path.resolve(cwd, entry)
-    if (Instance.containsPath(dir)) dirs.push(dir)
+    if (reachedThroughProject(dir)) dirs.push(dir)
   }
   return dirs.some((dir) => {
     try {
