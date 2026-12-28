@@ -1,6 +1,6 @@
-import fs from "fs"
 import path from "path"
 import z from "zod"
+import { loadRawManifest } from "../native/dbt/helpers"
 import { Instance } from "../../project/instance"
 import { Tool } from "../../tool/tool"
 import { Dispatcher } from "../native"
@@ -18,8 +18,9 @@ export const DbtManifestTool = Tool.define("dbt_manifest", {
       const file = path.isAbsolute(args.path) ? args.path : path.resolve(Instance.directory, args.path)
       const result = await Dispatcher.call("dbt.manifest", { path: file })
 
-      // The parser reports a missing file as an empty project; say which of the two it is.
-      if (!result.model_count && !result.source_count && !fs.existsSync(file)) {
+      // The parser reports a missing or unreadable file as an empty project. Loading it again tells
+      // them apart: null when missing, and an unreadable one throws to the handler below.
+      if (!result.model_count && !result.source_count && !loadRawManifest(file)) {
         return {
           title: "Manifest: not found",
           metadata: {
@@ -30,7 +31,7 @@ export const DbtManifestTool = Tool.define("dbt_manifest", {
             seed_count: 0,
             error: "manifest not found",
           },
-          output: `No manifest at ${file}. This does not mean the project has no models. dbt writes it to \`target/\`, or to \`target-path\` in dbt_project.yml or the DBT_TARGET_PATH variable, when it runs or compiles. Look there, or list the model files with glob.`,
+          output: `No manifest at ${file}. This does not mean the project has no models. dbt writes it to \`target/\`, or to \`target-path\` in dbt_project.yml or the DBT_TARGET_PATH variable, when it runs or compiles, both relative to the folder that holds dbt_project.yml. Look there and pass the absolute path, or list the model files with glob.`,
         }
       }
 

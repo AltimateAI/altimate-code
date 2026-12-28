@@ -1,8 +1,6 @@
 // altimate_change start — canonical and lexical read rules for search candidates
 import path from "path"
-import { braceExpand } from "minimatch"
 import { FSUtil } from "@opencode-ai/core/fs-util"
-import { Glob } from "@opencode-ai/core/util/glob"
 import { Wildcard } from "@opencode-ai/core/util/wildcard"
 import { Permission } from "@/permission"
 import type { PermissionV1 } from "@opencode-ai/core/v1/permission"
@@ -31,22 +29,14 @@ export function searchReadApproval(
 
 // The files the default `*.env` and `*.env.*` read rules ask about; `.env.example` is allowed there.
 const ENV_FILE = /\.env(?!\.example$)(\.[^]*)?$/i
-const ENV_NAMES = [".env", "prod.env", ".env.local"]
-// A file pattern that matches any of these is a broad search, not one for `.env` files.
-const OTHER_NAMES = [".zzz", "zzz.zzz", "seven.csv"]
 
+/**
+ * Whether a file pattern spells out `env` as a name or extension: `.env*`, `*.{sql,env}`. Judged on
+ * the text alone. A pattern that only happens to match (`.e*`, `*d*`) does not count, so those files
+ * are left out unread and the note tells the agent how to ask for them.
+ */
 function globNamesEnv(glob: string | undefined) {
-  // A negated pattern leaves files out, so it is not a search for them.
-  if (!glob || glob.startsWith("!")) return false
-  // Expansion multiplies with every group, so a pattern that could grow large is judged on its text.
-  if (glob.length > 200 || glob.split("{").length > 4 || glob.includes("..")) return /env/i.test(glob)
-  // Each alternative counts by itself: `*.{sql,env.production}` names `.env.production`.
-  return braceExpand(glob).some((alternative) => {
-    const name = alternative.slice(alternative.lastIndexOf("/") + 1).toLowerCase()
-    // The end, a dot or a wildcard: `.env-cache` and `.envrc` are other names.
-    if (/\.env($|[.*?[])/.test(name)) return true
-    return ENV_NAMES.some((file) => Glob.match(name, file)) && !OTHER_NAMES.some((file) => Glob.match(name, file))
-  })
+  return glob !== undefined && !glob.startsWith("!") && /(^|[^a-z])env(?![a-z-])/i.test(glob)
 }
 
 /** Whether a search is for `.env` files, by its path or its file pattern, rather than merely passing over them. */

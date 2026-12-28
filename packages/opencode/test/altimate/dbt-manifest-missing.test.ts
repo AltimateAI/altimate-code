@@ -38,3 +38,11 @@ test("dbt_manifest reads a relative path from the session's project", async () =
   expect(result.output).toContain("Models: 1")
   expect(result.output).toContain("orders")
 })
+
+test("dbt_manifest reports a manifest it cannot read, not an empty project", async () => {
+  await using tmp = await tmpdir()
+  await Bun.write(path.join(tmp.path, "target", "manifest.json"), "{ not json")
+  const result = await run(tmp.path, "target/manifest.json")
+  expect(result.title).toBe("Manifest: ERROR")
+  expect(result.output).toContain("Failed to parse manifest")
+})
