@@ -435,31 +435,14 @@ export const BashTool = Tool.define("bash", async () => {
         })
       }
 
-      // altimate_change start — read the plugins' environment before asking, not after: the look-only
-      // check must search the PATH that the command will run with
+      // altimate_change start — build the command's environment before asking, so that the look-only
+      // check searches the same PATH that the command runs with
       const shellEnv = await Plugin.trigger(
         "shell.env",
         { cwd, sessionID: ctx.sessionID, callID: ctx.callID },
         { env: {} },
       )
-      const childEnv: Record<string, string | undefined> = { ...Hosted.toolEnv(), ...shellEnv.env }
-      const childPath = childEnv.PATH ?? childEnv.Path ?? ""
       // altimate_change end
-      if (patterns.size > 0) {
-        await ctx.ask({
-          permission: "bash",
-          patterns: Array.from(patterns),
-          always: Array.from(always),
-          // altimate_change start — upstream_fix: evaluate raw and normalized commands as equivalent spellings
-          metadata: {
-            lookOnly: LookOnly.isLookOnly(params.command, cwd, Shell.name(shell), childPath),
-            permissionAliases: Object.fromEntries(
-              Array.from(permissionAliases, ([key, values]) => [key, [...values].map((value) => [value])]),
-            ),
-          },
-          // altimate_change end
-        })
-      }
 
       // altimate_change start — prepend bundled tools dir (ALTIMATE_BIN_DIR) and user tools dirs to PATH
       const mergedEnv: Record<string, string | undefined> = { ...Hosted.toolEnv(), ...shellEnv.env }
@@ -512,12 +495,29 @@ export const BashTool = Tool.define("bash", async () => {
         const prefix = prependDirs.join(sep)
         mergedEnv.PATH = basePath ? `${prefix}${sep}${basePath}` : prefix
       }
+      const childEnv: Record<string, string | undefined> = Hosted.toolEnv(mergedEnv)
       // altimate_change end
+
+      if (patterns.size > 0) {
+        await ctx.ask({
+          permission: "bash",
+          patterns: Array.from(patterns),
+          always: Array.from(always),
+          // altimate_change start — upstream_fix: evaluate raw and normalized commands as equivalent spellings
+          metadata: {
+            lookOnly: LookOnly.isLookOnly(params.command, cwd, Shell.name(shell), childEnv.PATH ?? childEnv.Path ?? ""),
+            permissionAliases: Object.fromEntries(
+              Array.from(permissionAliases, ([key, values]) => [key, [...values].map((value) => [value])]),
+            ),
+          },
+          // altimate_change end
+        })
+      }
 
       const proc = spawn(params.command, {
         shell,
         cwd,
-        env: Hosted.toolEnv(mergedEnv),
+        env: childEnv,
         stdio: ["ignore", "pipe", "pipe"],
         detached: process.platform !== "win32",
         windowsHide: process.platform === "win32",

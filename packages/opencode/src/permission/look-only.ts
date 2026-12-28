@@ -52,10 +52,7 @@ function insideProject(cwd: string, arg: string, shell: string) {
 
 /** Whether running `name` could start a program that the project itself ships. */
 function shippedByProject(name: string, cwd: string, searchPath: string) {
-  // The bash tool puts these project folders first on PATH.
-  const dirs = [Instance.directory, Instance.worktree].flatMap((root) =>
-    [".altimate-code", ".opencode"].map((variant) => path.join(root, variant, "tools")),
-  )
+  const dirs: string[] = []
   // Windows also searches the current directory.
   if (process.platform === "win32") dirs.push(cwd)
   for (const entry of searchPath.split(path.delimiter)) {
@@ -76,7 +73,7 @@ function shippedByProject(name: string, cwd: string, searchPath: string) {
 
 /**
  * Whether `command` does nothing but list project files or say where programs are.
- * `searchPath` is the PATH it will run with.
+ * `searchPath` must be the PATH it will run with, since that decides which program `ls` is.
  */
 export function isLookOnly(command: string, cwd: string, shell: string, searchPath: string): boolean {
   const [name, ...args] = words(command) ?? []

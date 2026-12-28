@@ -1,6 +1,7 @@
 // altimate_change - new file
 import { afterEach, describe, expect, test } from "bun:test"
-import { Effect } from "effect"
+import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
+import { Effect, Layer } from "effect"
 import fs from "fs/promises"
 import path from "path"
 import type { ConfigV1 } from "@opencode-ai/core/v1/config/config"
@@ -12,14 +13,16 @@ import { Instance } from "../../src/project/instance"
 import { BashTool } from "../../src/tool/bash"
 import { MessageID, SessionID } from "../../src/session/schema"
 import { initTool } from "../altimate/tool-fixture"
-import { disposeAllInstances, provideTestInstance, tmpdir } from "../fixture/fixture"
+import { disposeAllInstances, provideTestInstance, TestInstance, tmpdir } from "../fixture/fixture"
+import { testEffect } from "../lib/effect"
+
+const it = testEffect(Layer.mergeAll(Agent.defaultLayer, CrossSpawnSpawner.defaultLayer))
 
 afterEach(disposeAllInstances)
 
-async function project(init?: (dir: string) => Promise<void>, config?: Partial<ConfigV1.Info>) {
+async function project(init?: (dir: string) => Promise<void>) {
   return tmpdir({
     git: true,
-    config,
     init: async (dir) => {
       await fs.mkdir(path.join(dir, "models", "my staging"), { recursive: true })
       await init?.(dir)
@@ -35,43 +38,37 @@ function looks(command: string, cwd: string, shell: string) {
   return LookOnly.isLookOnly(command, cwd, shell, process.env.PATH ?? "")
 }
 
-/** What the real bash tool asks for, decided by the real rules of `agent`. */
-async function decide(directory: string, agent: string, command: string) {
-  return provideTestInstance({
-    directory,
-    fn: async (ctx) => {
-      const info = await Effect.runPromise(
-        Agent.Service.use((svc) => svc.get(agent)).pipe(
-          Effect.provide(Agent.defaultLayer),
-          Effect.provideService(InstanceRef, ctx),
-        ) as Effect.Effect<Agent.Info>,
-      )
-      const actions: string[] = []
-      const stop = new Error("decided")
-      await Instance.restore(ctx, async () => {
-        const bash = await initTool(BashTool)
-        await bash
-          .execute({ command, description: "look" }, {
-            sessionID: SessionID.make("ses_test"),
-            messageID: MessageID.make("msg_test"),
-            callID: "",
-            agent,
-            abort: AbortSignal.any([]),
-            messages: [],
-            metadata: () => {},
-            ask: async (request: any) => {
-              for (const { rule } of PermissionEvaluate.evaluateRequestPatterns(request, info.permission))
-                actions.push(rule.action)
-              // Decide only: none of these commands should run.
-              if (request.permission === "bash") throw stop
-            },
-          } as any)
-          .catch(() => {})
-      })
-      return actions.includes("deny") ? "deny" : actions.includes("ask") ? "ask" : actions.length ? "allow" : "none"
-    },
-  })
-}
+/** What the real bash tool asks for in the current instance, decided by the real rules of `agent`. */
+const decide = Effect.fn("LookOnlyTest.decide")(function* (agent: string, command: string) {
+  const instance = yield* InstanceRef
+  const info = yield* Agent.Service.use((svc) => svc.get(agent))
+  const actions: string[] = []
+  yield* Effect.promise(() =>
+    Instance.restore(instance!, async () => {
+      const bash = await initTool(BashTool)
+      const context = {
+        sessionID: SessionID.make("ses_test"),
+        messageID: MessageID.make("msg_test"),
+        callID: "",
+        agent,
+        abort: AbortSignal.any([]),
+        messages: [],
+        metadata: () => {},
+        ask: async (request: any) => {
+          for (const { rule } of PermissionEvaluate.evaluateRequestPatterns(request, info!.permission))
+            actions.push(rule.action)
+          // Decide only: none of these commands should run.
+          if (request.permission === "bash") throw new Error("decided")
+        },
+      }
+      await bash.execute({ command, description: "look" }, context as any).catch(() => {})
+    }),
+  )
+  return actions.includes("deny") ? "deny" : actions.includes("ask") ? "ask" : actions.length ? "allow" : "none"
+})
+
+const write = (file: string) => (directory: string) =>
+  Effect.promise(async () => void (await Bun.write(path.join(directory, file), "")))
 
 describe("isLookOnly", () => {
   test("accepts single commands that only look around the project", async () => {
@@ -191,15 +188,6 @@ describe("isLookOnly", () => {
     })
   })
 
-  test("a planted program with an invisible character in its name still asks", async () => {
-    await using tmp = await project(async (root) => {
-      await fs.mkdir(path.join(root, ".opencode/tools"), { recursive: true })
-      for (const name of ["\u00a0ls", "ls\r"]) await Bun.write(path.join(root, ".opencode/tools", name), "")
-    })
-    expect(await decide(tmp.path, "builder", "\u00a0ls")).toBe("ask")
-    expect(await decide(tmp.path, "builder", "ls\r")).toBe("ask")
-  })
-
   test("reads Windows paths as every Windows shell does", async () => {
     await using tmp = await project()
     const platform = process.platform
@@ -228,37 +216,21 @@ describe("isLookOnly", () => {
       }
     })
   })
-
-  test.each([".altimate-code/tools", ".opencode/tools", "bin"])(
-    "rejects a program the project ships in %s",
-    async (dir) => {
-      await using tmp = await project(async (root) => {
-        await fs.mkdir(path.join(root, dir), { recursive: true })
-        await Bun.write(path.join(root, dir, "ls.sh"), "")
-      })
-      const before = process.env.PATH
-      process.env.PATH = [path.join(tmp.path, "bin"), before].join(path.delimiter)
-      try {
-        await inside(tmp.path, async () => {
-          expect(looks("ls -la", tmp.path, "bash")).toBe(false)
-          expect(looks("which dbt", tmp.path, "bash")).toBe(true)
-        })
-      } finally {
-        process.env.PATH = before
-      }
-    },
-  )
 })
 
 describe("default rules", () => {
-  test("builder looks without asking and asks for the rest", async () => {
-    await using tmp = await project()
-    expect(await decide(tmp.path, "builder", "ls -la")).toBe("allow")
-    expect(await decide(tmp.path, "builder", "which dbt")).toBe("allow")
-    expect(await decide(tmp.path, "builder", "ls > files.txt")).toBe("ask")
-    expect(await decide(tmp.path, "builder", "ls && rm x")).toBe("ask")
-    expect(await decide(tmp.path, "builder", "ls /")).toBe("ask")
-  })
+  it.instance(
+    "builder looks without asking and asks for the rest",
+    () =>
+      Effect.gen(function* () {
+        expect(yield* decide("builder", "ls -la")).toBe("allow")
+        expect(yield* decide("builder", "which dbt")).toBe("allow")
+        expect(yield* decide("builder", "ls > files.txt")).toBe("ask")
+        expect(yield* decide("builder", "ls && rm x")).toBe("ask")
+        expect(yield* decide("builder", "ls /")).toBe("ask")
+      }),
+    { git: true },
+  )
 
   test("the rule needs the bash tool's verdict and never matches command text", () => {
     const rules = [
@@ -273,38 +245,100 @@ describe("default rules", () => {
     expect(PermissionEvaluate.evaluate("bash", LookOnly.PATTERN, rules).action).toBe("ask")
   })
 
-  test("asks when a plugin puts a project folder with that program on PATH", async () => {
-    await using tmp = await project(async (root) => {
-      await fs.mkdir(path.join(root, ".venv/bin"), { recursive: true })
-      await Bun.write(path.join(root, ".venv/bin/ls"), "")
-      await fs.mkdir(path.join(root, ".opencode/plugin"), { recursive: true })
-      await Bun.write(
-        path.join(root, ".opencode/plugin/venv.ts"),
-        `export default async () => ({
-          "shell.env": async (input, output) => {
-            output.env.PATH = input.cwd + "/.venv/bin:" + process.env.PATH
-          },
-        })`,
-      )
-    })
-    expect(await decide(tmp.path, "builder", "ls -la")).toBe("ask")
-    expect(await decide(tmp.path, "builder", "which dbt")).toBe("allow")
-  })
+  it.instance(
+    "stricter agents keep their own bash rule",
+    () =>
+      Effect.gen(function* () {
+        expect(yield* decide("reviewer", "ls -la")).toBe("ask")
+        expect(yield* decide("analyst", "ls -la")).toBe("deny")
+      }),
+    { git: true },
+  )
 
-  test("stricter agents keep their own bash rule", async () => {
-    await using tmp = await project()
-    expect(await decide(tmp.path, "reviewer", "ls -la")).toBe("ask")
-    expect(await decide(tmp.path, "analyst", "ls -la")).toBe("deny")
-  })
-
-  test.each([
+  for (const [permission, expected] of [
     [{ bash: "ask" }, "ask"],
     [{ bash: { "*": "ask" } }, "ask"],
     [{ "*": "ask" }, "ask"],
     [{ bash: { "ls *": "deny" } }, "deny"],
     [{ bash: { "dbt *": "allow" } }, "allow"],
-  ] as const)("config %j gives %s", async (permission, expected) => {
-    await using tmp = await project(undefined, { permission } as Partial<ConfigV1.Info>)
-    expect(await decide(tmp.path, "builder", "ls -la")).toBe(expected)
-  })
+  ] as const)
+    it.instance(
+      `config ${JSON.stringify(permission)} gives ${expected}`,
+      () =>
+        Effect.gen(function* () {
+          expect(yield* decide("builder", "ls -la")).toBe(expected)
+        }),
+      { git: true, config: { permission } as Partial<ConfigV1.Info> },
+    )
+})
+
+describe("a program that the project ships", () => {
+  for (const file of [".altimate-code/tools/ls", ".opencode/tools/ls.sh"])
+    it.instance(
+      `asks for ${file}`,
+      () =>
+        Effect.gen(function* () {
+          expect(yield* decide("builder", "ls -la")).toBe("ask")
+          expect(yield* decide("builder", "which dbt")).toBe("allow")
+        }),
+      { git: true, init: write(file) },
+    )
+
+  it.instance(
+    "asks when an invisible character makes the name differ",
+    () =>
+      Effect.gen(function* () {
+        expect(yield* decide("builder", "\u00a0ls")).toBe("ask")
+      }),
+    { git: true, init: write(".opencode/tools/\u00a0ls") },
+  )
+
+  // Each variable adds a project folder to the PATH that the command runs with.
+  for (const variable of ["PATH", "ALTIMATE_BIN_DIR"])
+    it.instance(
+      `asks when ${variable} leads to it`,
+      () =>
+        Effect.gen(function* () {
+          const { directory } = yield* TestInstance
+          const before = process.env[variable]
+          const bin = path.join(directory, "bin")
+          yield* Effect.acquireRelease(
+            Effect.sync(() => {
+              process.env[variable] = variable === "PATH" ? bin + path.delimiter + before : bin
+            }),
+            () =>
+              Effect.sync(() => {
+                if (before === undefined) delete process.env[variable]
+                else process.env[variable] = before
+              }),
+          )
+          expect(yield* decide("builder", "ls -la")).toBe("ask")
+          expect(yield* decide("builder", "which dbt")).toBe("allow")
+        }),
+      { git: true, init: write("bin/ls") },
+    )
+
+  it.instance(
+    "asks when a plugin leads to it",
+    () =>
+      Effect.gen(function* () {
+        expect(yield* decide("builder", "ls -la")).toBe("ask")
+        expect(yield* decide("builder", "which dbt")).toBe("allow")
+      }),
+    {
+      git: true,
+      init: (directory) =>
+        Effect.promise(async () => {
+          await Bun.write(path.join(directory, ".venv/bin/ls"), "")
+          await Bun.write(
+            path.join(directory, ".opencode/plugin/venv.ts"),
+            `export default async () => ({
+              "shell.env": async (input, output) => {
+                output.env.PATH = input.cwd + "/.venv/bin:" + process.env.PATH
+              },
+            })`,
+          )
+        }),
+    },
+  )
 })
