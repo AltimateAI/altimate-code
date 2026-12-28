@@ -1,9 +1,13 @@
-import { expect, test } from "bun:test"
+import { beforeEach, expect, test } from "bun:test"
 import path from "path"
+import { registerAll } from "../../src/altimate/native/dbt/register"
 import { DbtManifestTool } from "../../src/altimate/tools/dbt-manifest"
 import { Instance } from "../../src/project/instance"
 import { tmpdir } from "../fixture/fixture"
 import { initTool } from "./tool-fixture"
+
+// Another test file in the same process may have called `Dispatcher.reset()`.
+beforeEach(() => registerAll())
 
 const MANIFEST = {
   metadata: {},
