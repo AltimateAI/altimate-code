@@ -18,9 +18,24 @@ export const DbtManifestTool = Tool.define("dbt_manifest", {
       const file = path.isAbsolute(args.path) ? args.path : path.resolve(Instance.directory, args.path)
       const result = await Dispatcher.call("dbt.manifest", { path: file })
 
-      // The parser reports a missing or unreadable file as an empty project. Loading it again tells
-      // them apart: null when missing, and an unreadable one throws to the handler below.
-      if (!result.model_count && !result.source_count && !loadRawManifest(file)) {
+      // The parser reports a missing or unreadable file as an empty project; tell them apart.
+      const empty = !result.model_count && !result.source_count
+      const state = empty ? manifestState(file) : "read"
+      if (state === "unreadable") {
+        return {
+          title: "Manifest: ERROR",
+          metadata: {
+            model_count: 0,
+            source_count: 0,
+            test_count: 0,
+            snapshot_count: 0,
+            seed_count: 0,
+            error: "manifest unreadable",
+          },
+          output: `The file at ${file} could not be read as a dbt manifest. This does not mean the project has no models. Check the path, or have dbt write the manifest again.`,
+        }
+      }
+      if (state === "missing") {
         return {
           title: "Manifest: not found",
           metadata: {
@@ -57,6 +72,15 @@ export const DbtManifestTool = Tool.define("dbt_manifest", {
     }
   },
 })
+
+/** The parser's own error is not passed on: it can quote the file, which may not be a manifest at all. */
+function manifestState(file: string) {
+  try {
+    return loadRawManifest(file) ? "read" : "missing"
+  } catch {
+    return "unreadable"
+  }
+}
 
 function formatManifest(result: DbtManifestResult): string {
   const lines: string[] = []

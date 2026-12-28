@@ -32,11 +32,11 @@ const ENV_FILE = /\.env(?!\.example$)(\.[^]*)?$/i
 
 /**
  * Whether a file pattern spells out `env` as a name or extension: `.env*`, `*.{sql,env}`. Judged on
- * the text alone. A pattern that only happens to match (`.e*`, `*d*`) does not count, so those files
+ * the text alone, and not on a folder's name (`env/**`). A pattern that only happens to match (`.e*`, `*d*`) does not count, so those files
  * are left out unread and the note tells the agent how to ask for them.
  */
 function globNamesEnv(glob: string | undefined) {
-  return glob !== undefined && !glob.startsWith("!") && /(^|[^a-z])env(?![a-z-])/i.test(glob)
+  return glob !== undefined && !glob.startsWith("!") && /(^|[^a-z])env(?![a-z/-])/i.test(glob)
 }
 
 /** Whether a search is for `.env` files, by its path or its file pattern, rather than merely passing over them. */
