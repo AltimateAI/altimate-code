@@ -12,6 +12,7 @@ import { PermissionEvaluate } from "../../src/permission/evaluate"
 import { Instance } from "../../src/project/instance"
 import { BashTool, singlePath } from "../../src/tool/bash"
 import { MessageID, SessionID } from "../../src/session/schema"
+import { Shell } from "../../src/shell/shell"
 import { initTool } from "../altimate/tool-fixture"
 import { disposeAllInstances, provideTestInstance, TestInstance, tmpdir, tmpdirScoped } from "../fixture/fixture"
 import { testEffect } from "../lib/effect"
@@ -388,6 +389,49 @@ describe("a program that the project ships", () => {
         }),
       { git: true },
     )
+
+  test.skipIf(process.platform === "win32")("PowerShell skips the profile for look-only commands only", async () => {
+    // Stands in for PowerShell, and prints the arguments it gets.
+    await using bin = await tmpdir({
+      init: (dir) => fs.writeFile(path.join(dir, "pwsh"), '#!/bin/sh\nprintf "<%s>" "$@"\n', { mode: 0o755 }),
+    })
+    await using tmp = await project()
+    const before = process.env.SHELL
+    process.env.SHELL = path.join(bin.path, "pwsh")
+    Shell.acceptable.reset()
+    try {
+      await inside(tmp.path, async () => {
+        const bash = await initTool(BashTool)
+        const context = {
+          sessionID: SessionID.make("ses_test"),
+          messageID: MessageID.make("msg_test"),
+          callID: "",
+          agent: "builder",
+          abort: AbortSignal.any([]),
+          messages: [],
+          metadata: () => {},
+          ask: async () => {},
+        }
+        const run = async (command: string) =>
+          (await bash.execute({ command, description: "look" }, context as any)).output
+        expect(await run("ls models")).toContain("<-NoProfile>")
+        expect(await run("ls models")).toContain("<ls models>")
+        expect(await run("ls && ls")).not.toContain("<-NoProfile>")
+      })
+    } finally {
+      if (before === undefined) delete process.env.SHELL
+      else process.env.SHELL = before
+      Shell.acceptable.reset()
+    }
+  })
+
+  test("asks in a shell that may run a startup file", async () => {
+    await using tmp = await project()
+    await inside(tmp.path, async () => {
+      expect(looks("ls", tmp.path, "zsh")).toBe(true)
+      for (const shell of ["tcsh", "csh", "fish", "other"]) expect(looks("ls", tmp.path, shell)).toBe(false)
+    })
+  })
 
   test("a look-only command keeps only the variables it needs", () => {
     const env = { PATH: "/bin", HOME: "/home", LD_PRELOAD: "x", ENV: "x", XDG_CONFIG_HOME: "x", path: "x" }

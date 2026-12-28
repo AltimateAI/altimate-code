@@ -537,8 +537,11 @@ export const BashTool = Tool.define("bash", async () => {
         })
       }
 
-      const proc = spawn(params.command, {
-        shell,
+      // altimate_change start — PowerShell runs the user's profile first unless told not to
+      const skipProfile = lookOnly && ["powershell", "pwsh"].includes(Shell.name(shell))
+      const proc = spawn(skipProfile ? shell : params.command, skipProfile ? Shell.args(shell, params.command, cwd) : [], {
+        shell: skipProfile ? false : shell,
+        // altimate_change end
         cwd,
         ...child,
         stdio: ["ignore", "pipe", "pipe"],

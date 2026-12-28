@@ -113,6 +113,10 @@ const KEPT = new Set(
   ].flat(),
 )
 
+// Shells that run no startup file for a look-only command: `limitEnv` stops bash and zsh, the bash
+// tool stops PowerShell, and `spawn` runs cmd with `/d`. Others, such as tcsh, may always run one.
+const SHELLS = new Set(["bash", "zsh", "sh", "dash", "ksh", "cmd", "powershell", "pwsh"])
+
 /** Limits `env` to what a look-only command needs. */
 export function limitEnv(env: Record<string, string | undefined>) {
   for (const key of Object.keys(env)) {
@@ -130,7 +134,7 @@ export function limitEnv(env: Record<string, string | undefined>) {
  */
 export function isLookOnly(command: string, cwd: string, shell: string, searchPath: string): boolean {
   const [first, ...rest] = words(command) ?? []
-  if (!first || first.quoted || !Instance.containsPath(cwd)) return false
+  if (!SHELLS.has(shell) || !first || first.quoted || !Instance.containsPath(cwd)) return false
   // PowerShell reads a quoted `"-r"` as a path, and other shells as an option.
   if (rest.some((arg) => arg.quoted && arg.text.startsWith("-"))) return false
   const name = first.text
