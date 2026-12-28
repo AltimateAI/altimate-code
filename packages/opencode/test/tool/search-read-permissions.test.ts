@@ -132,12 +132,15 @@ it.instance("grep excludes candidates newly denied while read approval is open",
 }))
 
 test("which searches name .env files", () => {
-  for (const glob of [".env", "**/.env", "*.env*", ".e*", "*.{sql,env}", "app/**/*.{yml,env}", "**/.{env,envrc}"])
+  for (const glob of [".env", "**/.env", "*.env*", ".e*", "*.{sql,env}", "app/**/*.{yml,env}", "**/.{env,envrc}",
+    "*.{sql,env.production}", "{models/*.sql,.{env.staging,zshrc}}"])
     expect([glob, namesEnvFiles(undefined, glob)]).toEqual([glob, true])
-  for (const glob of [undefined, "*", "**/*", ".*", "**/.*", "*.*", "*.sql", "*.{yml,yaml}", "!**/.env", "!*.env*"])
+  for (const glob of [undefined, "*", "**/*", ".*", "**/.*", "*.*", "*.sql", "*.{yml,yaml}", "!**/.env", "!*.env*",
+    "*e*", "**/.env-cache/*.js", ".envrc"])
     expect([glob, namesEnvFiles(undefined, glob)]).toEqual([glob, false])
   expect(namesEnvFiles("/repo/.env.local")).toBe(true)
   expect(namesEnvFiles("/repo/models", "*.sql")).toBe(false)
+  expect(namesEnvFiles("/repo/.env-cache")).toBe(false)
 })
 
 it.instance("grep on a link to a .env file asks before opening it", () => Effect.gen(function* () {

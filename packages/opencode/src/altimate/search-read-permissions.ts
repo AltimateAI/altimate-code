@@ -1,5 +1,6 @@
 // altimate_change start — canonical and lexical read rules for search candidates
 import path from "path"
+import { braceExpand } from "minimatch"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { Glob } from "@opencode-ai/core/util/glob"
 import { Wildcard } from "@opencode-ai/core/util/wildcard"
@@ -32,21 +33,23 @@ export function searchReadApproval(
 const ENV_FILE = /\.env(?!\.example$)(\.[^]*)?$/i
 const ENV_NAMES = [".env", "prod.env", ".env.local"]
 // A file pattern that matches any of these is a broad search, not one for `.env` files.
-const OTHER_NAMES = [".zzz", "zzz.zzz"]
+const OTHER_NAMES = [".zzz", "zzz.zzz", "seven.csv"]
 
 function globNamesEnv(glob: string | undefined) {
   // A negated pattern leaves files out, so it is not a search for them.
   if (!glob || glob.startsWith("!")) return false
-  if (/\.env/i.test(glob)) return true
-  const name = glob.slice(glob.lastIndexOf("/") + 1).toLowerCase()
-  return (
-    ENV_NAMES.some((file) => Glob.match(name, file)) && !OTHER_NAMES.some((file) => Glob.match(name, file))
-  )
+  // Each alternative counts by itself: `*.{sql,env.production}` names `.env.production`.
+  return braceExpand(glob).some((alternative) => {
+    const name = alternative.slice(alternative.lastIndexOf("/") + 1).toLowerCase()
+    // The end, a dot or a wildcard: `.env-cache` and `.envrc` are other names.
+    if (/\.env($|[.*?[])/.test(name)) return true
+    return ENV_NAMES.some((file) => Glob.match(name, file)) && !OTHER_NAMES.some((file) => Glob.match(name, file))
+  })
 }
 
 /** Whether a search is for `.env` files, by its path or its file pattern, rather than merely passing over them. */
 export function namesEnvFiles(target: string | undefined, glob?: string) {
-  return (target !== undefined && /\.env/i.test(target)) || globNamesEnv(glob)
+  return (target !== undefined && /\.env(\.[^/\\]*)?[/\\]?$/i.test(target)) || globNamesEnv(glob)
 }
 
 /**

@@ -128,12 +128,15 @@ export const GrepTool = Tool.define(
           }
           const literalGlob = (relative: string) => `/${relative.replace(/[\\*?\[\]{}]/g, "\\$&")}`
           const result: Match[] = []
-          if (!listedToLimit && skipped.length <= 100 && approved.size + skipped.length === candidates.length) {
+          const exclusions = skipped.map((relative) => `!${literalGlob(relative)}`)
+          // The same argument budget as a batch below.
+          const exclusionsFit = exclusions.reduce((sum, glob) => sum + Buffer.byteLength(glob) + 64, 0) <= 16_384
+          if (!listedToLimit && exclusionsFit && approved.size + skipped.length === candidates.length) {
             // Every candidate was listed and is approved or a skipped `.env` file: one content search that
             // leaves the skipped files unopened. A listing cut at the cap may hide unlisted files, so it
             // always takes the restricted path below.
             const globs = skipped.length
-              ? [...(include ? [include] : []), ...skipped.map((relative) => `!${literalGlob(relative)}`)]
+              ? [...(include ? [include] : []), ...exclusions]
               : include
             result.push(
               ...(yield* ripgrep.grep({ cwd, pattern: params.pattern, file, include: globs, limit, scanLimit, filterPath })),

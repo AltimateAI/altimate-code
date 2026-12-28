@@ -1,4 +1,7 @@
+import fs from "fs"
+import path from "path"
 import z from "zod"
+import { Instance } from "../../project/instance"
 import { Tool } from "../../tool/tool"
 import { Dispatcher } from "../native"
 import type { DbtManifestResult } from "../native/types"
@@ -7,11 +10,29 @@ export const DbtManifestTool = Tool.define("dbt_manifest", {
   description:
     "Parse a dbt manifest.json file to extract models, sources, tests, and dependencies. Useful for understanding project structure and lineage.",
   parameters: z.object({
-    path: z.string().describe("Path to the dbt manifest.json file (e.g. target/manifest.json)"),
+    path: z.string().describe("Path to the dbt manifest.json file (e.g. target/manifest.json, or under the `target-path` set in dbt_project.yml)"),
   }),
   async execute(args, ctx) {
     try {
-      const result = await Dispatcher.call("dbt.manifest", { path: args.path })
+      // Relative to the session's project, which a server can run apart from its own directory.
+      const file = path.isAbsolute(args.path) ? args.path : path.resolve(Instance.directory, args.path)
+      const result = await Dispatcher.call("dbt.manifest", { path: file })
+
+      // The parser reports a missing file as an empty project; say which of the two it is.
+      if (!result.model_count && !result.source_count && !fs.existsSync(file)) {
+        return {
+          title: "Manifest: not found",
+          metadata: {
+            model_count: 0,
+            source_count: 0,
+            test_count: 0,
+            snapshot_count: 0,
+            seed_count: 0,
+            error: "manifest not found",
+          },
+          output: `No manifest at ${file}. This does not mean the project has no models. dbt writes it to \`target/\`, or to \`target-path\` in dbt_project.yml or the DBT_TARGET_PATH variable, when it runs or compiles. Look there, or list the model files with glob.`,
+        }
+      }
 
       return {
         title: `Manifest: ${result.model_count ?? 0} models, ${result.source_count ?? 0} sources`,

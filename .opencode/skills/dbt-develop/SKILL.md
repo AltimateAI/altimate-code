@@ -159,13 +159,13 @@ edits.
 
 Walk the checklist you wrote in the Plan step. For each model the task asked
 for, confirm: (1) the `.sql` file exists in the project, (2) it appears in
-`target/manifest.json` (read it with the `dbt_manifest` tool), (3) `altimate-dbt columns --model <name>`
+the manifest (read it with the `dbt_manifest` tool), (3) `altimate-dbt columns --model <name>`
 returns the expected columns, (4) the materialization config matches the
 spec. A task that asked for N models is not complete with N-1 files on disk,
 even if those N-1 build cleanly. Use:
 
-- `glob` with `models/**/*.sql` to confirm every requested file exists
-- `dbt_manifest` on `target/manifest.json` to confirm every requested model is in the project
+- `glob` with `models/**/*.sql`, or the `model-paths` in `dbt_project.yml` if it sets them, to confirm every requested file exists
+- `dbt_manifest` on `target/manifest.json`, or under the `target-path` if one is set, to confirm every requested model is in the project
 
 **Diff column shape against the spec — use the `dbt-schema-verify` skill.**
 For each model the task touched, run `altimate-dbt schema-verify --model

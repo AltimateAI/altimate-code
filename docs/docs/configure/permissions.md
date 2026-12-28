@@ -251,7 +251,7 @@ When prompted, you have three choices:
 | **Allow always** | Approves this pattern for the rest of the session |
 | **Reject** | Blocks the action (optionally with feedback for the agent). The agent carries on without it and answers with what it has |
 
-To stop the agent instead, press **Esc** or **Ctrl+C** at the prompt in the TUI, or **Stop** in the VS Code extension.
+To stop the agent instead, press **Esc** or **Ctrl+C** at the prompt in the TUI, or **Stop** in the VS Code extension. When a subagent is asking, **Esc** opens the feedback box instead: reject the action, then interrupt the session as usual.
 
 To end the turn when you reject an action, set `"continue_loop_on_deny": false` under `"experimental"` in your config.
 
@@ -267,7 +267,7 @@ To be asked about these commands too, set `"bash": "ask"` in your config.
 
 ### `.env` files in searches
 
-Reading a `.env` file asks first. A search that is not about `.env` files skips them instead of asking, and tells the agent that it did. A search that names one, such as a search in `.env.local`, still asks.
+Reading a `.env` file asks first, except `.env.example`. A search that is not about `.env` files skips them instead of asking, and tells the agent that it did. A search that names one, such as a search in `.env.local`, still asks.
 
 ## Tips
 

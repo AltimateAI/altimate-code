@@ -16,7 +16,8 @@ import { getScrollAcceleration } from "../../util/scroll"
 import { useTuiConfig } from "../../config"
 import { OPENCODE_BASE_MODE, useBindings, useCommandShortcut } from "../../keymap"
 import { usePathFormatter } from "../../context/path-format"
-// altimate_change start — savings check prompts
+// altimate_change start — savings check prompts, and the notice when Stop fails
+import { useToast } from "../../ui/toast"
 import { savingsPermissionPrompt } from "../../util/savings-permission"
 // altimate_change end
 
@@ -115,6 +116,7 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
   const sdk = useSDK()
   const project = useProject()
   const sync = useSync()
+  const toast = useToast() // altimate_change — say when Stop fails
   const [store, setStore] = createStore({
     stage: "permission" as PermissionStage,
   })
@@ -124,14 +126,20 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
 
   // altimate_change start — esc and ctrl+c end the turn; Reject alone lets the agent continue
   const stop = async () => {
-    const workspace = project.workspace.current()
-    // Aborted first, so the rejection below does not start the agent's next step.
-    await sdk.client.session
-      .abort({ sessionID: props.request.sessionID, directory: props.directory, workspace })
-      .catch(() => undefined)
-    await sdk.client.permission
-      .reply({ reply: "reject", requestID: props.request.id, directory: props.directory, workspace })
-      .catch(() => undefined)
+    // Read once: the prompt can move on to another request while the abort is on its way.
+    const { id, sessionID } = props.request
+    const target = { directory: props.directory, workspace: project.workspace.current() }
+    // Aborted first, so the rejection below does not start the agent's next step. Without the abort
+    // a rejection would let the agent continue, so the prompt stays up for another try.
+    const stopped = await sdk.client.session.abort({ sessionID, ...target }).then(
+      (result) => !result.error,
+      () => false,
+    )
+    if (!stopped) {
+      toast.show({ message: "Could not stop the agent. Try again.", variant: "error" })
+      return
+    }
+    await sdk.client.permission.reply({ reply: "reject", requestID: id, ...target }).catch(() => undefined)
   }
   // altimate_change end
 

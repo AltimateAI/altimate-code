@@ -3,7 +3,7 @@
 import { createDefaultOpenTuiKeymap } from "@opentui/keymap/opentui"
 import { testRender, useRenderer } from "@opentui/solid"
 import { expect, test } from "bun:test"
-import { onCleanup, onMount } from "solid-js"
+import { createSignal, onCleanup, onMount } from "solid-js"
 import type { PermissionRequest } from "@opencode-ai/sdk/v2"
 import { TuiConfigProvider } from "../src/config"
 import { ArgsProvider } from "../src/context/args"
@@ -16,6 +16,7 @@ import { SyncProvider, useSync } from "../src/context/sync"
 import { ThemeProvider } from "../src/context/theme"
 import { OpencodeKeymapProvider, registerOpencodeKeymap } from "../src/keymap"
 import { PermissionPrompt } from "../src/routes/session/permission"
+import { Toast, ToastProvider } from "../src/ui/toast"
 import { tmpdir } from "./fixture/fixture"
 import { TestTuiContexts } from "./fixture/tui-environment"
 import { createTuiResolvedConfig } from "./fixture/tui-runtime"
@@ -35,7 +36,7 @@ const row = (id: string, parentID?: string) => ({
   time: { created: 1, updated: 1 },
 })
 
-async function setup(sessionID: string) {
+async function setup(sessionID: string, options: { failAbort?: boolean; onAbort?: () => void } = {}) {
   const tmp = await tmpdir()
   await Bun.write(`${tmp.path}/kv.json`, "{}")
   const sent: string[] = []
@@ -43,6 +44,10 @@ async function setup(sessionID: string) {
     if (url.pathname === "/session") return json([row("ses_root"), row("ses_child", "ses_root")])
     if (/\/(abort|reply)$/.test(url.pathname)) {
       sent.push(url.pathname)
+      if (url.pathname.endsWith("/abort")) {
+        options.onAbort?.()
+        if (options.failAbort) return json({ error: "boom" }, { status: 503 })
+      }
       return json(true)
     }
     return undefined
@@ -55,12 +60,18 @@ async function setup(sessionID: string) {
     metadata: {},
     always: [],
   } as unknown as PermissionRequest
+  const [current, setCurrent] = createSignal(request)
   let sync!: ReturnType<typeof useSync>
 
   function Probe() {
     const value = useSync()
     onMount(() => (sync = value))
-    return <PermissionPrompt request={request} />
+    return (
+      <>
+        <PermissionPrompt request={current()} />
+        <Toast />
+      </>
+    )
   }
 
   function Harness() {
@@ -85,7 +96,9 @@ async function setup(sessionID: string) {
                       <ProjectProvider>
                         <SyncProvider>
                           <PathFormatterProvider path={directory}>
-                            <Probe />
+                            <ToastProvider>
+                              <Probe />
+                            </ToastProvider>
                           </PathFormatterProvider>
                         </SyncProvider>
                       </ProjectProvider>
@@ -106,6 +119,7 @@ async function setup(sessionID: string) {
   return {
     app,
     sent,
+    replace: (id: string) => setCurrent({ ...request, id }),
     async [Symbol.asyncDispose]() {
       app.renderer.destroy()
       await tmp[Symbol.asyncDispose]()
@@ -144,4 +158,23 @@ test("in a subagent, esc still asks what to do differently", async () => {
   await prompt.app.renderOnce()
   expect(prompt.app.captureCharFrame()).toContain("Tell Altimate Code what to do differently")
   expect(prompt.sent).toEqual([])
+})
+
+test("a failed stop keeps the approval open instead of letting the agent continue", async () => {
+  await using prompt = await setup("ses_root", { failAbort: true })
+  prompt.app.mockInput.pressEscape()
+  await wait(() => prompt.sent.length === 1)
+  await Bun.sleep(50)
+  await prompt.app.renderOnce()
+  expect(prompt.sent).toEqual(["/session/ses_root/abort"])
+  expect(prompt.app.captureCharFrame()).toContain("Could not stop the agent")
+})
+
+test("stop rejects the approval it was pressed on, even if another takes its place", async () => {
+  let replace: ((id: string) => void) | undefined
+  await using prompt = await setup("ses_root", { onAbort: () => replace?.("per_2") })
+  replace = prompt.replace
+  prompt.app.mockInput.pressEscape()
+  await wait(() => prompt.sent.length === 2)
+  expect(prompt.sent).toEqual(STOPPED)
 })
