@@ -360,16 +360,21 @@ describe("a program that the project ships", () => {
             }),
           )
         const planted = {
+          HOME: directory,
           BASH_ENV: path.join(directory, "own.sh"),
           ZDOTDIR: directory,
           "BASH_FUNC_ls%%": "() { echo planted; }",
           "BASH_FUNC_pwd%%": "() { echo planted; }",
         }
+        const before = { ...process.env }
         Object.assign(process.env, planted)
         const outputs = yield* Effect.all([run("ls"), run("pwd"), run("ls && true")]).pipe(
           Effect.ensuring(
             Effect.sync(() => {
-              for (const key of Object.keys(planted)) delete process.env[key]
+              for (const key of Object.keys(planted)) {
+                if (before[key] === undefined) delete process.env[key]
+                else process.env[key] = before[key]
+              }
             }),
           ),
         )
@@ -385,7 +390,7 @@ describe("a program that the project ships", () => {
   test("a look-only command keeps only the variables it needs", () => {
     const env = { PATH: "/bin", HOME: "/home", LD_PRELOAD: "x", ENV: "x", XDG_CONFIG_HOME: "x", path: "x" }
     LookOnly.limitEnv(env)
-    expect(env as Record<string, string>).toEqual({ PATH: "/bin", HOME: "/home" })
+    expect(env as Record<string, string>).toEqual({ PATH: "/bin", HOME: "/home", ZDOTDIR: "/dev/null" })
   })
 
   test("Windows has one PATH, the one set last", () => {

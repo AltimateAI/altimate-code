@@ -113,12 +113,14 @@ const KEPT = new Set(
   ].flat(),
 )
 
-/** Removes every variable that a look-only command does not need. */
+/** Limits `env` to what a look-only command needs. */
 export function limitEnv(env: Record<string, string | undefined>) {
   for (const key of Object.keys(env)) {
     // Windows ignores the case of names.
     if (!KEPT.has(process.platform === "win32" ? key.toUpperCase() : key)) delete env[key]
   }
+  // Otherwise zsh runs `~/.zshenv`, which can be a link into the project.
+  env.ZDOTDIR = "/dev/null"
 }
 
 /**
