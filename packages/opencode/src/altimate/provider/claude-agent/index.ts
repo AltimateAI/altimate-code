@@ -154,11 +154,16 @@ export function createSDK(options: Record<string, any>) {
   // A failed attach surfaces from the chat that awaits it, not as an unhandled rejection.
   current.catch(() => {})
   const env = connectionEnv(options)
+  // Every request reports its window again, so only a change is worth the file lock.
+  let saved: string | undefined
   const dependencies: ClaudeAgentLanguageModel.Dependencies = {
     run: async (request, signal) => {
       const { sessions } = await current
       const onContext = (contextWindow: number, resolvedModel: string | undefined) => {
         request.onContext?.(contextWindow, resolvedModel)
+        const report = JSON.stringify([request.model, resolvedModel, contextWindow])
+        if (report === saved) return
+        saved = report
         ClaudeAgentCatalog.saveContext({ id: request.model, resolvedModel }, contextWindow, env).catch((error) =>
           log.warn("failed to save a Claude Agent context window", { error }),
         )

@@ -22,6 +22,7 @@ Key flags:
 | `--output json` | Structured JSON output instead of plain text |
 | `--model <id>` | Override the configured model |
 | `--connection <name>` | Select a specific warehouse connection |
+| `--time-budget <seconds>` | Limit on wall-clock time, including startup. Near the end the run is asked for its best answer: at most 5 minutes before the limit, or in the last fifth of a budget under 25 minutes. A short final reply can follow the limit. |
 | `--no-color` | Disable ANSI color codes (for CI logs) |
 
 See `altimate run --help` for the full flag list, or [CLI Reference](cli.md).

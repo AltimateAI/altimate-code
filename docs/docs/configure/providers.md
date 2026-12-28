@@ -187,6 +187,7 @@ How it behaves:
 - Chats use Claude Code's system prompt plus the selected agent's prompt as its role. Temperature, top-p and top-k are not supported.
 - You can switch between Claude Agent and other models in the same session. Claude is sent the part of the conversation it has not seen.
 - Each session keeps one `claude` process, which stops after 5 minutes idle and resumes the saved Claude session on the next message.
+- Altimate Code asks Claude Code for each model's context window and compacts the chat near that size. Until it has the answer it assumes 200,000 tokens. A long chat in a large window sends more tokens with each request; to compact sooner, set a [lower limit](#claude-agent-context-limit).
 - `claude` must be installed on the same machine. Set `OPENCODE_CLAUDE_PATH` to run a specific `claude` binary instead of the one on `PATH`, for example the full path to `claude.exe` on Windows if the login check does not finish.
 - `claude` runs with your environment, as it does when you start it yourself. An `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` set in your shell is therefore used instead of your subscription and billed to that key; unset it to use the subscription. Proxy settings (`HTTPS_PROXY`, and `NODE_EXTRA_CA_CERTS` for a company certificate) reach `claude` the same way.
 - The model list comes from Claude Code, so it appears after the first successful connect. If `claude` cannot reach Anthropic, `/connect` keeps checking and then says no login was found.
@@ -214,6 +215,22 @@ Connection settings in config map to Claude Code variables:
 | `authToken` | `ANTHROPIC_AUTH_TOKEN` |
 | `headers` | `ANTHROPIC_CUSTOM_HEADERS` |
 | `body` | `CLAUDE_CODE_EXTRA_BODY` |
+
+### Claude Agent context limit
+
+To compact earlier than the model's own window, set both `context` and `output` for each model you use. Do this when a gateway accepts smaller requests than the model itself does, because Claude Code reports the model's window, not the gateway's limit. `CLAUDE_CODE_AUTO_COMPACT_WINDOW` has no effect here.
+
+```json
+{
+  "provider": {
+    "claude-agent": {
+      "models": {
+        "opus": { "limit": { "context": 200000, "output": 32000 } }
+      }
+    }
+  }
+}
+```
 
 ## OpenAI
 
