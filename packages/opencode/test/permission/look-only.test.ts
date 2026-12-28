@@ -310,6 +310,11 @@ describe("a program that the project ships", () => {
       expect(check("/missing", "/bin")).toBe(true)
       expect(check("/bin", other.path)).toBe(true)
       expect(check("/bin/")).toBe(true)
+      // On POSIX, `\\` is part of the folder's name.
+      await fs.mkdir(path.join(tmp.path, "bin\\"))
+      await Bun.write(path.join(tmp.path, "bin\\", "ls"), "")
+      expect(check(path.join(tmp.path, "bin\\"), "/bin")).toBe(false)
+      expect(check("/bin\\", other.path)).toBe(false)
       expect(check(other.path, "/bin")).toBe(false)
       expect(check(`${other.path}/x/../`, "/bin")).toBe(false)
       expect(check("~/bin", "/bin")).toBe(false)

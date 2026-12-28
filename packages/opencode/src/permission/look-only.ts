@@ -50,17 +50,16 @@ function insideProject(cwd: string, arg: string, shell: string) {
   return Instance.containsPath(path.resolve(cwd, arg))
 }
 
-// Folders that hold the system's own `ls`, `which` and `where`.
+// Folders that hold the system's own `ls`, `which` and `where`, and that only an administrator can
+// change.
 function systemFolders() {
   if (process.platform !== "win32")
     return [
       "/bin",
       "/usr/bin",
-      "/usr/local/bin",
       // Some Linux systems link these to `/usr/bin`, and they can come first on the PATH.
       "/sbin",
       "/usr/sbin",
-      "/opt/homebrew/bin",
       "/run/current-system/sw/bin",
     ]
   const git = path.join(process.env.ProgramFiles ?? "C:\\Program Files", "Git")
@@ -93,7 +92,7 @@ function isSystemProgram(name: string, cwd: string, searchPath: string) {
   // Windows also searches the current directory.
   const entries = windows ? [cwd] : []
   for (const entry of [...entries, ...searchPath.split(path.delimiter)]) {
-    const system = systemFolders().find((dir) => same(dir, entry.replace(/[\\/]$/, "")))
+    const system = systemFolders().find((dir) => same(dir, entry.replace(windows ? /[\\/]$/ : /\/$/, "")))
     if (system) {
       if (has(system, name)) return true
       continue
