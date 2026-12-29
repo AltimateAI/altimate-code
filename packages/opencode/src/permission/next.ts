@@ -194,6 +194,9 @@ export namespace PermissionNext {
         reply: input.reply,
       })
       if (input.reply === "reject") {
+        // altimate_change start — read before rejecting: nothing may await between a rejection and its handler
+        const turnStops = (await Config.get()).experimental?.continue_loop_on_deny === false
+        // altimate_change end
         Telemetry.track({
           type: "permission_denied",
           timestamp: Date.now(),
@@ -209,7 +212,7 @@ export namespace PermissionNext {
         // altimate_change start — a rejection that lets the turn go on leaves the session's other requests waiting
         // The turn continues after a rejection unless `continue_loop_on_deny` is false (see the session
         // processor), so the other requests are still the person's to answer; only a turn that stops clears them.
-        if ((await Config.get()).experimental?.continue_loop_on_deny !== false) return
+        if (!turnStops) return
         // altimate_change end
         // Reject all other pending permissions for this session
         const sessionID = existing.info.sessionID
