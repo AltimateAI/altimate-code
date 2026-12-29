@@ -98,9 +98,7 @@ export const ModelsDevPlugin = PluginV2.define({
 
           for (const model of Object.values(item.models)) {
             const modelID = ModelV2.ID.make(model.id)
-            // altimate_change start — thousands of models: build each one when it is first read
-            catalog.model.define(providerID, modelID, (draft) => {
-              // altimate_change end
+            catalog.model.update(providerID, modelID, (draft) => {
               draft.name = model.name
               draft.family = model.family ? ModelV2.Family.make(model.family) : undefined
               draft.api = model.provider?.npm

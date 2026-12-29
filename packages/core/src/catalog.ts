@@ -52,10 +52,6 @@ export type Editor = {
   model: {
     get: (providerID: ProviderV2.ID, modelID: ModelV2.ID) => ModelV2.Info | undefined
     update: (providerID: ProviderV2.ID, modelID: ModelV2.ID, fn: (model: Draft<ModelV2.Info>) => void) => void
-    // altimate_change start — build a catalogue model when it is first read
-    /** Like `update`, but a model that is not in the catalog yet is built when something first reads it. */
-    define: (providerID: ProviderV2.ID, modelID: ModelV2.ID, fn: (model: Draft<ModelV2.Info>) => void) => void
-    // altimate_change end
     remove: (providerID: ProviderV2.ID, modelID: ModelV2.ID) => void
     default: {
       get: () => DefaultModel | undefined
@@ -86,80 +82,6 @@ export interface Interface {
 export class Service extends Context.Service<Service, Interface>()("@opencode/v2/Catalog") {}
 
 enableMapSet()
-
-// altimate_change start — build a catalogue model when it is first read
-/**
- * Models by ID, in the order they were added. A deferred model is listed at once (`has`, `size`, `keys`) and built by
- * the first read of its value. The bundled catalogue has thousands of models and a session reads only a few.
- */
-class Models extends Map<ModelV2.ID, ModelV2.Info> {
-  // Not a field: Map's constructor may call `set` before a subclass field exists.
-  declare private pending?: Map<ModelV2.ID, { model: () => ModelV2.Info; fill: (model: ModelV2.Info) => void }>
-
-  defer(id: ModelV2.ID, model: () => ModelV2.Info, fill: (model: ModelV2.Info) => void) {
-    // The placeholder keeps the model's position; every read of a value replaces it first.
-    super.set(id, undefined as unknown as ModelV2.Info)
-    this.pending ??= new Map()
-    this.pending.set(id, { model, fill })
-  }
-
-  override get(id: ModelV2.ID) {
-    const deferred = this.pending?.get(id)
-    if (!deferred) return super.get(id)
-    this.pending?.delete(id)
-    const model = deferred.model()
-    // Stored before it is filled, as `update` does, so `fill` can read it. Not `this.set`: on a frozen map immer
-    // replaces it with one that throws, and a read must still work.
-    super.set(id, model)
-    try {
-      deferred.fill(model)
-    } catch (error) {
-      // The next read fails too, rather than return a half-filled model.
-      this.defer(id, deferred.model, deferred.fill)
-      throw error
-    }
-    return super.get(id)
-  }
-
-  override set(id: ModelV2.ID, model: ModelV2.Info) {
-    this.pending?.delete(id)
-    return super.set(id, model)
-  }
-
-  override delete(id: ModelV2.ID) {
-    this.pending?.delete(id)
-    return super.delete(id)
-  }
-
-  override clear() {
-    this.pending?.clear()
-    super.clear()
-  }
-
-  // Like Map's own, these see a model that is added while they run.
-  override *entries(): MapIterator<[ModelV2.ID, ModelV2.Info]> {
-    for (const id of this.keys()) {
-      const model = this.get(id)
-      if (model) yield [id, model]
-    }
-  }
-
-  override *values(): MapIterator<ModelV2.Info> {
-    for (const [, model] of this.entries()) yield model
-  }
-
-  override [Symbol.iterator]() {
-    return this.entries()
-  }
-
-  override forEach(
-    fn: (model: ModelV2.Info, id: ModelV2.ID, map: Map<ModelV2.ID, ModelV2.Info>) => void,
-    self?: unknown,
-  ) {
-    for (const [id, model] of this) fn.call(self, model, id, this)
-  }
-}
-// altimate_change end
 
 export const layer = Layer.effect(
   Service,
@@ -222,7 +144,7 @@ export const layer = Layer.effect(
               if (!current) {
                 current = castDraft({
                   provider: ProviderV2.Info.empty(providerID),
-                  models: new Models(), // altimate_change — built on first read
+                  models: new Map<ModelV2.ID, ModelV2.Info>(),
                 })
                 draft.providers.set(providerID, current)
               }
@@ -240,7 +162,7 @@ export const layer = Layer.effect(
               if (!record) {
                 record = castDraft({
                   provider: ProviderV2.Info.empty(providerID),
-                  models: new Models(), // altimate_change — built on first read
+                  models: new Map<ModelV2.ID, ModelV2.Info>(),
                 })
                 draft.providers.set(providerID, record)
               }
@@ -251,25 +173,6 @@ export const layer = Layer.effect(
               model.providerID = providerID
               normalizeApi(model)
             },
-            // altimate_change start — build a catalogue model when it is first read
-            define: (providerID, modelID, fn) => {
-              if (!draft.providers.has(providerID)) result.provider.update(providerID, () => {})
-              const models = draft.providers.get(providerID)?.models
-              if (!(models instanceof Models) || models.has(modelID))
-                return result.model.update(providerID, modelID, fn)
-              models.defer(
-                modelID,
-                () => ModelV2.Info.empty(providerID, modelID),
-                (info) => {
-                  const model = castDraft(info)
-                  fn(model)
-                  model.id = modelID
-                  model.providerID = providerID
-                  normalizeApi(model)
-                },
-              )
-            },
-            // altimate_change end
             remove: (providerID, modelID) => {
               draft.providers.get(providerID)?.models.delete(modelID)
             },
