@@ -16,11 +16,13 @@ export const DbtManifestTool = Tool.define("dbt_manifest", {
     try {
       // Relative to the session's project, which a server can run apart from its own directory.
       const file = path.isAbsolute(args.path) ? args.path : path.resolve(Instance.directory, args.path)
-      const result = await Dispatcher.call("dbt.manifest", { path: file })
+      let result = await Dispatcher.call("dbt.manifest", { path: file })
 
       // The parser reports a missing or unreadable file as an empty project; tell them apart.
       const empty = !result.model_count && !result.source_count
       const state = empty ? manifestState(file) : "read"
+      // dbt may have finished writing the manifest between the two reads: parse what is there now.
+      if (state === "has-nodes") result = await Dispatcher.call("dbt.manifest", { path: file })
       if (state === "unreadable") {
         return {
           title: "Manifest: ERROR",
@@ -73,10 +75,19 @@ export const DbtManifestTool = Tool.define("dbt_manifest", {
   },
 })
 
-/** The parser's own error is not passed on: it can quote the file, which may not be a manifest at all. */
+/**
+ * Why the parser saw an empty project. A dbt manifest is an object with a `nodes` object; anything else
+ * (an array, an unrelated JSON file) is not one. The parser's own error is not passed on: it can quote
+ * the file, which may not be a manifest at all.
+ */
 function manifestState(file: string) {
   try {
-    return loadRawManifest(file) ? "read" : "missing"
+    const raw = loadRawManifest(file)
+    if (!raw) return "missing"
+    const nodes = raw.nodes
+    if (typeof nodes !== "object" || nodes === null || Array.isArray(nodes)) return "unreadable"
+    const named = Object.keys(nodes).length > 0 || Object.keys(raw.sources ?? {}).length > 0
+    return named ? "has-nodes" : "read"
   } catch {
     return "unreadable"
   }

@@ -1555,3 +1555,62 @@ test("evaluateRequest - an ask rule matching only an alias never relaxes an auth
   ])
   expect(rule.action).toBe("deny")
 })
+
+// altimate_change start — a rejection that lets the turn go on leaves the session's other requests waiting
+const legacyTwoAsks = (answer: (first: LegacyPermission.Request["id"], second: LegacyPermission.Request["id"]) => Promise<void>) =>
+  Effect.gen(function* () {
+    const instance = yield* requireInstance
+    return yield* Effect.promise(() =>
+      Instance.restore(instance, async () => {
+        const outcome = (p: Promise<void>) =>
+          p.then(
+            () => "approved",
+            (err: unknown) => (err instanceof LegacyPermission.RejectedError ? "rejected" : String(err)),
+          )
+        const ask = (pattern: string) =>
+          LegacyPermission.ask({
+            sessionID: SessionID.make("ses_two_asks"),
+            permission: "bash",
+            patterns: [pattern],
+            metadata: {},
+            always: [],
+            ruleset: [],
+          })
+        const first = outcome(ask("git status"))
+        const second = outcome(ask("ls"))
+        while ((await LegacyPermission.list()).length < 2) await Bun.sleep(5)
+        const [a, b] = (await LegacyPermission.list()).map((item) => item.id)
+        await answer(a, b)
+        return { first: await first, second: await second, left: (await LegacyPermission.list()).length }
+      }),
+    )
+  })
+
+it.instance(
+  "legacy reply - rejecting one request leaves the session's others waiting while the turn continues",
+  () =>
+    Effect.gen(function* () {
+      let waiting = -1
+      const result = yield* legacyTwoAsks(async (a, b) => {
+        await LegacyPermission.reply({ requestID: a, reply: "reject" })
+        waiting = (await LegacyPermission.list()).length
+        await LegacyPermission.reply({ requestID: b, reply: "once" })
+      })
+      expect(waiting).toBe(1)
+      expect(result).toEqual({ first: "rejected", second: "approved", left: 0 })
+    }),
+  { git: true },
+)
+
+it.instance(
+  "legacy reply - with continue_loop_on_deny false a rejection still clears the session's other requests",
+  () =>
+    Effect.gen(function* () {
+      const result = yield* legacyTwoAsks(async (a) => {
+        await LegacyPermission.reply({ requestID: a, reply: "reject" })
+      })
+      expect(result).toEqual({ first: "rejected", second: "rejected", left: 0 })
+    }),
+  { git: true, config: { experimental: { continue_loop_on_deny: false } } },
+)
+// altimate_change end

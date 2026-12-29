@@ -48,3 +48,40 @@ test("dbt_manifest reports a manifest it cannot read, not an empty project", asy
   // The runtime's JSON error quotes the text it stopped at.
   expect(JSON.stringify(result)).not.toContain("hunter2secret")
 })
+
+// altimate_change start — not a manifest, and a manifest written between the two reads
+test("dbt_manifest reports a JSON file that is not a manifest, not an empty project", async () => {
+  for (const content of ["[]", JSON.stringify({ name: "pkg", version: "1.0.0" }), JSON.stringify({ nodes: [] })]) {
+    await using tmp = await tmpdir()
+    await Bun.write(path.join(tmp.path, "target", "manifest.json"), content)
+    const result = await run(tmp.path, "target/manifest.json")
+    expect(result.title).toBe("Manifest: ERROR")
+    expect(result.output).not.toContain("Models: 0")
+  }
+})
+
+test("dbt_manifest reports a valid empty manifest as an empty project", async () => {
+  await using tmp = await tmpdir()
+  await Bun.write(path.join(tmp.path, "target", "manifest.json"), JSON.stringify({ metadata: {}, nodes: {}, sources: {} }))
+  const result = await run(tmp.path, "target/manifest.json")
+  expect(result.output).toContain("Models: 0")
+})
+
+test("dbt_manifest parses again when dbt wrote the manifest between its two reads", async () => {
+  await using tmp = await tmpdir()
+  const file = path.join(tmp.path, "target", "manifest.json")
+  const { Dispatcher } = await import("../../src/altimate/native")
+  const { parseManifest } = await import("../../src/altimate/native/dbt/manifest")
+  let calls = 0
+  Dispatcher.register("dbt.manifest", async (params: any) => {
+    calls++
+    const parsed = await parseManifest(params)
+    // The first parse sees no file; dbt then finishes writing it before the tool looks again.
+    if (calls === 1) await Bun.write(file, JSON.stringify(MANIFEST))
+    return parsed
+  })
+  const result = await run(tmp.path, "target/manifest.json")
+  expect(result.output).toContain("Models: 1")
+  expect(calls).toBe(2)
+})
+// altimate_change end

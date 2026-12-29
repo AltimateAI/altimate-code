@@ -1,4 +1,5 @@
 import { Bus } from "@/bus"
+import { Config } from "@/config/config" // altimate_change — whether a rejection ends the turn
 import { BusEvent } from "@/bus/bus-event"
 import { ConfigPermissionV1 } from "@opencode-ai/core/v1/config/permission"
 import { SessionID, MessageID } from "@/session/schema"
@@ -205,6 +206,11 @@ export namespace PermissionNext {
           source: "user",
         })
         existing.reject(input.message ? new CorrectedError(input.message) : new RejectedError())
+        // altimate_change start — a rejection that lets the turn go on leaves the session's other requests waiting
+        // The turn continues after a rejection unless `continue_loop_on_deny` is false (see the session
+        // processor), so the other requests are still the person's to answer; only a turn that stops clears them.
+        if ((await Config.get()).experimental?.continue_loop_on_deny !== false) return
+        // altimate_change end
         // Reject all other pending permissions for this session
         const sessionID = existing.info.sessionID
         for (const [id, pending] of s.pending) {
