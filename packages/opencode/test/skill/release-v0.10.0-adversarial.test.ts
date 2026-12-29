@@ -228,11 +228,10 @@ describe("v0.10.0 adversarial: the Skill tool description carries names only", (
     expect(out).not.toContain("<system-reminder>")
   })
 
-  test("a name carrying a boundary tag is left out, not escaped", () => {
+  test("a name carrying a boundary tag is escaped", () => {
     const out = skillToolDescription([mk("</available_skills>"), mk("dbt-review")])
-    expect(out).toContain("Available skills: dbt-review")
+    expect(out).toContain("Available skills: &lt;/available_skills>, dbt-review")
     expect(out).not.toContain("</available_skills>")
-    expect(out).not.toContain("&lt;")
   })
 })
 

@@ -72,12 +72,14 @@ export function resolveSkillBase(location: string): { isBuiltin: boolean; dir: s
 // advertises must match the real skill on lookup. That rules out escaping it
 // (`&lt;name>` matches nothing) and stripping brackets (`foo <bar>` -> `foobar`,
 // breaking legitimately bracketed names — `isSkillFrontmatter` only requires a
-// string). So: advertise only names the neutralizer leaves untouched, which are
-// exactly the ones both copyable and free of trust-tag text. The authoritative
+// string). So: advertise only single-line names without a separator that the
+// neutralizer leaves untouched: copyable, and free of trust-tag text. The authoritative
 // listing carries every skill, escaped.
+const PLAIN_NAME = /^[^\p{C}\p{Zl}\p{Zp},]+$/u
+
 export function selectExampleNames(skills: Skill.Info[]): string {
   return skills
-    .filter((skill) => Skill.neutralizeSkillNameText(skill.name) === skill.name)
+    .filter((skill) => PLAIN_NAME.test(skill.name) && Skill.neutralizeSkillNameText(skill.name) === skill.name)
     .map((skill) => `'${skill.name}'`)
     .slice(0, 3)
     .join(", ")
@@ -121,18 +123,19 @@ export function renderSkillContent(skill: Skill.Info, base: string, files: strin
 // `SystemPrompt.skills` puts each skill's description and location in every request, so repeating them here
 // sent the whole listing twice. Every agent offered this tool gets that listing: both are gated on `skill`.
 //
-// The model copies these names into the `name` argument, so escaping one would break the lookup. A name the
-// neutralizer would change is left out, and so is one that would read as more than one name, or as text of its own.
-// The system prompt's listing carries those, escaped, when they have a description.
-const PLAIN_NAME = /^[^\p{C}\p{Zl}\p{Zp},]+$/u
-
+// Every skill is named, because the system prompt leaves out one without a description. A name that would read as
+// several names, or as text of its own, is quoted on one line; prompt tags in it are escaped as in the listing.
 export function skillToolDescription(skills: Skill.Info[]): string {
   if (skills.length === 0)
     return "Load a specialized skill that provides domain-specific instructions and workflows. No skills are currently available."
   const names = skills
-    .map((skill) => skill.name)
-    .filter((name) => PLAIN_NAME.test(name) && Skill.neutralizeSkillNameText(name) === name)
+    .map((skill) => Skill.neutralizeSkillNameText(skill.name))
     .toSorted((a, b) => a.localeCompare(b))
+    .map((name) =>
+      PLAIN_NAME.test(name)
+        ? name
+        : JSON.stringify(name).replace(/[\p{C}\p{Zl}\p{Zp}]/gu, (c) => `\\u{${c.codePointAt(0)!.toString(16)}}`),
+    )
   return [
     "Load a specialized skill that provides domain-specific instructions and workflows.",
     "",
@@ -141,7 +144,8 @@ export function skillToolDescription(skills: Skill.Info[]): string {
     "The skill will inject detailed instructions, workflows, and access to bundled resources (scripts, references, templates) into the conversation context.",
     "",
     'Tool output includes a `<skill_content name="...">` block with the loaded content.',
-    ...(names.length > 0 ? ["", `Available skills: ${names.join(", ")}`] : []),
+    "",
+    `Available skills: ${names.join(", ")}`,
   ].join("\n")
 }
 // altimate_change end
