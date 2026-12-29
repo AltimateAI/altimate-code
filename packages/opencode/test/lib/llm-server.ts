@@ -4,7 +4,7 @@ import { Deferred, Effect, Layer, Context, Stream } from "effect"
 import * as HttpServer from "effect/unstable/http/HttpServer"
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/unstable/http"
 
-export type Usage = { input: number; output: number }
+export type Usage = { input: number; output: number; cached?: number } // altimate_change — `cached` is part of `input`
 
 type Line = Record<string, unknown>
 
@@ -64,6 +64,8 @@ function tokens(input?: Usage) {
     prompt_tokens: input.input,
     completion_tokens: input.output,
     total_tokens: input.input + input.output,
+    // altimate_change — report prompt cache reads
+    ...(input.cached ? { prompt_tokens_details: { cached_tokens: input.cached } } : {}),
   }
 }
 

@@ -1,0 +1,209 @@
+/**
+ * A summary is written by the chat's own last request with the summary prompt appended, so the provider reads the
+ * chat from its prompt cache. Anything that request cannot do falls back to the separate, tool-less summary request.
+ */
+import { expect } from "bun:test"
+import { Effect, Layer } from "effect"
+import { LayerNode } from "@opencode-ai/core/effect/layer-node"
+import { Session } from "@/session/session"
+import { SessionPrompt } from "../../src/session/prompt"
+import { SessionSummary } from "../../src/session/summary"
+import { Database } from "@opencode-ai/core/database/database"
+import { SessionProjector } from "@opencode-ai/core/session/projector"
+import { testEffect } from "../lib/effect"
+import { TestLLMServer, reply, type Item } from "../lib/llm-server"
+import { provideTmpdirServerLegacy } from "./legacy-instance"
+import { LSP } from "@/lsp/lsp"
+import { MCP } from "../../src/mcp"
+import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
+import { RuntimeFlags } from "@/effect/runtime-flags"
+
+const mcp = Layer.succeed(
+  MCP.Service,
+  MCP.Service.of({
+    status: () => Effect.succeed({}),
+    clients: () => Effect.succeed({}),
+    tools: () => Effect.succeed({}),
+    prompts: () => Effect.succeed({}),
+    resources: () => Effect.succeed({}),
+    add: () => Effect.succeed({ status: { status: "disabled" as const } }),
+    connect: () => Effect.void,
+    disconnect: () => Effect.void,
+    remove: () => Effect.void,
+    getPrompt: () => Effect.succeed(undefined),
+    readResource: () => Effect.succeed(undefined),
+    startAuth: () => Effect.die("unexpected MCP auth"),
+    authenticate: () => Effect.die("unexpected MCP auth"),
+    finishAuth: () => Effect.die("unexpected MCP auth"),
+    removeAuth: () => Effect.void,
+    supportsOAuth: () => Effect.succeed(false),
+    hasStoredTokens: () => Effect.succeed(false),
+    getAuthStatus: () => Effect.succeed("not_authenticated" as const),
+    entry: () => Effect.succeed(undefined),
+    listMeta: () => Effect.succeed(undefined),
+    snapshot: () => Effect.succeed({ tools: {}, meta: undefined }),
+  }),
+)
+
+const lsp = Layer.succeed(
+  LSP.Service,
+  LSP.Service.of({
+    init: () => Effect.void,
+    status: () => Effect.succeed([]),
+    hasClients: () => Effect.succeed(false),
+    touchFile: () => Effect.void,
+    diagnostics: () => Effect.succeed({}),
+    hover: () => Effect.succeed(undefined),
+    definition: () => Effect.succeed([]),
+    references: () => Effect.succeed([]),
+    implementation: () => Effect.succeed([]),
+    documentSymbol: () => Effect.succeed([]),
+    workspaceSymbol: () => Effect.succeed([]),
+    prepareCallHierarchy: () => Effect.succeed([]),
+    incomingCalls: () => Effect.succeed([]),
+    outgoingCalls: () => Effect.succeed([]),
+  }),
+)
+
+const root = LayerNode.group([
+  SessionPrompt.node,
+  Session.node,
+  SessionProjector.node,
+  SessionSummary.node,
+  Database.node,
+  CrossSpawnSpawner.node,
+  LayerNode.make(TestLLMServer.layer, []),
+])
+const it = testEffect(
+  LayerNode.buildLayer(root, {
+    replacements: [
+      LayerNode.replace(MCP.node, mcp),
+      LayerNode.replace(LSP.node, lsp),
+      LayerNode.replace(RuntimeFlags.node, RuntimeFlags.layer({ experimentalEventSystem: true })),
+    ],
+  }),
+)
+
+const providerCfg = (url: string) => ({
+  provider: {
+    "altimate-backend": {
+      name: "Altimate (test)",
+      id: "altimate-backend",
+      env: [],
+      npm: "@ai-sdk/openai-compatible",
+      models: {
+        "test-model": {
+          id: "test-model",
+          name: "Test Model",
+          attachment: false,
+          reasoning: false,
+          temperature: false,
+          tool_call: true,
+          release_date: "2025-01-01",
+          limit: { context: 100000, output: 10000 },
+          cost: { input: 0, output: 0 },
+          options: {},
+        },
+      },
+      options: { apiKey: "test-key", baseURL: url },
+    },
+  },
+  model: "altimate-backend/test-model",
+})
+
+
+type Body = { messages: { role: string; content?: unknown; tool_calls?: unknown }[]; tools?: unknown[]; tool_choice?: unknown }
+
+const SUMMARY = "## Goal\nCarry on with the files."
+// Past the overflow threshold of the 100k window, and read almost entirely from the cache.
+const step = (cached: number) =>
+  reply().tool("glob", { pattern: "*.sql" }).usage({ input: 82_000, output: 50, cached }).item()
+
+const run = (replies: Item[], check: (bodies: Body[], summary: any) => void) =>
+  provideTmpdirServerLegacy(
+    Effect.fnUntraced(function* ({ llm }) {
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const session = yield* sessions.create({
+        title: "summarized chat",
+        permission: [{ permission: "*", pattern: "*", action: "allow" }],
+      })
+      yield* llm.push(...replies)
+      yield* prompt.prompt({ sessionID: session.id, parts: [{ type: "text", text: "Tidy the SQL files." }] })
+      const messages = yield* sessions.messages({ sessionID: session.id })
+      const summaries = messages.filter((m) => m.info.role === "assistant" && m.info.summary === true)
+      expect(summaries).toHaveLength(1)
+      expect(summaries[0]!.info).not.toHaveProperty("error")
+      expect(summaries[0]!.parts.filter((part) => part.type === "text").map((part) => part.text)).toEqual([SUMMARY])
+      expect(summaries[0]!.parts.filter((part) => part.type === "tool")).toEqual([])
+      check((yield* llm.hits).map((hit) => hit.body as Body), summaries[0])
+    }),
+    { git: true, config: providerCfg },
+  )
+
+const summary = () => reply().text(SUMMARY).stop().usage({ input: 84_000, output: 200, cached: 82_000 }).item()
+const final = () => reply().text("All done.").stop().item()
+
+// The cache breakpoint belongs on the newest messages, so it moves with every request.
+const text = (messages: Body["messages"]) =>
+  JSON.stringify(messages, (key, value) => (key === "cache_control" ? undefined : value))
+
+const expectReused = (body: Body, chat: Body) => {
+  // The same text, not just an equivalent object: a reordered key also misses the cache.
+  expect(text(body.messages.slice(0, chat.messages.length))).toBe(text(chat.messages))
+  expect(JSON.stringify(body.tools)).toBe(JSON.stringify(chat.tools))
+  expect(body.tool_choice).toEqual(chat.tool_choice)
+  expect(chat.tools!.length).toBeGreaterThan(0)
+  const added = body.messages.slice(chat.messages.length)
+  expect(added.map((message) => message.role)).toEqual(["assistant", "tool", "user"])
+  expect(JSON.stringify(added.at(-1))).toContain("Do not continue the task or call tools.")
+}
+const expectSeparate = (body: Body) => {
+  expect(body.tools ?? []).toEqual([])
+  expect(JSON.stringify(body.messages)).toContain("Provide a detailed prompt for continuing our conversation")
+}
+
+it.live(
+  "the summary request is the chat's last request with the reply and the summary prompt appended",
+  () =>
+    run([step(80_000), summary(), final()], (bodies) => {
+      expect(bodies).toHaveLength(3)
+      expectReused(bodies[1]!, bodies[0]!)
+    }),
+  { timeout: 30_000 },
+)
+
+it.live(
+  "a tool call instead of a summary is not run, and a separate request writes the summary",
+  () =>
+    run(
+      [step(80_000), reply().text("Let me check.").tool("glob", { pattern: "never-run-*.md" }).item(), summary(), final()],
+      (bodies) => {
+        expect(bodies).toHaveLength(4)
+        expectReused(bodies[1]!, bodies[0]!)
+        expectSeparate(bodies[2]!)
+        expect(JSON.stringify(bodies[3])).not.toContain("never-run-")
+      },
+    ),
+  { timeout: 30_000 },
+)
+
+it.live(
+  "an empty reply falls back to a separate request",
+  () =>
+    run([step(80_000), reply().stop().item(), summary(), final()], (bodies) => {
+      expect(bodies).toHaveLength(4)
+      expectSeparate(bodies[2]!)
+    }),
+  { timeout: 30_000 },
+)
+
+it.live(
+  "a chat the provider did not read from its cache is summarized with the smaller separate request",
+  () =>
+    run([step(40_000), summary(), final()], (bodies) => {
+      expect(bodies).toHaveLength(3)
+      expectSeparate(bodies[1]!)
+    }),
+  { timeout: 30_000 },
+)
