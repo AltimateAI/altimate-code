@@ -161,9 +161,9 @@ const cutOff = raw({
     { choices: [{ index: 0, delta: {}, finish_reason: "length" }] },
   ],
 })
-const dropped = raw({
-  chunks: [{ choices: [{ index: 0, delta: { role: "assistant", content: "## Goal\nCarry on wi" } }] }],
-})
+const partial = [{ choices: [{ index: 0, delta: { role: "assistant", content: "## Goal\nCarry on wi" } }] }]
+const unfinished = raw({ chunks: partial })
+const dropped = raw({ chunks: partial, reset: true })
 const repeated = () => {
   const out = reply()
   for (let i = 0; i < 3; i++) out.tool("glob", { pattern: "never-run-*.md" })
@@ -222,7 +222,8 @@ it.live(
 for (const [name, unusable] of [
   ["an empty reply", () => reply().stop().item()],
   ["a summary cut off at the output limit", () => cutOff],
-  ["a summary whose connection ended early", () => dropped],
+  ["a summary without a finish reason", () => unfinished],
+  ["a summary whose connection was reset", () => dropped],
   ["a reply blocked by the content filter", () => reply().text("## Goal").contentFilter().item()],
   ["a rejected request", () => httpError(400, { error: { message: "unsupported request" } })],
   ["an overloaded provider", () => httpError(503, { error: { message: "overloaded" } })],
@@ -295,11 +296,20 @@ it.live(
           permission: [{ permission: "*", pattern: "*", action: "allow" }],
         })
         yield* llm.push(step(80_000), reply().text("## Goal\nCarry on wi").hang().item(), summary())
+        const errors: unknown[] = []
+        const partialText = Promise.withResolvers<void>()
+        const onEvent = (event: { payload: any }) => {
+          const { type, properties } = event.payload ?? {}
+          if (type === LegacySession.Event.Error.type) errors.push(properties)
+          if (type === MessageV2.Event.PartDelta.type && properties.delta.includes("Carry on wi")) partialText.resolve()
+        }
+        GlobalBus.on("event", onEvent)
+        yield* Effect.addFinalizer(() => Effect.sync(() => GlobalBus.off("event", onEvent)))
         const instance = (yield* InstanceRef)!
         const running = yield* prompt
           .prompt({ sessionID: session.id, parts: [{ type: "text", text: "Tidy the SQL files." }] })
           .pipe(Effect.forkChild)
-        yield* llm.wait(2)
+        yield* Effect.promise(() => partialText.promise)
         // The wait resumes outside the instance that owns the running prompt.
         yield* Effect.promise(() => Instance.restore(instance, () => SessionPrompt.cancel(session.id)))
         yield* Fiber.await(running)
@@ -308,6 +318,9 @@ it.live(
         const messages = yield* sessions.messages({ sessionID: session.id })
         const cancelled = messages.find((m) => m.info.role === "assistant" && m.info.summary === true)!
         expect(cancelled.info).toMatchObject({ error: { name: "MessageAbortedError" } })
+        expect(cancelled.info).not.toHaveProperty("finish", "stop")
+        expect(cancelled.parts.filter((part) => part.type === "text")).toEqual([])
+        expect(errors).toHaveLength(1)
       }),
       { git: true, config: providerCfg },
     ),

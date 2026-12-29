@@ -1927,9 +1927,11 @@ When constructing the summary, try to stick to this template:
       processor.message.finish === "stop" &&
       summaryHasText() &&
       !summaryParts().some((part) => part.type === "tool")
+    // Already reported by the first attempt; a second one would report it again.
+    const cancelled = input.abort.aborted && processor.message.error !== undefined
     if (reused !== undefined && !keepReused) {
-      // After a cancellation this only records it: the separate request is aborted before it is sent.
-      log.warn("summary from the chat's request was unusable, sending a separate request", {
+      log.warn("summary from the chat's request was unusable", {
+        cancelled,
         sessionID: input.sessionID,
         result: reused,
         finish: processor.message.finish,
@@ -1937,14 +1939,15 @@ When constructing the summary, try to stick to this template:
       })
       // Reopen the stored message first: a finished summary without parts would hide the chat it replaced.
       processor.message.finish = undefined
-      processor.message.error = undefined
+      if (!cancelled) processor.message.error = undefined
       await Session.updateMessage(processor.message)
       for (const part of summaryParts()) {
         await Session.removePart({ sessionID: input.sessionID, messageID: msg.id, partID: part.id })
       }
-      processor = SessionProcessor.create(processorInput)
+      if (!cancelled) processor = SessionProcessor.create(processorInput)
     }
-    let result = reused !== undefined && keepReused ? reused : await processor.process(summarizerInput)
+    let result =
+      reused !== undefined && (keepReused || cancelled) ? reused : await processor.process(summarizerInput)
     // altimate_change end
     if (result === "continue" && !summaryHasText()) {
       log.warn("compaction summary empty, retrying once", { sessionID: input.sessionID })
