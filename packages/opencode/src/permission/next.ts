@@ -1,4 +1,5 @@
 import { Bus } from "@/bus"
+import { Config } from "@/config/config" // altimate_change — whether a rejection ends the turn
 import { BusEvent } from "@/bus/bus-event"
 import { ConfigPermissionV1 } from "@opencode-ai/core/v1/config/permission"
 import { SessionID, MessageID } from "@/session/schema"
@@ -176,6 +177,22 @@ export namespace PermissionNext {
     },
   )
 
+  // altimate_change start — a stopped turn settles every approval it was waiting on
+  /**
+   * Rejects every approval `sessionID` is waiting on. Stopping a turn calls it: a rejection no longer
+   * clears the session's other requests while the turn goes on, so the stop must. Not a user denial.
+   */
+  export async function cancelSession(sessionID: SessionID) {
+    const s = await state()
+    for (const [id, pending] of s.pending) {
+      if (pending.info.sessionID !== sessionID) continue
+      s.pending.delete(id)
+      Bus.publish(Event.Replied, { sessionID, requestID: pending.info.id, reply: "reject" })
+      pending.reject(new RejectedError())
+    }
+  }
+  // altimate_change end
+
   export const reply = fn(
     z.object({
       requestID: PermissionID.zod,
@@ -183,6 +200,11 @@ export namespace PermissionNext {
       message: z.string().optional(),
     }),
     async (input) => {
+      // altimate_change start — read before touching the request: a failed read leaves it answerable,
+      // and nothing awaits between a rejection and its handler
+      const turnStops =
+        input.reply === "reject" && (await Config.get()).experimental?.continue_loop_on_deny === false
+      // altimate_change end
       const s = await state()
       const existing = s.pending.get(input.requestID)
       if (!existing) return
@@ -205,6 +227,11 @@ export namespace PermissionNext {
           source: "user",
         })
         existing.reject(input.message ? new CorrectedError(input.message) : new RejectedError())
+        // altimate_change start — a rejection that lets the turn go on leaves the session's other requests waiting
+        // The turn continues after a rejection unless `continue_loop_on_deny` is false (see the session
+        // processor), so the other requests are still the person's to answer; only a turn that stops clears them.
+        if (!turnStops) return
+        // altimate_change end
         // Reject all other pending permissions for this session
         const sessionID = existing.info.sessionID
         for (const [id, pending] of s.pending) {

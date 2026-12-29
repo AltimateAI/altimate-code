@@ -528,6 +528,8 @@ export const BashTool = Tool.define("bash", async () => {
           always: Array.from(always),
           // altimate_change start — upstream_fix: evaluate raw and normalized commands as equivalent spellings
           metadata: {
+            // What the model says the command is for, so the prompt can show it.
+            description: params.description,
             lookOnly,
             permissionAliases: Object.fromEntries(
               Array.from(permissionAliases, ([key, values]) => [key, [...values].map((value) => [value])]),

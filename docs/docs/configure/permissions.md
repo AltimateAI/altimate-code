@@ -249,7 +249,11 @@ When prompted, you have three choices:
 |--------|--------|
 | **Allow once** | Approves this single action |
 | **Allow always** | Approves this pattern for the rest of the session |
-| **Reject** | Blocks the action (optionally with feedback for the agent) |
+| **Reject** | Blocks the action (optionally with feedback for the agent). The agent carries on without it and answers with what it has |
+
+To stop the agent instead, press **Esc** or **Ctrl+C** at the prompt in the TUI, or **Stop** in the VS Code extension. When a subagent is asking, **Esc** opens the feedback box instead: reject the action, then interrupt the session as usual.
+
+To end the turn when you reject an action, set `"continue_loop_on_deny": false` under `"experimental"` in your config.
 
 "Allow always" approvals persist for your current session only. They reset when you restart Altimate Code.
 
@@ -260,6 +264,10 @@ By default, the `builder`, `plan` and `general` agents and your own agents run a
 These commands still prompt when they are chained (`ls && cat file`), redirected (`ls > files.txt`), use wildcards or variables, or look outside your project. They also prompt if your shell would run a different program with that name instead of the one that comes with your system, for example one in `.altimate-code/tools` or in a virtual environment on your `PATH`. They run with only basic environment variables, such as `PATH` and `HOME`.
 
 To be asked about these commands too, set `"bash": "ask"` in your config.
+
+### `.env` files in searches
+
+Reading a `.env` file asks first, except `.env.example`. A search that is not about `.env` files skips them instead of asking, and tells the agent that it did. A search that names one, such as a search in `.env.local`, still asks.
 
 ## Tips
 

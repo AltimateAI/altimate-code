@@ -23,7 +23,7 @@ description: |
 
 # dbt schema-verify
 
-The first time you name `altimate-dbt` to the user, say what it is: a command-line tool for dbt tasks, installed with altimate-code.
+The first time you name `altimate-dbt` to the user, say what it is: a command-line tool for dbt tasks, installed with altimate-code. It is always installed, so do not run a command to look for it.
 
 ## When to invoke this skill — every time
 
@@ -113,7 +113,7 @@ Then run `altimate-dbt build --model <name>` again, then re-run
 
 ## Fallback when altimate-dbt is unavailable
 
-If `which altimate-dbt` returns nothing, do the same diff by hand:
+If running `altimate-dbt` fails because the command is not found, do the same diff by hand:
 
 ```bash
 # 1. Read expected columns from any YAML spec under models/

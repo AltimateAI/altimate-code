@@ -6,7 +6,13 @@ import { Instance } from "../project/instance"
 import { Ripgrep } from "../file/ripgrep"
 import { assertExternalDirectoryLegacy } from "./external-directory"
 // altimate_change start — apply read rules before exposing listing paths
-import { readableSearchResults, searchReadApproval } from "@/altimate/search-read-permissions"
+import {
+  namesEnvFiles,
+  readableSearchResults,
+  searchReadApproval,
+  skippedEnvNote,
+  skipsEnvFile,
+} from "@/altimate/search-read-permissions"
 // altimate_change end
 
 export const IGNORE_PATTERNS = [
@@ -62,12 +68,17 @@ export const ListTool = Tool.define("list", {
     // altimate_change start — denied paths do not consume the result cap
     const readPatterns = new Set<string>()
     let truncated = false
+    let skipped = 0
     // altimate_change end
     for await (const file of Ripgrep.files({ cwd: searchPath, glob: ignoreGlobs, signal: ctx.abort })) {
       // altimate_change start — share grep/glob read filtering and scoped approvals
       const full = path.resolve(searchPath, file)
       const readable = readableSearchResults([full], Instance.worktree, ctx.permissions)
       if (!readable.allowed.has(full)) continue
+      if (!namesEnvFiles(params.path) && skipsEnvFile(readable.patterns)) {
+        skipped++
+        continue
+      }
       if (files.length >= LIMIT) {
         truncated = true
         break
@@ -129,7 +140,9 @@ export const ListTool = Tool.define("list", {
       return output
     }
 
-    const output = `${searchPath}/\n` + renderDir(".", 0)
+    // altimate_change start — say when `.env` files were left out
+    const output = `${searchPath}/\n` + renderDir(".", 0) + (skipped ? `\n${skippedEnvNote(skipped)}\n` : "")
+    // altimate_change end
 
     return {
       title: path.relative(Instance.worktree, searchPath),

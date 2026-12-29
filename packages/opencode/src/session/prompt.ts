@@ -697,6 +697,9 @@ export namespace SessionPrompt {
     // never queue its callback on the signal that was just aborted.
     match.closing = true
     match.abort.abort(reason)
+    // altimate_change start — after the abort, so a rejected approval cannot start the next step
+    await PermissionNext.cancelSession(sessionID)
+    // altimate_change end
     if (!match.loopOwned) {
       // shell() also uses start(), but it has no loop disposer when no prompt
       // callbacks are queued. That owner must restore idle directly.
