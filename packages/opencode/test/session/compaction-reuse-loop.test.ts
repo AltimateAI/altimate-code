@@ -3,7 +3,7 @@
  * chat from its prompt cache. Anything that request cannot do falls back to the separate, tool-less summary request.
  */
 import { expect, spyOn } from "bun:test"
-import { Effect, Fiber, Layer } from "effect"
+import { Deferred, Effect, Fiber, Layer } from "effect"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Session } from "@/session/session"
 import { Session as LegacySession } from "../../src/session"
@@ -297,11 +297,12 @@ it.live(
         })
         yield* llm.push(step(80_000), reply().text("## Goal\nCarry on wi").hang().item(), summary())
         const errors: unknown[] = []
-        const partialText = Promise.withResolvers<void>()
+        const partialText = yield* Deferred.make<void>()
         const onEvent = (event: { payload: any }) => {
           const { type, properties } = event.payload ?? {}
           if (type === LegacySession.Event.Error.type) errors.push(properties)
-          if (type === MessageV2.Event.PartDelta.type && properties.delta.includes("Carry on wi")) partialText.resolve()
+          if (type === MessageV2.Event.PartDelta.type && properties.delta.includes("Carry on wi"))
+            Deferred.doneUnsafe(partialText, Effect.void)
         }
         GlobalBus.on("event", onEvent)
         yield* Effect.addFinalizer(() => Effect.sync(() => GlobalBus.off("event", onEvent)))
@@ -309,7 +310,7 @@ it.live(
         const running = yield* prompt
           .prompt({ sessionID: session.id, parts: [{ type: "text", text: "Tidy the SQL files." }] })
           .pipe(Effect.forkChild)
-        yield* Effect.promise(() => partialText.promise)
+        yield* Deferred.await(partialText)
         // The wait resumes outside the instance that owns the running prompt.
         yield* Effect.promise(() => Instance.restore(instance, () => SessionPrompt.cancel(session.id)))
         yield* Fiber.await(running)
