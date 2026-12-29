@@ -304,7 +304,7 @@ export namespace Skill {
   // altimate_change start — `fmt` removed. This module carried a second,
   // near-identical `<available_skills>` renderer that no production code called
   // (`session/system.ts` calls `Skill.fmt` from `./index.ts`; `tool/skill.ts`
-  // builds its own listing inline from the same shared helpers),
+  // lists names only),
   // and it was the copy WITHOUT the wrapper-tag escaping that synced, remote
   // skill text requires. Only `test/skill/fmt.test.ts` referenced it, so the
   // suite was covering the dead copy while the live renderer went untested.

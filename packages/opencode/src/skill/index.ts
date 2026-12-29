@@ -571,10 +571,9 @@ export const defaultLayer = Layer.suspend(() => layer.pipe(
 // altimate_change end
 
 // altimate_change start — see the call sites inside `fmt`.
-// Exported because `tool/skill.ts` builds the SAME `<available_skills>` listing
-// for the Skill tool's own description, which is sent to the model on EVERY
-// turn — a wider exposure than either prompt-side site. It must escape through
-// this one function so the two listings cannot drift apart again. (review)
+// Exported because `tool/skill.ts` names the skills in the Skill tool's own
+// description, which is also sent on every turn, and leaves out any name that
+// this function's helpers would change. (review)
 //
 // `system-reminder` and `auto_loaded_skill` are in the list even though this
 // function does not emit them: the harness uses both as trust boundaries

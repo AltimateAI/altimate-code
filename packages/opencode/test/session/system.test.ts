@@ -113,7 +113,8 @@ describe("session.system", () => {
           const candidates: string[][] = []
           const selector = spyOn(SkillSelector, "selectSkillsWithLLM").mockImplementation(async (list) => {
             candidates.push(list.map((skill) => skill.name))
-            return list.slice(0, 15)
+            // The selector may answer from its cache, so only its choice counts, not its text.
+            return list.slice(0, 15).map((skill) => ({ ...skill, description: "Cached description." }))
           })
           try {
             process.env.ALTIMATE_LEARN = disabledBy === "env" ? "false" : ""
@@ -122,6 +123,7 @@ describe("session.system", () => {
             expect(candidates[0]).toContain("ordinary-rules")
             expect(candidates[0]?.some((name) => name.startsWith("published-lesson-"))).toBe(false)
             expect(output).toContain("<name>ordinary-rules</name>")
+            expect(output).not.toContain("Cached description.")
           } finally {
             selector.mockRestore()
             if (previous === undefined) delete process.env.ALTIMATE_LEARN

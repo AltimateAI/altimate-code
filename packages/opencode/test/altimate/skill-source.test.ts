@@ -2,7 +2,6 @@ import { describe, expect, test } from "bun:test"
 import path from "path"
 import { skillSource, SKILL_PRECEDENCE_RULE } from "../../src/altimate/skill-source"
 import { Skill } from "../../src/skill"
-import { renderAvailableSkills } from "../../src/tool/skill"
 
 const home = path.join(path.sep, "home", "dev")
 const project = path.join(home, "code", "shop")
@@ -110,12 +109,6 @@ describe("listing labels", () => {
     expect(out).toContain('<skill source="built-in">\n    <name>b-builtin</name>')
     const order = ["a-other", "b-builtin", "c-personal", "d-project", "y-workspace", "z-workspace"].map((n) => out.indexOf(`<name>${n}</name>`))
     expect(order).toEqual([...order].sort((x, y) => x - y))
-  })
-
-  test("the skill tool's listing labels each skill the same way", () => {
-    const out = renderAvailableSkills([info("w", "workspace"), info("p", "project")]).join("\n")
-    expect(out).toContain('<skill source="workspace">\n    <name>w</name>')
-    expect(out).toContain('<skill source="project">\n    <name>p</name>')
   })
 
   test("an unlabelled skill renders as before", () => {
