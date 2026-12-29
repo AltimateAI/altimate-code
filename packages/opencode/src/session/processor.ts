@@ -382,7 +382,12 @@ export namespace SessionProcessor {
       },
       // altimate_change end
       // altimate_change start - opt-in text buffering for committed-answer echoes
-      async process({ deferText, ...streamInput }: LLM.StreamInput & { deferText?: MessageV2.TextPart[] }) {
+      // `onError` takes over a failure the caller recovers from: no retry, no session error, no error on the message
+      async process({
+        deferText,
+        onError,
+        ...streamInput
+      }: LLM.StreamInput & { deferText?: MessageV2.TextPart[]; onError?: (error: unknown) => void }) {
         // altimate_change end
         log.info("process")
         needsCompaction = false
@@ -1334,7 +1339,9 @@ export namespace SessionProcessor {
               })
               const error = MessageV2.fromError(e, { providerID: input.model.providerID })
               // altimate_change start — committed echoes and summaries retain recoverable causes without a fatal event
-              if (
+              if (onError && !input.abort.aborted) {
+                onError(error)
+              } else if (
                 (deferText || (input.recoverCommittedAnswer && input.assistantMessage.summary)) &&
                 !input.abort.aborted &&
                 input.assistantMessage.finish !== "content-filter" &&

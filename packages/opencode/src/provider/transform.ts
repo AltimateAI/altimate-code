@@ -273,7 +273,9 @@ export namespace ProviderTransform {
 
   function applyCaching(msgs: ModelMessage[], model: Provider.Model): ModelMessage[] {
     const system = msgs.filter((msg) => msg.role === "system").slice(0, 2)
-    const final = msgs.filter((msg) => msg.role !== "system").slice(-2)
+    // altimate_change start — a breakpoint on messages that are sent once pays for a cache write nobody reads
+    const final = msgs.filter((msg) => msg.role !== "system" && !msg.providerOptions?.altimate?.sentOnce).slice(-2)
+    // altimate_change end
 
     const providerOptions = {
       anthropic: {

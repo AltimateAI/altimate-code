@@ -1,10 +1,13 @@
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, spyOn, test } from "bun:test"
 import { jsonSchema, tool } from "ai"
 import { ClaudeAgent } from "../../src/altimate/provider/claude-agent"
+import { begin } from "../../src/altimate/session/run-budget-effort"
+import type { Agent } from "../../src/agent/agent"
 import type { Provider } from "../../src/provider/provider"
 import { CompactionReuse } from "../../src/session/compaction-reuse"
 import type { LLM } from "../../src/session/llm"
 import type { MessageV2 } from "../../src/session/message-v2"
+import { Session } from "../../src/session"
 import { MessageID, PartID, SessionID } from "../../src/session/schema"
 
 const sessionID = SessionID.make("ses_reuse")
@@ -62,11 +65,15 @@ const chat = {
   messages: [{ role: "user", content: "Tidy the files." }],
 } as unknown as LLM.StreamInput
 
+const agent = { name: "compaction", mode: "primary", permission: [], options: {} } as unknown as Agent.Info
+
 const build = (input: Partial<Parameters<typeof CompactionReuse.summaryRequest>[0]> = {}) =>
   CompactionReuse.summaryRequest({
     request: CompactionReuse.capture(chat, [user()]),
     history: [user(), assistant()],
     model,
+    agent,
+    messageID: MessageID.make("msg_summary"),
     instruction: "Summarize.",
     safetyFraction: 0.8,
     abort: new AbortController().signal,
@@ -104,6 +111,33 @@ describe("CompactionReuse.summaryRequest", () => {
   test("is not used for another model", async () => {
     expect(await build({ model: { ...model, id: "other" } as Provider.Model })).toBeUndefined()
     expect(await build({ model: { ...model, providerID: "other" } as Provider.Model })).toBeUndefined()
+  })
+
+  test("is not used when the compaction agent has its own request settings", async () => {
+    for (const own of [
+      { model: { providerID: "provider", modelID: "small" } },
+      { temperature: 0 },
+      { topP: 0.5 },
+      { options: { reasoningEffort: "low" } },
+    ])
+      expect(await build({ agent: { ...agent, ...own } as Agent.Info })).toBeUndefined()
+  })
+
+  test("is not used once the cache may have expired", async () => {
+    const request = CompactionReuse.capture(chat, [user()])
+    expect(await build({ request: { ...request, sentAt: Date.now() - 4 * 60_000 } })).toBeDefined()
+    expect(await build({ request: { ...request, sentAt: Date.now() - 5 * 60_000 } })).toBeUndefined()
+  })
+
+  test("is not used while the run this task belongs to is finishing without tools", async () => {
+    const get = spyOn(Session, "get").mockImplementation((async () => ({ parentID: "ses_parent" })) as any)
+    const end = begin("ses_parent", true)
+    try {
+      expect(await build()).toBeUndefined()
+    } finally {
+      end()
+      get.mockRestore()
+    }
   })
 
   test("is not used for a Claude Agent model, which would run it as a chat turn", async () => {

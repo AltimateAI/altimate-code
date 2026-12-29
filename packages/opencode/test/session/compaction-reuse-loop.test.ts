@@ -11,7 +11,7 @@ import { SessionSummary } from "../../src/session/summary"
 import { Database } from "@opencode-ai/core/database/database"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
 import { testEffect } from "../lib/effect"
-import { TestLLMServer, reply, type Item } from "../lib/llm-server"
+import { TestLLMServer, httpError, raw, reply, type Item } from "../lib/llm-server"
 import { provideTmpdirServerLegacy } from "./legacy-instance"
 import { LSP } from "@/lsp/lsp"
 import { MCP } from "../../src/mcp"
@@ -141,6 +141,17 @@ const run = (replies: Item[], check: (bodies: Body[], summary: any) => void) =>
     { git: true, config: providerCfg },
   )
 
+const cutOff = raw({
+  chunks: [
+    { choices: [{ index: 0, delta: { role: "assistant", content: "## Goal\nCarry on wi" } }] },
+    { choices: [{ index: 0, delta: {}, finish_reason: "length" }] },
+  ],
+})
+const repeated = () => {
+  const out = reply()
+  for (let i = 0; i < 3; i++) out.tool("glob", { pattern: "never-run-*.md" })
+  return out.item()
+}
 const summary = () => reply().text(SUMMARY).stop().usage({ input: 84_000, output: 200, cached: 82_000 }).item()
 const final = () => reply().text("All done.").stop().item()
 
@@ -155,6 +166,9 @@ const expectReused = (body: Body, chat: Body) => {
   expect(body.tool_choice).toEqual(chat.tool_choice)
   expect(chat.tools!.length).toBeGreaterThan(0)
   const added = body.messages.slice(chat.messages.length)
+  // Sent once, so writing it to the cache would only cost more.
+  expect(JSON.stringify(added)).not.toContain("cache_control")
+  expect(JSON.stringify(body.messages.slice(0, chat.messages.length))).toContain("cache_control")
   expect(added.map((message) => message.role)).toEqual(["assistant", "tool", "user"])
   expect(JSON.stringify(added.at(-1))).toContain("Do not continue the task or call tools.")
 }
@@ -188,15 +202,23 @@ it.live(
   { timeout: 30_000 },
 )
 
-it.live(
-  "an empty reply falls back to a separate request",
-  () =>
-    run([step(80_000), reply().stop().item(), summary(), final()], (bodies) => {
-      expect(bodies).toHaveLength(4)
-      expectSeparate(bodies[2]!)
-    }),
-  { timeout: 30_000 },
-)
+for (const [name, unusable] of [
+  ["an empty reply", () => reply().stop().item()],
+  ["a summary cut off at the output limit", () => cutOff],
+  ["a rejected request", () => httpError(400, { error: { message: "unsupported request" } })],
+  ["an overloaded provider", () => httpError(503, { error: { message: "overloaded" } })],
+  ["the same tool call three times", repeated],
+] as const)
+  it.live(
+    `${name} falls back to a separate request`,
+    () =>
+      run([step(80_000), unusable(), summary(), final()], (bodies) => {
+        expect(bodies).toHaveLength(4)
+        expectReused(bodies[1]!, bodies[0]!)
+        expectSeparate(bodies[2]!)
+      }),
+    { timeout: 30_000 },
+  )
 
 it.live(
   "a chat the provider did not read from its cache is summarized with the smaller separate request",

@@ -87,7 +87,7 @@ export namespace LLM {
   export type StreamOutput = StreamTextResult<ToolSet, never>
 
   // altimate_change start — task subagents inherit a live ancestor's run effort without retaining state
-  async function sessionRunBudget(sessionID: string) {
+  export async function sessionRunBudget(sessionID: string) {
     if (!hasActiveRuns()) return undefined
     const visited = new Set<string>()
     let current: string | undefined = sessionID

@@ -1,12 +1,12 @@
 // altimate_change start — summarize a chat with the request the provider already has cached
 import type { ModelMessage, Tool } from "ai"
 import { ClaudeAgent } from "@/altimate/provider/claude-agent"
-import { toolsDisabled } from "@/altimate/session/run-budget-effort"
+import type { Agent } from "@/agent/agent"
 import type { Provider } from "@/provider/provider"
 import { ProviderTransform } from "@/provider/transform"
 import { Retrieval } from "@/tool/retrieval"
 import { Token } from "@/util/token"
-import type { LLM } from "./llm"
+import { LLM } from "./llm"
 import { MessageV2 } from "./message-v2"
 import type { MessageID } from "./schema"
 
@@ -15,6 +15,7 @@ export type ChatRequest = {
   input: LLM.StreamInput
   /** The stored messages the request was built from. */
   included: ReadonlySet<MessageID>
+  sentAt: number
 }
 
 // A full reread is only cheaper than a separate summary request when most of it is billed at the cached rate.
@@ -22,9 +23,15 @@ const MIN_CACHED_SHARE = 0.75
 // Room kept for the summary, including any thinking. OpenCode v2 reserves the same.
 const SUMMARY_TOKENS = 16_000
 const FRAMING_TOKENS = 512
+// Prompt caches commonly expire five minutes after their last use; the tools the chat ran since then may take longer.
+const CACHE_LIFETIME_MS = 4.5 * 60_000
 
 export function capture(input: LLM.StreamInput, history: MessageV2.WithParts[]): ChatRequest {
-  return { input: { ...input, tools: { ...input.tools } }, included: new Set(history.map((message) => message.info.id)) }
+  return {
+    input: { ...input, tools: { ...input.tools } },
+    included: new Set(history.map((message) => message.info.id)),
+    sentAt: Date.now(),
+  }
 }
 
 /**
@@ -40,28 +47,38 @@ export async function summaryRequest(input: {
   request: ChatRequest | undefined
   history: MessageV2.WithParts[]
   model: Provider.Model
+  /** The compaction agent. The chat's agent sends this request, so one with its own request settings rules it out. */
+  agent: Agent.Info
+  /** The summary being written. */
+  messageID: MessageID
   instruction: string
   safetyFraction: number
   abort: AbortSignal
 }): Promise<LLM.StreamInput | undefined> {
-  const { request, model } = input
-  if (!request) return undefined
+  const { request, model, agent } = input
+  if (!request || Date.now() - request.sentAt > CACHE_LIFETIME_MS) return undefined
+  if (agent.model || agent.temperature !== undefined || agent.topP !== undefined) return undefined
+  if (Object.keys(agent.options).length > 0) return undefined
   const chat = request.input
   if (chat.model.id !== model.id || chat.model.providerID !== model.providerID) return undefined
-  if (ClaudeAgent.matches(model) || Retrieval.enabled() || toolsDisabled(chat.sessionID)) return undefined
+  if (ClaudeAgent.matches(model) || Retrieval.enabled()) return undefined
+  if ((await LLM.sessionRunBudget(chat.sessionID))?.toolsDisabled) return undefined
 
   const added = input.history.filter((message) => !request.included.has(message.info.id))
   const reply = added[0]?.info
-  // Anything else in between means the request in hand is not the one the provider saw last.
+  // Otherwise the request in hand is not the one the provider saw last.
   if (reply?.role !== "assistant" || reply.id !== chat.messageID || reply.error) return undefined
   const { cache, input: uncached, output, reasoning } = reply.tokens
   const sent = uncached + cache.read + cache.write
   if (sent === 0 || cache.read / sent < MIN_CACHED_SHARE) return undefined
 
-  const appended: ModelMessage[] = [
+  const appended = [
     ...(await MessageV2.toModelMessages(added, model, { stripMedia: true })),
-    { role: "user", content: [{ type: "text", text: input.instruction }] },
-  ]
+    { role: "user" as const, content: [{ type: "text" as const, text: input.instruction }] },
+  ].map((message): ModelMessage => ({
+    ...message,
+    providerOptions: { ...message.providerOptions, altimate: { sentOnce: true } },
+  }))
   const window = model.limit.input ?? model.limit.context
   const estimated = Math.ceil((Token.estimate(JSON.stringify(appended)) + FRAMING_TOKENS) / input.safetyFraction)
   const room = Math.min(SUMMARY_TOKENS, ProviderTransform.maxOutputTokens(model))
@@ -70,7 +87,7 @@ export async function summaryRequest(input: {
   const tools = Object.fromEntries(
     Object.entries(chat.tools).map(([name, tool]): [string, Tool] => [name, { ...tool, execute: undefined } as Tool]),
   )
-  return { ...chat, messageID: undefined, abort: input.abort, tools, messages: [...chat.messages, ...appended] }
+  return { ...chat, messageID: input.messageID, abort: input.abort, tools, messages: [...chat.messages, ...appended] }
 }
 
 export * as CompactionReuse from "./compaction-reuse"

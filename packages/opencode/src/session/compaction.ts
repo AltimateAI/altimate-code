@@ -1901,34 +1901,42 @@ When constructing the summary, try to stick to this template:
         (part) => part.type === "text" && part.text.trim().length > 0,
       )
     // altimate_change start — ask for the summary at the end of the chat's own request when the provider has it cached
-    const reusedRequest =
-      input.overflow || agent.model
-        ? undefined
-        : await CompactionReuse.summaryRequest({
-            request: input.chatRequest,
-            history: input.messages.filter((message) => message.info.id !== input.parentID),
-            model,
-            instruction: [agent.prompt, REUSED_REQUEST_ADDITION, promptText].filter(Boolean).join("\n\n"),
-            safetyFraction: contextSafetyFraction(cfg),
-            abort: input.abort,
-          })
-    const reused = reusedRequest ? await processor.process(reusedRequest) : undefined
+    const reusedRequest = input.overflow
+      ? undefined
+      : await CompactionReuse.summaryRequest({
+          request: input.chatRequest,
+          history: input.messages.filter((message) => message.info.id !== input.parentID),
+          model,
+          agent,
+          messageID: msg.id,
+          instruction: [agent.prompt, REUSED_REQUEST_ADDITION, promptText].filter(Boolean).join("\n\n"),
+          safetyFraction: contextSafetyFraction(cfg),
+          abort: input.abort,
+        })
+    let reusedError: unknown
+    const reused =
+      reusedRequest && (await processor.process({ ...reusedRequest, onError: (error) => void (reusedError = error) }))
     const summaryParts = () => MessageV2.get({ sessionID: input.sessionID, messageID: msg.id }).parts
     const keepReused =
-      reused !== undefined &&
-      (input.abort.aborted ||
-        reused === "stop" ||
-        (reused === "continue" && summaryHasText() && !summaryParts().some((part) => part.type === "tool")))
+      input.abort.aborted ||
+      (reused === "continue" &&
+        !reusedError &&
+        // Not cut off at the output limit, filtered, or left waiting for a tool.
+        !["length", "content-filter", "tool-calls"].includes(processor.message.finish ?? "") &&
+        summaryHasText() &&
+        !summaryParts().some((part) => part.type === "tool"))
     if (reused !== undefined && !keepReused) {
-      // A tool call, no text or a window overflow: clear the attempt and send the separate request.
       log.warn("summary from the chat's request was unusable, sending a separate request", {
         sessionID: input.sessionID,
         result: reused,
+        finish: processor.message.finish,
+        error: reusedError,
       })
       for (const part of summaryParts()) {
         await Session.removePart({ sessionID: input.sessionID, messageID: msg.id, partID: part.id })
       }
       processor.message.finish = undefined
+      processor.message.error = undefined
     }
     let result = reused !== undefined && keepReused ? reused : await processor.process(summarizerInput)
     // altimate_change end
