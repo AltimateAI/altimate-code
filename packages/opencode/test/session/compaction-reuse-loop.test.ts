@@ -16,7 +16,7 @@ import { SessionPrompt } from "../../src/session/prompt"
 import { SessionSummary } from "../../src/session/summary"
 import { Database } from "@opencode-ai/core/database/database"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
-import { testEffect } from "../lib/effect"
+import { awaitWithTimeout, testEffect } from "../lib/effect"
 import { TestLLMServer, httpError, raw, reply, type Item } from "../lib/llm-server"
 import { provideTmpdirServerLegacy } from "./legacy-instance"
 import { LSP } from "@/lsp/lsp"
@@ -310,7 +310,7 @@ it.live(
         const running = yield* prompt
           .prompt({ sessionID: session.id, parts: [{ type: "text", text: "Tidy the SQL files." }] })
           .pipe(Effect.forkChild)
-        yield* Deferred.await(partialText)
+        yield* awaitWithTimeout(Deferred.await(partialText), "the partial summary never arrived", "20 seconds")
         // The wait resumes outside the instance that owns the running prompt.
         yield* Effect.promise(() => Instance.restore(instance, () => SessionPrompt.cancel(session.id)))
         yield* Fiber.await(running)
