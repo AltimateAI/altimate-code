@@ -1734,7 +1734,8 @@ export namespace SessionCompaction {
         created: Date.now(),
       },
     })) as MessageV2.Assistant
-    const processor = SessionProcessor.create({
+    // altimate_change start — a rejected summary attempt is followed by one with a clean processor
+    const processorInput: Parameters<typeof SessionProcessor.create>[0] = {
       assistantMessage: msg,
       sessionID: input.sessionID,
       model,
@@ -1746,7 +1747,9 @@ export namespace SessionCompaction {
       recoverCommittedAnswer: input.recoverCommittedAnswer,
       // altimate_change end
       workspaceId: input.workspaceId, // altimate_change — the turn's workspace
-    })
+    }
+    let processor = SessionProcessor.create(processorInput)
+    // altimate_change end
     // Allow plugins to inject context or replace compaction prompt
     const compacting = await Plugin.trigger(
       "experimental.session.compacting",
@@ -1918,25 +1921,28 @@ When constructing the summary, try to stick to this template:
       reusedRequest && (await processor.process({ ...reusedRequest, onError: (error) => void (reusedError = error) }))
     const summaryParts = () => MessageV2.get({ sessionID: input.sessionID, messageID: msg.id }).parts
     const keepReused =
-      input.abort.aborted ||
-      (reused === "continue" &&
-        !reusedError &&
-        // Not cut off at the output limit, filtered, or left waiting for a tool.
-        !["length", "content-filter", "tool-calls"].includes(processor.message.finish ?? "") &&
-        summaryHasText() &&
-        !summaryParts().some((part) => part.type === "tool"))
+      reused === "continue" &&
+      !reusedError &&
+      // Anything else is cut off, filtered, interrupted, or waiting for a tool; a dropped connection reads "other".
+      processor.message.finish === "stop" &&
+      summaryHasText() &&
+      !summaryParts().some((part) => part.type === "tool")
     if (reused !== undefined && !keepReused) {
+      // After a cancellation this only records it: the separate request is aborted before it is sent.
       log.warn("summary from the chat's request was unusable, sending a separate request", {
         sessionID: input.sessionID,
         result: reused,
         finish: processor.message.finish,
         error: reusedError,
       })
+      // Reopen the stored message first: a finished summary without parts would hide the chat it replaced.
+      processor.message.finish = undefined
+      processor.message.error = undefined
+      await Session.updateMessage(processor.message)
       for (const part of summaryParts()) {
         await Session.removePart({ sessionID: input.sessionID, messageID: msg.id, partID: part.id })
       }
-      processor.message.finish = undefined
-      processor.message.error = undefined
+      processor = SessionProcessor.create(processorInput)
     }
     let result = reused !== undefined && keepReused ? reused : await processor.process(summarizerInput)
     // altimate_change end

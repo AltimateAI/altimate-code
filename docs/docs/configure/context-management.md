@@ -23,7 +23,7 @@ When enabled (the default), altimate monitors token usage after each model respo
 
 During compaction:
 
-- The full conversation is summarized. When the provider has just read most of it from its prompt cache, the summary is requested at the end of the chat's own last request, so the conversation is billed at the cached rate. Otherwise a dedicated compaction agent summarizes it in a separate request. Setting a `model`, `temperature`, `top_p` or `options` on the `compaction` agent always uses the separate request
+- The full conversation is summarized. When the provider has just read most of it from its prompt cache, the summary is requested at the end of the chat's own last request, so most of that prompt is billed at the cached-input rate. Otherwise a dedicated compaction agent summarizes it in a separate request. Setting a `model`, `temperature`, `top_p` or `options` on the `compaction` agent always uses the separate request
 - The summary captures goals, progress, discoveries, relevant files, and next steps
 - The original messages are retained in session history but the model continues from the summary
 - After compaction, the agent automatically continues working if there are clear next steps

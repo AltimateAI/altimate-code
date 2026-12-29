@@ -164,6 +164,14 @@ describe("CompactionReuse.summaryRequest", () => {
     expect(await build({ model: { ...model, limit: { context: 105_000, output: 8_000 } } as Provider.Model })).toBeDefined()
   })
 
+  test("checks a separate prompt limit without the summary's room", async () => {
+    const limited = (input: number) =>
+      build({ model: { ...model, limit: { context: 130_000, input, output: 32_000 } } as Provider.Model })
+    // About 91k of prompt.
+    expect(await limited(95_000)).toBeDefined()
+    expect(await limited(90_000)).toBeUndefined()
+  })
+
   test("needs the reply to the kept request as the next message", async () => {
     const other = MessageID.make("msg_0")
     expect(await build({ history: [user()] })).toBeUndefined()

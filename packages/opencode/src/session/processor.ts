@@ -386,8 +386,14 @@ export namespace SessionProcessor {
       async process({
         deferText,
         onError,
+        onRequest,
         ...streamInput
-      }: LLM.StreamInput & { deferText?: MessageV2.TextPart[]; onError?: (error: unknown) => void }) {
+      }: LLM.StreamInput & {
+        deferText?: MessageV2.TextPart[]
+        onError?: (error: unknown) => void
+        /** Called with each request as it is sent, including anything added here. */
+        onRequest?: (request: LLM.StreamInput) => void
+      }) {
         // altimate_change end
         log.info("process")
         needsCompaction = false
@@ -526,6 +532,7 @@ export namespace SessionProcessor {
             }))
             // upstream_fix: cancellation must also end a stalled stream open or read
             const signal = AbortSignal.any([input.abort, effectiveStreamInput.abort, requestController.signal])
+            onRequest?.(effectiveStreamInput)
             const stream = abortableStream(
               async () => (await LLM.stream({ ...effectiveStreamInput, abort: signal })).fullStream,
               signal,

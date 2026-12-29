@@ -79,10 +79,12 @@ export async function summaryRequest(input: {
     ...message,
     providerOptions: { ...message.providerOptions, altimate: { sentOnce: true } },
   }))
-  const window = model.limit.input ?? model.limit.context
   const estimated = Math.ceil((Token.estimate(JSON.stringify(appended)) + FRAMING_TOKENS) / input.safetyFraction)
+  const prompt = sent + output + reasoning + estimated
   const room = Math.min(SUMMARY_TOKENS, ProviderTransform.maxOutputTokens(model))
-  if (window > 0 && sent + output + reasoning + estimated + room > window) return undefined
+  // Some models cap the prompt separately; the summary only has to fit the whole window.
+  if (model.limit.input && prompt > model.limit.input) return undefined
+  if (model.limit.context && prompt + room > model.limit.context) return undefined
 
   const tools = Object.fromEntries(
     Object.entries(chat.tools).map(([name, tool]): [string, Tool] => [name, { ...tool, execute: undefined } as Tool]),

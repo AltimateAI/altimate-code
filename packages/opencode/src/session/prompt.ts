@@ -2251,7 +2251,7 @@ export namespace SessionPrompt {
       // altimate_change start — only a request actually sent to the model counts toward the cap
       modelSteps++
       // altimate_change end
-      const stepInput: LLM.StreamInput & { deferText?: MessageV2.TextPart[] } = {
+      const result = await processor.process({
         user: lastUser,
         // altimate_change start — correlate request-boundary snapshots with this assistant message
         messageID: processor.message.id,
@@ -2303,13 +2303,14 @@ export namespace SessionPrompt {
         toolChoice:
           echoCommittedAnswer || textFinalStep ? "none" : format.type === "json_schema" ? "required" : undefined,
         // altimate_change end
-      }
-      // altimate_change start — keep an ordinary request for compaction; one sent without tools or with a forced
-      // answer format has a different prefix
-      const ordinaryStep = !echoCommittedAnswer && !isLastStep && format.type !== "json_schema"
-      chatRequest = ordinaryStep ? CompactionReuse.capture(stepInput, msgs) : undefined
-      // altimate_change end
-      const result = await processor.process(stepInput)
+        // altimate_change start — keep an ordinary request for compaction; one sent without tools or with a forced
+        // answer format has a different prefix
+        onRequest: (request) => {
+          const ordinary = !echoCommittedAnswer && !isLastStep && format.type !== "json_schema"
+          chatRequest = ordinary ? CompactionReuse.capture(request, msgs) : undefined
+        },
+        // altimate_change end
+      })
 
       // altimate_change start - finalize buffered echoes before publishing any text to clients
       const stepParts = MessageV2.parts(processor.message.id)

@@ -65,7 +65,7 @@ function tokens(input?: Usage) {
     completion_tokens: input.output,
     total_tokens: input.input + input.output,
     // altimate_change — report prompt cache reads
-    ...(input.cached ? { prompt_tokens_details: { cached_tokens: input.cached } } : {}),
+    ...(input.cached !== undefined ? { prompt_tokens_details: { cached_tokens: input.cached } } : {}),
   }
 }
 
@@ -158,7 +158,7 @@ function responseCompleted(input: { seq: number; usage?: Usage }) {
       service_tier: null,
       usage: {
         input_tokens: input.usage?.input ?? 0,
-        input_tokens_details: { cached_tokens: null },
+        input_tokens_details: { cached_tokens: input.usage?.cached ?? null }, // altimate_change
         output_tokens: input.usage?.output ?? 0,
         output_tokens_details: { reasoning_tokens: null },
       },
@@ -324,7 +324,13 @@ function flow(item: Sse) {
       if (typeof raw.prompt_tokens === "number" && typeof raw.completion_tokens === "number") {
         out.push({
           type: "usage",
-          usage: { input: raw.prompt_tokens, output: raw.completion_tokens },
+          // altimate_change start — keep the reported cache reads
+          usage: {
+            input: raw.prompt_tokens,
+            output: raw.completion_tokens,
+            cached: (raw.prompt_tokens_details as { cached_tokens?: number } | undefined)?.cached_tokens,
+          },
+          // altimate_change end
         })
       }
     }

@@ -2,11 +2,15 @@
  * A summary is written by the chat's own last request with the summary prompt appended, so the provider reads the
  * chat from its prompt cache. Anything that request cannot do falls back to the separate, tool-less summary request.
  */
-import { expect } from "bun:test"
-import { Effect, Layer } from "effect"
+import { expect, spyOn } from "bun:test"
+import { Effect, Fiber, Layer } from "effect"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Session } from "@/session/session"
 import { Session as LegacySession } from "../../src/session"
+import { InstanceRef } from "@/effect/instance-ref"
+import { Instance } from "../../src/project/instance"
+import { MessageV2 } from "../../src/session/message-v2"
+import { NudgeArbiter } from "../../src/session/nudge"
 import { GlobalBus } from "../../src/bus/global"
 import { SessionPrompt } from "../../src/session/prompt"
 import { SessionSummary } from "../../src/session/summary"
@@ -157,6 +161,9 @@ const cutOff = raw({
     { choices: [{ index: 0, delta: {}, finish_reason: "length" }] },
   ],
 })
+const dropped = raw({
+  chunks: [{ choices: [{ index: 0, delta: { role: "assistant", content: "## Goal\nCarry on wi" } }] }],
+})
 const repeated = () => {
   const out = reply()
   for (let i = 0; i < 3; i++) out.tool("glob", { pattern: "never-run-*.md" })
@@ -215,6 +222,7 @@ it.live(
 for (const [name, unusable] of [
   ["an empty reply", () => reply().stop().item()],
   ["a summary cut off at the output limit", () => cutOff],
+  ["a summary whose connection ended early", () => dropped],
   ["a reply blocked by the content filter", () => reply().text("## Goal").contentFilter().item()],
   ["a rejected request", () => httpError(400, { error: { message: "unsupported request" } })],
   ["an overloaded provider", () => httpError(503, { error: { message: "overloaded" } })],
@@ -230,6 +238,81 @@ for (const [name, unusable] of [
       }),
     { timeout: 30_000 },
   )
+
+it.live(
+  "a directive added while sending the chat's request is part of the reused request",
+  () => {
+    const runMode = process.env.ALTIMATE_RUN_MODE
+    process.env.ALTIMATE_RUN_MODE = "1"
+    const take = spyOn(NudgeArbiter, "take").mockImplementationOnce(() => ({
+      source: "starvation_breaker",
+      kind: "starvation",
+      text: "Write the files now.",
+    }))
+    return run([step(80_000), summary(), final()], (bodies) => {
+      expect(JSON.stringify(bodies[0])).toContain("Write the files now.")
+      expectReused(bodies[1]!, bodies[0]!)
+    }).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          take.mockRestore()
+          if (runMode === undefined) delete process.env.ALTIMATE_RUN_MODE
+          else process.env.ALTIMATE_RUN_MODE = runMode
+        }),
+      ),
+    )
+  },
+  { timeout: 30_000 },
+)
+
+it.live(
+  "a rejected summary is reopened in storage before its parts are removed",
+  () => {
+    const removePart = LegacySession.removePart
+    const finishes: unknown[] = []
+    const spy = spyOn(LegacySession, "removePart").mockImplementation((async (input: any) => {
+      const { info } = MessageV2.get({ sessionID: input.sessionID, messageID: input.messageID })
+      finishes.push(info.role === "assistant" && info.finish)
+      return removePart(input)
+    }) as any)
+    return run([step(80_000), cutOff, summary(), final()], () => {
+      expect(finishes.length).toBeGreaterThan(0)
+      expect(finishes.every((finish) => finish === undefined)).toBe(true)
+    }).pipe(Effect.ensuring(Effect.sync(() => spy.mockRestore())))
+  },
+  { timeout: 30_000 },
+)
+
+it.live(
+  "cancelling the summary neither keeps the partial text nor sends another request",
+  () =>
+    provideTmpdirServerLegacy(
+      Effect.fnUntraced(function* ({ llm }) {
+        const prompt = yield* SessionPrompt.Service
+        const sessions = yield* Session.Service
+        const session = yield* sessions.create({
+          title: "cancelled summary",
+          permission: [{ permission: "*", pattern: "*", action: "allow" }],
+        })
+        yield* llm.push(step(80_000), reply().text("## Goal\nCarry on wi").hang().item(), summary())
+        const instance = (yield* InstanceRef)!
+        const running = yield* prompt
+          .prompt({ sessionID: session.id, parts: [{ type: "text", text: "Tidy the SQL files." }] })
+          .pipe(Effect.forkChild)
+        yield* llm.wait(2)
+        // The wait resumes outside the instance that owns the running prompt.
+        yield* Effect.promise(() => Instance.restore(instance, () => SessionPrompt.cancel(session.id)))
+        yield* Fiber.await(running)
+
+        expect(yield* llm.hits).toHaveLength(2)
+        const messages = yield* sessions.messages({ sessionID: session.id })
+        const cancelled = messages.find((m) => m.info.role === "assistant" && m.info.summary === true)!
+        expect(cancelled.info).toMatchObject({ error: { name: "MessageAbortedError" } })
+      }),
+      { git: true, config: providerCfg },
+    ),
+  { timeout: 30_000 },
+)
 
 it.live(
   "a chat the provider did not read from its cache is summarized with the smaller separate request",
