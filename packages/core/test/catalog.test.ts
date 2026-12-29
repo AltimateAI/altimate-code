@@ -475,6 +475,45 @@ describe("CatalogV2", () => {
     }),
   )
 
+  it.effect("fails every read of a model whose definition fails", () =>
+    Effect.gen(function* () {
+      const catalog = yield* Catalog.Service
+      const providerID = ProviderV2.ID.make("test")
+      const modelID = ModelV2.ID.make("model")
+      yield* (yield* catalog.transform())((editor) => {
+        editor.model.define(providerID, modelID, (model) => {
+          model.name = "half"
+          throw new Error("broken definition")
+        })
+        const read = () => editor.model.get(providerID, modelID)
+        expect(read).toThrow("broken definition")
+        expect(read).toThrow("broken definition")
+        editor.model.remove(providerID, modelID)
+      })
+    }),
+  )
+
+  it.effect("reads what is left when a definition replaces or removes its own model", () =>
+    Effect.gen(function* () {
+      const catalog = yield* Catalog.Service
+      const providerID = ProviderV2.ID.make("test")
+      const replaced = ModelV2.ID.make("replaced")
+      const removed = ModelV2.ID.make("removed")
+      yield* (yield* catalog.transform())((editor) => {
+        editor.model.define(providerID, removed, () => editor.model.remove(providerID, removed))
+        editor.model.define(providerID, replaced, () => {
+          editor.model.remove(providerID, replaced)
+          editor.model.update(providerID, replaced, (model) => {
+            model.name = "second"
+          })
+        })
+        const models = editor.provider.get(providerID)!.models
+        expect(models.get(replaced)?.name).toBe("second")
+        expect([...models.values()].map((model) => model.name)).toEqual(["second"])
+      })
+    }),
+  )
+
   it.effect("reads a defined model after a transform froze its provider's models", () =>
     Effect.gen(function* () {
       const catalog = yield* Catalog.Service

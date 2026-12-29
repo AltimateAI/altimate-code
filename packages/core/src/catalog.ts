@@ -111,8 +111,14 @@ class Models extends Map<ModelV2.ID, ModelV2.Info> {
     // Stored before it is filled, as `update` does, so `fill` can read it. Not `this.set`: on a frozen map immer
     // replaces it with one that throws, and a read must still work.
     super.set(id, model)
-    deferred.fill(model)
-    return model
+    try {
+      deferred.fill(model)
+    } catch (error) {
+      // The next read fails too, rather than return a half-filled model.
+      this.defer(id, deferred.model, deferred.fill)
+      throw error
+    }
+    return super.get(id)
   }
 
   override set(id: ModelV2.ID, model: ModelV2.Info) {
@@ -132,11 +138,14 @@ class Models extends Map<ModelV2.ID, ModelV2.Info> {
 
   // Like Map's own, these see a model that is added while they run.
   override *entries(): MapIterator<[ModelV2.ID, ModelV2.Info]> {
-    for (const id of this.keys()) yield [id, this.get(id)!]
+    for (const id of this.keys()) {
+      const model = this.get(id)
+      if (model) yield [id, model]
+    }
   }
 
   override *values(): MapIterator<ModelV2.Info> {
-    for (const id of this.keys()) yield this.get(id)!
+    for (const [, model] of this.entries()) yield model
   }
 
   override [Symbol.iterator]() {
