@@ -1,5 +1,6 @@
 import { describe, expect } from "bun:test"
 import { DateTime, Effect, Fiber, Layer, Option, Stream } from "effect"
+import { freeze } from "immer" // altimate_change
 import { Catalog } from "@opencode-ai/core/catalog"
 import { Integration } from "@opencode-ai/core/integration"
 import { Credential } from "@opencode-ai/core/credential"
@@ -347,6 +348,113 @@ describe("CatalogV2", () => {
       expect(Option.getOrUndefined(yield* catalog.model.default())?.id).toMatch("new")
     }),
   )
+
+  // altimate_change start — build a catalogue model when it is first read
+  it.effect("builds a defined model once, when it is first read", () =>
+    Effect.gen(function* () {
+      const catalog = yield* Catalog.Service
+      const providerID = ProviderV2.ID.make("test")
+      const built: string[] = []
+      yield* (yield* catalog.transform())((editor) => {
+        for (const id of ["a", "b"]) {
+          editor.model.define(providerID, ModelV2.ID.make(id), (model) => {
+            built.push(id)
+            model.name = id.toUpperCase()
+          })
+        }
+      })
+
+      expect((yield* catalog.provider.all()).map((provider) => provider.id)).toEqual([providerID])
+      expect(built).toEqual([])
+      expect((yield* catalog.model.get(providerID, ModelV2.ID.make("b"))).name).toBe("B")
+      expect((yield* catalog.model.get(providerID, ModelV2.ID.make("b"))).name).toBe("B")
+      expect(built).toEqual(["b"])
+      expect((yield* catalog.model.all()).map((model) => model.name).toSorted()).toEqual(["A", "B"])
+      expect(built).toEqual(["b", "a"])
+    }),
+  )
+
+  it.effect("a defined model behaves like an updated one for every way of reading or editing it", () =>
+    Effect.gen(function* () {
+      const catalog = yield* Catalog.Service
+      const ids = ["first", "edited", "removed", "last"].map((id) => ModelV2.ID.make(id))
+      const read = (method: "define" | "update") =>
+        Effect.gen(function* () {
+          const providerID = ProviderV2.ID.make(method)
+          const seen: unknown[] = []
+          yield* (yield* catalog.transform())((editor) => {
+            seen.length = 0 // replayed whenever another transform is registered
+            for (const id of ids) {
+              editor.model[method](providerID, id, (model) => {
+                model.name = `name ${id}`
+                model.request.body.baseURL = `https://${id}.example.com`
+              })
+            }
+            editor.model.update(providerID, ids[1], (model) => {
+              model.name += " (edited)"
+            })
+            editor.model[method](providerID, ids[1], (model) => {
+              model.name += " (twice)"
+            })
+            editor.model.remove(providerID, ids[2])
+            const models = editor.provider.get(providerID)!.models
+            seen.push(models.size, [...models.keys()], models.has(ids[2]), models.get(ids[2]))
+            models.forEach((model, id) => seen.push([id, model.name, model.api.url]))
+            for (const [id, model] of models) seen.push([id, model.name])
+            seen.push([...models.values()].map((model) => model.id))
+          })
+          return { seen, all: (yield* catalog.model.all()).filter((model) => model.providerID === providerID) }
+        })
+
+      const defined = yield* read("define")
+      const updated = yield* read("update")
+      expect(defined.seen).toEqual(updated.seen)
+      expect(defined.all.map((model) => ({ ...model, providerID: "" }))).toEqual(
+        updated.all.map((model) => ({ ...model, providerID: "" })),
+      )
+      expect(defined.seen).toContainEqual(["edited", "name edited (edited) (twice)", "https://edited.example.com"])
+    }),
+  )
+
+  it.effect("reads a defined model after a transform froze its provider's models", () =>
+    Effect.gen(function* () {
+      const catalog = yield* Catalog.Service
+      const modelID = ModelV2.ID.make("model")
+      const names: (string | undefined)[] = []
+      yield* (yield* catalog.transform())((editor) => {
+        names.length = 0
+        for (const deep of [false, true]) {
+          const providerID = ProviderV2.ID.make(deep ? "deep" : "shallow")
+          editor.model.define(providerID, modelID, (model) => {
+            model.name = providerID
+          })
+          names.push(freeze(editor.provider.get(providerID)!.models, deep).get(modelID)?.name)
+        }
+      })
+      expect(names).toEqual(["shallow", "deep"])
+      expect((yield* catalog.model.all()).map((model) => model.name).toSorted()).toEqual(["deep", "shallow"])
+    }),
+  )
+
+  it.effect("rebuilds a defined model from its newest definition", () =>
+    Effect.gen(function* () {
+      const catalog = yield* Catalog.Service
+      const providerID = ProviderV2.ID.make("test")
+      const modelID = ModelV2.ID.make("model")
+      const transform = yield* catalog.transform()
+      const define = (name: string) =>
+        transform((editor) =>
+          editor.model.define(providerID, modelID, (model) => {
+            model.name = name
+          }),
+        )
+      yield* define("old")
+      expect((yield* catalog.model.get(providerID, modelID)).name).toBe("old")
+      yield* define("new")
+      expect((yield* catalog.model.get(providerID, modelID)).name).toBe("new")
+    }),
+  )
+  // altimate_change end
 
   it.effect("uses a transform-provided default model until that transform is replaced", () =>
     Effect.gen(function* () {

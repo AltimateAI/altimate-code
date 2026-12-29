@@ -52,6 +52,10 @@ export type Editor = {
   model: {
     get: (providerID: ProviderV2.ID, modelID: ModelV2.ID) => ModelV2.Info | undefined
     update: (providerID: ProviderV2.ID, modelID: ModelV2.ID, fn: (model: Draft<ModelV2.Info>) => void) => void
+    // altimate_change start — build a catalogue model when it is first read
+    /** Like `update`, but a model that is not in the catalog yet is built when something first reads it. */
+    define: (providerID: ProviderV2.ID, modelID: ModelV2.ID, fn: (model: Draft<ModelV2.Info>) => void) => void
+    // altimate_change end
     remove: (providerID: ProviderV2.ID, modelID: ModelV2.ID) => void
     default: {
       get: () => DefaultModel | undefined
@@ -82,6 +86,75 @@ export interface Interface {
 export class Service extends Context.Service<Service, Interface>()("@opencode/v2/Catalog") {}
 
 enableMapSet()
+
+// altimate_change start — build a catalogue model when it is first read
+/**
+ * Models by ID, in the order they were added. A deferred model is listed at once (`has`, `size`, `keys`) and built by
+ * the first read of its value. The bundled catalogue has thousands of models and a session reads only a few.
+ */
+class Models extends Map<ModelV2.ID, ModelV2.Info> {
+  // Not a field: Map's constructor may call `set` before a subclass field exists.
+  declare private pending?: Map<ModelV2.ID, () => ModelV2.Info>
+
+  defer(id: ModelV2.ID, build: () => ModelV2.Info) {
+    // The placeholder keeps the model's position; every read of a value replaces it first.
+    super.set(id, undefined as unknown as ModelV2.Info)
+    this.pending ??= new Map()
+    this.pending.set(id, build)
+  }
+
+  private build(id: ModelV2.ID) {
+    const build = this.pending?.get(id)
+    if (!build) return
+    // Not `this.set`: on a frozen map immer replaces it with one that throws, and a read must still work.
+    super.set(id, build())
+    this.pending?.delete(id)
+  }
+
+  private buildAll() {
+    for (const id of [...(this.pending?.keys() ?? [])]) this.build(id)
+  }
+
+  override get(id: ModelV2.ID) {
+    this.build(id)
+    return super.get(id)
+  }
+
+  override set(id: ModelV2.ID, model: ModelV2.Info) {
+    this.pending?.delete(id)
+    return super.set(id, model)
+  }
+
+  override delete(id: ModelV2.ID) {
+    this.pending?.delete(id)
+    return super.delete(id)
+  }
+
+  override clear() {
+    this.pending?.clear()
+    super.clear()
+  }
+
+  override values() {
+    this.buildAll()
+    return super.values()
+  }
+
+  override entries() {
+    this.buildAll()
+    return super.entries()
+  }
+
+  override [Symbol.iterator]() {
+    return this.entries()
+  }
+
+  override forEach(fn: (model: ModelV2.Info, id: ModelV2.ID, map: Map<ModelV2.ID, ModelV2.Info>) => void, self?: unknown) {
+    this.buildAll()
+    super.forEach(fn, self)
+  }
+}
+// altimate_change end
 
 export const layer = Layer.effect(
   Service,
@@ -144,7 +217,7 @@ export const layer = Layer.effect(
               if (!current) {
                 current = castDraft({
                   provider: ProviderV2.Info.empty(providerID),
-                  models: new Map<ModelV2.ID, ModelV2.Info>(),
+                  models: new Models(), // altimate_change — built on first read
                 })
                 draft.providers.set(providerID, current)
               }
@@ -162,7 +235,7 @@ export const layer = Layer.effect(
               if (!record) {
                 record = castDraft({
                   provider: ProviderV2.Info.empty(providerID),
-                  models: new Map<ModelV2.ID, ModelV2.Info>(),
+                  models: new Models(), // altimate_change — built on first read
                 })
                 draft.providers.set(providerID, record)
               }
@@ -173,6 +246,21 @@ export const layer = Layer.effect(
               model.providerID = providerID
               normalizeApi(model)
             },
+            // altimate_change start — build a catalogue model when it is first read
+            define: (providerID, modelID, fn) => {
+              if (!draft.providers.has(providerID)) result.provider.update(providerID, () => {})
+              const models = draft.providers.get(providerID)?.models
+              if (!(models instanceof Models) || models.has(modelID)) return result.model.update(providerID, modelID, fn)
+              models.defer(modelID, () => {
+                const model = castDraft(ModelV2.Info.empty(providerID, modelID))
+                fn(model)
+                model.id = modelID
+                model.providerID = providerID
+                normalizeApi(model)
+                return model as ModelV2.Info
+              })
+            },
+            // altimate_change end
             remove: (providerID, modelID) => {
               draft.providers.get(providerID)?.models.delete(modelID)
             },
