@@ -5,6 +5,8 @@ import { NamedError } from "@opencode-ai/core/util/error"
 import { Permission } from "../../src/permission"
 import { SystemPrompt } from "../../src/session/system"
 import { SKILL_PRECEDENCE_RULE } from "../../src/altimate/skill-source"
+import { SkillTool } from "../../src/tool/skill"
+import { toolInfo } from "../altimate/tool-fixture"
 import { testEffect } from "../lib/effect"
 import { withLegacyInstanceRunner } from "./legacy-instance"
 import fs from "node:fs/promises"
@@ -65,6 +67,22 @@ const build: Agent.Info = {
 const it = withLegacyInstanceRunner(testEffect(SystemPrompt.layer))
 
 describe("session.system", () => {
+  it.instance(
+    "a skill denied to the agent is in neither the system prompt nor the skill tool",
+    () =>
+      Effect.gen(function* () {
+        const prompt = yield* SystemPrompt.Service
+        const agent: Agent.Info = { ...build, permission: Permission.fromConfig({ "*": "allow", skill: { "zeta-skill": "deny" } }) }
+        const tool = yield* Effect.promise(() => toolInfo(SkillTool))
+        const { description } = yield* tool.init({ agent })
+        for (const text of [description, (yield* prompt.skills(agent)) ?? ""]) {
+          expect(text).toContain("alpha-skill")
+          expect(text).not.toContain("zeta-skill")
+        }
+      }),
+    { init: writeSkillFixtures },
+  )
+
   it.instance(
     "skills output is sorted by name and stable across calls",
     () =>

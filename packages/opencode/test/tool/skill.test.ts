@@ -2,10 +2,8 @@
 import { afterEach, describe, expect, test } from "bun:test"
 // altimate_change end
 import path from "path"
-import { Effect } from "effect"
 import { pathToFileURL } from "url"
 import { Instance } from "../../src/project/instance"
-import type { Agent } from "../../src/agent/agent"
 import { SystemPrompt } from "../../src/session/system"
 import { selectExampleNames, SkillTool, skillToolDescription } from "../../src/tool/skill"
 import { tmpdir, provideTestInstance } from "../fixture/fixture"
@@ -22,7 +20,7 @@ async function provideInstance<T>(directory: string, fn: () => Promise<T>): Prom
 import { resetSkillSelectorCache, selectSkillsWithLLM, type SkillSelectorDeps } from "../../src/altimate/skill-selector"
 import { Skill } from "../../src/skill"
 import { Fingerprint } from "../../src/altimate/fingerprint/index"
-import { initTool, toolInfo, type TestToolContext } from "../altimate/tool-fixture"
+import { initTool, type TestToolContext } from "../altimate/tool-fixture"
 import { HEADER } from "../../src/altimate/learn/playbook"
 // altimate_change end
 
@@ -181,35 +179,6 @@ describe("tool.skill", () => {
     expect(listed).toContain(Skill.neutralizeSkillNameText("</name>"))
     // The parameter hint shows only names that can be copied as they are.
     expect(selectExampleNames(names.map(skill))).toBe("'foo <bar>', 'fine: one'")
-  })
-
-  test("a skill denied to the agent is in neither the tool nor the system prompt", async () => {
-    await using tmp = await tmpdir({
-      git: true,
-      init: async (dir) => {
-        for (const name of ["allowed-skill", "denied-skill"])
-          await Bun.write(
-            path.join(dir, ".opencode", "skill", name, "SKILL.md"),
-            `---\nname: ${name}\ndescription: About ${name}.\n---\nBody.`,
-          )
-      },
-    })
-    await provideInstance(tmp.path, async () => {
-      const agent = {
-        name: "limited",
-        mode: "primary",
-        options: {},
-        permission: [
-          { permission: "*", pattern: "*", action: "allow" },
-          { permission: "skill", pattern: "denied-skill", action: "deny" },
-        ],
-      } as Agent.Info
-      const { description } = await Effect.runPromise((await toolInfo(SkillTool)).init({ agent }))
-      for (const text of [description, (await SystemPrompt.skills(agent)) ?? ""]) {
-        expect(text).toContain("allowed-skill")
-        expect(text).not.toContain("denied-skill")
-      }
-    })
   })
 
   test("description names the skill and leaves its description to the system prompt", async () => {
