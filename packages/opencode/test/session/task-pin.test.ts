@@ -141,6 +141,86 @@ describe("taskPinText — compaction-gated assembly", () => {
     expect(pin!).not.toContain(TASK_RUN)
   })
 
+  const interactive = { runMode: false, capTokens: 4_096, cardCapTokens: 500 }
+
+  test("the interactive pin is byte-identical after the user's next messages, and says they take precedence", () => {
+    const { history, summary, cont } = historyWithRedirect()
+    const before = SessionPrompt.taskPinText({ history, visible: [summary, cont], ...interactive })
+    const next = [assistantMsg(), userMsg("Now also document the new file in the README."), assistantMsg()]
+    const after = SessionPrompt.taskPinText({
+      history: [...history, ...next],
+      visible: [summary, cont, ...next],
+      ...interactive,
+    })
+    expect(before).toContain(TASK_REDIRECT)
+    expect(before).toContain("since then takes precedence over this task")
+    expect(after).toBe(before!)
+  })
+
+  test("the next compaction moves the interactive pin to the newer request", () => {
+    const { history } = historyWithRedirect()
+    const newer = userMsg("Now also document the new file in the README.")
+    const marker = userMsg("", { compaction: true })
+    const summary = assistantMsg({ summary: true })
+    const pin = SessionPrompt.taskPinText({
+      history: [...history, newer, assistantMsg(), marker, summary],
+      visible: [summary],
+      ...interactive,
+    })
+    expect(pin).toContain("document the new file")
+    expect(pin).not.toContain(TASK_REDIRECT)
+  })
+
+  test("a request the compaction replayed as a new message is not pinned as well", () => {
+    const { history, redirect, summary } = historyWithRedirect()
+    const replay = userMsg(TASK_REDIRECT)
+    ;(replay.parts[0] as MessageV2.TextPart).metadata = { [SessionCompaction.REPLAY_OF]: redirect.info.id }
+    expect(
+      SessionPrompt.taskPinText({ history: [...history, replay], visible: [summary, replay], ...interactive }),
+    ).toBeUndefined()
+  })
+
+  test("a user message that repeats the pinned request leaves the pin in place", () => {
+    const { history, summary } = historyWithRedirect()
+    const again = userMsg(TASK_REDIRECT)
+    const before = SessionPrompt.taskPinText({ history, visible: [summary], ...interactive })
+    expect(before).toBeDefined()
+    expect(SessionPrompt.taskPinText({ history: [...history, again], visible: [summary, again], ...interactive })).toBe(
+      before!,
+    )
+  })
+
+  test("order comes from position, not from message IDs a caller may provide", () => {
+    const old = userMsg("Old request: migrate the staging schema.")
+    const custom = userMsg("Newer request: rename the output file.")
+    ;(custom.info as { id: string }).id = "msg_zzz_custom"
+    const marker = userMsg("", { compaction: true })
+    const summary = assistantMsg({ summary: true })
+    ;(summary.info as { parentID?: string }).parentID = marker.info.id
+    const after = userMsg("After the compaction: update the README.")
+    ;(after.info as { id: string }).id = "msg_000_custom"
+    const pin = SessionPrompt.taskPinText({
+      history: [old, custom, marker, summary, after],
+      visible: [summary, after],
+      ...interactive,
+    })
+    expect(pin).toContain("rename the output file")
+  })
+
+  test("a message sent while the summary was being written does not move the pin", () => {
+    const task = userMsg(TASK_REDIRECT)
+    const marker = userMsg("", { compaction: true })
+    const during = userMsg("Also check the staging table.")
+    const summary = assistantMsg({ summary: true })
+    ;(summary.info as { parentID?: string }).parentID = marker.info.id
+    const pin = SessionPrompt.taskPinText({
+      history: [task, marker, during, summary],
+      visible: [summary, during],
+      ...interactive,
+    })
+    expect(pin).toContain(TASK_REDIRECT)
+  })
+
   test("run mode pins the ORIGINAL first task through the same compaction", () => {
     const { history, summary, cont } = historyWithRedirect()
     const pin = SessionPrompt.taskPinText({
@@ -152,6 +232,7 @@ describe("taskPinText — compaction-gated assembly", () => {
     })
     expect(pin).toBeDefined()
     expect(pin!).toContain(TASK_RUN)
+    expect(pin!).not.toContain("takes precedence over this task")
   })
 
   test("skipped while the pin source is still visible verbatim in context", () => {

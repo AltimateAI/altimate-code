@@ -1425,13 +1425,20 @@ export namespace SessionCompaction {
     close: "</system-reminder>",
   } as const
 
-  export function renderTaskPin(body: string): string {
-    return [TASK_PIN_FRAME.open, TASK_PIN_FRAME.description, "", body, TASK_PIN_FRAME.close].join("\n")
+  /** Metadata key on a replayed request's text: the ID of the message it repeats. */
+  export const REPLAY_OF = "replayOf"
+
+  // An interactive pin outlives the user's next messages (see `lastCompactionID` in prompt.ts), so it says they win.
+  const TASK_PIN_INTERACTIVE = "Anything the user has asked for since then takes precedence over this task."
+
+  export function renderTaskPin(body: string, runMode: boolean): string {
+    const description = runMode ? TASK_PIN_FRAME.description : `${TASK_PIN_FRAME.description} ${TASK_PIN_INTERACTIVE}`
+    return [TASK_PIN_FRAME.open, description, "", body, TASK_PIN_FRAME.close].join("\n")
   }
 
   /** Tokens available for the verbatim body after the fixed reminder frame. */
-  export function taskPinBodyBudget(capTokens: number): number {
-    return Math.max(0, capTokens - Token.estimate(renderTaskPin("")))
+  export function taskPinBodyBudget(capTokens: number, runMode: boolean): number {
+    return Math.max(0, capTokens - Token.estimate(renderTaskPin("", runMode)))
   }
 
   export function pinEnabled(cfg: ConfigInfo) {
@@ -1808,7 +1815,8 @@ When constructing the summary, try to stick to this template:
     const taskPinBudget = pinBudget({ cfg, model: sessionModel, sessionID: input.sessionID })
     if (
       pinEnabled(cfg) &&
-      taskPinBodyBudget(taskPinBudget) > 0 &&
+      // The interactive frame is the longer one, so a budget that fits it fits either.
+      taskPinBodyBudget(taskPinBudget, false) > 0 &&
       hasPinnableTask(input.unfilteredMessages ?? input.messages)
     )
       promptText += "\n\n" + PIN_SUMMARY_ADDITION
@@ -1976,11 +1984,22 @@ When constructing the summary, try to stick to this template:
               : part
           await Session.updatePart({
             ...replayPart,
+            // altimate_change start — lets the task pin see that this request is still in view
+            ...(replayPart.type === "text"
+              ? {
+                  metadata: {
+                    ...("metadata" in replayPart ? replayPart.metadata : {}),
+                    [REPLAY_OF]: original.id,
+                  },
+                }
+              : {}),
+            // altimate_change end
             // altimate_change start — replay is the same request for lesson retrieval.
             ...(input.learnDelivery && replayPart.type === "text"
               ? {
                   metadata: {
                     ...("metadata" in replayPart ? replayPart.metadata : {}),
+                    [REPLAY_OF]: original.id,
                     learnOriginalMessage:
                       ("metadata" in replayPart ? replayPart.metadata?.learnOriginalMessage : undefined) ?? original.id,
                   },
