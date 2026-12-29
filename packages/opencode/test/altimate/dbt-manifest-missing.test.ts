@@ -51,7 +51,15 @@ test("dbt_manifest reports a manifest it cannot read, not an empty project", asy
 
 // altimate_change start — not a manifest, and a manifest written between the two reads
 test("dbt_manifest reports a JSON file that is not a manifest, not an empty project", async () => {
-  for (const content of ["[]", JSON.stringify({ name: "pkg", version: "1.0.0" }), JSON.stringify({ nodes: [] })]) {
+  const cases = [
+    "[]",
+    JSON.stringify({ name: "pkg", version: "1.0.0" }),
+    JSON.stringify({ nodes: [] }),
+    // Something the parser can count, still not a manifest.
+    JSON.stringify({ sources: { "source.p.orders": { name: "orders", resource_type: "source" } } }),
+    JSON.stringify({ nodes: [{ resource_type: "model", name: "orders" }] }),
+  ]
+  for (const content of cases) {
     await using tmp = await tmpdir()
     await Bun.write(path.join(tmp.path, "target", "manifest.json"), content)
     const result = await run(tmp.path, "target/manifest.json")

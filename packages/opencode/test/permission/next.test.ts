@@ -1613,4 +1613,15 @@ it.instance(
     }),
   { git: true, config: { experimental: { continue_loop_on_deny: false } } },
 )
+it.instance(
+  "legacy cancelSession - a stopped turn settles every approval it waited on",
+  () =>
+    Effect.gen(function* () {
+      const result = yield* legacyTwoAsks(async () => {
+        await LegacyPermission.cancelSession(SessionID.make("ses_two_asks"))
+      })
+      expect(result).toEqual({ first: "rejected", second: "rejected", left: 0 })
+    }),
+  { git: true },
+)
 // altimate_change end

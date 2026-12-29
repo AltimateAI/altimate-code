@@ -18,11 +18,12 @@ export const DbtManifestTool = Tool.define("dbt_manifest", {
       const file = path.isAbsolute(args.path) ? args.path : path.resolve(Instance.directory, args.path)
       let result = await Dispatcher.call("dbt.manifest", { path: file })
 
-      // The parser reports a missing or unreadable file as an empty project; tell them apart.
+      // The parser reports a missing or unreadable file as an empty project, and counts what it can
+      // from a file that is not a manifest; check the file itself either way.
       const empty = !result.model_count && !result.source_count
-      const state = empty ? manifestState(file) : "read"
+      const state = manifestState(file)
       // dbt may have finished writing the manifest between the two reads: parse what is there now.
-      if (state === "has-nodes") result = await Dispatcher.call("dbt.manifest", { path: file })
+      if (empty && state === "has-nodes") result = await Dispatcher.call("dbt.manifest", { path: file })
       if (state === "unreadable") {
         return {
           title: "Manifest: ERROR",

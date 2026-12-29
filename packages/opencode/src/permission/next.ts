@@ -177,6 +177,22 @@ export namespace PermissionNext {
     },
   )
 
+  // altimate_change start — a stopped turn settles every approval it was waiting on
+  /**
+   * Rejects every approval `sessionID` is waiting on. Stopping a turn calls it: a rejection no longer
+   * clears the session's other requests while the turn goes on, so the stop must. Not a user denial.
+   */
+  export async function cancelSession(sessionID: SessionID) {
+    const s = await state()
+    for (const [id, pending] of s.pending) {
+      if (pending.info.sessionID !== sessionID) continue
+      s.pending.delete(id)
+      Bus.publish(Event.Replied, { sessionID, requestID: pending.info.id, reply: "reject" })
+      pending.reject(new RejectedError())
+    }
+  }
+  // altimate_change end
+
   export const reply = fn(
     z.object({
       requestID: PermissionID.zod,
@@ -184,6 +200,11 @@ export namespace PermissionNext {
       message: z.string().optional(),
     }),
     async (input) => {
+      // altimate_change start — read before touching the request: a failed read leaves it answerable,
+      // and nothing awaits between a rejection and its handler
+      const turnStops =
+        input.reply === "reject" && (await Config.get()).experimental?.continue_loop_on_deny === false
+      // altimate_change end
       const s = await state()
       const existing = s.pending.get(input.requestID)
       if (!existing) return
@@ -194,9 +215,6 @@ export namespace PermissionNext {
         reply: input.reply,
       })
       if (input.reply === "reject") {
-        // altimate_change start — read before rejecting: nothing may await between a rejection and its handler
-        const turnStops = (await Config.get()).experimental?.continue_loop_on_deny === false
-        // altimate_change end
         Telemetry.track({
           type: "permission_denied",
           timestamp: Date.now(),

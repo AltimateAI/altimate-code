@@ -3,6 +3,7 @@ import { createOpencodeClient } from "@opencode-ai/sdk/v2"
 import { Effect } from "effect"
 import { cliIt, type OpencodeCli } from "../../lib/cli-process"
 import { testProviderConfig } from "../../lib/test-provider"
+import { reply } from "../../lib/llm-server"
 
 const COMMAND = { command: "git status --short", description: "Show changed files" }
 
@@ -85,6 +86,57 @@ describe("opencode serve: rejecting an approval", () => {
       }),
     90_000,
   )
+
+  // altimate_change start — two approvals at once: Reject leaves the other, Stop clears both
+  cliIt.live(
+    "rejecting one of two waiting approvals leaves the other to answer",
+    ({ llm, opencode, home }) =>
+      Effect.gen(function* () {
+        yield* llm.push(reply().tool("bash", COMMAND).tool("bash", { command: "touch notes.txt", description: "Create a notes file" }))
+        yield* llm.text("Answered without git status.")
+        const server = yield* opencode.serve()
+        const client = createOpencodeClient({ baseUrl: server.url, directory: home, throwOnError: true })
+        yield* Effect.promise(async () => {
+          const sessionID = await start(client)
+          const both = await until(async () => {
+            const list = (await client.permission.list()).data!
+            return list.length === 2 ? list : undefined
+          })
+          await client.permission.reply({ requestID: both[0].id, reply: "reject" })
+          expect((await client.permission.list()).data!.map((p) => p.id)).toEqual([both[1].id])
+          await client.permission.reply({ requestID: both[1].id, reply: "reject" })
+          await finished(client, sessionID)
+        })
+      }),
+    90_000,
+  )
+
+  cliIt.live(
+    "Stop with two approvals waiting clears both and does not ask the model again",
+    ({ llm, opencode, home }) =>
+      Effect.gen(function* () {
+        yield* llm.push(reply().tool("bash", COMMAND).tool("bash", { command: "touch notes.txt", description: "Create a notes file" }))
+        yield* llm.text("SHOULD NOT BE REQUESTED")
+        const server = yield* opencode.serve()
+        const client = createOpencodeClient({ baseUrl: server.url, directory: home, throwOnError: true })
+        const { messages, left } = yield* Effect.promise(async () => {
+          const sessionID = await start(client)
+          const both = await until(async () => {
+            const list = (await client.permission.list()).data!
+            return list.length === 2 ? list : undefined
+          })
+          // The editor's Stop: abort, then reject the approval on screen.
+          await client.session.abort({ sessionID })
+          await client.permission.reply({ requestID: both[0].id, reply: "reject" }).catch(() => undefined)
+          const messages = await finished(client, sessionID)
+          return { messages, left: (await client.permission.list()).data! }
+        })
+        expect(left).toEqual([])
+        expect(text(messages)).not.toContain("SHOULD NOT BE REQUESTED")
+      }),
+    90_000,
+  )
+  // altimate_change end
 
   cliIt.live(
     "`continue_loop_on_deny: false` ends the turn at the rejection",

@@ -97,12 +97,12 @@ function finishLine(reason: string, usage?: Usage) {
   return chunk({ finish: reason, usage })
 }
 
-function toolStartLine(id: string, name: string) {
+function toolStartLine(id: string, name: string, index = 0) {
   return chunk({
     delta: {
       tool_calls: [
         {
-          index: 0,
+          index,
           id,
           type: "function",
           function: {
@@ -115,12 +115,12 @@ function toolStartLine(id: string, name: string) {
   })
 }
 
-function toolArgsLine(value: string) {
+function toolArgsLine(value: string, index = 0) {
   return chunk({
     delta: {
       tool_calls: [
         {
-          index: 0,
+          index,
           function: {
             arguments: value,
           },
@@ -453,6 +453,9 @@ function fail(item: HttpError) {
 export class Reply {
   #head: unknown[] = [role()]
   #tail: unknown[] = []
+  // altimate_change start — each tool call in one reply streams at its own index, so a reply can carry several
+  #tools = 0
+  // altimate_change end
   #usage: Usage | undefined
   #finish: string | undefined
   #wait: PromiseLike<unknown> | undefined
@@ -513,7 +516,8 @@ export class Reply {
   tool(name: string, input: unknown) {
     const id = this.#id()
     const args = JSON.stringify(input)
-    this.#tail = [...this.#tail, toolStartLine(id, name), toolArgsLine(args)]
+    const index = this.#tools++ // altimate_change — own index per call
+    this.#tail = [...this.#tail, toolStartLine(id, name, index), toolArgsLine(args, index)]
     return this.toolCalls()
   }
 
