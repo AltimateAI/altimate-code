@@ -17,9 +17,9 @@ Review every dbt command Claude ran and its results in one list, even after the 
 
 ## Before you start
 
-Use a configured dbt project and the intended development warehouse target. This mod calls Altimate Code's dbt tools, so it needs altimate-code 0.12.12 or later. See [installation and setup](setup.md).
+Use a configured dbt project and the intended development warehouse target. This datamod calls Altimate Code's dbt tools, so it needs altimate-code 0.12.12 or later. See [installation and setup](setup.md).
 
-## Use the mod
+## Use the datamod
 
 After Claude runs a `build`, `run`, `test`, `seed`, `snapshot`, `compile`, `retry` or `clone`, the run is recorded with its command, timings, counts and up to 50 node results, failures first. Claude also gets one line per run, for example `build: 41 ok, 2 errors: stg_orders, fct_sales`.
 
@@ -43,4 +43,4 @@ When dbt commands overlap or the target folder cannot be identified, the run is 
 
 If a run is missing, check that the command wrote `run_results.json` and that altimate-code is 0.12.12 or later.
 
-See [data and query execution](mods.md#data-and-query-execution) for warehouse costs and local data handling, or return to [Claude mods](mods.md).
+See [data and query execution](mods.md#data-and-query-execution) for warehouse costs and local data handling, or return to [Claude Datamods](mods.md).

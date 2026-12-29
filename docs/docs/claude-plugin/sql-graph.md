@@ -19,7 +19,7 @@ See a model's CTEs, joins and groupings as a graph instead of reading its SQL fr
 
 Use a configured dbt project and the intended development warehouse target. See [installation and setup](setup.md).
 
-## Use the mod
+## Use the datamod
 
 ```text
 /sql-graph [model]
@@ -45,4 +45,4 @@ Before asking Claude to restructure a long model, run `/sql-graph orders`. Follo
 
 If several dbt projects below the session folder hold the model name, the pane says so; run `/sql-graph` with the model's file path. If compilation fails, fix the model first; [automatic compile and validation](automatic-compile-and-validation.md) shows dbt's error.
 
-See [data and query execution](mods.md#data-and-query-execution) for warehouse costs and local data handling, or return to [Claude mods](mods.md).
+See [data and query execution](mods.md#data-and-query-execution) for warehouse costs and local data handling, or return to [Claude Datamods](mods.md).

@@ -17,15 +17,15 @@ Turn a raw SQL query into a dbt model whose tables are `ref()` and `source()` ca
 
 ## Before you start
 
-Use a configured dbt project and the intended development warehouse target. This mod calls Altimate Code's dbt tools, so it needs altimate-code 0.12.12 or later. See [installation and setup](setup.md). The project needs a `target/manifest.json`.
+Use a configured dbt project and the intended development warehouse target. This datamod calls Altimate Code's dbt tools, so it needs altimate-code 0.12.12 or later. See [installation and setup](setup.md). The project needs a `target/manifest.json`.
 
-## Use the mod
+## Use the datamod
 
 ```text
 /to-model <model_name> [path/to/query.sql]
 ```
 
-With no path, the mod uses the text you selected. The model name must be a dbt identifier: letters, digits and underscores.
+With no path, the datamod uses the text you selected. The model name must be a dbt identifier: letters, digits and underscores.
 
 The pane shows each table in the query and its match in the manifest:
 
@@ -43,4 +43,4 @@ Save an ad hoc query over `main.raw_orders` and `main.raw_payments` as `scratch.
 
 If every table shows no match, run `dbt compile` to refresh the manifest and check that the query uses the same database and schema names as the project.
 
-See [data and query execution](mods.md#data-and-query-execution) for warehouse costs and local data handling, or return to [Claude mods](mods.md).
+See [data and query execution](mods.md#data-and-query-execution) for warehouse costs and local data handling, or return to [Claude Datamods](mods.md).

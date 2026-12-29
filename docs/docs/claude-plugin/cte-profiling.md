@@ -17,9 +17,9 @@ Measure CTE query timings to investigate slow dbt models.
 
 ## Before you start
 
-Use a configured dbt project and the intended development warehouse target. This mod calls Altimate Code's dbt tools, so it needs altimate-code 0.12.12 or later. See [installation and setup](setup.md).
+Use a configured dbt project and the intended development warehouse target. This datamod calls Altimate Code's dbt tools, so it needs altimate-code 0.12.12 or later. See [installation and setup](setup.md).
 
-## Use the mod
+## Use the datamod
 
 ```text
 /profile-ctes <model>
@@ -45,4 +45,4 @@ Choose a model with several CTEs and run the profiling command. Inspect the slow
 
 If profiling fails, inspect the reported query error and confirm the model compiles and the warehouse is accessible. Treat cache state and warehouse load as possible timing influences; a profiling measurement is not a production runtime guarantee.
 
-See [data and query execution](mods.md#data-and-query-execution) for warehouse costs and local history handling, or return to [Claude mods](mods.md).
+See [data and query execution](mods.md#data-and-query-execution) for warehouse costs and local history handling, or return to [Claude Datamods](mods.md).

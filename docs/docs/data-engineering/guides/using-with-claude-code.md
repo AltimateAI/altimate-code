@@ -5,7 +5,7 @@ description: "Hand data engineering work from Claude Code to Altimate Code with 
 
 # Using altimate with Claude Code
 
-For installation and interactive dbt helpers, see the dedicated [Claude Plugin](../../claude-plugin/index.md) section and [Claude mods guide](../../claude-plugin/mods.md).
+For installation and interactive dbt helpers, see the dedicated [Claude Plugin](../../claude-plugin/index.md) section and [Claude Datamods guide](../../claude-plugin/mods.md).
 
 altimate can work alongside Claude Code. While Claude Code handles general coding tasks, altimate provides specialized data engineering capabilities that Claude Code doesn't have.
 
@@ -96,15 +96,15 @@ altimate:
     claude plugin install altimate-code@altimate-claude-plugin
     ```
 
-    Anthropic's plugin directory also lists the plugin (`claude plugin install altimate-code` with no marketplace), but it serves a reviewed, pinned copy that is several versions behind: it hands tasks to Altimate Code and has none of the [Claude mods](../../claude-plugin/mods.md). If you installed that copy, remove it first (see [Install the Claude Plugin](../../claude-plugin/setup.md)).
+    Anthropic's plugin directory also lists the plugin (`claude plugin install altimate-code` with no marketplace), but it serves a reviewed, pinned copy that is several versions behind: it hands tasks to Altimate Code and has none of the [Claude Datamods](../../claude-plugin/mods.md). If you installed that copy, remove it first (see [Install the Claude Plugin](../../claude-plugin/setup.md)).
 
 3. Start a new Claude Code session in your project. Ask for dbt or warehouse work as usual, or start a request with `/altimate-code:altimate` to hand it over yourself. (Claude Code names plugin commands `<plugin>:<command>`; the bare `/altimate` below comes from `/configure-claude`.)
 
 The plugin can call data tools directly through MCP or the CLI without a second model. Longer tasks delegated to the Altimate Code agent run with its configured model provider. For that delegation workflow, run `altimate-code` once and choose a provider, or sign in to Altimate (below).
 
-#### Claude mods
+#### Claude Datamods
 
-The plugin also brings dbt Power User features into the Claude Code session: a lineage pane, checks after each model edit, query results, run history, defer and target, and more. See [Claude mods](../../claude-plugin/mods.md) for a guide to each one, its requirements and its settings.
+The plugin also brings dbt Power User features into the Claude Code session: a lineage pane, checks after each model edit, query results, run history, defer and target, and more. See [Claude Datamods](../../claude-plugin/mods.md) for a guide to each one, its requirements and its settings.
 
 ### The `/altimate` command, without the plugin
 

@@ -19,7 +19,7 @@ Claude reads a model and the lineage pane opens by itself, then `/lineage stg_pa
 
 Use a configured dbt project and the intended development warehouse target. See [installation and setup](setup.md).
 
-## Use the mod
+## Use the datamod
 
 ```text
 /lineage <model>
@@ -52,4 +52,4 @@ Start with a model you plan to change. Open its lineage with `/lineage stg_payme
 
 If column details are missing, compile the project and confirm its manifest contains compiled SQL. A fallback model graph alone cannot establish complete column impact.
 
-See [data and query execution](mods.md#data-and-query-execution) for warehouse costs and local history handling, or return to [Claude mods](mods.md).
+See [data and query execution](mods.md#data-and-query-execution) for warehouse costs and local history handling, or return to [Claude Datamods](mods.md).

@@ -17,9 +17,9 @@ Inspect BigQuery dry-run estimates before supported dbt commands execute.
 
 ## Before you start
 
-Use a dbt project configured for BigQuery. The estimate starts the project's dbt adapter. This mod calls Altimate Code's dbt tools, so it needs altimate-code 0.12.12 or later. See [installation and setup](setup.md).
+Use a dbt project configured for BigQuery. The estimate starts the project's dbt adapter. This datamod calls Altimate Code's dbt tools, so it needs altimate-code 0.12.12 or later. See [installation and setup](setup.md).
 
-## Use the mod
+## Use the datamod
 
 ```text
 /scan-cost <model>
@@ -45,4 +45,4 @@ Run /scan-cost for a specific model and inspect the estimate. If a supported com
 
 A failed or incomplete dry run may produce no usable estimate. Check the explanation and the target query instead of interpreting a missing estimate as zero cost. Snowflake and Databricks are not estimated.
 
-See [data and query execution](mods.md#data-and-query-execution) for warehouse costs and local history handling, or return to [Claude mods](mods.md).
+See [data and query execution](mods.md#data-and-query-execution) for warehouse costs and local history handling, or return to [Claude Datamods](mods.md).

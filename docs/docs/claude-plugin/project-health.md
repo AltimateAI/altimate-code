@@ -17,9 +17,9 @@ Claude adds a model with a hard-coded table, and `/health` lists the new issues.
 
 ## Before you start
 
-Use a configured dbt project and the intended development warehouse target. This mod calls Altimate Code's dbt tools, so it needs altimate-code 0.12.12 or later. See [installation and setup](setup.md). The `altimate-datapilot-cli` package must be installed in the project's Python environment.
+Use a configured dbt project and the intended development warehouse target. This datamod calls Altimate Code's dbt tools, so it needs altimate-code 0.12.12 or later. See [installation and setup](setup.md). The `altimate-datapilot-cli` package must be installed in the project's Python environment.
 
-## Use the mod
+## Use the datamod
 
 The check runs without a command:
 
@@ -55,4 +55,4 @@ Ask Claude to add a model. If it hard-codes a table reference, the issue appears
 
 If `/health` reports that `altimate-datapilot-cli` is missing, install it in the project's Python environment and start a new session. If it reports an outdated package or a DataPilot error, upgrade the package or read the message it shows.
 
-See [data and query execution](mods.md#data-and-query-execution) for warehouse costs and local data handling, or return to [Claude mods](mods.md).
+See [data and query execution](mods.md#data-and-query-execution) for warehouse costs and local data handling, or return to [Claude Datamods](mods.md).

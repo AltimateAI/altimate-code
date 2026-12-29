@@ -329,7 +329,7 @@ When you see this prompt:
 If you frequently edit `.env` files and find the prompts disruptive, click "Allow always" on the first prompt for each file. You won't be asked again for that file during your session.
 
 !!! tip
-    This protection covers writing. By default, the agent also asks before it reads a `.env` file, and searches skip `.env` files unless they name one. It can read the other files in this table without prompting.
+    This protection does **not** block reading these files, only writing. The agent can still read your `.env` to understand configuration without prompting.
 
 ## What commands are blocked or prompted by default?
 
