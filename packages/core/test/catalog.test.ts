@@ -416,6 +416,65 @@ describe("CatalogV2", () => {
     }),
   )
 
+  it.effect("builds unread models for every way of reading them, also one defined while reading", () =>
+    Effect.gen(function* () {
+      const catalog = yield* Catalog.Service
+      const reads: Record<
+        string,
+        (models: ReadonlyMap<ModelV2.ID, ModelV2.Info>, visit: (name: string) => void) => void
+      > = {
+        get: (models, visit) => {
+          for (const id of models.keys()) visit(models.get(id)!.name)
+        },
+        values: (models, visit) => {
+          for (const model of models.values()) visit(model.name)
+        },
+        entries: (models, visit) => {
+          for (const [, model] of models.entries()) visit(model.name)
+        },
+        iterator: (models, visit) => {
+          for (const [, model] of models) visit(model.name)
+        },
+        forEach: (models, visit) => models.forEach((model) => visit(model.name)),
+      }
+      const seen: Record<string, string[]> = {}
+      yield* (yield* catalog.transform())((editor) => {
+        for (const [method, read] of Object.entries(reads)) {
+          const providerID = ProviderV2.ID.make(method)
+          const define = (id: string) =>
+            editor.model.define(providerID, ModelV2.ID.make(id), (model) => {
+              model.name = `name ${id}`
+            })
+          define("a")
+          define("b")
+          seen[method] = []
+          read(editor.provider.get(providerID)!.models as ReadonlyMap<ModelV2.ID, ModelV2.Info>, (name) => {
+            seen[method].push(name)
+            if (name === "name a") define("late")
+          })
+        }
+      })
+      for (const method of Object.keys(reads))
+        expect([method, seen[method]]).toEqual([method, ["name a", "name b", "name late"]])
+    }),
+  )
+
+  it.effect("lets a definition read its own model, as an update can", () =>
+    Effect.gen(function* () {
+      const catalog = yield* Catalog.Service
+      const providerID = ProviderV2.ID.make("test")
+      const modelID = ModelV2.ID.make("model")
+      yield* (yield* catalog.transform())((editor) => {
+        editor.model.define(providerID, modelID, (model) => {
+          model.name = "own"
+          model.family = ModelV2.Family.make(`family of ${editor.model.get(providerID, modelID)?.name}`)
+        })
+        expect(editor.model.get(providerID, modelID)?.family).toBe(ModelV2.Family.make("family of own"))
+      })
+      expect((yield* catalog.model.get(providerID, modelID)).family).toBe(ModelV2.Family.make("family of own"))
+    }),
+  )
+
   it.effect("reads a defined model after a transform froze its provider's models", () =>
     Effect.gen(function* () {
       const catalog = yield* Catalog.Service

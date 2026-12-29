@@ -94,30 +94,25 @@ enableMapSet()
  */
 class Models extends Map<ModelV2.ID, ModelV2.Info> {
   // Not a field: Map's constructor may call `set` before a subclass field exists.
-  declare private pending?: Map<ModelV2.ID, () => ModelV2.Info>
+  declare private pending?: Map<ModelV2.ID, { model: () => ModelV2.Info; fill: (model: ModelV2.Info) => void }>
 
-  defer(id: ModelV2.ID, build: () => ModelV2.Info) {
+  defer(id: ModelV2.ID, model: () => ModelV2.Info, fill: (model: ModelV2.Info) => void) {
     // The placeholder keeps the model's position; every read of a value replaces it first.
     super.set(id, undefined as unknown as ModelV2.Info)
     this.pending ??= new Map()
-    this.pending.set(id, build)
-  }
-
-  private build(id: ModelV2.ID) {
-    const build = this.pending?.get(id)
-    if (!build) return
-    // Not `this.set`: on a frozen map immer replaces it with one that throws, and a read must still work.
-    super.set(id, build())
-    this.pending?.delete(id)
-  }
-
-  private buildAll() {
-    for (const id of [...(this.pending?.keys() ?? [])]) this.build(id)
+    this.pending.set(id, { model, fill })
   }
 
   override get(id: ModelV2.ID) {
-    this.build(id)
-    return super.get(id)
+    const deferred = this.pending?.get(id)
+    if (!deferred) return super.get(id)
+    this.pending?.delete(id)
+    const model = deferred.model()
+    // Stored before it is filled, as `update` does, so `fill` can read it. Not `this.set`: on a frozen map immer
+    // replaces it with one that throws, and a read must still work.
+    super.set(id, model)
+    deferred.fill(model)
+    return model
   }
 
   override set(id: ModelV2.ID, model: ModelV2.Info) {
@@ -135,23 +130,24 @@ class Models extends Map<ModelV2.ID, ModelV2.Info> {
     super.clear()
   }
 
-  override values() {
-    this.buildAll()
-    return super.values()
+  // Like Map's own, these see a model that is added while they run.
+  override *entries(): MapIterator<[ModelV2.ID, ModelV2.Info]> {
+    for (const id of this.keys()) yield [id, this.get(id)!]
   }
 
-  override entries() {
-    this.buildAll()
-    return super.entries()
+  override *values(): MapIterator<ModelV2.Info> {
+    for (const id of this.keys()) yield this.get(id)!
   }
 
   override [Symbol.iterator]() {
     return this.entries()
   }
 
-  override forEach(fn: (model: ModelV2.Info, id: ModelV2.ID, map: Map<ModelV2.ID, ModelV2.Info>) => void, self?: unknown) {
-    this.buildAll()
-    super.forEach(fn, self)
+  override forEach(
+    fn: (model: ModelV2.Info, id: ModelV2.ID, map: Map<ModelV2.ID, ModelV2.Info>) => void,
+    self?: unknown,
+  ) {
+    for (const [id, model] of this) fn.call(self, model, id, this)
   }
 }
 // altimate_change end
@@ -250,15 +246,19 @@ export const layer = Layer.effect(
             define: (providerID, modelID, fn) => {
               if (!draft.providers.has(providerID)) result.provider.update(providerID, () => {})
               const models = draft.providers.get(providerID)?.models
-              if (!(models instanceof Models) || models.has(modelID)) return result.model.update(providerID, modelID, fn)
-              models.defer(modelID, () => {
-                const model = castDraft(ModelV2.Info.empty(providerID, modelID))
-                fn(model)
-                model.id = modelID
-                model.providerID = providerID
-                normalizeApi(model)
-                return model as ModelV2.Info
-              })
+              if (!(models instanceof Models) || models.has(modelID))
+                return result.model.update(providerID, modelID, fn)
+              models.defer(
+                modelID,
+                () => ModelV2.Info.empty(providerID, modelID),
+                (info) => {
+                  const model = castDraft(info)
+                  fn(model)
+                  model.id = modelID
+                  model.providerID = providerID
+                  normalizeApi(model)
+                },
+              )
             },
             // altimate_change end
             remove: (providerID, modelID) => {
