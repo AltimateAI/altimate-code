@@ -32,11 +32,12 @@ describe("ModelV2.Info.empty", () => {
   })
 
   test("shares nothing between models, which are edited in place", () => {
-    const make = () => ModelV2.Info.empty(ProviderV2.ID.make("provider"), ModelV2.ID.make("model"))
+    const nested = (value: unknown): object[] =>
+      typeof value === "object" && value !== null ? [value, ...Object.values(value).flatMap(nested)] : []
+    const make = () => nested(ModelV2.Info.empty(ProviderV2.ID.make("provider"), ModelV2.ID.make("model")))
     const [first, second] = [make(), make()]
-    for (const key of ["api", "capabilities", "request", "variants", "time", "cost", "limit"] as const)
-      expect(first[key]).not.toBe(second[key])
-    expect(first.request.body).not.toBe(second.request.body)
+    expect(first.length).toBeGreaterThan(10)
+    expect(first.filter((item) => second.includes(item))).toEqual([])
   })
 })
 // altimate_change end
