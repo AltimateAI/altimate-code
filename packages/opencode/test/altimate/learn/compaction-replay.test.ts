@@ -7,6 +7,7 @@ import { Instance } from "../../../src/project/instance"
 import { Provider } from "../../../src/provider/provider"
 import { ModelID, ProviderID } from "../../../src/provider/schema"
 import { Session } from "../../../src/session"
+import { SessionReplay } from "../../../src/session/replay"
 import { SessionCompaction } from "../../../src/session/compaction"
 import { MessageV2 } from "../../../src/session/message-v2"
 import { SessionPrompt } from "../../../src/session/prompt"
@@ -16,8 +17,12 @@ import { tmpdir } from "../../fixture/fixture"
 
 const model = { providerID: ProviderID.make("test"), modelID: ModelID.make("test") }
 
-for (const learnDelivery of [true, false]) {
-  test(`compaction replay preserves request identity with delivery ${learnDelivery}`, async () => {
+for (const [learnDelivery, media] of [
+  [true, false],
+  [false, false],
+  [false, true],
+]) {
+  test(`compaction replay preserves request identity with delivery ${learnDelivery}, media ${media}`, async () => {
     await using dir = await tmpdir({
       config: { compaction: { pin_task: false, state_ledger: false, summary_carry: false, tail_turns: 0 } },
     })
@@ -73,14 +78,13 @@ for (const learnDelivery of [true, false]) {
           type: "file", mime: "text/csv", filename: "report.csv", url: "file:///tmp/report.csv",
         })
         // With text and media the replay is recognisable as the same request, also without lesson delivery.
-        if (!learnDelivery) {
+        if (media) {
           const part = { messageID: original.id, sessionID: session.id }
           await Session.updatePart({ ...part, id: PartID.ascending(), type: "text", text: "Describe this chart." })
           await Session.updatePart({
             ...part, id: PartID.ascending(), type: "file", mime: "image/png", filename: "x.png", url: "file:///tmp/x.png",
           })
         }
-        let previous = original.id
         const delivery = learnDelivery ? new Delivery(dir.path, { core_lessons: 0, retrieved_lessons: 0 }) : undefined
         let note = ""
         if (delivery) {
@@ -111,15 +115,16 @@ for (const learnDelivery of [true, false]) {
             expect.objectContaining({ mime: "text/csv", filename: "report.csv", url: "file:///tmp/report.csv" }),
           ])
           const text = replay.parts.filter((part) => part.type === "text")
-          const replayOf = { [SessionCompaction.REPLAY_OF]: previous }
+          // Both rounds point at the message the user sent, not at the earlier replay.
+          const replayOf = { replayOf: original.id }
+          expect(SessionReplay.requestID(replay)).toBe(learnDelivery || media ? original.id : replay.info.id)
           expect(text).toEqual(learnDelivery ? [expect.objectContaining({
             text: "", synthetic: true, ignored: true,
             metadata: expect.objectContaining({ learnOriginalMessage: original.id }),
-          })] : [
+          })] : !media ? [] : [
             expect.objectContaining({ text: "Describe this chart.", metadata: replayOf }),
             expect.objectContaining({ text: "[Attached image/png: x.png]", metadata: replayOf }),
           ])
-          previous = replay.info.id
           if (delivery) {
             await SessionPrompt.attachTeamRules(replay, note, delivery)
             expect(replay.parts.filter((part) => part.type === "text" && part.text === note)).toHaveLength(1)

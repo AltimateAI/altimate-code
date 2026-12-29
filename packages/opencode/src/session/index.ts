@@ -22,6 +22,7 @@ import { ProjectTable } from "@opencode-ai/core/project/sql"
 import { Storage } from "@/storage/storage"
 import { Log } from "../util/log"
 import { MessageV2 } from "./message-v2"
+import { SessionReplay } from "./replay" // altimate_change
 import { Instance } from "../project/instance"
 import { SessionPrompt } from "./prompt"
 import { fn } from "@/util/fn"
@@ -344,6 +345,9 @@ export namespace Session {
             id: PartID.ascending(),
             messageID: cloned.id,
             sessionID: session.id,
+            // altimate_change start — a replayed request points at the copied message
+            ...(part.type === "text" ? { metadata: SessionReplay.forkMetadata(part.metadata, idMap) } : {}),
+            // altimate_change end
           })
         }
       }

@@ -31,6 +31,7 @@ import { familyVendor } from "../provider/family"
 // altimate_change end
 import { type Tool as AITool, tool, jsonSchema, type ToolCallOptions, asSchema } from "ai"
 import { SessionCompaction } from "./compaction"
+import { SessionReplay } from "./replay" // altimate_change
 import { NudgeArbiter } from "./nudge"
 import { SessionTermination } from "./termination"
 import { Instance } from "../project/instance"
@@ -979,35 +980,8 @@ export namespace SessionPrompt {
       assistant: Pick<MessageV2.Assistant, "agent" | "mode" | "modelID" | "providerID" | "variant" | "path">
     } | undefined
     const compactionContinuations = new Set<MessageID>()
-    // The legacy message table has no explicit sequence column. Its SQLite rowid
-    // records insertion order and survives updateMessage's data-only upserts.
-    // Read it with the stored timestamp: caller-provided IDs carry no chronology.
-    const readMessageOrder = () => new Map(
-      Database.use((db) => db
-        .select({ id: MessageTable.id, created: MessageTable.time_created, sequence: sql<number>`rowid` })
-        .from(MessageTable)
-        .where(eq(MessageTable.session_id, sessionID))
-        .all()).map((row) => [row.id, row]),
-    )
-    const compareMessageOrder = (order: ReturnType<typeof readMessageOrder>, leftID: MessageID, rightID: MessageID) => {
-      const left = order.get(leftID)
-      const right = order.get(rightID)
-      if (!left || !right) return 0
-      return left.created - right.created || left.sequence - right.sequence
-    }
-    function* orderedMessageStream(order: ReturnType<typeof readMessageOrder>) {
-      // stream() already orders by stored timestamp; repair only tied groups,
-      // retaining lazy history hydration and filterCompacted's summary placement.
-      let tied: MessageV2.WithParts[] = []
-      for (const msg of MessageV2.stream(sessionID)) {
-        if (tied.length && order.get(tied[0].info.id)?.created !== order.get(msg.info.id)?.created) {
-          yield* tied.sort((a, b) => compareMessageOrder(order, b.info.id, a.info.id))
-          tied = []
-        }
-        tied.push(msg)
-      }
-      yield* tied.sort((a, b) => compareMessageOrder(order, b.info.id, a.info.id))
-    }
+    const readMessageOrder = () => storedMessageOrder(sessionID)
+    const orderedMessageStream = (order: MessageOrder) => orderedStream(sessionID, order)
     const captureCommittedAnswer = (user: MessageV2.User, assistant: MessageV2.Assistant, parts: MessageV2.Part[]) => {
       if (assistant.parentID !== user.id || assistant.summary || !parts.some((part) => part.type === "tool")) return
       const commit = parts.findLast((part) => part.type === "tool" && part.tool === "answer_commit")
@@ -3807,12 +3781,52 @@ export namespace SessionPrompt {
   }
   // altimate_change end
 
+  // altimate_change start — message order, shared by the loop and the task pin
+  // The legacy message table has no explicit sequence column. Its SQLite rowid
+  // records insertion order and survives updateMessage's data-only upserts.
+  // Read it with the stored timestamp: caller-provided IDs carry no chronology.
+  function storedMessageOrder(sessionID: SessionID) {
+    return new Map(
+      Database.use((db) => db
+        .select({ id: MessageTable.id, created: MessageTable.time_created, sequence: sql<number>`rowid` })
+        .from(MessageTable)
+        .where(eq(MessageTable.session_id, sessionID))
+        .all()).map((row) => [row.id, row]),
+    )
+  }
+  type MessageOrder = ReturnType<typeof storedMessageOrder>
+
+  function compareMessageOrder(order: MessageOrder, leftID: MessageID, rightID: MessageID) {
+    const left = order.get(leftID)
+    const right = order.get(rightID)
+    if (!left || !right) return 0
+    return left.created - right.created || left.sequence - right.sequence
+  }
+
+  /** The session's messages, newest first. Exported for unit tests. */
+  export function* orderedStream(sessionID: SessionID, order: MessageOrder = storedMessageOrder(sessionID)) {
+    // stream() already orders by stored timestamp; repair only tied groups,
+    // retaining lazy history hydration and filterCompacted's summary placement.
+    let tied: MessageV2.WithParts[] = []
+    for (const msg of MessageV2.stream(sessionID)) {
+      if (tied.length && order.get(tied[0].info.id)?.created !== order.get(msg.info.id)?.created) {
+        yield* tied.sort((a, b) => compareMessageOrder(order, b.info.id, a.info.id))
+        tied = []
+      }
+      tied.push(msg)
+    }
+    yield* tied.sort((a, b) => compareMessageOrder(order, b.info.id, a.info.id))
+  }
+  // altimate_change end
+
+  type PinSource = { id: MessageID; text: string; request: MessageID }
+
   /** Exported for unit tests. Selects the message whose text gets pinned. */
   export function selectPinSource(
     history: MessageV2.WithParts[],
     runMode: boolean,
-  ): { id: MessageID; text: string } | undefined {
-    const candidates: { id: MessageID; text: string }[] = []
+  ): PinSource | undefined {
+    const candidates: PinSource[] = []
     for (const msg of history) {
       if (msg.info.role !== "user") continue
       if (msg.parts.some((p) => p.type === "compaction")) continue
@@ -3822,7 +3836,7 @@ export namespace SessionPrompt {
         .join("\n\n")
         .trim()
       if (!SessionCompaction.isPinnableTaskText(text)) continue
-      candidates.push({ id: msg.info.id, text })
+      candidates.push({ id: msg.info.id, text, request: SessionReplay.requestID(msg) })
     }
     if (!candidates.length) return undefined
     return runMode ? candidates[0] : candidates[candidates.length - 1]
@@ -3974,7 +3988,7 @@ export namespace SessionPrompt {
    */
   function pinSource(newestFirst: Iterable<MessageV2.WithParts>, runMode: boolean, compaction?: MessageID) {
     let reached = runMode || !compaction
-    let oldest: { id: MessageID; text: string } | undefined
+    let oldest: PinSource | undefined
     for (const message of newestFirst) {
       if (!reached) {
         reached = message.info.id === compaction
@@ -4013,7 +4027,7 @@ export namespace SessionPrompt {
   }
 
   function taskPinFromSource(input: {
-    source: { id: MessageID; text: string }
+    source: PinSource
     runMode: boolean
     visible: MessageV2.WithParts[]
     capTokens: number
@@ -4021,11 +4035,8 @@ export namespace SessionPrompt {
   }): string | undefined {
     // Skip while the source message is still in visible context verbatim — the
     // pin exists to survive compaction, not to duplicate live messages. A compaction
-    // can also replay the request as a new message, which records the original's ID.
-    const isSource = (m: MessageV2.WithParts) =>
-      m.info.id === input.source.id ||
-      m.parts.some((p) => p.type === "text" && p.metadata?.[SessionCompaction.REPLAY_OF] === input.source.id)
-    if (input.visible.some(isSource)) return undefined
+    // can also replay the request as a new message, any number of times.
+    if (input.visible.some((m) => SessionReplay.requestID(m) === input.source.request)) return undefined
     // altimate_change start — the wrapper counts against the cap. The framing
     // below was previously added AFTER buildPinnedTask had spent the whole
     // budget, so the rendered reminder exceeded the advertised hard cap and ate
@@ -4079,7 +4090,7 @@ export namespace SessionPrompt {
   // Run mode's source never changes and an interactive one is fixed until the next compaction, so later steps do not
   // scan the stored history again.
   const RUN_PIN = "run"
-  type PinCacheEntry = { key: string; source: { id: MessageID; text: string } }
+  type PinCacheEntry = { key: string; source: PinSource }
   const pinSourceCache = Instance.state(() => new Map<SessionID, PinCacheEntry>())
   const PIN_CACHE_MAX = 128
 
@@ -4095,7 +4106,10 @@ export namespace SessionPrompt {
   function pinSourceFromStream(sessionID: SessionID, runMode: boolean, compaction: MessageID) {
     const key = runMode ? RUN_PIN : compaction
     const cached = pinSourceCache().get(sessionID)
-    const source = cached?.key === key ? cached.source : pinSource(MessageV2.stream(sessionID), runMode, compaction)
+    const source =
+      cached?.key === key
+        ? cached.source
+        : pinSource(orderedStream(sessionID), runMode, compaction)
     if (source) rememberPinSource(sessionID, { key, source })
     return source
   }

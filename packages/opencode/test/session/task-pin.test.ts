@@ -5,6 +5,7 @@
 // that halves the pin after two consecutive failed compactions.
 import { beforeEach, describe, expect, test } from "bun:test"
 import { SessionPrompt } from "../../src/session/prompt"
+import { SessionReplay } from "../../src/session/replay"
 import { SessionCompaction } from "../../src/session/compaction"
 import { Token } from "@/util/token"
 import type { MessageV2 } from "../../src/session/message-v2"
@@ -174,7 +175,7 @@ describe("taskPinText — compaction-gated assembly", () => {
   test("a request the compaction replayed as a new message is not pinned as well", () => {
     const { history, redirect, summary } = historyWithRedirect()
     const replay = userMsg(TASK_REDIRECT)
-    ;(replay.parts[0] as MessageV2.TextPart).metadata = { [SessionCompaction.REPLAY_OF]: redirect.info.id }
+    ;(replay.parts[0] as MessageV2.TextPart).metadata = SessionReplay.metadata(redirect)
     expect(
       SessionPrompt.taskPinText({ history: [...history, replay], visible: [summary, replay], ...interactive }),
     ).toBeUndefined()

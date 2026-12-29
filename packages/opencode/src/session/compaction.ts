@@ -5,6 +5,7 @@ import { SessionID, MessageID, PartID } from "./schema"
 import { Instance } from "../project/instance"
 import { Provider } from "../provider/provider"
 import { MessageV2 } from "./message-v2"
+import { SessionReplay } from "./replay" // altimate_change
 import z from "zod"
 import { Token } from "../util/token"
 import { Log } from "../util/log"
@@ -1425,9 +1426,6 @@ export namespace SessionCompaction {
     close: "</system-reminder>",
   } as const
 
-  /** Metadata key on a replayed request's text: the ID of the message it repeats. */
-  export const REPLAY_OF = "replayOf"
-
   // An interactive pin outlives the user's next messages (see `lastCompactionID` in prompt.ts), so it says they win.
   const TASK_PIN_INTERACTIVE = "Anything the user has asked for since then takes precedence over this task."
 
@@ -1989,7 +1987,7 @@ When constructing the summary, try to stick to this template:
               ? {
                   metadata: {
                     ...("metadata" in replayPart ? replayPart.metadata : {}),
-                    [REPLAY_OF]: original.id,
+                    ...SessionReplay.metadata(replay),
                   },
                 }
               : {}),
@@ -1999,7 +1997,7 @@ When constructing the summary, try to stick to this template:
               ? {
                   metadata: {
                     ...("metadata" in replayPart ? replayPart.metadata : {}),
-                    [REPLAY_OF]: original.id,
+                    ...SessionReplay.metadata(replay),
                     learnOriginalMessage:
                       ("metadata" in replayPart ? replayPart.metadata?.learnOriginalMessage : undefined) ?? original.id,
                   },
@@ -2021,7 +2019,7 @@ When constructing the summary, try to stick to this template:
             text: "",
             synthetic: true,
             ignored: true,
-            metadata: { learnOriginalMessage: original.id },
+            metadata: { ...SessionReplay.metadata(replay), learnOriginalMessage: original.id },
             sessionID: input.sessionID,
             messageID: replayMsg.id,
             id: PartID.ascending(),
