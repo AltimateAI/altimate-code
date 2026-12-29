@@ -73,15 +73,17 @@ async function conversation(directory: string) {
     })
     await text(info.id, value)
   }
-  async function compact(created?: number) {
-    const marker = await user(undefined, { created })
+  async function compact(opts: { created?: number; tail?: MessageID; during?: () => Promise<unknown> } = {}) {
+    const marker = await user(undefined, { created: opts.created })
     await Session.updatePart({
       id: PartID.ascending(),
       messageID: marker.id,
       sessionID: session.id,
       type: "compaction",
       auto: true,
+      ...(opts.tail ? { tail_start_id: opts.tail } : {}),
     })
+    await opts.during?.()
     await assistant(marker.id, "Summary of earlier work.", true)
   }
   async function reminders(target = session) {
@@ -120,8 +122,30 @@ test("a request stored in the same millisecond as the compaction is still the on
     await user("Old request: migrate the staging schema.", { created: created - 10 })
     // A caller-provided ID that sorts after the compaction marker's.
     await user("Newer request: rename the output file.", { id: "msg_zzz_custom", created })
-    await compact(created)
+    await compact({ created })
     expect((await reminders()).join()).toContain("rename the output file")
+  }))
+
+test("an earlier summary inside the retained tail does not bring back an older request", () =>
+  inConversation(async ({ user, assistant, compact, reminders }) => {
+    await user("Old request: migrate the staging schema.")
+    let kept!: MessageID
+    // Sent while the first summary is written, so a tail that starts here contains that summary.
+    await compact({ during: async () => void (kept = (await user("Kept request: rename the output file.")).id) })
+    const latest = await user("Latest request: document the new file.")
+    await assistant(latest.id, "Documented.")
+    await compact({ tail: kept })
+    expect(await reminders()).toEqual([])
+  }))
+
+test("a deleted request is no longer pinned", () =>
+  inConversation(async ({ session, user, compact, reminders }) => {
+    await user("Older request: list the tables.")
+    const task = await user("Newer request: rename the output file.")
+    await compact()
+    expect((await reminders()).join()).toContain("rename the output file")
+    await Session.removeMessage({ sessionID: session.id, messageID: task.id })
+    expect((await reminders()).join()).toContain("list the tables")
   }))
 
 test("a replayed request is not pinned as well, also after a second replay or in a fork", () =>

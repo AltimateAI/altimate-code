@@ -3973,24 +3973,24 @@ export namespace SessionPrompt {
     return undefined
   }
 
-  /** The latest completed compaction in view: its marker message, or the summary when the marker is unknown. */
-  function lastCompactionID(visible: MessageV2.WithParts[]): MessageID | undefined {
-    const summary = visible.findLast(
-      (m) => m.info.role === "assistant" && m.info.summary && m.info.finish && !m.info.error,
-    )
-    if (summary?.info.role !== "assistant") return undefined
-    return summary.info.parentID ?? summary.info.id
+  /** A summary that finished, so the messages before its compaction are no longer sent. */
+  function completedSummary(message: MessageV2.WithParts) {
+    const info = message.info
+    return info.role === "assistant" && info.summary && info.finish && !info.error ? info : undefined
   }
 
   /**
-   * The message to pin, from a newest-first history. Interactive selection starts at the compaction rather than at
-   * the newest message. It goes by position, because a caller-provided message ID says nothing about order.
+   * The message to pin, from a newest-first history. Interactive selection starts at the newest compaction rather
+   * than at the newest message. It goes by position, because a caller-provided message ID says nothing about order.
    */
-  function pinSource(newestFirst: Iterable<MessageV2.WithParts>, runMode: boolean, compaction?: MessageID) {
-    let reached = runMode || !compaction
+  function pinSource(newestFirst: Iterable<MessageV2.WithParts>, runMode: boolean) {
+    let compaction: MessageID | undefined
+    let reached = runMode
     let oldest: PinSource | undefined
     for (const message of newestFirst) {
       if (!reached) {
+        const summary = compaction ? undefined : completedSummary(message)
+        if (summary) compaction = summary.parentID ?? message.info.id
         reached = message.info.id === compaction
         continue
       }
@@ -4015,7 +4015,7 @@ export namespace SessionPrompt {
     capTokens: number
     cardCapTokens: number
   }): string | undefined {
-    const source = pinSource(input.history.toReversed(), input.runMode, lastCompactionID(input.visible))
+    const source = pinSource(input.history.toReversed(), input.runMode)
     if (!source) return undefined
     return taskPinFromSource({
       source,
@@ -4087,30 +4087,24 @@ export namespace SessionPrompt {
     return env["ALTIMATE_NON_INTERACTIVE"] === "1"
   }
 
-  // Run mode's source never changes and an interactive one is fixed until the next compaction, so later steps do not
-  // scan the stored history again.
-  const RUN_PIN = "run"
-  type PinCacheEntry = { key: string; source: PinSource }
-  const pinSourceCache = Instance.state(() => new Map<SessionID, PinCacheEntry>())
-  const PIN_CACHE_MAX = 128
+  const runPinSourceCache = Instance.state(() => new Map<SessionID, PinSource>())
+  const RUN_PIN_CACHE_MAX = 128
 
-  function rememberPinSource(sessionID: SessionID, entry: PinCacheEntry) {
-    const cache = pinSourceCache()
+  function rememberRunPinSource(sessionID: SessionID, source: PinSource) {
+    const cache = runPinSourceCache()
     cache.delete(sessionID)
-    cache.set(sessionID, entry)
-    if (cache.size <= PIN_CACHE_MAX) return
+    cache.set(sessionID, source)
+    if (cache.size <= RUN_PIN_CACHE_MAX) return
     const oldest = cache.keys().next().value
     if (oldest !== undefined) cache.delete(oldest)
   }
 
-  function pinSourceFromStream(sessionID: SessionID, runMode: boolean, compaction: MessageID) {
-    const key = runMode ? RUN_PIN : compaction
-    const cached = pinSourceCache().get(sessionID)
-    const source =
-      cached?.key === key
-        ? cached.source
-        : pinSource(orderedStream(sessionID), runMode, compaction)
-    if (source) rememberPinSource(sessionID, { key, source })
+  function pinSourceFromStream(sessionID: SessionID, runMode: boolean) {
+    // Interactive selection stops at the last request before the compaction. Fresh run mode needs the oldest
+    // source once; cache that result so later compacted turns do not repeatedly scan all persisted history.
+    const cached = runMode ? runPinSourceCache().get(sessionID) : undefined
+    const source = cached ?? pinSource(orderedStream(sessionID), runMode)
+    if (runMode && source) rememberRunPinSource(sessionID, source)
     return source
   }
 
@@ -4124,8 +4118,7 @@ export namespace SessionPrompt {
   }): Promise<string | undefined> {
     // Compaction gate FIRST — it is pure message inspection, so never-compacted
     // sessions (the common path) pay no Config/DB cost here.
-    const compaction = lastCompactionID(input.visible)
-    if (!compaction) return undefined
+    if (!input.visible.some(completedSummary)) return undefined
     // Fail-safe from here on: the pin is an additive reminder — a session that
     // cannot compute it must still run the turn.
     try {
@@ -4134,7 +4127,7 @@ export namespace SessionPrompt {
       const cap = SessionCompaction.pinBudget({ cfg, model: input.model, sessionID: input.session.id })
       if (cap <= 0) return undefined
       const runMode = resolvePinRunMode()
-      const source = pinSourceFromStream(input.session.id, runMode, compaction)
+      const source = pinSourceFromStream(input.session.id, runMode)
       if (!source) return undefined
       return taskPinFromSource({
         source,
