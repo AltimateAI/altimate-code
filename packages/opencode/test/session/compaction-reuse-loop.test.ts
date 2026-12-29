@@ -6,6 +6,8 @@ import { expect } from "bun:test"
 import { Effect, Layer } from "effect"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { Session } from "@/session/session"
+import { Session as LegacySession } from "../../src/session"
+import { GlobalBus } from "../../src/bus/global"
 import { SessionPrompt } from "../../src/session/prompt"
 import { SessionSummary } from "../../src/session/summary"
 import { Database } from "@opencode-ai/core/database/database"
@@ -128,8 +130,16 @@ const run = (replies: Item[], check: (bodies: Body[], summary: any) => void) =>
         title: "summarized chat",
         permission: [{ permission: "*", pattern: "*", action: "allow" }],
       })
+      const errors: unknown[] = []
+      const onEvent = (event: { payload: any }) => {
+        if (event.payload?.type === LegacySession.Event.Error.type) errors.push(event.payload.properties)
+      }
+      GlobalBus.on("event", onEvent)
+      yield* Effect.addFinalizer(() => Effect.sync(() => GlobalBus.off("event", onEvent)))
       yield* llm.push(...replies)
       yield* prompt.prompt({ sessionID: session.id, parts: [{ type: "text", text: "Tidy the SQL files." }] })
+      // A session error fails a headless run even when the separate request then writes the summary.
+      expect(errors).toEqual([])
       const messages = yield* sessions.messages({ sessionID: session.id })
       const summaries = messages.filter((m) => m.info.role === "assistant" && m.info.summary === true)
       expect(summaries).toHaveLength(1)
@@ -205,6 +215,7 @@ it.live(
 for (const [name, unusable] of [
   ["an empty reply", () => reply().stop().item()],
   ["a summary cut off at the output limit", () => cutOff],
+  ["a reply blocked by the content filter", () => reply().text("## Goal").contentFilter().item()],
   ["a rejected request", () => httpError(400, { error: { message: "unsupported request" } })],
   ["an overloaded provider", () => httpError(503, { error: { message: "overloaded" } })],
   ["the same tool call three times", repeated],

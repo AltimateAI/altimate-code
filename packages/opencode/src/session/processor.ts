@@ -659,6 +659,10 @@ export namespace SessionProcessor {
                     // altimate_change start — session has now tool-called; suppresses plan refusal warning
                     sessionToolCallsMade++
                     // altimate_change end
+                    // altimate_change start — a recoverable attempt is thrown away for calling a tool, which never
+                    // runs, so the checks on repeated calls must not ask, nudge the chat or fail the session
+                    if (onError) break
+                    // altimate_change end
 
                     // altimate_change start — doom-loop guard re-keyed + escalation ladder.
                     // Interactive sessions keep the existing (toolName + identical args)
@@ -1055,13 +1059,17 @@ export namespace SessionProcessor {
                   if (value.finishReason === "content-filter") {
                     // altimate_change start — upstream_fix: content-filter
                     // finishes are session errors, not successful stops.
-                    input.assistantMessage.error = new MessageV2.ContentFilterError({
+                    const error = new MessageV2.ContentFilterError({
                       message: "The response was blocked by the provider's content filter",
                     }).toObject()
-                    await Bus.publish(Session.Event.Error, {
-                      sessionID: input.assistantMessage.sessionID,
-                      error: input.assistantMessage.error,
-                    })
+                    if (onError) onError(error)
+                    else {
+                      input.assistantMessage.error = error
+                      await Bus.publish(Session.Event.Error, {
+                        sessionID: input.assistantMessage.sessionID,
+                        error,
+                      })
+                    }
                     // altimate_change end
                   }
                   // altimate_change start — emit per-generation telemetry with token breakdown
