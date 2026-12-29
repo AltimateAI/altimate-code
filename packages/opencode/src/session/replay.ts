@@ -1,14 +1,18 @@
 // altimate_change start — a compaction can replay the user's request as a new message; this keeps track of which one
 import type { MessageV2 } from "./message-v2"
-import type { MessageID } from "./schema"
+import { MessageID } from "./schema"
 
 /** Metadata key on a replayed request's text: the ID of the message the user sent. */
 const REPLAY_OF = "replayOf"
 
 /** The message the user sent, for a request that may have been replayed any number of times. */
 export function requestID(message: MessageV2.WithParts): MessageID {
-  const text = message.parts.find((part) => part.type === "text" && part.metadata?.[REPLAY_OF])
-  return text?.type === "text" ? text.metadata![REPLAY_OF] : message.info.id
+  for (const part of message.parts) {
+    // Callers can send their own metadata, so anything that is not a message ID is ignored.
+    const id = part.type === "text" ? part.metadata?.[REPLAY_OF] : undefined
+    if (typeof id === "string" && id.startsWith("msg")) return MessageID.make(id)
+  }
+  return message.info.id
 }
 
 /** Metadata for the text of a message that replays `message`. */

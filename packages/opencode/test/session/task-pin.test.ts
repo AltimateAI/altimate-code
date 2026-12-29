@@ -181,6 +181,14 @@ describe("taskPinText — compaction-gated assembly", () => {
     ).toBeUndefined()
   })
 
+  test("metadata that is not a message ID does not mark a replay", () => {
+    for (const replayOf of [true, 7, {}, "", "not-an-id"]) {
+      const message = userMsg("Describe the chart.")
+      ;(message.parts[0] as MessageV2.TextPart).metadata = { replayOf }
+      expect(SessionReplay.requestID(message)).toBe(message.info.id)
+    }
+  })
+
   test("a user message that repeats the pinned request leaves the pin in place", () => {
     const { history, summary } = historyWithRedirect()
     const again = userMsg(TASK_REDIRECT)
