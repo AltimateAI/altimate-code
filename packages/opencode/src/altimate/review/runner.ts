@@ -7,6 +7,7 @@ import { isParseFailure } from "../native/parse-failure"
 import { columnReach } from "../native/dbt/column-reach"
 import { isRootPackage } from "../native/dbt/graph"
 import { isExistenceError } from "../native/existence-error"
+import { foldIdentifierCase } from "../native/schema-resolver"
 import {
   ENGINE_GAP_MESSAGE,
   outputColumns,
@@ -64,7 +65,12 @@ interface CachedManifest {
  */
 function modelsWithKnownColumns(models: DbtModelInfo[], nodes: Record<string, any>): SchemaNode[] {
   const out: SchemaNode[] = []
+  // Versions of a model share its `name`, so the schema cannot tell which
+  // version a relation is: none of them is listed.
+  const nodesByName = new Map<string, number>()
+  for (const model of models) nodesByName.set(model.name, (nodesByName.get(model.name) ?? 0) + 1)
   for (const model of models) {
+    if ((nodesByName.get(model.name) ?? 0) > 1) continue
     const node = nodes[model.unique_id]
     if (!node || (node.language && node.language !== "sql")) continue
     const compiled = node.compiled_code ?? node.compiled_sql
@@ -83,11 +89,27 @@ function modelsWithKnownColumns(models: DbtModelInfo[], nodes: Record<string, an
     }
     if (!names?.size) continue
     const documented = new Map(model.columns.map((c) => [c.name.toLowerCase(), c]))
+    // The names read from SQL are lowercased. A quoted mixed-case name (`"CustomerID"`)
+    // is matched exactly by the warehouse, so its spelling must come from the yml.
+    const quoted = quotedMixedCase(typeof compiled === "string" && compiled ? compiled : String(raw ?? ""))
+    if ([...names].some((name) => quoted.has(name) && !quoted.get(name)!.has(documented.get(name)?.name ?? ""))) continue
     const columns = [...names].map((name) => {
       const doc = documented.get(name)
       return { name: doc?.name ?? name, data_type: doc?.data_type ?? "" }
     })
     out.push({ name: model.name, schema_name: model.schema_name, database: model.database, columns })
+  }
+  return out
+}
+
+/** Double-quoted mixed-case identifiers in `sql`, by lowercased name, with each spelling used. */
+function quotedMixedCase(sql: string): Map<string, Set<string>> {
+  const out = new Map<string, Set<string>>()
+  for (const m of sql.matchAll(/"((?:[^"]|"")+)"/g)) {
+    const name = m[1].replace(/""/g, '"')
+    if (foldIdentifierCase(name) === name.toLowerCase()) continue
+    const key = name.toLowerCase()
+    out.set(key, (out.get(key) ?? new Set()).add(name))
   }
   return out
 }

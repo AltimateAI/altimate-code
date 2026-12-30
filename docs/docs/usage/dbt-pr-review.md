@@ -1174,11 +1174,14 @@ Notes on a few rules:
   cannot be read from its SQL (a source, seed or snapshot, a `select *` over a
   table or source, a star macro such as `dbt_utils.star`, a SELECT list the
   parser cannot name, raw SQL where a Jinja tag sits in any SELECT list or
-  wraps a CTE or join), or a model with no documented columns, even a typo
-  against another, readable model is not reported: the model is listed as not
-  fully verified (*column references were not checked*), as it is when that
-  check stops on a type error over a column read from SQL (such columns have no
-  type) before it reaches the columns. Its other errors (a column missing from
+  wraps a CTE, a join or a whole `SELECT`, a model with several versions, an
+  output with a quoted mixed-case name such as `"CustomerID"` that the yml does
+  not document with that spelling), or a model with no documented columns, even
+  a typo against another, readable model is not reported: the model is listed
+  as not fully verified (*column references were not checked*), as it is when
+  that check stops on a type error before it reaches the columns (columns read
+  from SQL have no type, and the engine's message does not name the column, so
+  this applies to a type error on a documented column too). Its other errors (a column missing from
   `GROUP BY`, an ambiguous column, `UNION` arity, an unimplemented feature) are
   handled as from the first check. Generate `catalog.json` to have these
   checked. Planner
@@ -1952,14 +1955,18 @@ The deterministic rules group into four families:
   contract primary key, else from its `unique` /
   `unique_combination_of_columns` tests when, ignoring keys with an expression
   entry (`date_trunc('day', started_at)`), they declare exactly one key
-  (`unique(id)` next to `unique(coalesce(name, ''))` gives `id`). The key is
+  (`unique(id)` next to `unique(coalesce(name, ''))` gives `id`). With
+  `quote_columns: true`, each `combination_of_columns` entry is a column name as
+  written, never an expression. The key is
   used only when every entry is a column name, bare or quoted, that the schema
   sent to the engine lists: catalog.json's columns when there is one (so a key
   on a column only the catalog lists is kept), else the columns the yml
-  documents. The match ignores case and the key takes the listed spelling (`ID`
-  resolves to `id`). The incremental `unique_key` and `LEFT JOIN` key checks
+  documents. The match ignores the difference between a lowercase and an
+  all-uppercase name, and the key takes the listed spelling (`ID` resolves to
+  `id`); a mixed-case name matches only itself (`id` never resolves to `"Id"`).
+  The incremental `unique_key` and `LEFT JOIN` key checks
   compare keys as written. A bare or quoted name is the column it names (`"id"`
-  is `id`). An expression entry is compared as written: case and spacing are
+  is `id`), and a quoted mixed-case name keeps its case (`"Id"` is not `id`). An expression entry is compared as written: case and spacing are
   ignored outside string literals and quoted identifiers, and kept inside them
   (`'A'` is not `'a'`, `'a  b'` is not `'a b'`). An expression never equals a
   column (`a-b` is not `"a-b"`), so it matches only the same expression in
@@ -1968,8 +1975,8 @@ The deterministic rules group into four families:
   checks read model-level `unique` tests on a bare or quoted column as well as
   column-level ones; a model-level `unique` test on an expression is left out
   of both. A model-level `unique` test with a `where:` filter is not used by
-  these checks or by the missing-grain-test check, since it holds only for the
-  filtered rows. A column-level or combination test with `where:` is read as a
+  these checks, by fan-out or by the missing-grain-test check, since it holds
+  only for the filtered rows. A column-level or combination test with `where:` is read as a
   key: it is the usual SCD2 current-row key, and a join on it normally applies
   the same filter (`and d.is_current`).
 - **Engine-dependent rules read an adapter table.** Where behavior differs by

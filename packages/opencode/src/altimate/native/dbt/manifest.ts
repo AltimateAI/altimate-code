@@ -54,7 +54,10 @@ export function plainColumnName(entry: string): string | undefined {
 /**
  * The columns a `unique` / `unique_combination_of_columns` test asserts, if any.
  * A key with an expression entry is not a column set, so it yields none: dropping
- * only that entry would leave a wider key that is not unique.
+ * only that entry would leave a wider key that is not unique. A model-level
+ * `unique` test (no `column_name` on the test node) with a `where:` filter holds
+ * only for the filtered rows, so it yields none either. With `quote_columns: true`
+ * the combination's entries are column names as written, never expressions.
  */
 function uniqueTestColumns(node: any): string[] | undefined {
   const tm = node.test_metadata ?? {}
@@ -63,10 +66,14 @@ function uniqueTestColumns(node: any): string[] | undefined {
   // dbt 1.10 nests test arguments under `arguments`.
   const column = kwargs.column_name ?? kwargs.arguments?.column_name
   const combo = kwargs.combination_of_columns ?? kwargs.arguments?.combination_of_columns
+  const quoted = (kwargs.quote_columns ?? kwargs.arguments?.quote_columns) === true
   let entries: unknown[] | undefined
-  if (name === "unique" && column) entries = [column]
-  else if (name === "unique_combination_of_columns" && Array.isArray(combo)) entries = combo
+  if (name === "unique" && column) {
+    if (!node.column_name && node.config?.where) return undefined
+    entries = [column]
+  } else if (name === "unique_combination_of_columns" && Array.isArray(combo)) entries = combo
   if (!entries?.length) return undefined
+  if (name === "unique_combination_of_columns" && quoted) return entries.map(String)
   const columns = entries.map((e) => plainColumnName(String(e)))
   return columns.every((c): c is string => c !== undefined) ? columns : undefined
 }

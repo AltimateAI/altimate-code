@@ -387,6 +387,12 @@ describe("validate: an upstream with only raw SQL whose columns depend on Jinja"
     "an `if` around a join": `with c as (select order_id from ${RAW}), d as (select order_id, extra from ${RAW})\nselect * from c {% if var('x') %} join d using (order_id) {% endif %}`,
     "an `if` inside a subquery's SELECT list": `select s.order_id, s.extra from (select order_id {% if false %}, extra{% endif %} from ${RAW}) s`,
     "an `if` inside a set operation's branch": `with c as (select order_id, extra from ${RAW} union all select order_id {% if x %}, extra{% endif %} from ${RAW}) select * from c`,
+    ...Object.fromEntries(
+      ['"from"', '"order"', '"group"', "`from`", "[from]"].map((alias) => [
+        `an \`if\` after a column aliased ${alias}`,
+        `select order_id, id as ${alias}\n{% if false %}, extra{% endif %}\nfrom ${RAW}`,
+      ]),
+    ),
   }
 
   for (const [name, raw] of Object.entries(conditional))
@@ -396,6 +402,9 @@ describe("validate: an upstream with only raw SQL whose columns depend on Jinja"
       const res = await runner.check(childSql("extra"), "duckdb")
       expect((res.issues ?? []).filter((i) => i.rule === "validate")).toEqual([])
       expect(res.unresolvedColumns).toBe(true)
+      // An abstention, not an engine failure (which also leaves the columns unchecked).
+      expect(res.faulted).toBeUndefined()
+      expect(runner.failures?.()).toEqual([])
     })
 
   const CHAIN = `{{ config(materialized='table') }}\nwith src as (select id, user_id from {{ source('shop', 'orders') }}),\nrenamed as (select id as order_id, user_id as customer_id from src)\nselect * from renamed\n{% if is_incremental() %} where order_id > (select max(order_id) from {{ this }}) {% endif %}`
@@ -437,6 +446,7 @@ describe("validate: an upstream with only raw SQL whose columns depend on Jinja"
     expect(
       (env.scope?.unverified ?? []).filter((u: any) => u.reason === UNRESOLVED_COLUMNS_REASON).map((u: any) => u.path),
     ).toEqual(["models/marts/fct_orders.sql"])
+    expect(env.engineErrors ?? []).toEqual([])
   })
 })
 
@@ -471,5 +481,67 @@ describe("review of a model reading a partially documented upstream", () => {
     expect(
       (env.scope?.unverified ?? []).filter((u: any) => u.reason === UNRESOLVED_COLUMNS_REASON).map((u: any) => u.path),
     ).toEqual(["models/marts/fct_orders.sql"])
+  })
+})
+
+describe("validate: upstream models the column lists cannot name safely", () => {
+  const node = (name: string, compiled: string, docs: string[], extra: Record<string, unknown> = {}) => ({
+    resource_type: "model",
+    name,
+    schema: "dbt",
+    database: "analytics",
+    language: "sql",
+    depends_on: { nodes: [] },
+    columns: Object.fromEntries(docs.map((c) => [c, { name: c, data_type: "integer" }])),
+    compiled_code: compiled,
+    ...extra,
+  })
+  const check = async (nodes: Record<string, unknown>, sql: string, dialect: string) => {
+    await using tmp = await tmpdir()
+    const manifestPath = path.join(tmp.path, "manifest.json")
+    writeFileSync(manifestPath, JSON.stringify({ metadata: { adapter_type: dialect }, nodes, sources: {} }))
+    const runner = createDispatcherRunner({ manifestPath })
+    const res = await runner.check(sql, dialect)
+    expect(res.faulted).toBeUndefined()
+    expect(runner.failures?.()).toEqual([])
+    return {
+      validate: (res.issues ?? []).filter((i) => i.rule === "validate").map((i) => i.message),
+      unresolved: !!res.unresolvedColumns,
+    }
+  }
+
+  test("a model with several versions is listed as not checked, never cleared by another version's columns", async () => {
+    // v1 is the `orders` relation and has no `extra`; v2 (`orders_v2`) does.
+    const nodes = {
+      "model.demo.orders.v1": node("orders", "select id as order_id from analytics.raw_shop.orders", ["order_id"], { version: 1, alias: "orders" }),
+      "model.demo.orders.v2": node("orders", "select id as order_id, extra from analytics.raw_shop.orders", ["order_id"], {
+        version: 2,
+        alias: "orders_v2",
+      }),
+    }
+    expect(await check(nodes, "select o.order_id, o.extra from analytics.dbt.orders as o", "duckdb")).toEqual({
+      validate: [],
+      unresolved: true,
+    })
+  })
+
+  const QUOTED = 'select id as order_id, value as "CustomerID" from analytics.raw_shop.orders'
+
+  test("an undocumented quoted mixed-case output is listed as not checked, never matched in another case", async () => {
+    const nodes = { "model.demo.stg_orders": node("stg_orders", QUOTED, ["order_id"]) }
+    for (const column of ['"customerid"', '"CustomerID"']) {
+      expect([column, await check(nodes, `select o.order_id, o.${column} from analytics.dbt.stg_orders as o`, "postgres")]).toEqual([
+        column,
+        { validate: [], unresolved: true },
+      ])
+    }
+  })
+
+  test("a documented quoted mixed-case output is checked with its documented spelling", async () => {
+    const nodes = { "model.demo.stg_orders": node("stg_orders", QUOTED, ["order_id", "CustomerID"]) }
+    expect(await check(nodes, 'select o.order_id, o."CustomerID", o.extra from analytics.dbt.stg_orders as o', "postgres")).toEqual({
+      validate: ["Column 'extra' not found in table 'o'"],
+      unresolved: false,
+    })
   })
 })
