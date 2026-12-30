@@ -3217,6 +3217,95 @@ test("provider reports a saved API key as auth: api even when config also lists 
   }
 })
 
+const workspace = "example.cloud.databricks.com"
+const servingURL = `https://${workspace}/serving-endpoints`
+const proxyURL = "https://proxy.example.com/v1"
+
+for (const scenario of [
+  { name: "token alone", token: true },
+  { name: "invalid host", token: true, host: "invalid.example.com" },
+  { name: "valid host", token: true, host: workspace, expected: servingURL },
+  { name: "blank configured URL", token: true, baseURL: " " },
+  { name: "configured proxy", token: true, baseURL: proxyURL, expected: proxyURL },
+  { name: "saved API key alone", api: true },
+  { name: "saved API key with host", api: true, host: workspace, expected: servingURL },
+  { name: "invalid saved workspace", accountId: "invalid.example.com" },
+  { name: "saved workspace", accountId: workspace, expected: servingURL },
+]) {
+  test(`Databricks serving URL: ${scenario.name}`, async () => {
+    const saved = await Auth.get("databricks")
+    try {
+      if (scenario.accountId) {
+        await Auth.set("databricks", {
+          type: "oauth",
+          access: "test-access",
+          refresh: "test-refresh",
+          expires: Date.now() + 3_600_000,
+          accountId: scenario.accountId,
+        })
+      } else if (scenario.api) await Auth.set("databricks", { type: "api", key: "test-key" })
+      else await Auth.remove("databricks")
+      await using tmp = await tmpdir({
+        config: scenario.baseURL ? { provider: { databricks: { options: { baseURL: scenario.baseURL } } } } : {},
+      })
+      await provideProviderTestInstance({
+        directory: tmp.path,
+        fn: async () => {
+          Env.set("DATABRICKS_TOKEN", scenario.token ? "test-token" : "")
+          Env.set("DATABRICKS_HOST", scenario.host ?? "")
+          const provider = (await Provider.list())[ProviderID.databricks]
+          if (scenario.expected) expect(provider.options.baseURL).toBe(scenario.expected)
+          else expect(Boolean(provider)).toBe(false)
+          expect((await Provider.all())[ProviderID.databricks].models["databricks-claude-sonnet-4-6"]).toBeDefined()
+        },
+      })
+    } finally {
+      if (saved) await Auth.set("databricks", saved)
+      else await Auth.remove("databricks")
+    }
+  })
+}
+
+for (const scenario of [
+  { name: "provider API without host", api: proxyURL, host: "", inherited: proxyURL },
+  { name: "provider API before workspace", api: proxyURL, host: workspace, inherited: proxyURL },
+  { name: "workspace fallback", host: workspace, inherited: servingURL },
+  { name: "explicit base URL", api: proxyURL, host: workspace, baseURL: "https://override.example.com/v1" },
+]) {
+  test(`Databricks saved key: ${scenario.name}`, async () => {
+    const saved = await Auth.get("databricks")
+    const modelURL = "https://model.example.com/v1"
+    try {
+      await Auth.set("databricks", { type: "api", key: "test-key" })
+      await using tmp = await tmpdir({
+        config: {
+          provider: {
+            databricks: {
+              api: scenario.api,
+              options: { baseURL: scenario.baseURL },
+              models: { custom: { provider: { api: modelURL } } },
+            },
+          },
+        },
+      })
+      await provideProviderTestInstance({
+        directory: tmp.path,
+        fn: async () => {
+          Env.remove("DATABRICKS_TOKEN")
+          Env.set("DATABRICKS_HOST", scenario.host)
+          const provider = (await Provider.list())[ProviderID.databricks]
+          const inherited = provider.models["databricks-claude-sonnet-4-6"]
+          expect(provider.options.baseURL ?? inherited.api.url).toBe(scenario.baseURL ?? scenario.inherited)
+          expect(provider.options.baseURL ?? provider.models.custom.api.url).toBe(scenario.baseURL ?? modelURL)
+        },
+      })
+    } finally {
+      if (saved) await Auth.set("databricks", saved)
+      else await Auth.remove("databricks")
+    }
+  })
+}
+
 test("provider reports a saved sign-in as auth: oauth", async () => {
   const saved = await Auth.get("openai")
   await Auth.set("openai", {

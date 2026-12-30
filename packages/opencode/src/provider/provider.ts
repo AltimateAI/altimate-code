@@ -1618,7 +1618,7 @@ export namespace Provider {
         providerID: ProviderID.databricks,
         api: {
           id,
-          url: "",
+          url: configProviderMap[ProviderID.databricks]?.api ?? "",
           npm: "@ai-sdk/openai-compatible",
         },
         name,
@@ -2057,6 +2057,25 @@ export namespace Provider {
 
       // altimate_change start — use the sanitized config map that excludes Altimate Base
       const configProvider = configProviderMap[providerID]
+      if (providerID === ProviderID.databricks) {
+        const baseURL = provider.options.baseURL
+        if (typeof baseURL !== "string" || !baseURL.trim()) {
+          provider.options = omit(provider.options, ["baseURL"])
+          const host = env.DATABRICKS_HOST
+          if (provider.auth === "api" && provider.key && host && isValidDatabricksHost(host)) {
+            const url = `https://${host}/serving-endpoints`
+            if (Object.values(provider.models).some((model) => model.api.url?.trim())) {
+              provider.models = mapValues(provider.models, (model) =>
+                model.api.url?.trim() ? model : { ...model, api: { ...model.api, url } },
+              )
+            } else {
+              provider.options.baseURL = url
+            }
+          } else {
+            provider.models = pickBy(provider.models, (model) => Boolean(model.api.url?.trim()))
+          }
+        }
+      }
       // altimate_change end
 
       for (const [modelID, model] of Object.entries(provider.models)) {
