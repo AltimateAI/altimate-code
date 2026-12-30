@@ -348,6 +348,19 @@ describe("Bundle Completeness", () => {
     const macBuilds = names(jobs.build).filter((name: string) => name.startsWith("darwin-"))
     expect(macBuilds.length).toBeGreaterThan(0)
     expect(names(jobs["sign-macos"]).sort()).toEqual(macBuilds.sort())
+
+    // The signed output must replace the artifact that the publishing jobs download.
+    const steps = jobs["sign-macos"].steps
+    const sign = steps.findIndex((step: any) => step.run?.includes("script/sign-macos.sh packages/opencode/dist ${{ matrix.name }}"))
+    const upload = steps.findIndex((step: any) => step.uses?.startsWith("actions/upload-artifact@"))
+    expect(sign).toBeGreaterThan(-1)
+    expect(upload).toBeGreaterThan(sign)
+    expect(steps[upload].with).toMatchObject({
+      name: "dist-${{ matrix.name }}",
+      path: "packages/opencode/dist/",
+      overwrite: true,
+    })
+
     expect(jobs["publish-npm"].needs).toContain("sign-macos")
     expect(jobs["github-release"].needs).toContain("sign-macos")
   })

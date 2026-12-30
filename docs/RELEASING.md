@@ -107,11 +107,12 @@ The `v*` tag triggers `.github/workflows/release.yml` which:
 
 1. **Runs release-critical tests** — typecheck + branding/install tests (gates npm publish)
 2. **Builds** all platform binaries (linux/darwin/windows, x64/arm64)
-3. **Validates the tag** — format, tag-SHA == checked-out SHA, CHANGELOG entry present (before any publish)
-4. **Publishes to npm** — platform-specific binary packages + wrapper package
-5. **Creates GitHub Release** — with auto-generated release notes and binary attachments
-6. **Publishes Docker image (best-effort)** — to `ghcr.io/altimateai/altimate-code`; failures are logged but do NOT fail the release, so verify manually if you need the image
-7. ~~Updates AUR~~ — currently **disabled** (the workflow step is commented out; see `publish.ts` for setup steps to re-enable)
+3. **Signs the macOS binaries** — re-signs them ad hoc on macOS runners, verifies the npm and zip copies with `codesign`, and starts each one. A failure blocks all publishing
+4. **Validates the tag** — format, tag-SHA == checked-out SHA, CHANGELOG entry present (before any publish)
+5. **Publishes to npm** — platform-specific binary packages + wrapper package
+6. **Creates GitHub Release** — with auto-generated release notes and binary attachments
+7. **Publishes Docker image (best-effort)** — to `ghcr.io/altimateai/altimate-code`; failures are logged but do NOT fail the release, so verify manually if you need the image
+8. ~~Updates AUR~~ — currently **disabled** (the workflow step is commented out; see `publish.ts` for setup steps to re-enable)
 
 ### 6. Verify
 
