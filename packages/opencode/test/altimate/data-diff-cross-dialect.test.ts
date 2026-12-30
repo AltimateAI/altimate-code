@@ -91,9 +91,24 @@ describe("buildPartitionWhereClause — cross-dialect correctness (the CRITICAL 
 
   test("bigquery: DATE_TRUNC uppercase + bare literal", () => {
     const sql = buildPartitionWhereClause(col, value, "month", undefined, "bigquery")
-    // `quoteIdentForDialect` falls through to ANSI double-quotes for bigquery
-    expect(sql).toContain(`DATE_TRUNC("order_date", MONTH)`)
+    expect(sql).toContain("DATE_TRUNC(`order_date`, MONTH)")
     expect(sql).toContain(`'2026-04-01'`)
+  })
+
+  // A double-quoted token is a string literal on these engines, so `"status" = 'open'`
+  // compares two constants instead of reading the column.
+  for (const dialect of ["bigquery", "spark", "databricks", "hive"]) {
+    test(`${dialect}: the partition column is a backticked name, never a double-quoted string`, () => {
+      const categorical = buildPartitionWhereClause("status", "open", undefined, undefined, dialect)
+      expect(categorical).toBe("`status` = 'open'")
+      const numeric = buildPartitionWhereClause("id", "100", undefined, 50, dialect)
+      expect(numeric).toBe("`id` >= 100 AND `id` < 150")
+      expect(buildPartitionWhereClause("order_date", value, "month", undefined, dialect)).not.toContain('"order_date"')
+    })
+  }
+
+  test("bigquery: a backtick inside the column name is doubled", () => {
+    expect(buildPartitionWhereClause("we`ird", "x", undefined, undefined, "bigquery")).toBe("`we``ird` = 'x'")
   })
 
   // The regression this guards against: before the fix, the orchestrator built

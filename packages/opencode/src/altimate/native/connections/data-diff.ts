@@ -44,6 +44,11 @@ function quoteIdentForDialect(identifier: string, dialect: string): string {
     case "mysql":
     case "mariadb":
     case "clickhouse":
+    // A double-quoted token is a string literal in these engines, not a name.
+    case "bigquery":
+    case "spark":
+    case "databricks":
+    case "hive":
       return `\`${identifier.replace(/`/g, "``")}\``
     case "tsql":
     case "fabric":
@@ -51,7 +56,7 @@ function quoteIdentForDialect(identifier: string, dialect: string): string {
     case "mssql":
       return `[${identifier.replace(/\]/g, "]]")}]`
     default:
-      // ANSI SQL: Postgres, Snowflake, BigQuery, DuckDB, Oracle, Redshift, etc.
+      // ANSI SQL: Postgres, Snowflake, DuckDB, Oracle, Redshift, etc.
       return `"${identifier.replace(/"/g, '""')}"`
   }
 }
