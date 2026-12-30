@@ -79,7 +79,7 @@ Disable a tool for a specific agent by setting its permission to `"deny"`:
 
 ### Bash Tool
 
-The `bash` tool executes shell commands in the project directory. Commands run in a non-interactive shell with the user's environment.
+The `bash` tool executes shell commands in the project directory. Commands run in a non-interactive shell with the user's environment. [Commands that run without a prompt](permissions.md#commands-that-run-without-a-prompt) get only basic variables, such as `PATH` and `HOME`.
 
 ```json
 {

@@ -68,6 +68,18 @@ Use exit codes to fail CI on actionable findings:
 altimate run "validate models in models/staging/ for anti-patterns" || exit 1
 ```
 
+### Steps that need approval
+
+Nobody can answer a prompt in CI, so `altimate run` rejects any step that would ask for approval and logs it as `auto-rejecting`. The agent then carries on without that step, so check the log if a step had to run. Allow the steps a job needs in its [permissions](../configure/permissions.md). To end the turn at the first rejection instead, set:
+
+```json
+{
+  "experimental": {
+    "continue_loop_on_deny": false
+  }
+}
+```
+
 ---
 
 ## Worked Examples

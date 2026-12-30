@@ -270,9 +270,11 @@ Define project-wide conventions in an `AGENTS.md` file at your project root. The
 
 | Agent   | File writes | SQL writes                  | Bash | Training |
 | ------- | ----------- | --------------------------- | ---- | -------- |
-| Builder | allow       | ask (prompts for approval)  | ask  | allow    |
+| Builder | allow       | ask (prompts for approval)  | ask* | allow    |
 | Analyst | deny        | deny, except scratch tables | deny | allow    |
-| Plan    | deny        | deny                        | deny | deny     |
+| Plan    | deny        | deny                        | ask* | deny     |
+
+\* A single `ls`, `dir`, `pwd`, `which` or `where` inside your project [runs without asking](../configure/permissions.md#commands-that-run-without-a-prompt).
 
 ---
 

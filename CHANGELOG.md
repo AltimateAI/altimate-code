@@ -5,6 +5,34 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.19] - 2026-12-29
+
+**Fewer approval prompts, and rejecting one no longer ends the chat without an answer.** Simple look-around commands such as `ls` run straight away, and after you reject a step the agent carries on without it. macOS binaries now pass signature verification.
+
+**Heads-up for support:**
+- **Reject now means "carry on without this step", not "stop".** To stop, press Esc or Ctrl+C at the prompt in the TUI, or Stop in VS Code. In interactive `altimate run`, or when a subagent is asking, reject and then interrupt. To get the old behavior back, set `"experimental": {"continue_loop_on_deny": false}`. Dismissing a question still ends the turn. (#2029)
+- **`altimate run` in CI also carries on after a step it had to reject**, so a job can take longer and use more tokens than before. API clients that sent `reject` to stop a turn should abort the session instead. (#2029)
+- **Rejecting one approval leaves the others waiting.** Answer each one, or stop the session. (#2029)
+- **Some shell commands no longer ask.** This covers a single `ls`, `dir`, `pwd`, `which` or `where` inside the project, for `builder`, `plan`, `general` and your own agents. They get only basic environment variables. `ls` can show the names of files that a `read` rule denies, but not their contents. To be asked again, set `"bash": "ask"`, or put `"*": "ask"` first if you already list `bash` patterns. (#2027)
+- **SHA-256 pins for the macOS binaries need updating, as with every release.** The signature is valid but still ad hoc: the binaries are not signed with an Apple Developer ID or notarized. (#2039)
+
+### Added
+
+- **Look-around commands without a prompt** — `ls -la`, `ls models/staging` and `which dbt` run without asking. Chained, redirected and wildcard commands, and paths outside the project, still ask. Your own `bash` rules still win. (#2027)
+
+### Fixed
+
+- **macOS binaries failing `codesign --verify`** — Every earlier release we checked had an invalid signature, because of how Bun signs the programs it builds. Release binaries for Apple Silicon and Intel are now re-signed, and a release stops before publishing if one does not verify or start. (#2039)
+- **Chats that ended at an approval prompt with no answer** — The agent now answers with what it has. (#2029)
+- **`dbt_manifest` on a missing or unreadable manifest** — It says so instead of reporting a project with no models, and reads relative paths from your project. (#2029)
+
+### Changed
+
+- **Searches skip `.env` files they would have had to ask about** — The result says how many were left out. A search that names one still asks. (#2029)
+- **Cheaper summaries of long chats** — When a chat is compacted in the middle of a task and the provider still has it cached, the summary reuses that request, so most of it is billed at the cached rate. If the reply cannot be used, a separate request is sent as before, and both are billed. Setting a `model`, `temperature`, `top_p` or `options` on the `compaction` agent turns this off. For a reused request, `chat.params` and `chat.headers` plugins see the chat's agent, not `compaction`. (#2037)
+- **Fewer steps that need approval in dbt work** — The agent reads project files instead of running `altimate-dbt info`. (#2029)
+- **Docs corrected** — The security FAQ, permissions and quickstart pages now say which agents ask before reading `.env` files or running shell commands. The behavior itself has not changed.
+
 ## [0.12.18] - 2026-12-27
 
 **Long `altimate run` sessions keep working longer.** Claude models used through your Claude Code login get their real context window instead of an assumed 200,000 tokens, a time budget no longer throws away the step in progress, and an answer that is already committed is kept.
