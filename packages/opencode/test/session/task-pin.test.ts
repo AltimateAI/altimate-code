@@ -303,6 +303,21 @@ describe("taskPinText — compaction-gated assembly", () => {
     expect(Token.estimate(pin!)).toBeLessThanOrEqual(200)
   })
 
+  test("a run-mode pin is budgeted against its own, shorter framing", () => {
+    // Exactly the interactive framing: nothing is left for a body there.
+    const capTokens = Token.estimate(SessionCompaction.renderTaskPin("", false))
+    const pin = (runMode: boolean) =>
+      SessionPrompt.taskPinText({
+        history: [userMsg("Rename the output file."), userMsg("", { compaction: true }), assistantMsg({ summary: true })],
+        visible: [],
+        runMode,
+        capTokens,
+        cardCapTokens: 500,
+      })
+    expect(pin(false)).toBeUndefined()
+    expect(pin(true)).toContain("Rename the output file.")
+  })
+
   test("a cap smaller than the framing itself yields no pin rather than an over-budget one", () => {
     const { history, summary, cont } = historyWithRedirect()
     const pin = SessionPrompt.taskPinText({
@@ -541,39 +556,43 @@ describe("livelock guard — two consecutive failed compactions halve the pin", 
 })
 
 describe("summary-template addition", () => {
-  test("is an addition constant, phrased as do-not-restate + pinned-task authority", () => {
-    expect(SessionCompaction.PIN_SUMMARY_ADDITION).toContain("Do NOT restate")
-    expect(SessionCompaction.PIN_SUMMARY_ADDITION).toContain("pinned")
-    expect(SessionCompaction.PIN_SUMMARY_ADDITION).toContain("authoritative")
+  test("both modes say not to restate; only a headless run calls the pinned task authoritative", () => {
+    const run = SessionCompaction.pinSummaryAddition(true)
+    const interactive = SessionCompaction.pinSummaryAddition(false)
+    expect(run).toContain("Do NOT restate")
+    expect(run).toContain("the pinned task is authoritative")
+    expect(interactive).toContain("Do NOT restate")
+    expect(interactive).toContain("whether that request is finished")
+    expect(interactive).not.toContain("authoritative")
   })
 })
 
 describe("resolvePinRunMode — explicit run-mode value wins over the legacy fallback", () => {
   test("explicit ALTIMATE_RUN_MODE=0 wins even when ALTIMATE_NON_INTERACTIVE=1", () => {
-    expect(SessionPrompt.resolvePinRunMode({ ALTIMATE_RUN_MODE: "0", ALTIMATE_NON_INTERACTIVE: "1" })).toBe(false)
+    expect(SessionCompaction.resolvePinRunMode({ ALTIMATE_RUN_MODE: "0", ALTIMATE_NON_INTERACTIVE: "1" })).toBe(false)
   })
 
   test("explicit ALTIMATE_RUN_MODE=1 wins regardless of the fallback", () => {
-    expect(SessionPrompt.resolvePinRunMode({ ALTIMATE_RUN_MODE: "1" })).toBe(true)
-    expect(SessionPrompt.resolvePinRunMode({ ALTIMATE_RUN_MODE: "1", ALTIMATE_NON_INTERACTIVE: "0" })).toBe(true)
+    expect(SessionCompaction.resolvePinRunMode({ ALTIMATE_RUN_MODE: "1" })).toBe(true)
+    expect(SessionCompaction.resolvePinRunMode({ ALTIMATE_RUN_MODE: "1", ALTIMATE_NON_INTERACTIVE: "0" })).toBe(true)
   })
 
   test("legacy fallback applies only when the marker is undefined or blank", () => {
-    expect(SessionPrompt.resolvePinRunMode({ ALTIMATE_NON_INTERACTIVE: "1" })).toBe(true)
-    expect(SessionPrompt.resolvePinRunMode({ ALTIMATE_RUN_MODE: "  ", ALTIMATE_NON_INTERACTIVE: "1" })).toBe(true)
-    expect(SessionPrompt.resolvePinRunMode({})).toBe(false)
+    expect(SessionCompaction.resolvePinRunMode({ ALTIMATE_NON_INTERACTIVE: "1" })).toBe(true)
+    expect(SessionCompaction.resolvePinRunMode({ ALTIMATE_RUN_MODE: "  ", ALTIMATE_NON_INTERACTIVE: "1" })).toBe(true)
+    expect(SessionCompaction.resolvePinRunMode({})).toBe(false)
   })
 
   // `run --continue` / `--session` / `--fork` resume a session whose first user
   // message belongs to an EARLIER invocation. Run-mode selection would pin that
   // stale request as authoritative over the summary and the current prompt.
   test("a resumed run falls back to interactive selection", () => {
-    expect(SessionPrompt.resolvePinRunMode({ ALTIMATE_RUN_MODE: "1", ALTIMATE_RUN_RESUMED: "1" })).toBe(false)
-    expect(SessionPrompt.resolvePinRunMode({ ALTIMATE_NON_INTERACTIVE: "1", ALTIMATE_RUN_RESUMED: "1" })).toBe(false)
+    expect(SessionCompaction.resolvePinRunMode({ ALTIMATE_RUN_MODE: "1", ALTIMATE_RUN_RESUMED: "1" })).toBe(false)
+    expect(SessionCompaction.resolvePinRunMode({ ALTIMATE_NON_INTERACTIVE: "1", ALTIMATE_RUN_RESUMED: "1" })).toBe(false)
   })
 
   test("a fresh run is unaffected", () => {
-    expect(SessionPrompt.resolvePinRunMode({ ALTIMATE_RUN_MODE: "1" })).toBe(true)
+    expect(SessionCompaction.resolvePinRunMode({ ALTIMATE_RUN_MODE: "1" })).toBe(true)
   })
 })
 

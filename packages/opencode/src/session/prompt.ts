@@ -3724,8 +3724,9 @@ export namespace SessionPrompt {
   // After compaction the model sees only a lossy summary of the task; the
   // summarizer can drop or mutate literal contract terms
   // (hallucinated table names, renamed output files). The pin re-injects the
-  // task instruction VERBATIM as a trusted reminder, labeled authoritative over
-  // any summary, and is hoisted into the system prompt on non-Anthropic models
+  // task instruction VERBATIM as a trusted reminder. In run mode it is labeled
+  // authoritative over any summary; an interactive one may already be finished,
+  // and says so. It is hoisted into the system prompt on non-Anthropic models
   // via the trustedReminderParts path below.
   //
   // Mode-aware pin selection: run mode (`run` CLI, CI/headless — signaled
@@ -3737,7 +3738,7 @@ export namespace SessionPrompt {
   // exactly the long sessions that compact. A RESUMED run (`--continue`,
   // `--session`, `--fork`) uses the interactive rule too: its history begins
   // with an earlier invocation's task, so "first" would pin a stale request
-  // over the one this run supplied (see resolvePinRunMode).
+  // over the one this run supplied (see SessionCompaction.resolvePinRunMode).
   //
   // The interactive choice is fixed until the next compaction. Following the newest message instead dropped the
   // pin on the user's next message, and on models that get it in the system prompt, that changed the start of the
@@ -4100,26 +4101,6 @@ export namespace SessionPrompt {
     return undefined
   }
 
-  /**
-   * Run mode = the dedicated ALTIMATE_RUN_MODE marker (set by run.ts, never by
-   * TUI/serve), with ALTIMATE_NON_INTERACTIVE=1 as a fallback signal for
-   * headless drivers that predate the marker. An EXPLICITLY set run-mode value
-   * always wins — a user exporting ALTIMATE_RUN_MODE=0 has opted out of
-   * run-mode semantics and must not be flipped back by the legacy fallback;
-   * the fallback applies only when the marker is undefined/blank.
-   * Exported for unit tests.
-   */
-  export function resolvePinRunMode(env: Record<string, string | undefined> = process.env): boolean {
-    // A resumed run (`--continue` / `--session` / `--fork`, marked by run.ts)
-    // carries earlier invocations' messages, so "first user message" is a
-    // previous task, not this run's. Those sessions use interactive selection —
-    // the latest substantive instruction — which is the request this invocation
-    // actually supplied.
-    if (env["ALTIMATE_RUN_RESUMED"] === "1") return false
-    if (env["ALTIMATE_RUN_MODE"]?.trim()) return Flag.parseRunModeValue(env["ALTIMATE_RUN_MODE"])
-    return env["ALTIMATE_NON_INTERACTIVE"] === "1"
-  }
-
   const runPinSourceCache = Instance.state(() => new Map<SessionID, PinSource>())
   const RUN_PIN_CACHE_MAX = 128
 
@@ -4159,7 +4140,7 @@ export namespace SessionPrompt {
       if (!SessionCompaction.pinEnabled(cfg)) return undefined
       const cap = SessionCompaction.pinBudget({ cfg, model: input.model, sessionID: input.session.id })
       if (cap <= 0) return undefined
-      const runMode = resolvePinRunMode()
+      const runMode = SessionCompaction.resolvePinRunMode()
       const source = pinSourceFromStream(input.session.id, runMode)
       if (!source) return undefined
       const text = taskPinFromSource({

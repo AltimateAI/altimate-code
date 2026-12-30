@@ -233,7 +233,7 @@ export const Info = Schema.Struct({
       // altimate_change start — pin the original task verbatim through compaction
       pin_task: Schema.optional(Schema.Boolean).annotate({
         description:
-          "Pin the original task instruction verbatim through compaction, hoisted as an authoritative reminder alongside the summary (default: true)",
+          "Keep the user's request verbatim through compaction, as a reminder alongside the summary: the first task in a headless run, the last request before the compaction in an interactive session (default: true)",
       }),
       pin_max_tokens: Schema.optional(NonNegativeInt).annotate({
         description:
