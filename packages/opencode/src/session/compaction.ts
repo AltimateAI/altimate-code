@@ -19,6 +19,7 @@ import { ModelID, ProviderID } from "@/provider/schema"
 // altimate_change start — summarizer-integrity error
 import { NamedError } from "@opencode-ai/util/error"
 import type { LLM } from "./llm"
+import { CompactionReuse, type ChatRequest } from "./compaction-reuse" // altimate_change — reuse the chat's cached prefix
 // altimate_change start — completion-aware continue nudge via the nudge arbiter
 import { DEFAULT_SAFETY_FRACTION } from "./tool-result-cap"
 import { NudgeArbiter } from "./nudge"
@@ -1563,6 +1564,11 @@ export namespace SessionCompaction {
     "Do NOT restate the original task requirements in the summary — the original task text is pinned separately and stays visible alongside this summary. If anything in this summary conflicts with the pinned original task, the pinned task is authoritative."
   // altimate_change end
 
+  // altimate_change start — the summary instruction when it follows the live chat
+  const REUSED_REQUEST_ADDITION =
+    "Summarize the conversation above. Do not continue the task or call tools. Reply only with the summary described below."
+  // altimate_change end
+
   export async function process(input: {
     parentID: MessageID
     messages: MessageV2.WithParts[]
@@ -1585,6 +1591,9 @@ export namespace SessionCompaction {
     // altimate_change end
     // altimate_change start — preserve request identity and trusted note ownership during replay.
     learnDelivery?: Pick<LessonDelivery, "requestParts">
+    // altimate_change end
+    // altimate_change start — the chat's last request, whose prefix the provider has cached
+    chatRequest?: ChatRequest
     // altimate_change end
   }) {
     // altimate_change start — telemetry, attempt tracking, and circuit breaker
@@ -1725,7 +1734,8 @@ export namespace SessionCompaction {
         created: Date.now(),
       },
     })) as MessageV2.Assistant
-    const processor = SessionProcessor.create({
+    // altimate_change start — a rejected summary attempt is followed by one with a clean processor
+    const processorInput: Parameters<typeof SessionProcessor.create>[0] = {
       assistantMessage: msg,
       sessionID: input.sessionID,
       model,
@@ -1737,7 +1747,9 @@ export namespace SessionCompaction {
       recoverCommittedAnswer: input.recoverCommittedAnswer,
       // altimate_change end
       workspaceId: input.workspaceId, // altimate_change — the turn's workspace
-    })
+    }
+    let processor = SessionProcessor.create(processorInput)
+    // altimate_change end
     // Allow plugins to inject context or replace compaction prompt
     const compacting = await Plugin.trigger(
       "experimental.session.compacting",
@@ -1891,7 +1903,52 @@ When constructing the summary, try to stick to this template:
       MessageV2.get({ sessionID: input.sessionID, messageID: msg.id }).parts.some(
         (part) => part.type === "text" && part.text.trim().length > 0,
       )
-    let result = await processor.process(summarizerInput)
+    // altimate_change start — ask for the summary at the end of the chat's own request when the provider has it cached
+    const reusedRequest = input.overflow
+      ? undefined
+      : await CompactionReuse.summaryRequest({
+          request: input.chatRequest,
+          history: input.messages.filter((message) => message.info.id !== input.parentID),
+          model,
+          agent,
+          messageID: msg.id,
+          instruction: [agent.prompt, REUSED_REQUEST_ADDITION, promptText].filter(Boolean).join("\n\n"),
+          safetyFraction: contextSafetyFraction(cfg),
+          abort: input.abort,
+        })
+    let reusedError: unknown
+    const reused =
+      reusedRequest && (await processor.process({ ...reusedRequest, onError: (error) => void (reusedError = error) }))
+    const summaryParts = () => MessageV2.get({ sessionID: input.sessionID, messageID: msg.id }).parts
+    const keepReused =
+      reused === "continue" &&
+      !reusedError &&
+      // Anything else is cut off, filtered, interrupted, or waiting for a tool; a dropped connection reads "other".
+      processor.message.finish === "stop" &&
+      summaryHasText() &&
+      !summaryParts().some((part) => part.type === "tool")
+    // Already reported by the first attempt; a second one would report it again.
+    const cancelled = input.abort.aborted && processor.message.error !== undefined
+    if (reused !== undefined && !keepReused) {
+      log.warn("summary from the chat's request was unusable", {
+        cancelled,
+        sessionID: input.sessionID,
+        result: reused,
+        finish: processor.message.finish,
+        error: reusedError,
+      })
+      // Reopen the stored message first: a finished summary without parts would hide the chat it replaced.
+      processor.message.finish = undefined
+      if (!cancelled) processor.message.error = undefined
+      await Session.updateMessage(processor.message)
+      for (const part of summaryParts()) {
+        await Session.removePart({ sessionID: input.sessionID, messageID: msg.id, partID: part.id })
+      }
+      if (!cancelled) processor = SessionProcessor.create(processorInput)
+    }
+    let result =
+      reused !== undefined && (keepReused || cancelled) ? reused : await processor.process(summarizerInput)
+    // altimate_change end
     if (result === "continue" && !summaryHasText()) {
       log.warn("compaction summary empty, retrying once", { sessionID: input.sessionID })
       result = await processor.process(summarizerInput)

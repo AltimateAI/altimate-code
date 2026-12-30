@@ -382,7 +382,18 @@ export namespace SessionProcessor {
       },
       // altimate_change end
       // altimate_change start - opt-in text buffering for committed-answer echoes
-      async process({ deferText, ...streamInput }: LLM.StreamInput & { deferText?: MessageV2.TextPart[] }) {
+      // `onError` takes over a failure the caller recovers from: no retry, no session error, no error on the message
+      async process({
+        deferText,
+        onError,
+        onRequest,
+        ...streamInput
+      }: LLM.StreamInput & {
+        deferText?: MessageV2.TextPart[]
+        onError?: (error: unknown) => void
+        /** Called with each request as it is sent, including anything added here. */
+        onRequest?: (request: LLM.StreamInput) => void
+      }) {
         // altimate_change end
         log.info("process")
         needsCompaction = false
@@ -521,6 +532,7 @@ export namespace SessionProcessor {
             }))
             // upstream_fix: cancellation must also end a stalled stream open or read
             const signal = AbortSignal.any([input.abort, effectiveStreamInput.abort, requestController.signal])
+            onRequest?.(effectiveStreamInput)
             const stream = abortableStream(
               async () => (await LLM.stream({ ...effectiveStreamInput, abort: signal })).fullStream,
               signal,
@@ -653,6 +665,10 @@ export namespace SessionProcessor {
                     // altimate_change end
                     // altimate_change start — session has now tool-called; suppresses plan refusal warning
                     sessionToolCallsMade++
+                    // altimate_change end
+                    // altimate_change start — a recoverable attempt is thrown away for calling a tool, which never
+                    // runs, so the checks on repeated calls must not ask, nudge the chat or fail the session
+                    if (onError) break
                     // altimate_change end
 
                     // altimate_change start — doom-loop guard re-keyed + escalation ladder.
@@ -1050,13 +1066,17 @@ export namespace SessionProcessor {
                   if (value.finishReason === "content-filter") {
                     // altimate_change start — upstream_fix: content-filter
                     // finishes are session errors, not successful stops.
-                    input.assistantMessage.error = new MessageV2.ContentFilterError({
+                    const error = new MessageV2.ContentFilterError({
                       message: "The response was blocked by the provider's content filter",
                     }).toObject()
-                    await Bus.publish(Session.Event.Error, {
-                      sessionID: input.assistantMessage.sessionID,
-                      error: input.assistantMessage.error,
-                    })
+                    if (onError) onError(error)
+                    else {
+                      input.assistantMessage.error = error
+                      await Bus.publish(Session.Event.Error, {
+                        sessionID: input.assistantMessage.sessionID,
+                        error,
+                      })
+                    }
                     // altimate_change end
                   }
                   // altimate_change start — emit per-generation telemetry with token breakdown
@@ -1334,7 +1354,9 @@ export namespace SessionProcessor {
               })
               const error = MessageV2.fromError(e, { providerID: input.model.providerID })
               // altimate_change start — committed echoes and summaries retain recoverable causes without a fatal event
-              if (
+              if (onError && !input.abort.aborted) {
+                onError(error)
+              } else if (
                 (deferText || (input.recoverCommittedAnswer && input.assistantMessage.summary)) &&
                 !input.abort.aborted &&
                 input.assistantMessage.finish !== "content-filter" &&
