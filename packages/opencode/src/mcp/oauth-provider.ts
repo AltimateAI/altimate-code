@@ -7,8 +7,15 @@ import type {
 } from "@modelcontextprotocol/sdk/shared/auth.js"
 import { Effect } from "effect"
 import { McpAuth } from "./auth"
-// altimate_change start — see `oauthConfigOf`
+// altimate_change start — see `oauthConfigOf`, and `saveDiscoveryState` for the discovery state
 import type { ConfigMCPV1 } from "@opencode-ai/core/v1/config/mcp"
+import type { OAuthDiscoveryState } from "@modelcontextprotocol/sdk/client/auth.js"
+import {
+  discoverOAuthServerInfo,
+  refreshAuthorization,
+  selectResourceURL,
+} from "@modelcontextprotocol/sdk/client/auth.js"
+import { InvalidGrantError } from "@modelcontextprotocol/sdk/server/auth/errors.js"
 // altimate_change end
 
 const OAUTH_CALLBACK_PORT = 19876
@@ -109,21 +116,81 @@ export class McpOAuthProvider implements OAuthClientProvider {
     )
   }
 
+  // altimate_change start — an expiring token is refreshed here, under a lock shared by every
+  // process, before the request goes out. A server that rotates refresh tokens and revokes the
+  // whole family when one is reused would otherwise sign out two processes that refresh at once.
+  private refreshing?: Promise<OAuthTokens | undefined>
+  /**
+   * Milliseconds the network calls of one locked refresh may take in all. The lock is held for
+   * them, and must be released well within the lock's 60-second stale time.
+   */
+  static refreshDeadlineMs = 30_000
+  /** The stored tokens this provider last handed out; see `invalidateCredentials`. */
+  private lastSeen?: McpAuth.Tokens
+
   async tokens(): Promise<OAuthTokens | undefined> {
     // Use getForUrl to validate tokens are for the current server URL
     const entry = await Effect.runPromise(this.auth.getForUrl(this.mcpName, this.serverUrl))
-    if (!entry?.tokens) return undefined
+    if (!entry?.tokens || !needsRefresh(entry.tokens)) return this.handOut(entry?.tokens)
+    this.refreshing ??= this.refreshLocked(entry.tokens).finally(() => {
+      this.refreshing = undefined
+    })
+    return this.refreshing
+  }
 
+  private handOut(tokens: McpAuth.Tokens | undefined): OAuthTokens | undefined {
+    this.lastSeen = tokens
+    if (!tokens) return undefined
     return {
-      access_token: entry.tokens.accessToken,
+      access_token: tokens.accessToken,
       token_type: "Bearer",
-      refresh_token: entry.tokens.refreshToken,
-      expires_in: entry.tokens.expiresAt
-        ? Math.max(0, Math.floor(entry.tokens.expiresAt - Date.now() / 1000))
-        : undefined,
-      scope: entry.tokens.scope,
+      refresh_token: tokens.refreshToken,
+      expires_in: tokens.expiresAt ? Math.max(0, Math.floor(tokens.expiresAt - Date.now() / 1000)) : undefined,
+      scope: tokens.scope,
     }
   }
+
+  private async stored(): Promise<McpAuth.Tokens | undefined> {
+    return (await Effect.runPromise(this.auth.getForUrl(this.mcpName, this.serverUrl)))?.tokens
+  }
+
+  /**
+   * Refreshes `read` holding the refresh lock. Another process that refreshed while this one waited
+   * is seen on the re-read, and its tokens are used without a request. A refused refresh token is
+   * cleared only while it is still the stored one. Any other failure, the deadline included,
+   * leaves the stored tokens as they are, for the SDK to handle on the 401.
+   */
+  private async refreshLocked(read: McpAuth.Tokens): Promise<OAuthTokens | undefined> {
+    const refresh = async () => {
+      const current = await this.stored()
+      const used = current?.refreshToken
+      if (!current || !used || used !== read.refreshToken || !needsRefresh(current)) return current
+      const signal = AbortSignal.timeout(McpOAuthProvider.refreshDeadlineMs)
+      const fetchFn = (url: string | URL, init?: RequestInit) => fetch(url, { ...init, signal })
+      try {
+        const discovery = this.discovery ?? (await discoverOAuthServerInfo(this.serverUrl, { fetchFn }))
+        this.discovery = discovery
+        const clientInformation = await this.clientInformation()
+        if (!clientInformation) return current
+        const fresh = await refreshAuthorization(discovery.authorizationServerUrl, {
+          metadata: discovery.authorizationServerMetadata,
+          clientInformation,
+          refreshToken: used,
+          resource: await selectResourceURL(this.serverUrl, this, discovery.resourceMetadata),
+          fetchFn,
+        })
+        // A response without `scope` grants the scope already held (RFC 6749 section 5.1)
+        await this.saveTokens({ ...fresh, scope: fresh.scope ?? current.scope })
+      } catch (error) {
+        if (!(error instanceof InvalidGrantError)) return current
+        await Effect.runPromise(this.auth.clearTokens(this.mcpName, (tokens) => sameTokens(tokens, current)))
+      }
+      return this.stored()
+    }
+    const tokens = await Effect.runPromise(this.auth.withRefreshLock(this.mcpName, refresh)).catch(() => read)
+    return this.handOut(tokens)
+  }
+  // altimate_change end
 
   async saveTokens(tokens: OAuthTokens): Promise<void> {
     await Effect.runPromise(
@@ -140,9 +207,22 @@ export class McpOAuthProvider implements OAuthClientProvider {
     )
   }
 
-  async redirectToAuthorization(authorizationUrl: URL): Promise<void> {
-    await this.callbacks.onRedirect(authorizationUrl)
+  // altimate_change start — ask for `offline_access` when the authorization server offers it.
+  // The SDK takes its scope from the 401 challenge, and the MCP spec says servers don't challenge
+  // for `offline_access`, so without this a server that issues refresh tokens only for that scope
+  // never gives one and the sign-in ends when the access token expires. The spec lets a client add
+  // it when the authorization server metadata lists it.
+  private discovery?: OAuthDiscoveryState
+
+  /** The SDK calls this after discovery and before `redirectToAuthorization`, in the same `auth()` call. */
+  saveDiscoveryState(state: OAuthDiscoveryState): void {
+    this.discovery = state
   }
+
+  async redirectToAuthorization(authorizationUrl: URL): Promise<void> {
+    await this.callbacks.onRedirect(withOfflineAccess(authorizationUrl, this.discovery))
+  }
+  // altimate_change end
 
   async saveCodeVerifier(codeVerifier: string): Promise<void> {
     await Effect.runPromise(this.auth.updateCodeVerifier(this.mcpName, codeVerifier))
@@ -177,6 +257,9 @@ export class McpOAuthProvider implements OAuthClientProvider {
     return newState
   }
 
+  // altimate_change start — each case is one locked write. Tokens are cleared only while they are
+  // the ones this provider last handed out, so a process whose refresh lost never clears tokens
+  // another process saved after it read.
   async invalidateCredentials(type: "all" | "client" | "tokens"): Promise<void> {
     const entry = await Effect.runPromise(this.auth.get(this.mcpName))
     if (!entry) {
@@ -188,16 +271,61 @@ export class McpOAuthProvider implements OAuthClientProvider {
         await Effect.runPromise(this.auth.remove(this.mcpName))
         break
       case "client":
-        delete entry.clientInfo
-        await Effect.runPromise(this.auth.set(this.mcpName, entry))
+        await Effect.runPromise(this.auth.clearClientInfo(this.mcpName))
         break
-      case "tokens":
-        delete entry.tokens
-        await Effect.runPromise(this.auth.set(this.mcpName, entry))
+      case "tokens": {
+        const seen = this.lastSeen
+        await Effect.runPromise(
+          this.auth.clearTokens(this.mcpName, (tokens) => seen !== undefined && sameTokens(tokens, seen)),
+        )
         break
+      }
     }
   }
 }
+
+// The marker block above continues: see `redirectToAuthorization` and `tokens`
+const OFFLINE_ACCESS = "offline_access"
+/** Seconds before expiry at which `tokens` refreshes instead of handing out the access token. */
+const REFRESH_SKEW_SECONDS = 60
+
+/** Whether stored tokens can be refreshed and expire within `REFRESH_SKEW_SECONDS`; a falsy `expiresAt` is unknown. */
+function needsRefresh(tokens: McpAuth.Tokens): boolean {
+  if (!tokens.refreshToken || !tokens.expiresAt) return false
+  return tokens.expiresAt - Date.now() / 1000 < REFRESH_SKEW_SECONDS
+}
+
+/** Whether two stored token sets are the same: tokens, expiry and scope. */
+function sameTokens(a: McpAuth.Tokens, b: McpAuth.Tokens): boolean {
+  return (
+    a.accessToken === b.accessToken &&
+    a.refreshToken === b.refreshToken &&
+    a.expiresAt === b.expiresAt &&
+    a.scope === b.scope
+  )
+}
+
+/**
+ * The authorization URL with `offline_access` added to its scope when the authorization server
+ * lists it in `scopes_supported` and the scope lacks it, plus `consent` in `prompt`, as the SDK
+ * sets whenever it requests `offline_access` itself; an existing `prompt` keeps its values. A URL
+ * without a scope is left alone: adding one would narrow the server's default grant to
+ * `offline_access` alone.
+ */
+export function withOfflineAccess(authorizationUrl: URL, discovery: OAuthDiscoveryState | undefined): URL {
+  const supported = discovery?.authorizationServerMetadata?.scopes_supported ?? []
+  if (!supported.includes(OFFLINE_ACCESS)) return authorizationUrl
+  const scope = authorizationUrl.searchParams.get("scope")?.trim()
+  if (!scope) return authorizationUrl
+  if (scope.split(/\s+/).includes(OFFLINE_ACCESS)) return authorizationUrl
+  const url = new URL(authorizationUrl)
+  url.searchParams.set("scope", `${scope} ${OFFLINE_ACCESS}`)
+  const prompt = url.searchParams.get("prompt")?.trim()
+  if (!prompt) url.searchParams.set("prompt", "consent")
+  else if (!prompt.split(/\s+/).includes("consent")) url.searchParams.set("prompt", `${prompt} consent`)
+  return url
+}
+// altimate_change end
 
 export { OAUTH_CALLBACK_PORT, OAUTH_CALLBACK_PATH }
 
