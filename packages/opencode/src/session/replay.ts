@@ -20,9 +20,15 @@ export function metadata(message: MessageV2.WithParts) {
   return { [REPLAY_OF]: requestID(message) }
 }
 
-/** Metadata of a part copied to a forked session, where the replayed message has a new ID or was not copied. */
-export function forkMetadata<T extends Record<string, any> | undefined>(value: T, ids: ReadonlyMap<string, string>): T {
-  return value?.[REPLAY_OF] ? { ...value, [REPLAY_OF]: ids.get(value[REPLAY_OF]) } : value
+/**
+ * Metadata of a part copied to a forked session. `ids` maps the copied messages to their new IDs. A sent message that
+ * was deleted has none, so its replays share a new one: they are still the same request.
+ */
+export function forkMetadata<T extends Record<string, any> | undefined>(value: T, ids: Map<string, MessageID>): T {
+  const sent = value?.[REPLAY_OF]
+  if (!sent) return value
+  if (!ids.has(sent)) ids.set(sent, MessageID.ascending())
+  return { ...value, [REPLAY_OF]: ids.get(sent) }
 }
 
 export * as SessionReplay from "./replay"

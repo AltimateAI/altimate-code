@@ -1,15 +1,17 @@
 // The pinned-task reminder through the real session store: what `insertReminders` returns is what the loop puts in the
 // system prompt on models that take reminders there, so it has to stay the same while the conversation continues.
-import { afterEach, beforeEach, expect, test } from "bun:test"
+import { afterEach, beforeEach, expect } from "bun:test"
+import { Effect, Layer } from "effect"
 import type { Agent } from "../../src/agent/agent"
-import { Instance } from "../../src/project/instance"
 import type { Provider } from "../../src/provider/provider"
 import { ModelID, ProviderID } from "../../src/provider/schema"
 import { Session } from "../../src/session"
 import { MessageV2 } from "../../src/session/message-v2"
 import { SessionPrompt } from "../../src/session/prompt"
 import { MessageID, PartID } from "../../src/session/schema"
-import { tmpdir } from "../fixture/fixture"
+import { TestInstance } from "../fixture/fixture"
+import { testEffect } from "../lib/effect"
+import { withLegacyInstanceRunner } from "./legacy-instance"
 
 const ref = { providerID: ProviderID.make("test"), modelID: ModelID.make("test") }
 const model = {
@@ -26,10 +28,9 @@ const mode = { run: process.env.ALTIMATE_RUN_MODE }
 beforeEach(() => {
   process.env.ALTIMATE_RUN_MODE = "0"
 })
-afterEach(async () => {
+afterEach(() => {
   if (mode.run === undefined) delete process.env.ALTIMATE_RUN_MODE
   else process.env.ALTIMATE_RUN_MODE = mode.run
-  await Instance.disposeAll()
 })
 
 async function conversation(directory: string) {
@@ -94,71 +95,111 @@ async function conversation(directory: string) {
   return { session, user, assistant, compact, reminders }
 }
 
-const inConversation = async (run: (chat: Awaited<ReturnType<typeof conversation>>) => Promise<void>) => {
-  await using dir = await tmpdir({ git: true })
-  await Instance.provide({ directory: dir.path, fn: async () => run(await conversation(dir.path)) })
-}
+const it = withLegacyInstanceRunner(testEffect(Layer.empty))
 
-test("the system-prompt reminder is identical before and after the user's next message", () =>
-  inConversation(async ({ user, assistant, compact, reminders }) => {
-    const task = await user("Rename the output file to final_report.csv and keep every column.")
-    await assistant(task.id, "Done.")
-    expect(await reminders()).toEqual([])
+const inConversation = (run: (chat: Awaited<ReturnType<typeof conversation>>) => Promise<void>) =>
+  Effect.gen(function* () {
+    const { directory } = yield* TestInstance
+    yield* Effect.promise(async () => run(await conversation(directory)))
+  })
 
-    await compact()
-    const before = await reminders()
-    expect(before).toHaveLength(1)
-    expect(before[0]).toContain("Rename the output file to final_report.csv")
+it.instance(
+  "the system-prompt reminder is identical before and after the user's next message",
+  () =>
+    inConversation(async ({ user, assistant, compact, reminders }) => {
+      const task = await user("Rename the output file to final_report.csv and keep every column.")
+      await assistant(task.id, "Done.")
+      expect(await reminders()).toEqual([])
 
-    const next = await user("Now also document the new file in the README.")
-    expect(await reminders()).toEqual(before)
-    await assistant(next.id, "Documented.")
-    expect(await reminders()).toEqual(before)
-  }))
+      await compact()
+      const before = await reminders()
+      expect(before).toHaveLength(1)
+      expect(before[0]).toContain("Rename the output file to final_report.csv")
 
-test("a request stored in the same millisecond as the compaction is still the one pinned", () =>
-  inConversation(async ({ user, compact, reminders }) => {
-    const created = Date.now()
-    await user("Old request: migrate the staging schema.", { created: created - 10 })
-    // A caller-provided ID that sorts after the compaction marker's.
-    await user("Newer request: rename the output file.", { id: "msg_zzz_custom", created })
-    await compact({ created })
-    expect((await reminders()).join()).toContain("rename the output file")
-  }))
+      const next = await user("Now also document the new file in the README.")
+      expect(await reminders()).toEqual(before)
+      await assistant(next.id, "Documented.")
+      expect(await reminders()).toEqual(before)
+    }),
+  { git: true },
+)
 
-test("an earlier summary inside the retained tail does not bring back an older request", () =>
-  inConversation(async ({ user, assistant, compact, reminders }) => {
-    await user("Old request: migrate the staging schema.")
-    let kept!: MessageID
-    // Sent while the first summary is written, so a tail that starts here contains that summary.
-    await compact({ during: async () => void (kept = (await user("Kept request: rename the output file.")).id) })
-    const latest = await user("Latest request: document the new file.")
-    await assistant(latest.id, "Documented.")
-    await compact({ tail: kept })
-    expect(await reminders()).toEqual([])
-  }))
+it.instance(
+  "a request stored in the same millisecond as the compaction is still the one pinned",
+  () =>
+    inConversation(async ({ user, compact, reminders }) => {
+      const created = Date.now()
+      await user("Old request: migrate the staging schema.", { created: created - 10 })
+      // A caller-provided ID that sorts after the compaction marker's.
+      await user("Newer request: rename the output file.", { id: "msg_zzz_custom", created })
+      await compact({ created })
+      expect((await reminders()).join()).toContain("rename the output file")
+    }),
+  { git: true },
+)
 
-test("a deleted request is no longer pinned", () =>
-  inConversation(async ({ session, user, compact, reminders }) => {
-    await user("Older request: list the tables.")
-    const task = await user("Newer request: rename the output file.")
-    await compact()
-    expect((await reminders()).join()).toContain("rename the output file")
-    await Session.removeMessage({ sessionID: session.id, messageID: task.id })
-    expect((await reminders()).join()).toContain("list the tables")
-  }))
+it.instance(
+  "an earlier summary inside the retained tail does not bring back an older request",
+  () =>
+    inConversation(async ({ user, assistant, compact, reminders }) => {
+      await user("Old request: migrate the staging schema.")
+      let kept!: MessageID
+      // Sent while the first summary is written, so a tail that starts here contains that summary.
+      await compact({ during: async () => void (kept = (await user("Kept request: rename the output file.")).id) })
+      const latest = await user("Latest request: document the new file.")
+      await assistant(latest.id, "Documented.")
+      await compact({ tail: kept })
+      expect(await reminders()).toEqual([])
+    }),
+  { git: true },
+)
 
-test("a replayed request is not pinned as well, also after a second replay or in a fork", () =>
-  inConversation(async ({ session, user, compact, reminders }) => {
-    const task = await user("Describe the attached chart in detail.")
-    const replay = () => user("Describe the attached chart in detail.", { metadata: { replayOf: task.id } })
-    await compact()
-    expect(await reminders()).toHaveLength(1)
-    await replay()
-    expect(await reminders()).toEqual([])
-    expect(await reminders(await Session.fork({ sessionID: session.id }))).toEqual([])
-    await compact()
-    await replay()
-    expect(await reminders()).toEqual([])
-    expect(await reminders(await Session.fork({ sessionID: session.id }))).toEqual([])
-  }))
+it.instance(
+  "a deleted request is no longer pinned",
+  () =>
+    inConversation(async ({ session, user, compact, reminders }) => {
+      await user("Older request: list the tables.")
+      const task = await user("Newer request: rename the output file.")
+      await compact()
+      expect((await reminders()).join()).toContain("rename the output file")
+      await Session.removeMessage({ sessionID: session.id, messageID: task.id })
+      expect((await reminders()).join()).toContain("list the tables")
+    }),
+  { git: true },
+)
+
+it.instance(
+  "a replayed request is not pinned as well, also after a second replay or in a fork",
+  () =>
+    inConversation(async ({ session, user, compact, reminders }) => {
+      const task = await user("Describe the attached chart in detail.")
+      const replay = () => user("Describe the attached chart in detail.", { metadata: { replayOf: task.id } })
+      await compact()
+      expect(await reminders()).toHaveLength(1)
+      await replay()
+      expect(await reminders()).toEqual([])
+      expect(await reminders(await Session.fork({ sessionID: session.id }))).toEqual([])
+      await compact()
+      await replay()
+      expect(await reminders()).toEqual([])
+      expect(await reminders(await Session.fork({ sessionID: session.id }))).toEqual([])
+    }),
+  { git: true },
+)
+
+it.instance(
+  "replays of a deleted request are still one request in a fork",
+  () =>
+    inConversation(async ({ session, user, compact, reminders }) => {
+      const task = await user("Describe the attached chart in detail.")
+      const replay = () => user("Describe the attached chart in detail.", { metadata: { replayOf: task.id } })
+      await compact()
+      await replay()
+      await compact()
+      await replay()
+      await Session.removeMessage({ sessionID: session.id, messageID: task.id })
+      expect(await reminders()).toEqual([])
+      expect(await reminders(await Session.fork({ sessionID: session.id }))).toEqual([])
+    }),
+  { git: true },
+)
