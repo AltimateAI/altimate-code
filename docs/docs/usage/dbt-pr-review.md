@@ -1198,6 +1198,52 @@ Notes on a few rules:
   only reformats or moves an existing join (same joined model, same keys). An
   aggregate over no column (`count(*)`, `sum(1)`) or one the check does not know
   (`stddev`, `countif`, …) counts the multiplied rows, so the rule still fires.
+- `dbt-patterns:cross-join`: reads each added line on its own, as before, with
+  that line's `--` and `/* … */` comments ignored. It is silent only for
+  `from <name> [[as] <alias>]` on its own line followed by
+  `cross join [lateral] <fn>(<args>) [[as] <alias>[(<columns>)]]`, where
+  `<fn>` expands a value of the current row; both on one line is the same
+  shape.
+  `<name>` is a plain or dotted name, or a `{{ ref(…) }}` / `{{ source(…) }}`
+  call. The `from` line holds nothing else, the line before it does not end
+  in `DISTINCT` or `,`, and only blank lines and plain `--` comment lines (no
+  `*/`, `#}`, `{%`, `{{` or quote) may sit between it and `cross join`. `<fn>` is one of `UNNEST`,
+  `FLATTEN`, `TABLE(FLATTEN(…))`, `EXPLODE`, `EXPLODE_OUTER`, `POSEXPLODE`,
+  `POSEXPLODE_OUTER`, `INLINE`, `JSON_EACH`, `JSON_ARRAY_ELEMENTS`,
+  `JSONB_ARRAY_ELEMENTS`, `GENERATE_SERIES` or `SEQUENCE`. The call may start
+  on the line after `cross join` (only blank or plain `--` lines between) and
+  run over up to 20 lines; parentheses
+  inside quotes do not count. `<args>` must name a column of the row: a
+  qualified column whose qualifier is the FROM's alias (or its name when it
+  has no alias), or a bare name that is not a function name, a `=>` label, a
+  type, a `:param` or `@var`, a keyword, a date part (including the part in
+  `EXTRACT(<part> FROM …)`) or a constant such as `CURRENT_DATE`; `t . arr`
+  with spaces reads as `t.arr`, and a double-quoted name (`"arr"`, `t."arr"`) in any argument keeps the finding.
+  When the relation has no alias, the qualifier may be its full name or last part (`public.orders.arr` or
+  `orders.arr` for `FROM public.orders`); with an alias, only the alias. A bare name cannot be checked against a schema, so a bare
+  column of an outer query also counts. The call holds no `;`, subquery,
+  Jinja, backslash, `$`, backtick, unterminated quote, `INTERVAL`, lambda or
+  `FOR … IN`. The alias is on the line where the call closes. What follows
+  is the end of input, `;`, `)`, or one of `WHERE`, `GROUP`, `ORDER`, `HAVING`,
+  `QUALIFY`, `WINDOW`, `LIMIT` or `FETCH` (not followed by `,` or `(`). After
+  such a keyword, the rest of the query is read up to `;` or the end of input
+  (at most 200 lines). A set operator (`UNION`, `INTERSECT`, `EXCEPT`, `MINUS`) ends the
+  exemption. A `)` that closes the enclosing query may be followed only by
+  another `)`, `, <name> as (` (the next CTE) or `SELECT`. A block or Jinja
+  comment mark (`/*`, `*/`, `{#`, `#}`) or a backslash on any of these lines,
+  or a line over 20,000 characters, also keeps the finding. A later query block that reads the
+  result, such as the outer `SELECT` of a CTE, is not checked. Everything
+  else stays `critical`, including: a join to a table, `ref()`,
+  CTE or subquery; a FROM with a comma, a join, a subquery or a select list on
+  the `from` line; arguments with no column of the row
+  (`UNNEST(ARRAY[1, 2, 3])`, `GENERATE_SERIES(1, 10)`,
+  `SEQUENCE(CURRENT_DATE, CURRENT_DATE)`, `UNNEST({{ var('ids') }})`); a
+  qualifier that is not the FROM's (`from orders o … unnest(c.arr)`); any
+  other `TABLE(…)`; an alias on the next line, `WITH OFFSET`,
+  `WITH ORDINALITY`, a join or a comma after the call; a derived table alias
+  after the closing `)`; and a second `CROSS JOIN` on the next line. A
+  `CROSS JOIN` to a table inside a string literal or a multi-line comment is
+  still reported, as before.
 - `dbt-project-rules:dispatch-kwarg-not-in-variant`: a search that fails or times
   out, even after some matches, and a variant file that cannot be read, list the
   macro as not fully verified.
