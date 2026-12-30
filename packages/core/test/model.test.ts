@@ -21,3 +21,23 @@ describe("ModelV2.Ref", () => {
     })
   })
 })
+
+// altimate_change start
+describe("ModelV2.Info.empty", () => {
+  // It skips the constructor's validation, so this is what notices a field that is missing or no longer valid.
+  test("is the model the validating constructor makes", () => {
+    const empty = ModelV2.Info.empty(ProviderV2.ID.make("provider"), ModelV2.ID.make("model"))
+    expect(empty).toBeInstanceOf(ModelV2.Info)
+    expect(new ModelV2.Info({ ...empty })).toStrictEqual(empty)
+  })
+
+  test("shares nothing between models, which are edited in place", () => {
+    const nested = (value: unknown): object[] =>
+      typeof value === "object" && value !== null ? [value, ...Object.values(value).flatMap(nested)] : []
+    const make = () => nested(ModelV2.Info.empty(ProviderV2.ID.make("provider"), ModelV2.ID.make("model")))
+    const [first, second] = [make(), make()]
+    expect(first.length).toBeGreaterThan(10)
+    expect(first.filter((item) => second.includes(item))).toEqual([])
+  })
+})
+// altimate_change end

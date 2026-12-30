@@ -81,7 +81,8 @@ export class Info extends Schema.Class<Info>("ModelV2.Info")({
   }),
 }) {
   static empty(providerID: ProviderV2.ID, modelID: ID): Info {
-    return new Info({
+    // altimate_change start — not `new Info`: it validates, and the catalogue makes thousands of these at start
+    const blank: Info = {
       id: modelID,
       providerID,
       name: modelID,
@@ -112,7 +113,9 @@ export class Info extends Schema.Class<Info>("ModelV2.Info")({
         context: 0,
         output: 0,
       },
-    })
+    }
+    return Object.assign(Object.create(Info.prototype), blank)
+    // altimate_change end
   }
 }
 
