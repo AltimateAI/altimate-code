@@ -21,8 +21,6 @@ import os from "os"
 import { isBuiltinSkillLocation } from "../altimate/skill-source"
 import { Instance } from "../project/instance"
 
-const MAX_DISPLAY_SKILLS = 50
-
 // altimate_change start — classifySkillSource helper for skill telemetry + source badge
 export function classifySkillSource(
   location: string,
@@ -52,19 +50,10 @@ export function classifySkillSource(
 // altimate_change end
 // altimate_change end
 
-// altimate_change start — the `<available_skills>` block the Skill TOOL sends
-// to the model on every turn, extracted so it can be tested directly. Testing
-// the escaping helpers alone did not pin this: reverting these interpolations
-// to raw `${skill.name}` left every test passing, which is how the missing
-// `builtin:` guard survived here after being fixed in the prompt-side listing.
-// Both renderers now share `neutralizeListingWrapper` and `formatSkillLocation`,
-// so the escaping cannot diverge again; consolidating the two into one renderer
-// outright is the remaining follow-up. (review)
 // altimate_change start — the `<skill_content>` block, extracted so the BODY
 // render site can be tested directly. Testing `neutralizeBodyWrapper` alone did
 // not pin this: the regression being defended against is this site forgetting to
-// call it, and the helper-only tests passed with the call removed. Same reason
-// `renderAvailableSkills` exists. (bot review)
+// call it, and the helper-only tests passed with the call removed. (bot review)
 // altimate_change start — extracted so the CALL SITES are testable, not just the
 // predicates they use. A test asserting `hasNoSkillDirectory("<built-in>")` stays
 // true even if this site stops calling it — which is exactly how the previous
@@ -83,12 +72,14 @@ export function resolveSkillBase(location: string): { isBuiltin: boolean; dir: s
 // advertises must match the real skill on lookup. That rules out escaping it
 // (`&lt;name>` matches nothing) and stripping brackets (`foo <bar>` -> `foobar`,
 // breaking legitimately bracketed names — `isSkillFrontmatter` only requires a
-// string). So: advertise only names the neutralizer leaves untouched, which are
-// exactly the ones both copyable and free of trust-tag text. The authoritative
+// string). So: advertise only single-line names without a separator that the
+// neutralizer leaves untouched: copyable, and free of trust-tag text. The authoritative
 // listing carries every skill, escaped.
+const PLAIN_NAME = /^[^\p{C}\p{Zl}\p{Zp},]+$/u
+
 export function selectExampleNames(skills: Skill.Info[]): string {
   return skills
-    .filter((skill) => Skill.neutralizeSkillNameText(skill.name) === skill.name)
+    .filter((skill) => PLAIN_NAME.test(skill.name) && Skill.neutralizeSkillNameText(skill.name) === skill.name)
     .map((skill) => `'${skill.name}'`)
     .slice(0, 3)
     .join(", ")
@@ -128,19 +119,34 @@ export function renderSkillContent(skill: Skill.Info, base: string, files: strin
 }
 // altimate_change end
 
-export function renderAvailableSkills(skills: Skill.Info[]): string[] {
+// altimate_change start — the tool names the skills; the system prompt describes them.
+// `SystemPrompt.skills` puts each skill's description and location in every request, so repeating them here
+// sent the whole listing twice. Every agent offered this tool gets that listing: both are gated on `skill`.
+//
+// Every skill is named, because the system prompt leaves out one without a description. A name that would read as
+// several names, or as text of its own, is quoted on one line; prompt tags in it are escaped as in the listing.
+export function skillToolDescription(skills: Skill.Info[]): string {
+  if (skills.length === 0)
+    return "Load a specialized skill that provides domain-specific instructions and workflows. No skills are currently available."
+  const names = skills
+    .map((skill) => Skill.neutralizeSkillNameText(skill.name))
+    .toSorted((a, b) => a.localeCompare(b))
+    .map((name) =>
+      PLAIN_NAME.test(name)
+        ? name
+        : JSON.stringify(name).replace(/[\p{C}\p{Zl}\p{Zp}]/gu, (c) => `\\u{${c.codePointAt(0)!.toString(16)}}`),
+    )
   return [
-    "<available_skills>",
-    ...skills.flatMap((skill) => [
-      // altimate_change - the source label, as in `Skill.fmt`
-      skill.source ? `  <skill source="${Skill.escapeSkillAttr(skill.source)}">` : `  <skill>`,
-      `    <name>${Skill.neutralizeListingWrapper(skill.name)}</name>`,
-      `    <description>${Skill.neutralizeListingWrapper(skill.description ?? "")}</description>`,
-      `    <location>${Skill.formatSkillLocation(skill.location)}</location>`,
-      `  </skill>`,
-    ]),
-    "</available_skills>",
-  ]
+    "Load a specialized skill that provides domain-specific instructions and workflows.",
+    "",
+    "When you recognize that a task matches one of the skills described under <available_skills> in the system prompt, use this tool to load the full skill instructions.",
+    "",
+    "The skill will inject detailed instructions, workflows, and access to bundled resources (scripts, references, templates) into the conversation context.",
+    "",
+    'Tool output includes a `<skill_content name="...">` block with the loaded content.',
+    "",
+    `Available skills: ${names.join(", ")}`,
+  ].join("\n")
 }
 // altimate_change end
 
@@ -158,40 +164,12 @@ export const SkillTool = Tool.define("skill", async (ctx) => {
   } else {
     allAllowed = enabledSkills
   }
-  const displaySkills = allAllowed.slice(0, MAX_DISPLAY_SKILLS)
-  const hasMore = allAllowed.length > displaySkills.length
   // altimate_change end
 
-  // altimate_change start - use displaySkills (filtered) instead of list
-  const description =
-    displaySkills.length === 0
-      ? "Load a specialized skill that provides domain-specific instructions and workflows. No skills are currently available."
-      : [
-          "Load a specialized skill that provides domain-specific instructions and workflows.",
-          "",
-          "When you recognize that a task matches one of the available skills listed below, use this tool to load the full skill instructions.",
-          "",
-          "The skill will inject detailed instructions, workflows, and access to bundled resources (scripts, references, templates) into the conversation context.",
-          "",
-          'Tool output includes a `<skill_content name="...">` block with the loaded content.',
-          "",
-          "The following skills provide specialized sets of instructions for particular tasks",
-          "Invoke this tool to load a skill when a task matches one of the available skills listed below:",
-          "",
-          ...renderAvailableSkills(displaySkills),
-          // altimate_change start - add hint when skills are truncated
-          ...(hasMore
-            ? [
-                "",
-                `Note: Showing ${displaySkills.length} of ${allAllowed.length} available skills.`,
-              ]
-            : []),
-          // altimate_change end
-        ].join("\n")
-  // altimate_change end
+  const description = skillToolDescription(allAllowed)
 
-  // altimate_change start - use displaySkills for examples
-  const examples = selectExampleNames(displaySkills)
+  // altimate_change start - example names from the allowed skills
+  const examples = selectExampleNames(allAllowed)
   const hint = examples.length > 0 ? ` (e.g., ${examples}, ...)` : ""
   // altimate_change end
 
