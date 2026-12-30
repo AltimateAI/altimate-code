@@ -352,14 +352,22 @@ describe("Bundle Completeness", () => {
     // The signed output must replace the artifact that the publishing jobs download.
     const steps = jobs["sign-macos"].steps
     const sign = steps.findIndex((step: any) => step.run?.includes("script/sign-macos.sh packages/opencode/dist ${{ matrix.name }}"))
+    const smoke = steps.findIndex((step: any) => step.run?.includes('"$BINARY" --version'))
     const upload = steps.findIndex((step: any) => step.uses?.startsWith("actions/upload-artifact@"))
     expect(sign).toBeGreaterThan(-1)
-    expect(upload).toBeGreaterThan(sign)
+    expect(smoke).toBeGreaterThan(sign)
+    expect(upload).toBeGreaterThan(smoke)
     expect(steps[upload].with).toMatchObject({
       name: "dist-${{ matrix.name }}",
       path: "packages/opencode/dist/",
       overwrite: true,
     })
+
+    // Both the npm binary and the copy extracted from the archive are verified.
+    const script = readFileSync(join(repoRoot, "packages/opencode/script/sign-macos.sh"), "utf-8")
+    expect(script).toMatch(/^codesign --force --sign - .*"\$binary"$/m)
+    expect(script).toMatch(/^codesign --verify --strict .*"\$binary"$/m)
+    expect(script).toMatch(/^codesign --verify --strict .*"\$work\/check\/altimate"$/m)
 
     expect(jobs["publish-npm"].needs).toContain("sign-macos")
     expect(jobs["github-release"].needs).toContain("sign-macos")

@@ -199,6 +199,9 @@ jobs:
       matrix:
         include:
           - { name: "darwin-arm64", runner: "macos-15" }
+          # GitHub retires macos-15-intel in August 2027 (actions/runner-images#13045). Only the
+          # smoke test needs Intel: move these to an arm64 runner and start them under Rosetta,
+          # after checking that the runner image has it.
           - { name: "darwin-x64", runner: "macos-15-intel" }
           - { name: "darwin-x64-baseline", runner: "macos-15-intel" }
     steps:

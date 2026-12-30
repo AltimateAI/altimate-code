@@ -107,7 +107,7 @@ The `v*` tag triggers `.github/workflows/release.yml` which:
 
 1. **Runs release-critical tests** — typecheck + branding/install tests (gates npm publish)
 2. **Builds** all platform binaries (linux/darwin/windows, x64/arm64)
-3. **Signs the macOS binaries** — re-signs them ad hoc on macOS runners, verifies the npm and zip copies with `codesign`, and starts each one. A failure blocks all publishing
+3. **Signs the macOS binaries** — re-signs them ad hoc on macOS runners, verifies the npm and zip copies with `codesign`, and starts each one. A failure blocks all publishing. If the job fails in "Replace build artifact", its input may already be deleted: re-run the `Build` job for that target, not only the failed job
 4. **Validates the tag** — format, tag-SHA == checked-out SHA, CHANGELOG entry present (before any publish)
 5. **Publishes to npm** — platform-specific binary packages + wrapper package
 6. **Creates GitHub Release** — with auto-generated release notes and binary attachments
