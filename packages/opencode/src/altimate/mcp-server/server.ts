@@ -54,6 +54,7 @@ const STRUCTURED_FIELDS: Record<string, readonly string[]> = {
   dbt_sql_graph: ["model", "nodes", "edges", "error"],
   impact_analysis: [
     "model",
+    "partial_manifest",
     "column",
     "change_type",
     "severity",

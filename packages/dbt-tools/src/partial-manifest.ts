@@ -14,6 +14,14 @@ export function recordPartialManifest(adapter: object, parsed: ParsedManifest): 
 const NAMED_FILES = 5
 /** Errors the note carries; the rest are counted. Every answer carries the note, so a parse failing everywhere can't swell it. */
 const KEPT_ERRORS = 10
+/** Characters of each error's message the note carries, for the same reason: a Fusion diagnostic can run long. */
+const KEPT_MESSAGE = 500
+
+function shortened(message: string): string {
+  if (message.length <= KEPT_MESSAGE) return message
+  // A cut between the halves of a surrogate pair would leave text that isn't valid Unicode.
+  return `${message.slice(0, KEPT_MESSAGE).replace(/[\uD800-\uDBFF]$/, "")}…`
+}
 
 /**
  * What an answer built from the adapter's manifest adds, or undefined when its last parse had no errors.
@@ -28,7 +36,7 @@ export function partialManifestNote(adapter: object, projectRoot?: string) {
     const outside = !inside || inside === ".." || inside.startsWith(`..${path.sep}`) || path.isAbsolute(inside)
     return outside ? file : inside.split(path.sep).join("/")
   }
-  const errors = mark.errors.map((e) => ({ file_path: shown(e.filePath), message: e.message }))
+  const errors = mark.errors.map((e) => ({ file_path: shown(e.filePath), message: shortened(e.message) }))
   const files = [...new Set(errors.map((e) => e.file_path))]
   const named = files.slice(0, NAMED_FILES)
   const more = files.length - named.length

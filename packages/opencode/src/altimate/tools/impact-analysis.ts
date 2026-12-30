@@ -8,6 +8,7 @@ import { Dispatcher } from "../native"
 import type { Telemetry } from "../telemetry"
 import { columnReach, exposuresDeclared, exposuresOn, type ColumnReach, type ColumnReachExposure } from "../native/dbt/column-reach"
 import { columnAnswer, describeAnswer, type ColumnAnswer } from "../native/dbt/column-answer"
+import { withPartialNote } from "./partial-manifest-note"
 
 export const ImpactAnalysisTool = Tool.define("impact_analysis", {
   description: [
@@ -15,6 +16,7 @@ export const ImpactAnalysisTool = Tool.define("impact_analysis", {
     "Combines dbt manifest parsing with column-level lineage to show all affected",
     "models, tests, exposures, and sources. Use before making breaking changes to",
     "understand blast radius.",
+    "While the dbt integration is running and its last parse had errors, an answer from the manifest that parse wrote starts with a note naming the files that failed to parse: dbt Fusion leaves them out of the manifest, so the graph is missing parts. A call without write permission (through `mcp serve` or `tool run` started without --allow-write) or in plan mode carries no such note.",
     "",
     "Examples:",
     '- impact_analysis({ model: "stg_orders", change_type: "remove" })',
@@ -45,11 +47,11 @@ export const ImpactAnalysisTool = Tool.define("impact_analysis", {
       const manifest = await Dispatcher.call("dbt.manifest", { path: args.manifest_path })
 
       if (!manifest.models || manifest.models.length === 0) {
-        return {
+        return withPartialNote(ctx, args.manifest_path, {
           title: "Impact: NO MANIFEST",
           metadata: { success: false },
           output: `No models found in manifest at ${args.manifest_path}. Run \`dbt compile\` first to generate the manifest.`,
-        }
+        })
       }
 
       // Step 2: Find the target model and its downstream dependents
@@ -62,11 +64,11 @@ export const ImpactAnalysisTool = Tool.define("impact_analysis", {
           .slice(0, 10)
           .map((m: { name: string }) => m.name)
           .join(", ")
-        return {
+        return withPartialNote(ctx, args.manifest_path, {
           title: "Impact: MODEL NOT FOUND",
           metadata: { success: false },
           output: `Model "${args.model}" not found in manifest. Available models: ${available}${manifest.models.length > 10 ? ` (+${manifest.models.length - 10} more)` : ""}`,
-        }
+        })
       }
 
       // Step 3: Build the dependency graph and find all downstream models
@@ -159,7 +161,7 @@ export const ImpactAnalysisTool = Tool.define("impact_analysis", {
         }
       }
       // altimate_change end
-      return {
+      return withPartialNote(ctx, args.manifest_path, {
         title: `Impact: ${severity} — ${totalAffected} downstream model${totalAffected !== 1 ? "s" : ""} affected`,
         metadata: {
           success: true,
@@ -183,14 +185,14 @@ export const ImpactAnalysisTool = Tool.define("impact_analysis", {
           ...(findings.length > 0 && { findings }),
         },
         output,
-      }
+      })
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e)
-      return {
+      return withPartialNote(ctx, args.manifest_path, {
         title: "Impact: ERROR",
         metadata: { success: false, has_schema: false, error: msg },
         output: `Failed to analyze impact: ${msg}\n\nEnsure the dbt manifest exists (run \`dbt compile\`) and the dispatcher is running.`,
-      }
+      })
     }
   },
 })

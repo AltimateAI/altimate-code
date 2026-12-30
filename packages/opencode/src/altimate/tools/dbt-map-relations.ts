@@ -6,6 +6,7 @@ import { Dispatcher } from "../native"
 import { loadSettledManifest, detectDialect, ManifestBusyError } from "../native/dbt/helpers"
 import { isParseFailure } from "../native/parse-failure"
 import { projectRoot } from "../native/connections/registry"
+import { withPartialNote } from "./partial-manifest-note"
 
 export type RelationMatch = "exact" | "case_insensitive" | "partial" | "none"
 export type RelationKind = "model" | "snapshot" | "seed" | "source"
@@ -708,7 +709,7 @@ type MapRelationsMetadata = {
 
 export const DbtMapRelationsTool = Tool.define("dbt_map_relations", {
   description:
-    "Map the tables in a SQL query to dbt ref() and source() calls, from the project's manifest: each table is matched to the relation_name of a model, snapshot, seed or source. Returns, per table, the replacement, how it matched (exact, case_insensitive, partial, none) and the candidates. SQL that cannot be fully parsed is scanned as text instead, and the answer says so. Read-only.",
+    "Map the tables in a SQL query to dbt ref() and source() calls, from the project's manifest: each table is matched to the relation_name of a model, snapshot, seed or source. Returns, per table, the replacement, how it matched (exact, case_insensitive, partial, none) and the candidates. SQL that cannot be fully parsed is scanned as text instead, and the answer says so. Read-only. While the dbt integration is running and its last parse had errors, an answer from the manifest that parse wrote starts with a note naming the files that failed to parse: dbt Fusion leaves them out of the manifest, so the graph is missing parts. A call without write permission (through `mcp serve` or `tool run` started without --allow-write) or in plan mode carries no such note.",
   parameters: z.object({
     sql: z.string().describe("The raw SQL to map"),
     dialect: z.string().optional().describe("SQL dialect (default: the manifest's adapter)"),
@@ -748,13 +749,13 @@ export const DbtMapRelationsTool = Tool.define("dbt_map_relations", {
       // The scan also reads CTE names, which the mapping leaves out.
       if (partial && mappings.length === 0) return unreadable()
       const count = (m: RelationMatch) => mappings.filter((r) => r.match === m).length
-      return {
+      return withPartialNote(ctx, manifestPath, {
         title: `dbt Map Relations: ${mappings.length} tables, ${count("none")} unmatched`,
         metadata: { success: true, dialect, manifest_path: manifestPath, mappings, ...(partial ? { partial } : {}) },
         output: partial
           ? `${formatMapping(mappings)}\nThe SQL could not be fully parsed, so these tables were found by a scan of the text: some may be missing, and some may not be tables.`
           : formatMapping(mappings),
-      }
+      })
     } catch (e) {
       if (ctx.abort.aborted) throw e
       return fail(e instanceof Error ? e.message : String(e), e instanceof ManifestBusyError ? "manifest_busy" : undefined)
