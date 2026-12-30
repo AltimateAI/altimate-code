@@ -341,6 +341,37 @@ describe("Bundle Completeness", () => {
     expect(releaseYml).toContain("Build dbt-tools")
     expect(releaseYml).toContain("packages/dbt-tools")
   })
+
+  test("release.yml signs every macOS build before anything is published", () => {
+    const jobs = (Bun.YAML.parse(readFileSync(join(repoRoot, ".github/workflows/release.yml"), "utf-8")) as any).jobs
+    const names = (job: any) => job.strategy.matrix.include.map((entry: any) => entry.name)
+    const macBuilds = names(jobs.build).filter((name: string) => name.startsWith("darwin-"))
+    expect(macBuilds.length).toBeGreaterThan(0)
+    expect(names(jobs["sign-macos"]).sort()).toEqual(macBuilds.sort())
+
+    // The signed output must replace the artifact that the publishing jobs download.
+    const steps = jobs["sign-macos"].steps
+    const sign = steps.findIndex((step: any) => step.run?.includes("script/sign-macos.sh packages/opencode/dist ${{ matrix.name }}"))
+    const smoke = steps.findIndex((step: any) => step.run?.includes('"$BINARY" --version'))
+    const upload = steps.findIndex((step: any) => step.uses?.startsWith("actions/upload-artifact@"))
+    expect(sign).toBeGreaterThan(-1)
+    expect(smoke).toBeGreaterThan(sign)
+    expect(upload).toBeGreaterThan(smoke)
+    expect(steps[upload].with).toMatchObject({
+      name: "dist-${{ matrix.name }}",
+      path: "packages/opencode/dist/",
+      overwrite: true,
+    })
+
+    // Both the npm binary and the copy extracted from the archive are verified.
+    const script = readFileSync(join(repoRoot, "packages/opencode/script/sign-macos.sh"), "utf-8")
+    expect(script).toMatch(/^codesign --force --sign - .*"\$binary"$/m)
+    expect(script).toMatch(/^codesign --verify --strict .*"\$binary"$/m)
+    expect(script).toMatch(/^codesign --verify --strict .*"\$work\/check\/altimate"$/m)
+
+    expect(jobs["publish-npm"].needs).toContain("sign-macos")
+    expect(jobs["github-release"].needs).toContain("sign-macos")
+  })
 })
 
 // ---------------------------------------------------------------------------
