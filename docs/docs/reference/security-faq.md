@@ -329,7 +329,7 @@ When you see this prompt:
 If you frequently edit `.env` files and find the prompts disruptive, click "Allow always" on the first prompt for each file. You won't be asked again for that file during your session.
 
 !!! tip
-    This protection covers writing. By default, the agent also asks before it reads a `.env` file, and searches skip `.env` files unless they name one. It can read the other files in this table without prompting.
+    This protection covers writing. By default, the `builder`, `plan` and `general` agents and your own agents also ask before they read a `.env` file, and their searches skip `.env` files unless they name one. The `analyst`, `data-explorer`, `reviewer` and `explore` agents read `.env` files without asking. To stop that, [deny it in your config](../configure/permissions.md#env-files). Agents can read the other files in this table without prompting.
 
 ## What commands are blocked or prompted by default?
 
@@ -344,8 +344,8 @@ Altimate Code applies safe defaults so you don't have to configure anything for 
 | `DROP DATABASE *` | **Blocked** | Almost never intentional in an agent context. |
 | `DROP SCHEMA *` | **Blocked** | Almost never intentional in an agent context. |
 | `TRUNCATE *` | **Blocked** | Irreversible data deletion. |
-| `ls`, `dir`, `pwd`, `which`, `where` on their own, inside your project | **Allowed** for `builder`, `plan`, `general` and your own agents | They only list files or say where a program is. Other agents may ask or refuse. See [the exact conditions](../configure/permissions.md#commands-that-run-without-a-prompt). |
-| All other commands | **Prompted** | You approve each command before it runs. |
+| `ls`, `dir`, `pwd`, `which`, `where` on their own, inside your project | **Allowed** for `builder`, `plan`, `general` and your own agents | They only list files or say where a program is. `reviewer` asks, and `analyst` and `data-explorer` cannot run shell commands. See [the exact conditions](../configure/permissions.md#commands-that-run-without-a-prompt). |
+| All other commands | **Prompted**, except in the `explore` subagent | You approve each command before it runs. `explore` runs shell commands without asking, apart from the blocked ones above. |
 
 **"Prompted"** means you'll see the command and can approve or reject it. **"Blocked"** means the agent cannot run it at all; you must override in config.
 

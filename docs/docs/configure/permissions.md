@@ -251,7 +251,7 @@ When prompted, you have three choices:
 | **Allow always** | Approves this pattern for the rest of the session |
 | **Reject** | Blocks the action (optionally with feedback for the agent). The agent carries on without it and answers with what it has |
 
-To stop the agent instead, press **Esc** or **Ctrl+C** at the prompt in the TUI, or **Stop** in the VS Code extension. When a subagent is asking, **Esc** opens the feedback box instead: reject the action, then interrupt the session as usual.
+To stop the agent instead, press **Esc** or **Ctrl+C** at the prompt in the TUI, or **Stop** in the VS Code extension. When a subagent is asking, **Esc** opens the feedback box instead: reject the action, then interrupt the session as usual. Do the same in interactive `altimate run`.
 
 To end the turn when you reject an action, set `"continue_loop_on_deny": false` under `"experimental"` in your config.
 
@@ -265,9 +265,24 @@ These commands still prompt when they are chained (`ls && cat file`), redirected
 
 To be asked about these commands too, set `"bash": "ask"` in your config.
 
-### `.env` files in searches
+### `.env` files
 
-Reading a `.env` file asks first, except `.env.example`. A search that is not about `.env` files skips them instead of asking, and tells the agent that it did. A search that names one, such as a search in `.env.local`, still asks.
+For the `builder`, `plan` and `general` agents and your own agents, reading a `.env` file asks first, except `.env.example`. A search that is not about `.env` files skips them instead of asking, and tells the agent that it did. A search that names one, such as a search in `.env.local`, still asks.
+
+The `analyst`, `data-explorer`, `reviewer` and `explore` agents read `.env` files without asking, and their searches include them. To keep every agent's file tools away from them, deny it:
+
+```json
+{
+  "permission": {
+    "read": {
+      "*.env": "deny",
+      "*.env.*": "deny"
+    }
+  }
+}
+```
+
+This also covers `.env.example`. It does not cover shell commands, which follow the `bash` rules.
 
 ## Tips
 
