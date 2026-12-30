@@ -300,6 +300,14 @@ All commands provide friendly error diagnostics with actionable fix suggestions 
 
 > **Tip:** In builder mode, the agent prefers `altimate-dbt` over the raw `dbt_run` tool for better error handling and auto-detection.
 
+**Packages.** If the project declares packages (`packages.yml`, `dependencies.yml`), `altimate-dbt` installs them when an adapter-backed command starts (not `doctor`), but only when they are missing or out of date (a package directory is absent or has no `dbt_project.yml`, or the declarations changed since the last install). Installation is serialised across processes with a lock under `target/.altimate-dbt/`, so several `altimate-dbt` commands started together install at most once. A lock left by a crashed process is broken automatically (on the same host once the owner and its installer have exited, from another host after 30 seconds without a heartbeat, even if that host's installer is still running) and the interrupted install is repeated. On the same host, a crash while the installer is starting leaves the lock held: commands wait up to 10 minutes and then fail until `target/.altimate-dbt/packages.lock` is removed by hand. Another host breaks it after the 30 seconds. `altimate-dbt deps` always runs `dbt deps`, under the same lock. Because every command re-parses the project and dbt rewrites `target/manifest.json` in place, a command that reads the manifest while a sibling rewrites it re-reads it (up to six times, with backoff) before reporting it missing.
+
+For package install paths with Jinja beyond a literal `env_var(...)`, use `altimate-dbt deps` to let dbt resolve the path and install the packages.
+
+Automatic schema verification after `altimate-dbt build` uses a temporary target directory. Its compile artifacts leave the project's build results available for inspection. The build reports when it ran verification or reinstalled dependencies. Reinstalling dependencies resets the package directory, so changes made directly there may be lost.
+
+When `altimate-dbt test --model <name>` selects a model with no tests, it reports “Model has no tests.” Invalid selectors and failed tests retain dbt's diagnostics.
+
 ---
 
 ## dbt Skills

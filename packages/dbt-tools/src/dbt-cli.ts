@@ -58,7 +58,8 @@ async function getDbt(): Promise<ResolvedDbt> {
   return resolved
 }
 
-async function fusionDbt(options: DbtCliOptions): Promise<ResolvedDbt> {
+/** The dbt Fusion binary the prerequisite check and the adapter find; throws when there is none. */
+export async function fusionDbt(options: DbtCliOptions): Promise<ResolvedDbt> {
   const { findFusion, fusionPlaces } = await import("./check")
   const binary = await findFusion(options)
   if (!binary) throw new Error(`dbt Fusion was not found: no dbt 2.x binary ${fusionPlaces(options.pythonPath)}`)
