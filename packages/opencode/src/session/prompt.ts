@@ -4148,7 +4148,7 @@ export namespace SessionPrompt {
     visible: MessageV2.WithParts[]
     session: Session.Info
     model: Provider.Model
-  }): Promise<string | undefined> {
+  }): Promise<{ text: string; carrier?: MessageV2.WithParts } | undefined> {
     // Compaction gate FIRST — it is pure message inspection, so never-compacted
     // sessions (the common path) pay no Config/DB cost here.
     if (!input.visible.some(completedSummary)) return undefined
@@ -4162,13 +4162,15 @@ export namespace SessionPrompt {
       const runMode = resolvePinRunMode()
       const source = pinSourceFromStream(input.session.id, runMode)
       if (!source) return undefined
-      return taskPinFromSource({
+      const text = taskPinFromSource({
         source,
         runMode,
         visible: input.visible,
         capTokens: cap,
         cardCapTokens: SessionCompaction.pinCardBudget(cfg),
       })
+      if (!text) return undefined
+      return { text, carrier: pinCarrier(input.visible, storedMessageOrder(input.session.id)) }
     } catch (e) {
       log.warn("task pin skipped", { error: e instanceof Error ? e.message : String(e) })
       return undefined
@@ -4215,15 +4217,15 @@ export namespace SessionPrompt {
     // not third-party file/resource content — so promoting it through
     // trustedReminderParts does not cross the trust boundary documented above.
     // Not persisted: recomputed per turn, like the plan reminder below.
-    const pinText = await taskPinReminder({ visible: input.messages, session: input.session, model: input.model })
-    if (pinText) {
-      const carrier = pinCarrier(input.messages, storedMessageOrder(input.session.id)) ?? userMessage
+    const pin = await taskPinReminder({ visible: input.messages, session: input.session, model: input.model })
+    if (pin) {
+      const carrier = pin.carrier ?? userMessage
       const part: MessageV2.TextPart = {
         id: PartID.ascending(),
         messageID: carrier.info.id,
         sessionID: carrier.info.sessionID,
         type: "text",
-        text: pinText,
+        text: pin.text,
         synthetic: true,
         ...(nonAnthropic ? { ignored: true } : {}),
       }

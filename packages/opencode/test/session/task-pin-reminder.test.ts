@@ -1,6 +1,6 @@
 // The pinned-task reminder through the real session store: what `insertReminders` returns is what the loop puts in the
 // system prompt on models that take reminders there, so it has to stay the same while the conversation continues.
-import { afterEach, beforeEach, expect } from "bun:test"
+import { afterEach, beforeEach, expect, spyOn } from "bun:test"
 import { Effect, Layer } from "effect"
 import type { Agent } from "../../src/agent/agent"
 import type { Provider } from "../../src/provider/provider"
@@ -9,6 +9,7 @@ import { Session } from "../../src/session"
 import { MessageV2 } from "../../src/session/message-v2"
 import { SessionPrompt } from "../../src/session/prompt"
 import { MessageID, PartID } from "../../src/session/schema"
+import { Database } from "../../src/storage/db"
 import { TestInstance } from "../fixture/fixture"
 import { testEffect } from "../lib/effect"
 import { withLegacyInstanceRunner } from "./legacy-instance"
@@ -182,6 +183,38 @@ it.instance(
       expect(JSON.stringify(messages)).toContain("Add a test.")
       expect(JSON.stringify(messages)).toContain("Document the new file.")
       expect(JSON.stringify(messages)).not.toContain("Rename the output file.")
+    }),
+  { git: true },
+)
+
+it.instance(
+  "a database read that fails skips the reminder, not the turn",
+  () =>
+    inConversation(async ({ session, user, compact }) => {
+      await user("Rename the output file.")
+      await compact()
+      await user("Document the new file.")
+      const messages = await MessageV2.filterCompacted(SessionPrompt.orderedStream(session.id))
+      const use = Database.use
+      /** Fails the given read, counted from 1, and reports how many there were. */
+      async function insert(failing: number) {
+        let reads = 0
+        const spy = spyOn(Database, "use").mockImplementation(((callback: Parameters<typeof use>[0]) => {
+          if (++reads === failing) throw new Error("database is locked")
+          return use(callback)
+        }) as typeof use)
+        try {
+          const input = { messages: structuredClone(messages), agent, session, model: claude }
+          const { trustedReminderParts } = await SessionPrompt.insertReminders(input)
+          return { reads, pins: trustedReminderParts.length }
+        } finally {
+          spy.mockRestore()
+        }
+      }
+      const normal = await insert(0)
+      expect(normal.pins).toBe(1)
+      expect(normal.reads).toBeGreaterThan(1)
+      for (let read = 1; read <= normal.reads; read++) expect((await insert(read)).pins).toBe(0)
     }),
   { git: true },
 )
