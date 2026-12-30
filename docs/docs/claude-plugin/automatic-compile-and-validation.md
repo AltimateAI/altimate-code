@@ -19,7 +19,7 @@ Claude renames a column, the dbt check pane shows the mismatch with `schema.yml`
 
 Use a configured dbt project and the intended development warehouse target. See [installation and setup](setup.md).
 
-## Use the mod
+## Use the datamod
 
 After Claude edits a model's `.sql` file, by Edit, Write or a shell command such as `sed -i`, the plugin compiles and executes a one-row preview with `dbt show --limit 1`. It compares the returned columns with the model's documented columns in `schema.yml` and feeds the result back to Claude.
 
@@ -45,4 +45,4 @@ Ask Claude to change one model. Wait for the check result above the prompt, open
 
 If dbt cannot run, use /dbt-doctor and check the project environment, adapter, and warehouse connection. If columns were not compared, inspect whether the query returned a row and whether schema.yml documents the model columns.
 
-See [data and query execution](mods.md#data-and-query-execution) for warehouse costs and local history handling, or return to [Claude mods](mods.md).
+See [data and query execution](mods.md#data-and-query-execution) for warehouse costs and local history handling, or return to [Claude Datamods](mods.md).

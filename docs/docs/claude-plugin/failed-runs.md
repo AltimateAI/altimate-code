@@ -19,7 +19,7 @@ A `dbt build` fails on a test, and **Explain** has Claude say why without changi
 
 Use a configured dbt project and the intended development warehouse target. See [installation and setup](setup.md).
 
-## Use the mod
+## Use the datamod
 
 When a `dbt run`, `test`, `build`, `seed`, `snapshot` or `retry` that Claude ran fails, the plugin collects the failed nodes from `run_results.json` together with the errors dbt printed. A line above the prompt lists them with three actions:
 
@@ -35,10 +35,10 @@ Ask Claude to run `dbt build`. When an `accepted_values` test fails, press **Exp
 
 ## Limits
 
-The mod reads only the dbt commands Claude runs in its session. A failure is detected even when the shell command as a whole reports success, as long as `run_results.json` records it.
+The datamod reads only the dbt commands Claude runs in its session. A failure is detected even when the shell command as a whole reports success, as long as `run_results.json` records it.
 
 ## Troubleshooting
 
 If no failed nodes appear, check that dbt wrote `run_results.json` to the project's target path. A target path set by `DBT_TARGET_PATH` or `--target-path` is not followed.
 
-See [data and query execution](mods.md#data-and-query-execution) for warehouse costs and local data handling, or return to [Claude mods](mods.md).
+See [data and query execution](mods.md#data-and-query-execution) for warehouse costs and local data handling, or return to [Claude Datamods](mods.md).

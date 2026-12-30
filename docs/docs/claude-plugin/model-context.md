@@ -19,7 +19,7 @@ Claude reads `orders.sql` and answers questions about its tests and downstream d
 
 Use a configured dbt project and the intended development warehouse target. See [installation and setup](setup.md). The project needs a `target/manifest.json`; run `dbt parse` or `dbt compile` if it is missing.
 
-## Use the mod
+## Use the datamod
 
 There is nothing to run. When Claude reads a model's `.sql` file, the plugin adds the following from the manifest, once per turn:
 
@@ -30,7 +30,7 @@ There is nothing to run. When Claude reads a model's `.sql` file, the plugin add
 
 A toast confirms it, for example `orders · 9 columns in schema.yml`. Set `info_toasts` to off in `/config` to hide this toast.
 
-This mod reads the manifest only. It runs no dbt command and no warehouse query.
+This datamod reads the manifest only. It runs no dbt command and no warehouse query.
 
 ## Example workflow
 
@@ -40,4 +40,4 @@ Ask Claude to read `models/orders.sql` and propose a change. Its answer uses the
 
 If a model file is newer than the manifest, Claude is told that the context may be stale and that the project needs `dbt parse`. Run it to refresh the manifest.
 
-See [data and query execution](mods.md#data-and-query-execution) for warehouse costs and local data handling, or return to [Claude mods](mods.md).
+See [data and query execution](mods.md#data-and-query-execution) for warehouse costs and local data handling, or return to [Claude Datamods](mods.md).

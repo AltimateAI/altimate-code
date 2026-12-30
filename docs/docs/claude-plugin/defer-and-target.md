@@ -38,7 +38,7 @@ Defer reads dbt Power User's `dbt.deferConfigPerProject` setting from `.vscode/s
 
 `manifestPathForDeferral` must be a local folder that holds a production `manifest.json`. A remote manifest is not supported; download it to a local folder first. Without this setting, `/defer on` is refused with `no state directory is configured for this project (dbt.deferConfigPerProject)`.
 
-## Use the mod
+## Use the datamod
 
 ```text
 /defer on | off | status | reset
@@ -64,4 +64,4 @@ While a target is set or defer is on, [BigQuery scan estimates](bigquery-scan-es
 
 If `/defer on` is refused or `/defer status` reports defer as off, check the `dbt.deferConfigPerProject` entry for the project and that `manifest.json` exists in `manifestPathForDeferral`. If no flags are added, update altimate-code to 0.12.12 or later.
 
-See [data and query execution](mods.md#data-and-query-execution) for warehouse costs and local data handling, or return to [Claude mods](mods.md).
+See [data and query execution](mods.md#data-and-query-execution) for warehouse costs and local data handling, or return to [Claude Datamods](mods.md).

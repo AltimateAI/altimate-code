@@ -15,7 +15,7 @@ Want to see it in action first? Watch the [Plugin demos](demos.md).
 
 1. [Install the plugin and configure Altimate Code](setup.md).
 2. Open Claude Code in your dbt project.
-3. [Use Claude mods](mods.md) to inspect the work as you go.
+3. [Use Claude Datamods](mods.md) to inspect the work as you go.
 
 ## Explore your dbt project
 
@@ -36,7 +36,7 @@ Want to see it in action first? Watch the [Plugin demos](demos.md).
 | [Raw SQL to a dbt model](raw-sql-to-model.md) | Turn a raw query into a model with `ref()` and `source()` calls. |
 | [Environment doctor](environment-doctor.md) | Find a broken dbt setup at session start. |
 
-See [Claude mods](mods.md) for how each mod starts and the settings that control them.
+See [Claude Datamods](mods.md) for how each datamod starts and the settings that control them.
 
 For example, ask Claude:
 

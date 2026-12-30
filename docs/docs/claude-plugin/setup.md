@@ -1,6 +1,6 @@
 ---
 title: Install the Claude Plugin
-description: Install Altimate's Claude Code plugin and prepare a dbt project for Claude mods.
+description: Install Altimate's Claude Code plugin and prepare a dbt project for Claude Datamods.
 ---
 
 # Install and setup
@@ -9,7 +9,7 @@ description: Install Altimate's Claude Code plugin and prepare a dbt project for
 
 - Claude Code installed and signed in. Interactive panes require a Claude Code build that supports hooks modules.
 - Node.js 20 or later and Altimate Code 0.12.12 or later. Use the latest release for current tools and fixes.
-- For dbt mods, a trusted dbt project with its adapter, Python environment, and warehouse connection configured.
+- For dbt datamods, a trusted dbt project with its adapter, Python environment, and warehouse connection configured.
 
 ## Install Altimate Code
 
@@ -32,7 +32,7 @@ claude plugin install altimate-code@altimate-claude-plugin
 claude plugin list
 ```
 
-Use Altimate's marketplace for the current plugin. A copy installed from Anthropic's directory may be an older reviewed release without the latest mods. If you have both copies, use `claude plugin list` to find the older copy's exact ID and uninstall that copy with `claude plugin uninstall <plugin-id>`.
+Use Altimate's marketplace for the current plugin. A copy installed from Anthropic's directory may be an older reviewed release without the latest datamods. If you have both copies, use `claude plugin list` to find the older copy's exact ID and uninstall that copy with `claude plugin uninstall <plugin-id>`.
 
 Start a new Claude Code session in your project after installation.
 
@@ -46,7 +46,7 @@ Start a new Claude Code session in your project after installation.
 
 You can also ask a data question in ordinary language, or use `/altimate-code:altimate <task>` to explicitly hand work to Altimate Code.
 
-Continue with [Claude mods](mods.md) for the individual panes, automatic checks, and controls.
+Continue with [Claude Datamods](mods.md) for the individual panes, automatic checks, and controls.
 
 ## Update
 

@@ -17,9 +17,9 @@ Claude describes `stg_orders.status`, then `/propagate` copies the description t
 
 ## Before you start
 
-Use a configured dbt project and the intended development warehouse target. This mod calls Altimate Code's dbt tools, so it needs altimate-code 0.12.12 or later. See [installation and setup](setup.md). Propagation uses the compiled SQL already on disk and never starts `dbt compile`; run `dbt compile` first if the project has none.
+Use a configured dbt project and the intended development warehouse target. This datamod calls Altimate Code's dbt tools, so it needs altimate-code 0.12.12 or later. See [installation and setup](setup.md). Propagation uses the compiled SQL already on disk and never starts `dbt compile`; run `dbt compile` first if the project has none.
 
-## Use the mod
+## Use the datamod
 
 - **Coverage.** After Claude edits a model's SQL and the model has undocumented columns, Claude is told the coverage, for example `X of Y columns documented`, and which output columns have no description. Coverage is as of the last `dbt compile`: until the edit's [compile and validation](automatic-compile-and-validation.md) check has run, it says it is from before the edit and does not count added, renamed or dropped columns. With `select *`, unaliased expressions or `UNION`, it counts only the columns in the manifest.
 - **Propagation.** After Claude writes a column description in a model's YAML, the edit's result and a line above the prompt say how many downstream columns can take the same description, with **Propagate** and **Dismiss**.
@@ -44,4 +44,4 @@ Ask Claude to describe `stg_orders.status` in `schema.yml`. When the line offers
 
 If nothing is offered, run `dbt compile` so the manifest has compiled SQL for column tracing, and check that the downstream column carries the value rather than a calculation from it.
 
-See [data and query execution](mods.md#data-and-query-execution) for warehouse costs and local data handling, or return to [Claude mods](mods.md).
+See [data and query execution](mods.md#data-and-query-execution) for warehouse costs and local data handling, or return to [Claude Datamods](mods.md).

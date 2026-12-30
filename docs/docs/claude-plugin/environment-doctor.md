@@ -19,7 +19,7 @@ The doctor reports missing packages at session start, **Run dbt deps** installs 
 
 Open Claude Code in a dbt project folder you trust. At session start the plugin runs the project's own dbt and Python to check them. See [installation and setup](setup.md).
 
-## Use the mod
+## Use the datamod
 
 At the start of an interactive session, the plugin checks the following. It does not run under `claude -p` or the SDK.
 
@@ -44,4 +44,4 @@ Clone a project and start Claude Code. If `Packages: packages.yml is not install
 
 If the adapter check fails, install the adapter in the Python environment the project's dbt uses (`.venv` or `venv` in the project folder, otherwise `dbt` on `PATH`). If the connection test fails, check `profiles.yml` and your warehouse credentials.
 
-See [data and query execution](mods.md#data-and-query-execution) for warehouse costs and local data handling, or return to [Claude mods](mods.md).
+See [data and query execution](mods.md#data-and-query-execution) for warehouse costs and local data handling, or return to [Claude Datamods](mods.md).

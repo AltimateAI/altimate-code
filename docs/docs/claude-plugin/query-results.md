@@ -19,7 +19,7 @@ Preview dbt query rows and manage local query history and bookmarks.
 
 Use a configured dbt project and the intended development warehouse target. See [installation and setup](setup.md).
 
-## Use the mod
+## Use the datamod
 
 ```text
 /dbt-show <model>
@@ -49,4 +49,4 @@ Run a model preview, inspect its columns and values, and bookmark the query if y
 
 If Re-run is unavailable, run a new /dbt-show command with an explicit model or SQL query. Commands that depend on shell variables or complex shell setup may not be reconstructible. Empty results and truncated cells are not evidence that the full dataset is empty or has the displayed length.
 
-See [data and query execution](mods.md#data-and-query-execution) for warehouse costs and local history handling, or return to [Claude mods](mods.md).
+See [data and query execution](mods.md#data-and-query-execution) for warehouse costs and local history handling, or return to [Claude Datamods](mods.md).
