@@ -329,7 +329,7 @@ When you see this prompt:
 If you frequently edit `.env` files and find the prompts disruptive, click "Allow always" on the first prompt for each file. You won't be asked again for that file during your session.
 
 !!! tip
-    This protection covers writing. By default, the `builder`, `plan` and `general` agents and your own agents also ask before they read a `.env` file, and their searches skip `.env` files unless they name one. The `analyst`, `data-explorer`, `reviewer` and `explore` agents read `.env` files without asking. To stop that, [deny it in your config](../configure/permissions.md#env-files). Agents can read the other files in this table without prompting.
+    This protection covers writing. By default, the agent also asks before it reads a `.env` file, and searches skip `.env` files unless they name one. It can read the other files in this table without prompting.
 
 ## What commands are blocked or prompted by default?
 
