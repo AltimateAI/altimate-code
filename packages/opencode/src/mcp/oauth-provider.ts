@@ -14,6 +14,25 @@ import type { ConfigMCPV1 } from "@opencode-ai/core/v1/config/mcp"
 const OAUTH_CALLBACK_PORT = 19876
 const OAUTH_CALLBACK_PATH = "/mcp/oauth/callback"
 
+// altimate_change start — upstream_fix: accept MCP OAuth callbacks rewritten from 127.0.0.1 to localhost (anomalyco/opencode#63403)
+// Some authorization servers rewrite a loopback redirect from 127.0.0.1 to localhost. Both hosts are
+// registered, and the token exchange uses whichever one the browser actually reached.
+const LOOPBACK_HOSTS = ["127.0.0.1", "localhost"] as const
+const callbackHosts = new Map<number, (typeof LOOPBACK_HOSTS)[number]>()
+
+/** Record the loopback host (from the request's Host header) a callback arrived on for `port`. */
+export function noteCallbackHost(port: number, hostHeader: string | undefined): void {
+  const host = hostHeader?.replace(/:\d+$/, "").toLowerCase()
+  const match = LOOPBACK_HOSTS.find((item) => item === host)
+  if (match) callbackHosts.set(port, match)
+}
+
+/** Forget the host a previous flow reached, so a new flow starts from 127.0.0.1. */
+export function resetCallbackHost(port: number): void {
+  callbackHosts.delete(port)
+}
+// altimate_change end
+
 export interface McpOAuthConfig {
   clientId?: string
   clientSecret?: string
@@ -50,12 +69,20 @@ export class McpOAuthProvider implements OAuthClientProvider {
       return this.config.redirectUri
     }
     const port = this.config.callbackPort ?? OAUTH_CALLBACK_PORT
-    return `http://127.0.0.1:${port}${OAUTH_CALLBACK_PATH}`
+    // altimate_change start — upstream_fix: accept MCP OAuth callbacks rewritten from 127.0.0.1 to localhost (anomalyco/opencode#63403)
+    return `http://${callbackHosts.get(port) ?? "127.0.0.1"}:${port}${OAUTH_CALLBACK_PATH}`
+    // altimate_change end
   }
 
   get clientMetadata(): OAuthClientMetadata {
+    // altimate_change start — upstream_fix: accept MCP OAuth callbacks rewritten from 127.0.0.1 to localhost (anomalyco/opencode#63403)
+    const port = this.config.callbackPort ?? OAUTH_CALLBACK_PORT
+    const redirectUris = this.config.redirectUri
+      ? [this.config.redirectUri]
+      : LOOPBACK_HOSTS.map((host) => `http://${host}:${port}${OAUTH_CALLBACK_PATH}`)
+    // altimate_change end
     return {
-      redirect_uris: [this.redirectUrl],
+      redirect_uris: redirectUris,
       // altimate_change start — branding (was "OpenCode" / "https://opencode.ai")
       client_name: "Altimate Code",
       client_uri: "https://altimate.ai",
