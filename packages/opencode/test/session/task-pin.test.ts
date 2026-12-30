@@ -5,6 +5,7 @@
 // that halves the pin after two consecutive failed compactions.
 import { beforeEach, describe, expect, test } from "bun:test"
 import { SessionPrompt } from "../../src/session/prompt"
+import { SessionReplay } from "../../src/session/replay"
 import { SessionCompaction } from "../../src/session/compaction"
 import { Token } from "@/util/token"
 import type { MessageV2 } from "../../src/session/message-v2"
@@ -136,9 +137,100 @@ describe("taskPinText — compaction-gated assembly", () => {
       cardCapTokens: 500,
     })
     expect(pin).toBeDefined()
-    expect(pin!).toContain("Original task — authoritative over any summary")
+    expect(pin!).toContain("The user's last request before the conversation was compacted")
+    expect(pin!).toContain("It may already be finished")
+    // Run-mode wording: a finished interactive request must not outrank the summary that says so.
+    expect(pin!).not.toContain("authoritative")
     expect(pin!).toContain(TASK_REDIRECT)
     expect(pin!).not.toContain(TASK_RUN)
+  })
+
+  const interactive = { runMode: false, capTokens: 4_096, cardCapTokens: 500 }
+
+  test("the interactive pin is byte-identical after the user's next messages, and says they take precedence", () => {
+    const { history, summary, cont } = historyWithRedirect()
+    const before = SessionPrompt.taskPinText({ history, visible: [summary, cont], ...interactive })
+    const next = [assistantMsg(), userMsg("Now also document the new file in the README."), assistantMsg()]
+    const after = SessionPrompt.taskPinText({
+      history: [...history, ...next],
+      visible: [summary, cont, ...next],
+      ...interactive,
+    })
+    expect(before).toContain(TASK_REDIRECT)
+    expect(before).toContain("since then takes precedence over it")
+    expect(after).toBe(before!)
+  })
+
+  test("the next compaction moves the interactive pin to the newer request", () => {
+    const { history } = historyWithRedirect()
+    const newer = userMsg("Now also document the new file in the README.")
+    const marker = userMsg("", { compaction: true })
+    const summary = assistantMsg({ summary: true })
+    const pin = SessionPrompt.taskPinText({
+      history: [...history, newer, assistantMsg(), marker, summary],
+      visible: [summary],
+      ...interactive,
+    })
+    expect(pin).toContain("document the new file")
+    expect(pin).not.toContain(TASK_REDIRECT)
+  })
+
+  test("a request the compaction replayed as a new message is not pinned as well", () => {
+    const { history, redirect, summary } = historyWithRedirect()
+    const replay = userMsg(TASK_REDIRECT)
+    ;(replay.parts[0] as MessageV2.TextPart).metadata = SessionReplay.metadata(redirect)
+    expect(
+      SessionPrompt.taskPinText({ history: [...history, replay], visible: [summary, replay], ...interactive }),
+    ).toBeUndefined()
+  })
+
+  test("metadata that is not a message ID does not mark a replay", () => {
+    for (const replayOf of [true, 7, {}, "", "not-an-id"]) {
+      const message = userMsg("Describe the chart.")
+      ;(message.parts[0] as MessageV2.TextPart).metadata = { replayOf }
+      expect(SessionReplay.requestID(message)).toBe(message.info.id)
+    }
+  })
+
+  test("a user message that repeats the pinned request leaves the pin in place", () => {
+    const { history, summary } = historyWithRedirect()
+    const again = userMsg(TASK_REDIRECT)
+    const before = SessionPrompt.taskPinText({ history, visible: [summary], ...interactive })
+    expect(before).toBeDefined()
+    expect(SessionPrompt.taskPinText({ history: [...history, again], visible: [summary, again], ...interactive })).toBe(
+      before!,
+    )
+  })
+
+  test("order comes from position, not from message IDs a caller may provide", () => {
+    const old = userMsg("Old request: migrate the staging schema.")
+    const custom = userMsg("Newer request: rename the output file.")
+    ;(custom.info as { id: string }).id = "msg_zzz_custom"
+    const marker = userMsg("", { compaction: true })
+    const summary = assistantMsg({ summary: true })
+    ;(summary.info as { parentID?: string }).parentID = marker.info.id
+    const after = userMsg("After the compaction: update the README.")
+    ;(after.info as { id: string }).id = "msg_000_custom"
+    const pin = SessionPrompt.taskPinText({
+      history: [old, custom, marker, summary, after],
+      visible: [summary, after],
+      ...interactive,
+    })
+    expect(pin).toContain("rename the output file")
+  })
+
+  test("a message sent while the summary was being written does not move the pin", () => {
+    const task = userMsg(TASK_REDIRECT)
+    const marker = userMsg("", { compaction: true })
+    const during = userMsg("Also check the staging table.")
+    const summary = assistantMsg({ summary: true })
+    ;(summary.info as { parentID?: string }).parentID = marker.info.id
+    const pin = SessionPrompt.taskPinText({
+      history: [task, marker, during, summary],
+      visible: [summary, during],
+      ...interactive,
+    })
+    expect(pin).toContain(TASK_REDIRECT)
   })
 
   test("run mode pins the ORIGINAL first task through the same compaction", () => {
@@ -152,6 +244,7 @@ describe("taskPinText — compaction-gated assembly", () => {
     })
     expect(pin).toBeDefined()
     expect(pin!).toContain(TASK_RUN)
+    expect(pin!).not.toContain("takes precedence over this task")
   })
 
   test("skipped while the pin source is still visible verbatim in context", () => {
@@ -208,6 +301,21 @@ describe("taskPinText — compaction-gated assembly", () => {
     })
     expect(pin).toBeDefined()
     expect(Token.estimate(pin!)).toBeLessThanOrEqual(200)
+  })
+
+  test("a run-mode pin is budgeted against its own, shorter framing", () => {
+    // Exactly the interactive framing: nothing is left for a body there.
+    const capTokens = Token.estimate(SessionCompaction.renderTaskPin("", false))
+    const pin = (runMode: boolean) =>
+      SessionPrompt.taskPinText({
+        history: [userMsg("Rename the output file."), userMsg("", { compaction: true }), assistantMsg({ summary: true })],
+        visible: [],
+        runMode,
+        capTokens,
+        cardCapTokens: 500,
+      })
+    expect(pin(false)).toBeUndefined()
+    expect(pin(true)).toContain("Rename the output file.")
   })
 
   test("a cap smaller than the framing itself yields no pin rather than an over-budget one", () => {
@@ -448,39 +556,43 @@ describe("livelock guard — two consecutive failed compactions halve the pin", 
 })
 
 describe("summary-template addition", () => {
-  test("is an addition constant, phrased as do-not-restate + pinned-task authority", () => {
-    expect(SessionCompaction.PIN_SUMMARY_ADDITION).toContain("Do NOT restate")
-    expect(SessionCompaction.PIN_SUMMARY_ADDITION).toContain("pinned")
-    expect(SessionCompaction.PIN_SUMMARY_ADDITION).toContain("authoritative")
+  test("both modes say not to restate; only a headless run calls the pinned task authoritative", () => {
+    const run = SessionCompaction.pinSummaryAddition(true)
+    const interactive = SessionCompaction.pinSummaryAddition(false)
+    expect(run).toContain("Do NOT restate")
+    expect(run).toContain("the pinned task is authoritative")
+    expect(interactive).toContain("Do NOT restate")
+    expect(interactive).toContain("whether that request is finished")
+    expect(interactive).not.toContain("authoritative")
   })
 })
 
 describe("resolvePinRunMode — explicit run-mode value wins over the legacy fallback", () => {
   test("explicit ALTIMATE_RUN_MODE=0 wins even when ALTIMATE_NON_INTERACTIVE=1", () => {
-    expect(SessionPrompt.resolvePinRunMode({ ALTIMATE_RUN_MODE: "0", ALTIMATE_NON_INTERACTIVE: "1" })).toBe(false)
+    expect(SessionCompaction.resolvePinRunMode({ ALTIMATE_RUN_MODE: "0", ALTIMATE_NON_INTERACTIVE: "1" })).toBe(false)
   })
 
   test("explicit ALTIMATE_RUN_MODE=1 wins regardless of the fallback", () => {
-    expect(SessionPrompt.resolvePinRunMode({ ALTIMATE_RUN_MODE: "1" })).toBe(true)
-    expect(SessionPrompt.resolvePinRunMode({ ALTIMATE_RUN_MODE: "1", ALTIMATE_NON_INTERACTIVE: "0" })).toBe(true)
+    expect(SessionCompaction.resolvePinRunMode({ ALTIMATE_RUN_MODE: "1" })).toBe(true)
+    expect(SessionCompaction.resolvePinRunMode({ ALTIMATE_RUN_MODE: "1", ALTIMATE_NON_INTERACTIVE: "0" })).toBe(true)
   })
 
   test("legacy fallback applies only when the marker is undefined or blank", () => {
-    expect(SessionPrompt.resolvePinRunMode({ ALTIMATE_NON_INTERACTIVE: "1" })).toBe(true)
-    expect(SessionPrompt.resolvePinRunMode({ ALTIMATE_RUN_MODE: "  ", ALTIMATE_NON_INTERACTIVE: "1" })).toBe(true)
-    expect(SessionPrompt.resolvePinRunMode({})).toBe(false)
+    expect(SessionCompaction.resolvePinRunMode({ ALTIMATE_NON_INTERACTIVE: "1" })).toBe(true)
+    expect(SessionCompaction.resolvePinRunMode({ ALTIMATE_RUN_MODE: "  ", ALTIMATE_NON_INTERACTIVE: "1" })).toBe(true)
+    expect(SessionCompaction.resolvePinRunMode({})).toBe(false)
   })
 
   // `run --continue` / `--session` / `--fork` resume a session whose first user
   // message belongs to an EARLIER invocation. Run-mode selection would pin that
   // stale request as authoritative over the summary and the current prompt.
   test("a resumed run falls back to interactive selection", () => {
-    expect(SessionPrompt.resolvePinRunMode({ ALTIMATE_RUN_MODE: "1", ALTIMATE_RUN_RESUMED: "1" })).toBe(false)
-    expect(SessionPrompt.resolvePinRunMode({ ALTIMATE_NON_INTERACTIVE: "1", ALTIMATE_RUN_RESUMED: "1" })).toBe(false)
+    expect(SessionCompaction.resolvePinRunMode({ ALTIMATE_RUN_MODE: "1", ALTIMATE_RUN_RESUMED: "1" })).toBe(false)
+    expect(SessionCompaction.resolvePinRunMode({ ALTIMATE_NON_INTERACTIVE: "1", ALTIMATE_RUN_RESUMED: "1" })).toBe(false)
   })
 
   test("a fresh run is unaffected", () => {
-    expect(SessionPrompt.resolvePinRunMode({ ALTIMATE_RUN_MODE: "1" })).toBe(true)
+    expect(SessionCompaction.resolvePinRunMode({ ALTIMATE_RUN_MODE: "1" })).toBe(true)
   })
 })
 

@@ -4,6 +4,7 @@ import { Database } from "@opencode-ai/core/database/database"
 import { Cause, Effect, Exit, Layer, Option } from "effect"
 import { Session as SessionNs } from "@/session/session"
 import { MessageV2 } from "../../src/session/message-v2"
+import { SessionReplay } from "../../src/session/replay"
 import { MessageID, PartID, type SessionID } from "../../src/session/schema"
 
 import { testEffect } from "../lib/effect"
@@ -830,6 +831,38 @@ describe("MessageV2.filterCompacted", () => {
       yield* session.remove(forked.id)
       yield* session.remove(created.id)
     }),
+  )
+
+  it.instance("fork keeps replays linked to the copied request, also when that request was deleted", () =>
+    withSession(({ session, sessionID }) =>
+      Effect.gen(function* () {
+        const replay = Effect.fn("Test.replay")(function* (replayOf: MessageID) {
+          const messageID = yield* addUser(sessionID)
+          yield* session.updatePart({
+            id: PartID.ascending(),
+            sessionID,
+            messageID,
+            type: "text",
+            text: "replay",
+            metadata: { replayOf },
+          })
+        })
+        const kept = yield* addUser(sessionID, "kept request")
+        yield* replay(kept)
+        const deleted = MessageID.ascending()
+        yield* replay(deleted)
+        yield* replay(deleted)
+
+        const forked = yield* Effect.acquireRelease(session.fork({ sessionID }), (info) =>
+          session.remove(info.id).pipe(Effect.ignore),
+        )
+        const copied = yield* session.messages({ sessionID: forked.id })
+        const links = copied.slice(1).map((message) => SessionReplay.requestID(message as unknown as MessageV2.WithParts))
+        expect(links[0]).toBe(copied[0].info.id)
+        expect(links[1]).toBe(links[2])
+        expect([kept, deleted]).not.toContain(links[1])
+      }),
+    ),
   )
 
   it.instance("retains an assistant tail when compaction starts inside a turn", () =>

@@ -5,6 +5,7 @@ import { SessionID, MessageID, PartID } from "./schema"
 import { Instance } from "../project/instance"
 import { Provider } from "../provider/provider"
 import { MessageV2 } from "./message-v2"
+import { SessionReplay } from "./replay" // altimate_change
 import z from "zod"
 import { Token } from "../util/token"
 import { Log } from "../util/log"
@@ -1426,13 +1427,37 @@ export namespace SessionCompaction {
     close: "</system-reminder>",
   } as const
 
-  export function renderTaskPin(body: string): string {
-    return [TASK_PIN_FRAME.open, TASK_PIN_FRAME.description, "", body, TASK_PIN_FRAME.close].join("\n")
+  // An interactive pin stays until the next compaction, so by then its request may be finished or replaced.
+  const TASK_PIN_INTERACTIVE =
+    "The user's last request before the conversation was compacted into a summary, reproduced verbatim. For what this request asked, rely on this text over the summary. It may already be finished: use the summary and the messages after it to tell, and do not redo finished work. Anything the user has asked for since then takes precedence over it."
+
+  export function renderTaskPin(body: string, runMode: boolean): string {
+    const description = runMode ? TASK_PIN_FRAME.description : TASK_PIN_INTERACTIVE
+    return [TASK_PIN_FRAME.open, description, "", body, TASK_PIN_FRAME.close].join("\n")
+  }
+
+  /**
+   * Run mode = the dedicated ALTIMATE_RUN_MODE marker (set by run.ts, never by
+   * TUI/serve), with ALTIMATE_NON_INTERACTIVE=1 as a fallback signal for
+   * headless drivers that predate the marker. An EXPLICITLY set run-mode value
+   * always wins — a user exporting ALTIMATE_RUN_MODE=0 has opted out of
+   * run-mode semantics and must not be flipped back by the legacy fallback;
+   * the fallback applies only when the marker is undefined/blank.
+   */
+  export function resolvePinRunMode(env: Record<string, string | undefined> = globalThis.process.env): boolean {
+    // A resumed run (`--continue` / `--session` / `--fork`, marked by run.ts)
+    // carries earlier invocations' messages, so "first user message" is a
+    // previous task, not this run's. Those sessions use interactive selection —
+    // the latest substantive instruction — which is the request this invocation
+    // actually supplied.
+    if (env["ALTIMATE_RUN_RESUMED"] === "1") return false
+    if (env["ALTIMATE_RUN_MODE"]?.trim()) return Flag.parseRunModeValue(env["ALTIMATE_RUN_MODE"])
+    return env["ALTIMATE_NON_INTERACTIVE"] === "1"
   }
 
   /** Tokens available for the verbatim body after the fixed reminder frame. */
-  export function taskPinBodyBudget(capTokens: number): number {
-    return Math.max(0, capTokens - Token.estimate(renderTaskPin("")))
+  export function taskPinBodyBudget(capTokens: number, runMode: boolean): number {
+    return Math.max(0, capTokens - Token.estimate(renderTaskPin("", runMode)))
   }
 
   export function pinEnabled(cfg: ConfigInfo) {
@@ -1560,8 +1585,16 @@ export namespace SessionCompaction {
   // (never a replacement — a plugin-supplied custom prompt REPLACES the
   // platform's preservation prompt, which is exactly the failure mode the plan
   // warns about; this constant is only ever appended).
-  export const PIN_SUMMARY_ADDITION =
+  const PIN_SUMMARY_ADDITION =
     "Do NOT restate the original task requirements in the summary — the original task text is pinned separately and stays visible alongside this summary. If anything in this summary conflicts with the pinned original task, the pinned task is authoritative."
+
+  // An interactive pin relies on the summary to tell whether its request is finished.
+  const PIN_SUMMARY_ADDITION_INTERACTIVE =
+    "Do NOT restate the requirements of the user's last request in the summary — its text is pinned separately and stays visible alongside this summary. Do state whether that request is finished, and what is left of it if not."
+
+  export function pinSummaryAddition(runMode: boolean): string {
+    return runMode ? PIN_SUMMARY_ADDITION : PIN_SUMMARY_ADDITION_INTERACTIVE
+  }
   // altimate_change end
 
   // altimate_change start — the summary instruction when it follows the live chat
@@ -1817,13 +1850,20 @@ When constructing the summary, try to stick to this template:
     // small-window session, which would otherwise tell the summarizer to omit
     // the task while no pin exists to compensate. Layered as an ADDITION to
     // whichever summary prompt is active — never a replacement.
+    const pinRunMode = resolvePinRunMode()
     const taskPinBudget = pinBudget({ cfg, model: sessionModel, sessionID: input.sessionID })
+    // A newer request kept in the recent tail, or replayed after the summary, is the one an interactive pin selects.
+    // The summarizer does not see it, so it would leave out an earlier request that nothing pins.
+    const summarized = new Set(selected.head.map((message) => message.info.id))
+    const newerRequestKept =
+      !pinRunMode && hasPinnableTask(input.messages.filter((message) => !summarized.has(message.info.id)))
     if (
+      !newerRequestKept &&
       pinEnabled(cfg) &&
-      taskPinBodyBudget(taskPinBudget) > 0 &&
+      taskPinBodyBudget(taskPinBudget, pinRunMode) > 0 &&
       hasPinnableTask(input.unfilteredMessages ?? input.messages)
     )
-      promptText += "\n\n" + PIN_SUMMARY_ADDITION
+      promptText += "\n\n" + pinSummaryAddition(pinRunMode)
     // altimate_change end
     // altimate_change start — measure the assembled summarizer request overhead
     const summaryPromptMessage = {
@@ -2033,11 +2073,22 @@ When constructing the summary, try to stick to this template:
               : part
           await Session.updatePart({
             ...replayPart,
+            // altimate_change start — lets the task pin see that this request is still in view
+            ...(replayPart.type === "text"
+              ? {
+                  metadata: {
+                    ...("metadata" in replayPart ? replayPart.metadata : {}),
+                    ...SessionReplay.metadata(replay),
+                  },
+                }
+              : {}),
+            // altimate_change end
             // altimate_change start — replay is the same request for lesson retrieval.
             ...(input.learnDelivery && replayPart.type === "text"
               ? {
                   metadata: {
                     ...("metadata" in replayPart ? replayPart.metadata : {}),
+                    ...SessionReplay.metadata(replay),
                     learnOriginalMessage:
                       ("metadata" in replayPart ? replayPart.metadata?.learnOriginalMessage : undefined) ?? original.id,
                   },
@@ -2059,7 +2110,7 @@ When constructing the summary, try to stick to this template:
             text: "",
             synthetic: true,
             ignored: true,
-            metadata: { learnOriginalMessage: original.id },
+            metadata: { ...SessionReplay.metadata(replay), learnOriginalMessage: original.id },
             sessionID: input.sessionID,
             messageID: replayMsg.id,
             id: PartID.ascending(),

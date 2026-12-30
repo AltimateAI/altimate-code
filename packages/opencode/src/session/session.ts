@@ -45,6 +45,7 @@ import { Snapshot } from "@/snapshot"
 import { ProjectV2 } from "@opencode-ai/core/project"
 import { WorkspaceV2 } from "@opencode-ai/core/workspace"
 import { SessionID, MessageID, PartID } from "./schema"
+import { SessionReplay } from "./replay" // altimate_change
 
 import type { Provider } from "@/provider/provider"
 import { Permission } from "@/permission"
@@ -787,6 +788,9 @@ export const layer: Layer.Layer<
           if (p.type === "compaction" && p.tail_start_id) {
             p.tail_start_id = idMap.get(p.tail_start_id)
           }
+          // altimate_change start — a replayed request points at the copied message
+          if (p.type === "text") p.metadata = SessionReplay.forkMetadata(p.metadata, idMap)
+          // altimate_change end
           yield* updatePart(p)
         }
       }

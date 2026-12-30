@@ -31,6 +31,7 @@ import { familyVendor } from "../provider/family"
 // altimate_change end
 import { type Tool as AITool, tool, jsonSchema, type ToolCallOptions, asSchema } from "ai"
 import { SessionCompaction } from "./compaction"
+import { SessionReplay } from "./replay" // altimate_change
 import { CompactionReuse, type ChatRequest } from "./compaction-reuse" // altimate_change — summary reuses the cached prefix
 import { NudgeArbiter } from "./nudge"
 import { SessionTermination } from "./termination"
@@ -986,35 +987,8 @@ export namespace SessionPrompt {
       assistant: Pick<MessageV2.Assistant, "agent" | "mode" | "modelID" | "providerID" | "variant" | "path">
     } | undefined
     const compactionContinuations = new Set<MessageID>()
-    // The legacy message table has no explicit sequence column. Its SQLite rowid
-    // records insertion order and survives updateMessage's data-only upserts.
-    // Read it with the stored timestamp: caller-provided IDs carry no chronology.
-    const readMessageOrder = () => new Map(
-      Database.use((db) => db
-        .select({ id: MessageTable.id, created: MessageTable.time_created, sequence: sql<number>`rowid` })
-        .from(MessageTable)
-        .where(eq(MessageTable.session_id, sessionID))
-        .all()).map((row) => [row.id, row]),
-    )
-    const compareMessageOrder = (order: ReturnType<typeof readMessageOrder>, leftID: MessageID, rightID: MessageID) => {
-      const left = order.get(leftID)
-      const right = order.get(rightID)
-      if (!left || !right) return 0
-      return left.created - right.created || left.sequence - right.sequence
-    }
-    function* orderedMessageStream(order: ReturnType<typeof readMessageOrder>) {
-      // stream() already orders by stored timestamp; repair only tied groups,
-      // retaining lazy history hydration and filterCompacted's summary placement.
-      let tied: MessageV2.WithParts[] = []
-      for (const msg of MessageV2.stream(sessionID)) {
-        if (tied.length && order.get(tied[0].info.id)?.created !== order.get(msg.info.id)?.created) {
-          yield* tied.sort((a, b) => compareMessageOrder(order, b.info.id, a.info.id))
-          tied = []
-        }
-        tied.push(msg)
-      }
-      yield* tied.sort((a, b) => compareMessageOrder(order, b.info.id, a.info.id))
-    }
+    const readMessageOrder = () => storedMessageOrder(sessionID)
+    const orderedMessageStream = (order: MessageOrder) => orderedStream(sessionID, order)
     const captureCommittedAnswer = (user: MessageV2.User, assistant: MessageV2.Assistant, parts: MessageV2.Part[]) => {
       if (assistant.parentID !== user.id || assistant.summary || !parts.some((part) => part.type === "tool")) return
       const commit = parts.findLast((part) => part.type === "tool" && part.tool === "answer_commit")
@@ -3750,20 +3724,25 @@ export namespace SessionPrompt {
   // After compaction the model sees only a lossy summary of the task; the
   // summarizer can drop or mutate literal contract terms
   // (hallucinated table names, renamed output files). The pin re-injects the
-  // task instruction VERBATIM as a trusted reminder, labeled authoritative over
-  // any summary, and is hoisted into the system prompt on non-Anthropic models
+  // task instruction VERBATIM as a trusted reminder. In run mode it is labeled
+  // authoritative over any summary; an interactive one may already be finished,
+  // and says so. It is hoisted into the system prompt on non-Anthropic models
   // via the trustedReminderParts path below.
   //
   // Mode-aware pin selection: run mode (`run` CLI, CI/headless — signaled
   // by the ALTIMATE_RUN_MODE marker, with ALTIMATE_NON_INTERACTIVE=1 — the same
   // signal question.ts uses — as a fallback) pins the
   // FIRST non-synthetic user message (the CLI task). Interactive sessions pin
-  // the MOST RECENT substantive user instruction — users pivot mid-session, and
+  // the MOST RECENT substantive user instruction before the compaction — users pivot mid-session, and
   // hoisting message #1 as "authoritative" would fight later redirections in
   // exactly the long sessions that compact. A RESUMED run (`--continue`,
   // `--session`, `--fork`) uses the interactive rule too: its history begins
   // with an earlier invocation's task, so "first" would pin a stale request
-  // over the one this run supplied (see resolvePinRunMode).
+  // over the one this run supplied (see SessionCompaction.resolvePinRunMode).
+  //
+  // The interactive choice is fixed until the next compaction. Following the newest message instead dropped the
+  // pin on the user's next message, and on models that get it in the system prompt, that changed the start of the
+  // request and made the provider bill the whole conversation as uncached again.
   //
   // Budget: SessionCompaction.pinBudget — min(4k, ~17.5% of the post-overhead
   // usable window), hard invariant pin + reserved + ≥2k slack < compaction
@@ -3818,12 +3797,52 @@ export namespace SessionPrompt {
   }
   // altimate_change end
 
+  // altimate_change start — message order, shared by the loop and the task pin
+  // The legacy message table has no explicit sequence column. Its SQLite rowid
+  // records insertion order and survives updateMessage's data-only upserts.
+  // Read it with the stored timestamp: caller-provided IDs carry no chronology.
+  function storedMessageOrder(sessionID: SessionID) {
+    return new Map(
+      Database.use((db) => db
+        .select({ id: MessageTable.id, created: MessageTable.time_created, sequence: sql<number>`rowid` })
+        .from(MessageTable)
+        .where(eq(MessageTable.session_id, sessionID))
+        .all()).map((row) => [row.id, row]),
+    )
+  }
+  type MessageOrder = ReturnType<typeof storedMessageOrder>
+
+  function compareMessageOrder(order: MessageOrder, leftID: MessageID, rightID: MessageID) {
+    const left = order.get(leftID)
+    const right = order.get(rightID)
+    if (!left || !right) return 0
+    return left.created - right.created || left.sequence - right.sequence
+  }
+
+  /** The session's messages, newest first. Exported for unit tests. */
+  export function* orderedStream(sessionID: SessionID, order: MessageOrder = storedMessageOrder(sessionID)) {
+    // stream() already orders by stored timestamp; repair only tied groups,
+    // retaining lazy history hydration and filterCompacted's summary placement.
+    let tied: MessageV2.WithParts[] = []
+    for (const msg of MessageV2.stream(sessionID)) {
+      if (tied.length && order.get(tied[0].info.id)?.created !== order.get(msg.info.id)?.created) {
+        yield* tied.sort((a, b) => compareMessageOrder(order, b.info.id, a.info.id))
+        tied = []
+      }
+      tied.push(msg)
+    }
+    yield* tied.sort((a, b) => compareMessageOrder(order, b.info.id, a.info.id))
+  }
+  // altimate_change end
+
+  type PinSource = { id: MessageID; text: string; request: MessageID }
+
   /** Exported for unit tests. Selects the message whose text gets pinned. */
   export function selectPinSource(
     history: MessageV2.WithParts[],
     runMode: boolean,
-  ): { id: MessageID; text: string } | undefined {
-    const candidates: { id: MessageID; text: string }[] = []
+  ): PinSource | undefined {
+    const candidates: PinSource[] = []
     for (const msg of history) {
       if (msg.info.role !== "user") continue
       if (msg.parts.some((p) => p.type === "compaction")) continue
@@ -3833,7 +3852,7 @@ export namespace SessionPrompt {
         .join("\n\n")
         .trim()
       if (!SessionCompaction.isPinnableTaskText(text)) continue
-      candidates.push({ id: msg.info.id, text })
+      candidates.push({ id: msg.info.id, text, request: SessionReplay.requestID(msg) })
     }
     if (!candidates.length) return undefined
     return runMode ? candidates[0] : candidates[candidates.length - 1]
@@ -3970,6 +3989,53 @@ export namespace SessionPrompt {
     return undefined
   }
 
+  /** A summary that finished, so the messages before its compaction are no longer sent. */
+  function completedSummary(message: MessageV2.WithParts) {
+    const info = message.info
+    return info.role === "assistant" && info.summary && info.finish && !info.error ? info : undefined
+  }
+
+  /**
+   * The message that carries the pin on models that read it from the conversation: the first user message stored after
+   * the compaction. Following the newest one instead would change an already cached message on every user turn.
+   */
+  function pinCarrier(visible: MessageV2.WithParts[], order: MessageOrder) {
+    const summaries = visible.flatMap((message) => completedSummary(message) ?? [])
+    const newest = summaries.toSorted((a, b) => compareMessageOrder(order, b.id, a.id))[0]
+    if (!newest) return undefined
+    return visible
+      .filter(
+        (message) =>
+          message.info.role === "user" &&
+          !message.parts.some((part) => part.type === "compaction") &&
+          compareMessageOrder(order, message.info.id, newest.parentID) > 0,
+      )
+      .toSorted((a, b) => compareMessageOrder(order, a.info.id, b.info.id))[0]
+  }
+
+  /**
+   * The message to pin, from a newest-first history. Interactive selection starts at the newest compaction rather
+   * than at the newest message. It goes by position, because a caller-provided message ID says nothing about order.
+   */
+  function pinSource(newestFirst: Iterable<MessageV2.WithParts>, runMode: boolean) {
+    let compaction: MessageID | undefined
+    let reached = runMode
+    let oldest: PinSource | undefined
+    for (const message of newestFirst) {
+      if (!reached) {
+        const summary = compaction ? undefined : completedSummary(message)
+        if (summary) compaction = summary.parentID ?? message.info.id
+        reached = message.info.id === compaction
+        continue
+      }
+      const candidate = selectPinSource([message], runMode)
+      if (!candidate) continue
+      if (!runMode) return candidate
+      oldest = candidate
+    }
+    return oldest
+  }
+
   /**
    * Exported for unit tests (mid-session-redirect case is covered here without
    * DB fixtures). Pure: assembles the labeled reminder text from the full
@@ -3983,10 +4049,11 @@ export namespace SessionPrompt {
     capTokens: number
     cardCapTokens: number
   }): string | undefined {
-    const source = selectPinSource(input.history, input.runMode)
+    const source = pinSource(input.history.toReversed(), input.runMode)
     if (!source) return undefined
     return taskPinFromSource({
       source,
+      runMode: input.runMode,
       visible: input.visible,
       capTokens: input.capTokens,
       cardCapTokens: input.cardCapTokens,
@@ -3994,14 +4061,16 @@ export namespace SessionPrompt {
   }
 
   function taskPinFromSource(input: {
-    source: { id: MessageID; text: string }
+    source: PinSource
+    runMode: boolean
     visible: MessageV2.WithParts[]
     capTokens: number
     cardCapTokens: number
   }): string | undefined {
     // Skip while the source message is still in visible context verbatim — the
-    // pin exists to survive compaction, not to duplicate live messages.
-    if (input.visible.some((m) => m.info.id === input.source.id)) return undefined
+    // pin exists to survive compaction, not to duplicate live messages. A compaction
+    // can also replay the request as a new message, any number of times.
+    if (input.visible.some((m) => SessionReplay.requestID(m) === input.source.request)) return undefined
     // altimate_change start — the wrapper counts against the cap. The framing
     // below was previously added AFTER buildPinnedTask had spent the whole
     // budget, so the rendered reminder exceeded the advertised hard cap and ate
@@ -4009,7 +4078,7 @@ export namespace SessionPrompt {
     // >=2k slack < compaction threshold) depends on. Budget the body against
     // cap minus the framing, and keep at least a token of body budget so a
     // tight configured cap degrades to a small pin rather than none.
-    let bodyCap = SessionCompaction.taskPinBodyBudget(input.capTokens)
+    let bodyCap = SessionCompaction.taskPinBodyBudget(input.capTokens, input.runMode)
     // altimate_change end
     while (bodyCap > 0) {
       const body = buildPinnedTask({
@@ -4018,7 +4087,7 @@ export namespace SessionPrompt {
         cardCapTokens: Math.min(input.cardCapTokens, bodyCap),
       })
       if (!body) return undefined
-      const rendered = SessionCompaction.renderTaskPin(body)
+      const rendered = SessionCompaction.renderTaskPin(body, input.runMode)
       const estimated = Token.estimate(rendered)
       if (estimated <= input.capTokens) return rendered
       // Token.estimate chooses its ratio from the COMPLETE text, so the empty
@@ -4032,30 +4101,10 @@ export namespace SessionPrompt {
     return undefined
   }
 
-  /**
-   * Run mode = the dedicated ALTIMATE_RUN_MODE marker (set by run.ts, never by
-   * TUI/serve), with ALTIMATE_NON_INTERACTIVE=1 as a fallback signal for
-   * headless drivers that predate the marker. An EXPLICITLY set run-mode value
-   * always wins — a user exporting ALTIMATE_RUN_MODE=0 has opted out of
-   * run-mode semantics and must not be flipped back by the legacy fallback;
-   * the fallback applies only when the marker is undefined/blank.
-   * Exported for unit tests.
-   */
-  export function resolvePinRunMode(env: Record<string, string | undefined> = process.env): boolean {
-    // A resumed run (`--continue` / `--session` / `--fork`, marked by run.ts)
-    // carries earlier invocations' messages, so "first user message" is a
-    // previous task, not this run's. Those sessions use interactive selection —
-    // the latest substantive instruction — which is the request this invocation
-    // actually supplied.
-    if (env["ALTIMATE_RUN_RESUMED"] === "1") return false
-    if (env["ALTIMATE_RUN_MODE"]?.trim()) return Flag.parseRunModeValue(env["ALTIMATE_RUN_MODE"])
-    return env["ALTIMATE_NON_INTERACTIVE"] === "1"
-  }
-
-  const runPinSourceCache = Instance.state(() => new Map<SessionID, { id: MessageID; text: string }>())
+  const runPinSourceCache = Instance.state(() => new Map<SessionID, PinSource>())
   const RUN_PIN_CACHE_MAX = 128
 
-  function rememberRunPinSource(sessionID: SessionID, source: { id: MessageID; text: string }) {
+  function rememberRunPinSource(sessionID: SessionID, source: PinSource) {
     const cache = runPinSourceCache()
     cache.delete(sessionID)
     cache.set(sessionID, source)
@@ -4065,27 +4114,12 @@ export namespace SessionPrompt {
   }
 
   function pinSourceFromStream(sessionID: SessionID, runMode: boolean) {
-    if (runMode) {
-      const cached = runPinSourceCache().get(sessionID)
-      if (cached) {
-        rememberRunPinSource(sessionID, cached)
-        return cached
-      }
-    }
-
-    let oldest: { id: MessageID; text: string } | undefined
-    // stream() is newest-first. Interactive selection can stop at the first
-    // substantive user message. Fresh run mode needs the oldest source once;
-    // cache that result so later compacted turns do not repeatedly scan all
-    // persisted history.
-    for (const message of MessageV2.stream(sessionID)) {
-      const candidate = selectPinSource([message], runMode)
-      if (!candidate) continue
-      if (!runMode) return candidate
-      oldest = candidate
-    }
-    if (runMode && oldest) rememberRunPinSource(sessionID, oldest)
-    return oldest
+    // Interactive selection stops at the last request before the compaction. Fresh run mode needs the oldest
+    // source once; cache that result so later compacted turns do not repeatedly scan all persisted history.
+    const cached = runMode ? runPinSourceCache().get(sessionID) : undefined
+    const source = cached ?? pinSource(orderedStream(sessionID), runMode)
+    if (runMode && source) rememberRunPinSource(sessionID, source)
+    return source
   }
 
   // Compaction-gated entry point used by insertReminders: fires only when the
@@ -4095,13 +4129,10 @@ export namespace SessionPrompt {
     visible: MessageV2.WithParts[]
     session: Session.Info
     model: Provider.Model
-  }): Promise<string | undefined> {
+  }): Promise<{ text: string; carrier?: MessageV2.WithParts } | undefined> {
     // Compaction gate FIRST — it is pure message inspection, so never-compacted
     // sessions (the common path) pay no Config/DB cost here.
-    const compacted = input.visible.some(
-      (m) => m.info.role === "assistant" && m.info.summary && m.info.finish && !m.info.error,
-    )
-    if (!compacted) return undefined
+    if (!input.visible.some(completedSummary)) return undefined
     // Fail-safe from here on: the pin is an additive reminder — a session that
     // cannot compute it must still run the turn.
     try {
@@ -4109,15 +4140,18 @@ export namespace SessionPrompt {
       if (!SessionCompaction.pinEnabled(cfg)) return undefined
       const cap = SessionCompaction.pinBudget({ cfg, model: input.model, sessionID: input.session.id })
       if (cap <= 0) return undefined
-      const runMode = resolvePinRunMode()
+      const runMode = SessionCompaction.resolvePinRunMode()
       const source = pinSourceFromStream(input.session.id, runMode)
       if (!source) return undefined
-      return taskPinFromSource({
+      const text = taskPinFromSource({
         source,
+        runMode,
         visible: input.visible,
         capTokens: cap,
         cardCapTokens: SessionCompaction.pinCardBudget(cfg),
       })
+      if (!text) return undefined
+      return { text, carrier: pinCarrier(input.visible, storedMessageOrder(input.session.id)) }
     } catch (e) {
       log.warn("task pin skipped", { error: e instanceof Error ? e.message : String(e) })
       return undefined
@@ -4159,23 +4193,24 @@ export namespace SessionPrompt {
 
     // altimate_change start — pin the original task
     // verbatim through compaction, hoisted via the trustedReminderParts path
-    // and labeled "Original task — authoritative over any summary". The pin
+    // and labeled as the task (run mode) or the last request before the compaction. The pin
     // text embeds the user's OWN instruction verbatim — the user's directive,
     // not third-party file/resource content — so promoting it through
     // trustedReminderParts does not cross the trust boundary documented above.
     // Not persisted: recomputed per turn, like the plan reminder below.
-    const pinText = await taskPinReminder({ visible: input.messages, session: input.session, model: input.model })
-    if (pinText) {
+    const pin = await taskPinReminder({ visible: input.messages, session: input.session, model: input.model })
+    if (pin) {
+      const carrier = pin.carrier ?? userMessage
       const part: MessageV2.TextPart = {
         id: PartID.ascending(),
-        messageID: userMessage.info.id,
-        sessionID: userMessage.info.sessionID,
+        messageID: carrier.info.id,
+        sessionID: carrier.info.sessionID,
         type: "text",
-        text: pinText,
+        text: pin.text,
         synthetic: true,
         ...(nonAnthropic ? { ignored: true } : {}),
       }
-      userMessage.parts.push(part)
+      carrier.parts.push(part)
       trustedReminderParts.push(part)
     }
     // altimate_change end
