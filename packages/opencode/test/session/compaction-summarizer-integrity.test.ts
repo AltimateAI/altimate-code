@@ -331,7 +331,8 @@ describe("session.compaction continue-message contract (/ item 12)", () => {
   })
 })
 
-const pinAddition = () => SessionCompaction.pinSummaryAddition(SessionCompaction.resolvePinRunMode())
+// The start both modes share. The rest of each wording is covered in task-pin.test.ts.
+const PIN_ADDITION = "Do NOT restate the"
 
 describe("session.compaction summarizer integrity (/ item 3)", () => {
   test("summarizer call passes explicit toolChoice 'none' and no tools", async () => {
@@ -363,7 +364,7 @@ describe("session.compaction summarizer integrity (/ item 3)", () => {
 
     await run({ sessionID, messages, markerID })
 
-    expect(summarizerPromptText()).toContain(pinAddition())
+    expect(summarizerPromptText()).toContain(PIN_ADDITION)
   })
 
   test("PIN_SUMMARY_ADDITION is omitted when the session's pin budget is zero (tiny window)", async () => {
@@ -378,7 +379,7 @@ describe("session.compaction summarizer integrity (/ item 3)", () => {
 
     await run({ sessionID, messages, markerID })
 
-    expect(summarizerPromptText()).not.toContain(pinAddition())
+    expect(summarizerPromptText()).not.toContain(PIN_ADDITION)
   })
 
   test("PIN_SUMMARY_ADDITION is omitted when a positive cap cannot fit the reminder frame", async () => {
@@ -390,7 +391,7 @@ describe("session.compaction summarizer integrity (/ item 3)", () => {
     await run({ sessionID, messages, markerID })
 
     expect(SessionCompaction.pinBudget({ cfg: { compaction: { pin_max_tokens: 1 } } as any, model: fakeModel })).toBe(1)
-    expect(summarizerPromptText()).not.toContain(pinAddition())
+    expect(summarizerPromptText()).not.toContain(PIN_ADDITION)
   })
 
   test("PIN_SUMMARY_ADDITION is omitted when history contains only an acknowledgement", async () => {
@@ -401,7 +402,7 @@ describe("session.compaction summarizer integrity (/ item 3)", () => {
 
     await run({ sessionID, messages, markerID })
 
-    expect(summarizerPromptText()).not.toContain(pinAddition())
+    expect(summarizerPromptText()).not.toContain(PIN_ADDITION)
   })
   // altimate_change end
 
