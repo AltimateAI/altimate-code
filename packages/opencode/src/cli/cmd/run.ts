@@ -18,6 +18,9 @@ import { captureEnabled as learnCaptureEnabled, autoReflectEnabled } from "../..
 import { bootstrap } from "../bootstrap"
 import { EOL } from "os"
 import { Filesystem } from "../../util/filesystem"
+// altimate_change start — upstream_fix: reject FIFO/special-file attachments without blocking (anomalyco/opencode#64696)
+import { attachmentKind } from "../../altimate/cli/run-attach"
+// altimate_change end
 import { createOpencodeClient, type Message, type OpencodeClient, type ToolPart } from "@opencode-ai/sdk/v2"
 import { Server } from "../../server/server"
 import { Provider } from "../../provider/provider"
@@ -516,12 +519,19 @@ export const RunCommand = cmd({
 
       for (const filePath of list) {
         const resolvedPath = path.resolve(process.cwd(), filePath)
-        if (!(await Filesystem.exists(resolvedPath))) {
+        // altimate_change start — upstream_fix: reject FIFO/special-file attachments without blocking (anomalyco/opencode#64696)
+        const kind = attachmentKind(resolvedPath)
+        if (kind === "missing") {
           UI.error(`File not found: ${filePath}`)
           process.exit(1)
         }
+        if (kind === "special") {
+          UI.error(`Not a regular file or directory: ${filePath}`)
+          process.exit(1)
+        }
 
-        const mime = (await Filesystem.isDir(resolvedPath)) ? "application/x-directory" : "text/plain"
+        const mime = kind === "directory" ? "application/x-directory" : "text/plain"
+        // altimate_change end
 
         files.push({
           type: "file",
