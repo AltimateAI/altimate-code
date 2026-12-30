@@ -202,8 +202,8 @@ const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&
  * Whether compiled SQL names the column anywhere but as an output alias, comments and string
  * literals aside. Used only to mark a model as one that may read the column.
  */
-export function namesColumn(sql: string, column: string): boolean {
-  const code = stripSql(sql)
+export function namesColumn(sql: string, column: string, dialect: string): boolean {
+  const code = stripSql(sql, dialect)
   const name = escapeRegExp(column)
   // Quoted, the closing delimiter in the name is written doubled: "a""b", `a``b`, [a]]b].
   const quoted = [
@@ -419,7 +419,7 @@ export function columnReach(manifestPath: string, model: string, column: string,
     }
     const collides = parents.some((p) => allParents.some((other) => other !== p && bareName(other) === bareName(p)))
     const wildcard =
-      selectsStar(sqlText) &&
+      selectsStar(sqlText, project.dialect) &&
       parents.some((p) => [...tracked.get(p)!].some((col) => !known(p).has(col)))
     if (collides || wildcard) {
       unsure.add(id)
@@ -477,7 +477,7 @@ export function columnReach(manifestPath: string, model: string, column: string,
     // A name the engine invents for an unaliased calculation (`_0`) is no column of the model: it gets no rating.
     const realNames = new Set(project.columns(id).map((col) => col.name))
     // A documented `_0` is the engine's placeholder all the same unless the SQL writes that name itself.
-    const strippedSql = stripSql(sqlText)
+    const strippedSql = stripSql(sqlText, project.dialect)
     for (const out of carriedLens.keys())
       if (!realNames.has(out) || engineMade(out, strippedSql)) carriedLens.set(out, undefined)
     // The engine has no schema for the tables inside an inlined ephemeral parent, so it reports no
@@ -523,7 +523,7 @@ export function columnReach(manifestPath: string, model: string, column: string,
       uncertain.push(entry(id, "reads an ephemeral parent, inlined as a CTE the lineage engine cannot trace through"))
       continue
     }
-    const named = trackedColumns.filter((col) => namesColumn(sqlText, col))
+    const named = trackedColumns.filter((col) => namesColumn(sqlText, col, project.dialect))
     // No edge at all while the SQL names the column (a PIVOT, say) is the engine not seeing through
     // it, so its outputs are unknown. SQL that never names it (`select 1`, `count(*)`) reads nothing and
     // falls through. Below an unsure parent it is already reported as uncertain.

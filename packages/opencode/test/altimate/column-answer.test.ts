@@ -5,7 +5,7 @@ import { join } from "node:path"
 import { ENGINE, MAX_ANSWER_COLUMNS, columnAnswer, describeAnswer, type ColumnAnswer } from "../../src/altimate/native/dbt/column-answer"
 import { columnReach, namesColumn } from "../../src/altimate/native/dbt/column-reach"
 import { dbtLineage } from "../../src/altimate/native/dbt/lineage"
-import { castColumn, clearLineageCaches, engineMade, everySelectItems, hasNestedWith, howOf, itemName, quotingIsClear, relationUse, selectItems, shapeFlags, starQualifier, stripAggFilter, stripSql } from "../../src/altimate/native/dbt/project-lineage"
+import { castColumn, clearLineageCaches, engineMade, everySelectItems, hasNestedWith, howOf, itemName, quotingIsClear, relationUse, selectItems, shapeFlags, starQualifier, stripAggFilter, stripSql, warehouseNames } from "../../src/altimate/native/dbt/project-lineage"
 
 const dirs: string[] = []
 afterEach(() => {
@@ -351,16 +351,16 @@ describe("column answer: SQL rewrites and shapes", () => {
   })
 
   test("finds a WITH nested inside a CTE, not one in a comment", () => {
-    expect(hasNestedWith("with a as (with b as (select 1) select * from b) select * from a")).toBe(true)
-    expect(hasNestedWith("with a as (select 1), b as (select 2) select * from a, b")).toBe(false)
-    expect(hasNestedWith("with a as (select 1 -- (with b as (\n) select * from a")).toBe(false)
+    expect(hasNestedWith("with a as (with b as (select 1) select * from b) select * from a", "postgres")).toBe(true)
+    expect(hasNestedWith("with a as (select 1), b as (select 2) select * from a, b", "postgres")).toBe(false)
+    expect(hasNestedWith("with a as (select 1 -- (with b as (\n) select * from a", "postgres")).toBe(false)
   })
 
   test("flags unnest, pivot and except", () => {
-    expect(shapeFlags("select v from t cross join unnest(t.arr) as u(v)")).toEqual(["unnest"])
-    expect(shapeFlags("select * from t pivot (sum(x) for k in ('a'))")).toEqual(["pivot"])
-    expect(shapeFlags("select a from t except select a from u")).toEqual(["except"])
-    expect(shapeFlags("select 'unnest(' as s -- pivot")).toEqual([])
+    expect(shapeFlags("select v from t cross join unnest(t.arr) as u(v)", "postgres")).toEqual(["unnest"])
+    expect(shapeFlags("select * from t pivot (sum(x) for k in ('a'))", "postgres")).toEqual(["pivot"])
+    expect(shapeFlags("select a from t except select a from u", "postgres")).toEqual(["except"])
+    expect(shapeFlags("select 'unnest(' as s -- pivot", "postgres")).toEqual([])
   })
 })
 
@@ -907,10 +907,10 @@ describe("column answer: why a model may carry it", () => {
     // The engine can't parse these names today, so both are unresolved; the text check keeps them whole either way.
     expect(reasons(columnAnswer(path, "f", "a--b")).r?.[0]).toBe("unresolved")
     expect(reasons(columnAnswer(path, "f", "c/*d")).s?.[0]).toBe("unresolved")
-    expect(namesColumn('select id from f where "a--b" > 0', "a--b")).toBe(true)
-    expect(namesColumn('select id from f where "c/*d" > 0 and id > 0', "c/*d")).toBe(true)
-    expect(stripSql('select id from f where "a--b" > 0')).toBe('select id from f where "a--b" > 0')
-    expect(stripSql("select id from f where `c/*d` > 0 -- note")).toBe("select id from f where `c/*d` > 0  ")
+    expect(namesColumn('select id from f where "a--b" > 0', "a--b", "postgres")).toBe(true)
+    expect(namesColumn('select id from f where "c/*d" > 0 and id > 0', "c/*d", "postgres")).toBe(true)
+    expect(stripSql('select id from f where "a--b" > 0', "postgres")).toBe('select id from f where "a--b" > 0')
+    expect(stripSql("select id from f where `c/*d` > 0 -- note", "postgres")).toBe("select id from f where `c/*d` > 0  ")
   })
 
   test("a whole row selected under an alias, or from a table listed after a comma, may carry it", () => {
@@ -936,12 +936,12 @@ describe("column answer: why a model may carry it", () => {
       `select id, $$x$$ as note from ${T("f")}`,
     ]) {
       // The guard itself, then the answer: a reason, whether the engine or the guard gives it.
-      expect(quotingIsClear(sql)).toBe(false)
+      expect(quotingIsClear(sql, "postgres")).toBe(false)
       const a = columnAnswer(write(base(sql, "duckdb")), "f", "val")
       expect(UNREAD).toContain(String(reasons(a).r?.[0]))
     }
-    expect(quotingIsClear(`select id from ${T("f")} where note = 'a''b' and "c""d" > 0`)).toBe(true)
-    expect(stripSql("select id from f where [c--d] > 0")).toBe("select id from f where [c--d] > 0")
+    expect(quotingIsClear(`select id from ${T("f")} where note = 'a''b' and "c""d" > 0`, "postgres")).toBe(true)
+    expect(stripSql("select id from f where [c--d] > 0", "postgres")).toBe("select id from f where [c--d] > 0")
     // A model the engine reads in full but whose quoting the check can't: the guard alone gives the reason.
     const guarded = reasons(columnAnswer(write(base(`select id, $$x$$ as note from ${T("f")}`, "snowflake")), "f", "val"))
     expect(guarded.r?.[0]).toBe("unclear_sql")
@@ -952,20 +952,20 @@ describe("column answer: why a model may carry it", () => {
       [`select f.id, x.value from ${T("f")} f, lateral flatten(input => f.id) x`, "snowflake"],
       [`select id from ${T("f")} tablesample (10)`, "duckdb"],
     ] as const) {
-      expect(relationUse(sql)).toBe("unclear")
+      expect(relationUse(sql, "postgres")).toBe("unclear")
       const a = columnAnswer(write(base(sql, dialect)), "f", "val")
       expect(UNREAD).toContain(String(reasons(a).r?.[0]))
     }
-    expect(relationUse("select id from my-project.ds.f o")).toBe("unclear")
+    expect(relationUse("select id from my-project.ds.f o", "postgres")).toBe("unclear")
     // FROM inside extract/trim/substring is syntax, not a table list; inside other functions it stays a table list.
     for (const expression of ["extract(year from d)", "trim(both from d)", "substring(d from 1 for 2)", "overlay(d placing x from 1)"]) {
-      expect(relationUse(`select ${expression} as y, d from db.s.f`)).toBeNull()
+      expect(relationUse(`select ${expression} as y, d from db.s.f`, "postgres")).toBeNull()
     }
-    expect(relationUse("select array(select t from db.s.g t) as a from db.s.f")).toBe("row")
+    expect(relationUse("select array(select t from db.s.g t) as a from db.s.f", "postgres")).toBe("row")
     // A table after a comma that follows a join condition is still in the list, so its whole row counts.
-    expect(relationUse("select c, f.id from shop.main.f f join shop.main.g g on f.id = g.k, shop.main.c")).toBe("row")
-    expect(relationUse("select c, f.id from shop.main.f f join shop.main.g g using (id), shop.main.c")).toBe("row")
-    expect(relationUse("select f.id from shop.main.f f join shop.main.g g on f.id = g.k, shop.main.c c where c.x > 0")).toBeNull()
+    expect(relationUse("select c, f.id from shop.main.f f join shop.main.g g on f.id = g.k, shop.main.c", "postgres")).toBe("row")
+    expect(relationUse("select c, f.id from shop.main.f f join shop.main.g g using (id), shop.main.c", "postgres")).toBe("row")
+    expect(relationUse("select f.id from shop.main.f f join shop.main.g g on f.id = g.k, shop.main.c c where c.x > 0", "postgres")).toBeNull()
   })
 
   test("the FROM reader reads a join chain item by item and ends only at a clause, a closing parenthesis or the end", () => {
@@ -973,33 +973,33 @@ describe("column answer: why a model may carry it", () => {
       "from shop.main.a a join shop.main.b b on a.id = b.id left join shop.main.c c using (id) cross join shop.main.d d, shop.main.e e, " +
       "lateral (select count(*) as n from shop.main.g g where g.k = a.id) l where a.id > 0"
     // ON, USING, CROSS JOIN, commas and a LATERAL subquery are all read through.
-    expect(relationUse(`select a.id, b.k, c.v, d.w, e.x, l.n ${chain}`)).toBeNull()
+    expect(relationUse(`select a.id, b.k, c.v, d.w, e.x, l.n ${chain}`, "postgres")).toBeNull()
     // So a table listed after them is still watched for whole-row use.
-    expect(relationUse(`select to_json(e) as j ${chain}`)).toBe("row")
+    expect(relationUse(`select to_json(e) as j ${chain}`, "postgres")).toBe("row")
     // Anything the reader can't place is unclear.
-    expect(relationUse("select a.id from shop.main.a a, lateral flatten(input => a.v) x")).toBe("unclear")
-    expect(relationUse("select a.id from shop.main.a a foo bar")).toBe("unclear")
+    expect(relationUse("select a.id from shop.main.a a, lateral flatten(input => a.v) x", "postgres")).toBe("unclear")
+    expect(relationUse("select a.id from shop.main.a a foo bar", "postgres")).toBe("unclear")
     // FROM as syntax is no FROM list.
-    expect(relationUse("select a from shop.main.t where a is distinct from b")).toBeNull()
-    expect(relationUse("select id from db.s.f f left join db.s.g g using (id) where f.id > 1")).toBeNull()
+    expect(relationUse("select a from shop.main.t where a is distinct from b", "postgres")).toBeNull()
+    expect(relationUse("select id from db.s.f f left join db.s.g g using (id) where f.id > 1", "postgres")).toBeNull()
     // OFFSET and FETCH end the list; FOR doesn't, since FOR SYSTEM_TIME AS OF sits inside one.
-    expect(relationUse("select f.id from db.s.f f order by f.id offset 5 rows fetch first 10 rows only")).toBeNull()
-    expect(relationUse("select f.id from db.s.f f offset 5")).toBeNull()
-    expect(relationUse("select f.id from db.s.f f for update")).toBe("unclear")
+    expect(relationUse("select f.id from db.s.f f order by f.id offset 5 rows fetch first 10 rows only", "postgres")).toBeNull()
+    expect(relationUse("select f.id from db.s.f f offset 5", "postgres")).toBeNull()
+    expect(relationUse("select f.id from db.s.f f for update", "postgres")).toBe("unclear")
     // A column named like a clause word, qualified, stays inside its ON condition.
-    expect(relationUse("select f.id from db.s.f f join db.s.g g on f.offset = g.offset, lateral flatten(input => f.v) x")).toBe("unclear")
-    expect(relationUse("select to_json(c) as j from a join b on a.offset = b.offset join c on true")).toBe("row")
-    expect(relationUse("select f.id from db.s.f f join db.s.g g on f.offset = g.offset where f.id > 0")).toBeNull()
+    expect(relationUse("select f.id from db.s.f f join db.s.g g on f.offset = g.offset, lateral flatten(input => f.v) x", "postgres")).toBe("unclear")
+    expect(relationUse("select to_json(c) as j from a join b on a.offset = b.offset join c on true", "postgres")).toBe("row")
+    expect(relationUse("select f.id from db.s.f f join db.s.g g on f.offset = g.offset where f.id > 0", "postgres")).toBeNull()
   })
 
   test("a parenthesised join is read as a FROM list, so its tables are watched for whole-row use", () => {
-    expect(relationUse("select to_json(b) from (a join b on a.id = b.id)")).toBe("row")
-    expect(relationUse("select to_json(c) from a join (b join c on b.id = c.id) on a.id = b.id")).toBe("row")
-    expect(relationUse("select a.id, c.v from ((a join b on a.id = b.id) join c using (id)) j where a.id > 0")).toBeNull()
-    expect(relationUse("select x.id from ((select 1 as id) x join b on x.id = b.id)")).toBeNull()
+    expect(relationUse("select to_json(b) from (a join b on a.id = b.id)", "postgres")).toBe("row")
+    expect(relationUse("select to_json(c) from a join (b join c on b.id = c.id) on a.id = b.id", "postgres")).toBe("row")
+    expect(relationUse("select a.id, c.v from ((a join b on a.id = b.id) join c using (id)) j where a.id > 0", "postgres")).toBeNull()
+    expect(relationUse("select x.id from ((select 1 as id) x join b on x.id = b.id)", "postgres")).toBeNull()
     // A subquery's own FROM is still read where the scan meets it; a parenthesised group it can't place is unclear.
-    expect(relationUse("select t.id from (select to_json(b) as j, b.id from b) t")).toBe("row")
-    expect(relationUse("select u.id from ((select 1 as id) union (select 2 as id)) u")).toBe("unclear")
+    expect(relationUse("select t.id from (select to_json(b) as j, b.id from b) t", "postgres")).toBe("row")
+    expect(relationUse("select u.id from ((select 1 as id) union (select 2 as id)) u", "postgres")).toBe("unclear")
     const a = columnAnswer(write(base(`select to_json(f) as j from (${T("f")} f join ${T("f")} g on f.id = g.id)`)), "f", "val")
     // The engine can't read the parenthesised join today; either way it is a reason, never not_traced.
     expect(["unresolved", "row_reference"]).toContain(String(reasons(a).r?.[0]))
@@ -1400,6 +1400,104 @@ describe("both tools: names at the edges", () => {
     expect(castColumn(`${"(".repeat(20)}amount${")".repeat(20)}::int`)).toBe("amount")
   })
 
+  test("an E glued to a quote ends a name, so it starts no escape string", () => {
+    // `ée'a\'` is the name `ée` and the plain string 'a\'; the items after it stay where they are.
+    const sql = "select ée'a\\', c::int, 'b', b::int from t"
+    expect(selectItems(stripSql(sql, "postgres"))).toEqual(["ée''", "c::int", "''", "b::int"])
+    const casts = [{ source: "m|c", to: "_col_1" }, { source: "m|b", to: "_col_3" }]
+    expect(warehouseNames(casts, stripSql(sql, "postgres"), "postgres")).toEqual(["c", "b"])
+    // Every non-ASCII character continues a name, as in Postgres's scanner: a letter outside the BMP, a combining mark,
+    // a currency sign, an emoji, a middle dot.
+    for (const name of ["𐐨e", "xe\u0301e", "€e", "😀e", "x·e"]) {
+      expect(selectItems(stripSql(`select ${name}'a\\', c::int, 'b', b::int from t`, "postgres"))).toEqual([`${name}''`, "c::int", "''", "b::int"])
+    }
+    // An E that starts its own token is still an escape string.
+    expect(stripSql("select E'it\\'s, x', (E'a\\'b') as c from t", "postgres")).toBe("select '', ('') as c from t")
+  })
+
+  test("only the Postgres family reads E'…' as an escape string; elsewhere e is a column", () => {
+    // A dialect named in any case, or as `postgresql`, is the same dialect.
+    for (const dialect of ["postgres", "redshift", "duckdb", "materialize", "cockroachdb", "risingwave", "datafusion", "Postgres", "POSTGRES", "postgresql", "PostgreSQL", "Redshift", "DuckDB", "Materialize"]) {
+      expect(stripSql("select e'label' from t", dialect)).toBe("select '' from t")
+      expect(stripSql("select E'it\\'s, x', c from t", dialect)).toBe("select '', c from t")
+      expect(namesColumn("select e'label' from t", "e", dialect)).toBe(false)
+    }
+    for (const dialect of ["mysql", "tsql", "snowflake", "bigquery", "databricks", "spark", "clickhouse", "trino", "constructor"]) {
+      expect(stripSql("select e'label' from t", dialect)).toBe("select e'' from t")
+      expect(stripSql("select E'label' as x from t", dialect)).toBe("select E'' as x from t")
+      expect(namesColumn("select e'label' from t", "e", dialect)).toBe(true)
+    }
+  })
+
+  test("an adapter named like an Object method is answered like any other adapter the engine doesn't know", () => {
+    const answer = (adapter: string) => {
+      const a = columnAnswer(write(nodes(adapter, [model("f", [], "select 1 as id", ["id"]), model("r", ["f"], `select id from ${T("f")}`)])), "f", "id")
+      return { carried: carried(a), mayCarry: a.may_carry.map((m) => `${m.name}:${m.reason}`) }
+    }
+    const unknown = answer("no-such-adapter")
+    expect(unknown.mayCarry).toEqual(["r:unresolved"])
+    for (const adapter of ["constructor", "toString"]) expect(answer(adapter)).toEqual(unknown)
+  })
+
+  test("every caller reads the model's SQL in the model's dialect", () => {
+    // MySQL: `e'label'` is the column `e` with an alias, so the model that names it may read it.
+    const mysql = write(nodes("mysql", [model("f", [], "select 1 as e", ["e"]), model("r", ["f"], `select e'label' from ${T("f")}`)]))
+    const reach = columnReach(mysql, "f", "e")
+    expect([...reach.models, ...reach.uncertain].map((one) => one.name)).toEqual(["r"])
+    // Materialize: an escape string hides no column after it, so `val` in the WHERE keeps `r` a possible reader.
+    for (const dialect of ["materialize", "cockroachdb", "risingwave", "datafusion"]) {
+      const path = write(nodes(dialect, [
+        model("f", [], "select 1 as id, 2 as val, 'x' as note", ["id", "val", "note"]),
+        model("r", ["f"], `select id from ${T("f")} where note <> E'it\\'s' and val > 0 and note <> 'b'`),
+      ]))
+      expect(columnReach(path, "f", "val").uncertain.map((one) => one.name)).toEqual(["r"])
+      expect(columnAnswer(path, "f", "val").may_carry.map((m) => [m.name, m.reason])).toEqual([["r", "names_column"]])
+    }
+    // Text an escape string hides is no SQL: no `*`, positional name, row value, nested WITH or UNNEST.
+    for (const hidden of [", *, ", "$1", "|| f ||", "(with x as (", "unnest("]) {
+      const path = write(nodes("materialize", [
+        model("f", [], "select 1 as id, 2 as val, 'x' as note", ["id", "val", "note"]),
+        model("r", ["f"], `select id from ${T("f")} as f where val > 0 and note <> E'a\\' ${hidden} \\''`),
+      ]))
+      const a = columnAnswer(path, "f", "val")
+      expect([hidden, a.may_carry.map((m) => [m.name, m.reason]), a.flags]).toEqual([hidden, [["r", "names_column"]], []])
+    }
+    // Text inside an escape string is no column: nothing carries `amount` to a `_1` the model never wrote.
+    const strings = write(nodes("materialize", [
+      model("t", [], "select 1 as amount", ["amount"]),
+      model("r", ["t"], `select E'a\\' as _1, "x\\'y"' as s, amount::int from ${T("t")}`),
+      model("child", ["r"], `select * from ${T("r")}`),
+    ]))
+    expect(carried(columnAnswer(strings, "t", "amount")).filter((c) => c.endsWith("._1"))).toEqual([])
+    // dbt_lineage names Postgres's casts by the same text: the hidden `as _1` keeps no `_1`.
+    const pg = write(nodes("postgres", [
+      model("t", [], "select 1 as amount", ["amount"]),
+      model("r", ["t"], `select E'a\\' as _1, "x\\'y"' as s, amount::int from ${T("t")}`),
+    ]))
+    expect(dbtLineage({ manifest_path: pg, model: "r" }).raw_lineage.column_dict).toEqual({ amount: expect.anything() })
+  })
+
+  test("in DuckDB, a Unicode space before E'…' ends the name before it, as an ASCII space does", () => {
+    // DuckDB reads these as spaces before it tokenizes; Postgres reads them as name characters.
+    for (const space of [" ", "\u00a0", "\u2000", "\u2009", "\u200b", "\u202f", "\u205f", "\u2060", "\u3000", "\ufeff"]) {
+      const sql = `select 1,${space}E'it\\'s pivot', c from t`
+      expect(stripSql(sql, "duckdb")).toBe(`select 1,${space}'', c from t`)
+      expect(shapeFlags(sql, "duckdb")).toEqual([])
+      expect(quotingIsClear(sql, "duckdb")).toBe(true)
+    }
+    expect(stripSql("select 1,\u00a0E'it\\'s pivot', c from t", "postgres")).toBe("select 1,\u00a0E''s pivot', c from t")
+    // Any other non-ASCII character still continues a name in DuckDB.
+    expect(selectItems(stripSql("select ée'a\\', c::int, 'b', b::int from t", "duckdb"))).toEqual(["ée''", "c::int", "''", "b::int"])
+  })
+
+  test("regexp and rlike can name a type after ::, as on main before the shared word list", () => {
+    expect(castColumn("amount::public.regexp")).toBe("amount")
+    expect(castColumn("amount::regexp")).toBe("amount")
+    expect(castColumn("amount::rlike")).toBe("amount")
+    // The other operator words still end a cast: they can't name a Postgres type.
+    for (const word of ["any", "all", "some", "exists", "like", "and"]) expect(castColumn(`amount::${word}`)).toBeNull()
+  })
+
   test("a Postgres E'' string with an escaped quote doesn't shift the SELECT items", () => {
     const path = write(nodes("postgres", [
       model("f", [], "select 1 as id, 2 as b, 3 as c", ["id", "b", "c"]),
@@ -1431,15 +1529,15 @@ describe("both tools: names at the edges", () => {
   })
 
   test("brackets that close two arrays or subscripts (`]]`) end there, so no SELECT item or list is hidden", () => {
-    expect(selectItems(stripSql("select a[b[1]] as x, c[2] as y from t"))).toEqual(["a[b[1]] as x", "c[2] as y"])
-    const nested = stripSql("select array[[1]], (select 42 as _1), array[2]")
+    expect(selectItems(stripSql("select a[b[1]] as x, c[2] as y from t", "postgres"))).toEqual(["a[b[1]] as x", "c[2] as y"])
+    const nested = stripSql("select array[[1]], (select 42 as _1), array[2]", "postgres")
     expect(everySelectItems(nested)).toEqual([["array[[1]]", "(select 42 as _1)", "array[2]"], ["42 as _1"]])
     // The subquery writes `_1`, so it isn't the engine's.
     expect(engineMade("_1", nested)).toBe(false)
   })
 
   test("a column named filter, given an engine-style alias without AS, writes that alias", () => {
-    expect(engineMade("_1", stripSql("select filter _1 from f"))).toBe(false)
+    expect(engineMade("_1", stripSql("select filter _1 from f", "postgres"))).toBe(false)
   })
 
   test("a star's qualifier may be a name in any script", () => {

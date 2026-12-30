@@ -245,15 +245,15 @@ export function columnAnswer(
       if (p.ephemeral(id) || raw.some((one) => p.ephemeral(one)))
         return { reason: "an ephemeral model is inlined into it as a CTE", code: "ephemeral" }
       // The text checks below fail closed: SQL they can't read for certain gets its own reason.
-      if (!quotingIsClear(sql))
+      if (!quotingIsClear(sql, p.dialect))
         return { reason: "its SQL has quoting the check can't read for certain (a backslash, bracket, dollar-quote or unclosed quote)", code: "unclear_sql" }
       // A `*` in the text, or one the engine kept as `* → *` (DuckDB's FROM-only `from t`).
-      if (selectsStar(sql) || lin.edges.some((e) => e.fromCol === "*" || e.to === "*"))
+      if (selectsStar(sql, p.dialect) || lin.edges.some((e) => e.fromCol === "*" || e.to === "*"))
         return { reason: "selects *, so it may read the column without naming it", code: "star" }
       if (joinsNaturally(sql)) return { reason: "joins with NATURAL JOIN, which may join on the column", code: "natural_join" }
-      if (RUN_TIME_NAME.test(sql) || POSITIONAL.test(stripSql(sql)))
+      if (RUN_TIME_NAME.test(sql) || POSITIONAL.test(stripSql(sql, p.dialect)))
         return { reason: "names columns at run time (IDENTIFIER, COLUMNS or a positional $n)", code: "dynamic_name" }
-      const relations = relationUse(sql)
+      const relations = relationUse(sql, p.dialect)
       if (relations === "row") return { reason: "uses a whole table row as a value", code: "row_reference" }
       if (relations === "unclear")
         return { reason: "its FROM list holds something other than named tables and subqueries (a table function, say)", code: "unclear_sql" }
@@ -308,7 +308,7 @@ export function columnAnswer(
         }
         // Read in full, no `*` or run-time name or whole row: whether it names the column, by its text or
         // by the engine's own read list (which also sees past comments the text check can't read).
-        if (namesColumn(p.sqlOf(reader), c) || p.reads(reader)?.has(c)) {
+        if (namesColumn(p.sqlOf(reader), c, p.dialect) || p.reads(reader)?.has(c)) {
           addAlso(reader, c)
           mark(reader, "names_column")
         }
