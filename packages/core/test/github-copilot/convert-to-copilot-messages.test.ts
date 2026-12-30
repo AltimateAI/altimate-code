@@ -394,6 +394,55 @@ describe("reasoning (copilot-specific)", () => {
     ])
   })
 
+  test("preserves consecutive text but omits conflicting text signatures", () => {
+    const messages = convertToCopilotMessages([
+      {
+        role: "assistant",
+        content: [
+          { type: "text", text: "first", providerOptions: { copilot: { reasoningOpaque: "a" } } },
+          { type: "text", text: "second", providerOptions: { copilot: { reasoningOpaque: "b" } } },
+        ],
+      },
+    ])
+    expect(messages).toMatchObject([{ content: "firstsecond", reasoning_text: undefined, reasoning_opaque: undefined }])
+  })
+
+  test("does not replay an ambiguous reasoning pair from multiple signed blocks", () => {
+    const messages = convertToCopilotMessages([
+      {
+        role: "assistant",
+        content: [
+          { type: "reasoning", text: "first", providerOptions: { copilot: { reasoningOpaque: "a" } } },
+          { type: "reasoning", text: "second", providerOptions: { copilot: { reasoningOpaque: "b" } } },
+          { type: "text", text: "answer" },
+        ],
+      },
+    ])
+    expect(messages).toMatchObject([{ content: "answer", reasoning_text: undefined, reasoning_opaque: undefined }])
+  })
+
+  test("replays a repeated signature once at assistant level, not inside tool calls", () => {
+    const providerOptions = { copilot: { reasoningOpaque: "a" } }
+    const messages = convertToCopilotMessages([
+      {
+        role: "assistant",
+        content: [
+          { type: "reasoning", text: "first", providerOptions },
+          { type: "tool-call", toolCallId: "call", toolName: "read", input: {}, providerOptions },
+        ],
+      },
+    ])
+    expect(messages).toEqual([
+      {
+        role: "assistant",
+        content: null,
+        reasoning_text: "first",
+        reasoning_opaque: "a",
+        tool_calls: [{ id: "call", type: "function", function: { name: "read", arguments: "{}" } }],
+      },
+    ])
+  })
+
   test("should include reasoning_opaque from providerOptions", () => {
     const result = convertToCopilotMessages([
       {

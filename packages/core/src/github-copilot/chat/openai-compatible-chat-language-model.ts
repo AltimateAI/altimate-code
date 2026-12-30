@@ -336,6 +336,8 @@ export class OpenAICompatibleChatLanguageModel implements LanguageModelV3 {
         arguments: string
       }
       hasFinished: boolean
+      signature?: string
+      fallback?: string
     }> = []
 
     let finishReason: {
@@ -375,6 +377,35 @@ export class OpenAICompatibleChatLanguageModel implements LanguageModelV3 {
     let isActiveReasoning = false
     let isActiveText = false
     let reasoningOpaque: string | undefined
+    let reasoningIndex = 0
+    let textIndex = 0
+    let multipleSignatures = false
+    let previousReasoningOpaque: string | undefined
+
+    function signatureMetadata(reasoningOpaque?: string) {
+      return reasoningOpaque ? { copilot: { reasoningOpaque } } : undefined
+    }
+
+    function endText(controller: TransformStreamDefaultController<LanguageModelV3StreamPart>) {
+      if (!isActiveText) return
+      controller.enqueue({
+        type: "text-end",
+        id: `txt-${textIndex++}`,
+        providerMetadata: signatureMetadata(reasoningOpaque),
+      })
+      isActiveText = false
+    }
+
+    function endReasoning(controller: TransformStreamDefaultController<LanguageModelV3StreamPart>) {
+      if (!isActiveReasoning) return
+      controller.enqueue({
+        type: "reasoning-end",
+        id: `reasoning-${reasoningIndex++}`,
+        providerMetadata: signatureMetadata(reasoningOpaque),
+      })
+      isActiveReasoning = false
+      previousReasoningOpaque = reasoningOpaque
+    }
 
     return {
       stream: response.pipeThrough(
@@ -465,75 +496,62 @@ export class OpenAICompatibleChatLanguageModel implements LanguageModelV3 {
 
             const delta = choice.delta
 
-            // Capture reasoning_opaque for Copilot multi-turn reasoning
+            const reasoningContent = delta.reasoning_text
+            if (reasoningContent) endText(controller)
+            if (reasoningContent && !isActiveReasoning && reasoningOpaque === previousReasoningOpaque) {
+              reasoningOpaque = undefined
+            }
             if (delta.reasoning_opaque) {
-              if (reasoningOpaque != null) {
-                throw new InvalidResponseDataError({
-                  data: delta,
-                  message:
-                    "Multiple reasoning_opaque values received in a single response. Only one thinking part per response is supported.",
-                })
+              if (reasoningOpaque && reasoningOpaque !== delta.reasoning_opaque) {
+                endReasoning(controller)
+                endText(controller)
+                multipleSignatures = true
               }
               reasoningOpaque = delta.reasoning_opaque
+              if (!delta.tool_calls?.length && !reasoningContent && !delta.content && !isActiveReasoning) {
+                const pending = toolCalls.filter((call) => !call.hasFinished)
+                if (pending.length === 1) pending[0]!.signature ??= reasoningOpaque
+              }
             }
 
             // enqueue reasoning before text deltas (Copilot uses reasoning_text):
-            const reasoningContent = delta.reasoning_text
             if (reasoningContent) {
               if (!isActiveReasoning) {
                 controller.enqueue({
                   type: "reasoning-start",
-                  id: "reasoning-0",
+                  id: `reasoning-${reasoningIndex}`,
                 })
                 isActiveReasoning = true
               }
 
               controller.enqueue({
                 type: "reasoning-delta",
-                id: "reasoning-0",
+                id: `reasoning-${reasoningIndex}`,
                 delta: reasoningContent,
               })
             }
 
             if (delta.content) {
-              // If reasoning was active and we're starting text, end reasoning first
-              // This handles the case where reasoning_opaque and content come in the same chunk
-              if (isActiveReasoning && !isActiveText) {
-                controller.enqueue({
-                  type: "reasoning-end",
-                  id: "reasoning-0",
-                  providerMetadata: reasoningOpaque ? { copilot: { reasoningOpaque } } : undefined,
-                })
-                isActiveReasoning = false
-              }
+              endReasoning(controller)
 
               if (!isActiveText) {
                 controller.enqueue({
                   type: "text-start",
-                  id: "txt-0",
-                  providerMetadata: reasoningOpaque ? { copilot: { reasoningOpaque } } : undefined,
+                  id: `txt-${textIndex}`,
+                  providerMetadata: signatureMetadata(reasoningOpaque),
                 })
                 isActiveText = true
               }
 
               controller.enqueue({
                 type: "text-delta",
-                id: "txt-0",
+                id: `txt-${textIndex}`,
                 delta: delta.content,
               })
             }
 
             if (delta.tool_calls != null) {
-              // If reasoning was active and we're starting tool calls, end reasoning first
-              // This handles the case where reasoning goes directly to tool calls with no content
-              if (isActiveReasoning) {
-                controller.enqueue({
-                  type: "reasoning-end",
-                  id: "reasoning-0",
-                  providerMetadata: reasoningOpaque ? { copilot: { reasoningOpaque } } : undefined,
-                })
-                isActiveReasoning = false
-              }
+              endReasoning(controller)
               for (const toolCallDelta of delta.tool_calls) {
                 const index = toolCallDelta.index
 
@@ -566,6 +584,8 @@ export class OpenAICompatibleChatLanguageModel implements LanguageModelV3 {
                       arguments: toolCallDelta.function.arguments ?? "",
                     },
                     hasFinished: false,
+                    signature: delta.reasoning_opaque || undefined,
+                    fallback: reasoningOpaque,
                   }
 
                   const toolCall = toolCalls[index]
@@ -593,7 +613,7 @@ export class OpenAICompatibleChatLanguageModel implements LanguageModelV3 {
                         toolCallId: toolCall.id ?? generateId(),
                         toolName: toolCall.function.name,
                         input: toolCall.function.arguments,
-                        providerMetadata: reasoningOpaque ? { copilot: { reasoningOpaque } } : undefined,
+                        providerMetadata: signatureMetadata(toolCall.signature ?? toolCall.fallback),
                       })
                       toolCall.hasFinished = true
                     }
@@ -607,6 +627,10 @@ export class OpenAICompatibleChatLanguageModel implements LanguageModelV3 {
 
                 if (toolCall.hasFinished) {
                   continue
+                }
+
+                if (delta.reasoning_opaque) {
+                  toolCall.signature ??= delta.reasoning_opaque
                 }
 
                 if (toolCallDelta.function?.arguments != null) {
@@ -636,7 +660,7 @@ export class OpenAICompatibleChatLanguageModel implements LanguageModelV3 {
                     toolCallId: toolCall.id ?? generateId(),
                     toolName: toolCall.function.name,
                     input: toolCall.function.arguments,
-                    providerMetadata: reasoningOpaque ? { copilot: { reasoningOpaque } } : undefined,
+                    providerMetadata: signatureMetadata(toolCall.signature ?? toolCall.fallback),
                   })
                   toolCall.hasFinished = true
                 }
@@ -645,18 +669,9 @@ export class OpenAICompatibleChatLanguageModel implements LanguageModelV3 {
           },
 
           flush(controller) {
-            if (isActiveReasoning) {
-              controller.enqueue({
-                type: "reasoning-end",
-                id: "reasoning-0",
-                // Include reasoning_opaque for Copilot multi-turn reasoning
-                providerMetadata: reasoningOpaque ? { copilot: { reasoningOpaque } } : undefined,
-              })
-            }
+            endReasoning(controller)
 
-            if (isActiveText) {
-              controller.enqueue({ type: "text-end", id: "txt-0" })
-            }
+            endText(controller)
 
             // go through all tool calls and send the ones that are not finished
             for (const toolCall of toolCalls.filter((toolCall) => !toolCall.hasFinished)) {
@@ -670,13 +685,16 @@ export class OpenAICompatibleChatLanguageModel implements LanguageModelV3 {
                 toolCallId: toolCall.id ?? generateId(),
                 toolName: toolCall.function.name,
                 input: toolCall.function.arguments,
+                providerMetadata: signatureMetadata(toolCall.signature ?? toolCall.fallback),
               })
             }
 
             const providerMetadata: SharedV3ProviderMetadata = {
               [providerOptionsName]: {},
               // Include reasoning_opaque for Copilot multi-turn reasoning
-              ...(reasoningOpaque ? { copilot: { reasoningOpaque } } : {}),
+              ...(reasoningOpaque && !multipleSignatures && reasoningIndex <= 1
+                ? { copilot: { reasoningOpaque } }
+                : {}),
               ...metadataExtractor?.buildMetadata(),
             }
             if (usage.completionTokensDetails.acceptedPredictionTokens != null) {

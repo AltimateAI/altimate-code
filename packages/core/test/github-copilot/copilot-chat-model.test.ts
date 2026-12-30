@@ -101,6 +101,119 @@ function createModel(fetchFn: ReturnType<typeof mock>) {
 }
 
 describe("doStream", () => {
+  async function streamDeltas(...deltas: object[]) {
+    const chunks = deltas.map((delta) => `data: ${JSON.stringify({ choices: [{ index: 0, delta }] })}`)
+    const { stream } = await createModel(createMockFetch([...chunks, "data: [DONE]"])).doStream({ prompt: TEST_PROMPT })
+    return convertReadableStreamToArray(stream)
+  }
+
+  test("splits consecutive text parts when their signatures change", async () => {
+    const parts = await streamDeltas(
+      { content: "first", reasoning_opaque: "a" },
+      { content: "second", reasoning_opaque: "b" },
+    )
+    expect(parts.filter((p) => p.type.startsWith("text-"))).toMatchObject([
+      { type: "text-start", id: "txt-0", providerMetadata: { copilot: { reasoningOpaque: "a" } } },
+      { type: "text-delta", id: "txt-0", delta: "first" },
+      { type: "text-end", id: "txt-0" },
+      { type: "text-start", id: "txt-1", providerMetadata: { copilot: { reasoningOpaque: "b" } } },
+      { type: "text-delta", id: "txt-1", delta: "second" },
+      { type: "text-end", id: "txt-1" },
+    ])
+  })
+
+  test("preserves a standalone signature preceding a new reasoning block", async () => {
+    const parts = await streamDeltas(
+      { reasoning_text: "first" },
+      { content: "one", reasoning_opaque: "a" },
+      { reasoning_opaque: "b" },
+      { reasoning_text: "second" },
+    )
+    expect(parts.filter((p) => p.type === "reasoning-end")).toMatchObject([
+      { providerMetadata: { copilot: { reasoningOpaque: "a" } } },
+      { providerMetadata: { copilot: { reasoningOpaque: "b" } } },
+    ])
+  })
+
+  test("captures a standalone signature for an unfinished tool call", async () => {
+    const parts = await streamDeltas(
+      { tool_calls: [{ index: 0, id: "first", function: { name: "read", arguments: "{" } }] },
+      { reasoning_opaque: "a" },
+      { tool_calls: [{ index: 0, function: { arguments: "}" } }] },
+    )
+    expect(parts.find((p) => p.type === "tool-call")?.providerMetadata?.copilot?.reasoningOpaque).toBe("a")
+  })
+
+  test("an explicit tool signature overrides an inherited fallback", async () => {
+    const parts = await streamDeltas(
+      { reasoning_opaque: "a", tool_calls: [{ index: 0, id: "first", function: { name: "read", arguments: "{}" } }] },
+      { tool_calls: [{ index: 1, id: "second", function: { name: "read", arguments: "{" } }] },
+      { reasoning_opaque: "b", tool_calls: [{ index: 1, function: { arguments: "}" } }] },
+    )
+    expect(
+      parts.filter((p) => p.type === "tool-call").map((p) => p.providerMetadata?.copilot?.reasoningOpaque),
+    ).toEqual(["a", "b"])
+  })
+
+  test("keeps each interleaved tool call's signature until its arguments complete", async () => {
+    const chunks = [
+      { reasoning_opaque: "a", tool_calls: [{ index: 0, id: "first", function: { name: "read", arguments: "{" } }] },
+      { reasoning_opaque: "b", tool_calls: [{ index: 1, id: "second", function: { name: "read", arguments: "{}" } }] },
+      { tool_calls: [{ index: 0, function: { arguments: "}" } }] },
+    ].map((delta) => `data: ${JSON.stringify({ choices: [{ index: 0, delta }] })}`)
+    const { stream } = await createModel(createMockFetch([...chunks, "data: [DONE]"])).doStream({ prompt: TEST_PROMPT })
+    const parts = await convertReadableStreamToArray(stream)
+    expect(parts.filter((p) => p.type === "tool-call")).toMatchObject([
+      { toolCallId: "second", providerMetadata: { copilot: { reasoningOpaque: "b" } } },
+      { toolCallId: "first", providerMetadata: { copilot: { reasoningOpaque: "a" } } },
+    ])
+  })
+
+  test("keeps repeated opaque values intact across tool calls", async () => {
+    const chunks = [...FIXTURES.reasoningOpaqueWithToolCallsNoReasoningText]
+    chunks[1] = chunks[1]!.replace('"delta":{', '"delta":{"reasoning_opaque":"opaque-xyz",')
+    const { stream } = await createModel(createMockFetch(chunks)).doStream({ prompt: TEST_PROMPT })
+    const parts = await convertReadableStreamToArray(stream)
+    const providerMetadata = { copilot: { reasoningOpaque: "opaque-xyz" } }
+    expect(parts.filter((p) => p.type === "tool-call")).toMatchObject([{ providerMetadata }, { providerMetadata }])
+    expect(parts.at(-1)).toMatchObject({ type: "finish", providerMetadata })
+  })
+
+  test("ends the previous block before emitting a differently signed reasoning delta", async () => {
+    const chunks = [
+      `data: {"choices":[{"index":0,"delta":{"reasoning_text":"first","reasoning_opaque":"a"}}]}`,
+      `data: {"choices":[{"index":0,"delta":{"reasoning_text":"second","reasoning_opaque":"b"}}]}`,
+      `data: [DONE]`,
+    ]
+    const { stream } = await createModel(createMockFetch(chunks)).doStream({ prompt: TEST_PROMPT })
+    const parts = await convertReadableStreamToArray(stream)
+    expect(parts.filter((p) => p.type.startsWith("reasoning-"))).toMatchObject([
+      { type: "reasoning-start", id: "reasoning-0" },
+      { type: "reasoning-delta", id: "reasoning-0", delta: "first" },
+      { type: "reasoning-end", id: "reasoning-0", providerMetadata: { copilot: { reasoningOpaque: "a" } } },
+      { type: "reasoning-start", id: "reasoning-1" },
+      { type: "reasoning-delta", id: "reasoning-1", delta: "second" },
+      { type: "reasoning-end", id: "reasoning-1", providerMetadata: { copilot: { reasoningOpaque: "b" } } },
+    ])
+  })
+
+  test("keeps distinct signed reasoning blocks separate across text", async () => {
+    const chunks = [
+      { reasoning_text: "first" },
+      { reasoning_opaque: "a", content: "one" },
+      { reasoning_text: "second" },
+      { reasoning_opaque: "b", content: "two" },
+    ].map((delta) => `data: ${JSON.stringify({ choices: [{ index: 0, delta }] })}`)
+    const { stream } = await createModel(createMockFetch([...chunks, "data: [DONE]"])).doStream({ prompt: TEST_PROMPT })
+    const parts = await convertReadableStreamToArray(stream)
+    expect(parts.filter((p) => p.type === "reasoning-end")).toMatchObject([
+      { id: "reasoning-0", providerMetadata: { copilot: { reasoningOpaque: "a" } } },
+      { id: "reasoning-1", providerMetadata: { copilot: { reasoningOpaque: "b" } } },
+    ])
+    expect(parts.filter((p) => p.type === "text-delta").map((p) => p.delta)).toEqual(["one", "two"])
+    expect(parts.find((p) => p.type === "finish")?.providerMetadata?.copilot?.reasoningOpaque).toBeUndefined()
+  })
+
   test("should stream text deltas", async () => {
     const mockFetch = createMockFetch(FIXTURES.basicText)
     const model = createModel(mockFetch)
