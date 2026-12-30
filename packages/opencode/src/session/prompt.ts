@@ -29,7 +29,7 @@ import { modelNotFoundHint } from "../altimate/provider/model-hint"
 // altimate_change start — shared family→vendor classifier (#888 J1)
 import { familyVendor } from "../provider/family"
 // altimate_change end
-import { type Tool as AITool, tool, jsonSchema, type ToolCallOptions, asSchema } from "ai"
+import { APICallError, type Tool as AITool, tool, jsonSchema, type ToolCallOptions, asSchema } from "ai"
 import { SessionCompaction } from "./compaction"
 import { CompactionReuse, type ChatRequest } from "./compaction-reuse" // altimate_change — summary reuses the cached prefix
 import { NudgeArbiter } from "./nudge"
@@ -5004,6 +5004,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
   /** Sessions with a title request in flight: one at a time, so a slow request and the next
    * turn's retry cannot both set the title. */
   const titleInFlight = new Set<string>()
+  const rejectedEnterpriseTitles = Instance.state(() => new Map<MessageID, ModelID>())
   /** Name, message and HTTP status of a title failure. Covers errors that are not Error instances
    * (openai-compatible in-band errors are strings, Anthropic's are plain objects) and the SDK's
    * RetryError, which carries the status on its last attempt rather than on itself. */
@@ -5103,6 +5104,12 @@ NOTE: At any point in time through this workflow you should feel free to ask the
           (await Provider.getModel(input.providerID, input.modelID))
         )
       })
+      if (
+        model.providerID === ProviderID.githubCopilotEnterprise &&
+        rejectedEnterpriseTitles().get(firstRealUser.info.id) === model.id
+      ) {
+        return
+      }
       const result = await LLM.stream({
         agent,
         user: firstRealUser.info as MessageV2.User,
@@ -5147,6 +5154,16 @@ NOTE: At any point in time through this workflow you should feel free to ask the
     if (failure !== undefined || !cleaned) {
       const err = failure ?? new Error(text.trim() ? "the model returned no title line" : "the model returned no text")
       const described = describeTitleError(err)
+      if (
+        model?.providerID === ProviderID.githubCopilotEnterprise &&
+        APICallError.isInstance(err) &&
+        err.statusCode === 400 &&
+        err.isRetryable === false
+      ) {
+        const rejected = rejectedEnterpriseTitles()
+        rejected.set(firstRealUser.info.id, model.id)
+        if (rejected.size > 256) rejected.delete(rejected.keys().next().value!)
+      }
       const providerID = model?.providerID ?? requested?.providerID ?? input.providerID
       const modelID = model?.id ?? requested?.modelID ?? input.modelID
       // Name, message and status only: a provider error object can carry the request body.
@@ -5162,13 +5179,15 @@ NOTE: At any point in time through this workflow you should feel free to ask the
       // `debug bundle` reads. Class and status only, no message text.
       // `errorShape` is the one rule for both small-model calls (it also reads an in-band `data.statusCode`).
       const shape = errorShape(err)
+      const status = shape.status ?? described.status
+      const errorClass = errorKind(status, Telemetry.classifyError(described.message))
       logSmallModelFailure({
         purpose: "title",
         providerID,
         modelID,
         errorType: shape.errorType,
-        errorClass: errorKind(shape.status ?? described.status, Telemetry.classifyError(described.message)),
-        status: shape.status ?? described.status,
+        errorClass,
+        status,
         attempt,
       })
       Telemetry.track({
@@ -5179,8 +5198,8 @@ NOTE: At any point in time through this workflow you should feel free to ask the
         model_id: modelID,
         attempt,
         error_type: described.name,
-        error_class: Telemetry.classifyError(described.message),
-        ...(described.status !== undefined ? { http_status: described.status } : {}),
+        error_class: errorClass,
+        ...(status !== undefined ? { http_status: status } : {}),
       })
       return
     }

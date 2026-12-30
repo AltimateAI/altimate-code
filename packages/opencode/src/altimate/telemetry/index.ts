@@ -446,7 +446,7 @@ export namespace Telemetry {
         attempt: number
         /** The error's class name (`AI_APICallError`, `AI_RetryError`, `ProviderModelNotFoundError`, ...), no message text. */
         error_type: string
-        /** Keyword classification from classifyError(). */
+        /** HTTP classification with a keyword fallback. */
         error_class: string
         http_status?: number
       }
