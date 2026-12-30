@@ -311,10 +311,17 @@ function isPreconditionSkip(result: ExecuteResult) {
   return result.metadata?.success === false && typeof reason === "string" && TOOL_PRECONDITION_REASONS.has(reason)
 }
 
+export function bashFailureKind(kind: unknown) {
+  return kind === "timeout" || kind === "abort" || kind === "signal" || kind === "stderr_traceback" ? kind : undefined
+}
+
 function hasFailureSignals(id: string, result: ExecuteResult) {
   // Bash non-zero exit codes can describe ordinary command outcomes. Only its
   // explicit execution failure kinds should affect traces, hints, and telemetry.
-  return isErrorResult(result) || (id === "bash" ? Boolean(result.metadata.failure_kind) : result.metadata.success === false)
+  return (
+    isErrorResult(result) ||
+    (id === "bash" ? Boolean(bashFailureKind(result.metadata.failure_kind)) : result.metadata.success === false)
+  )
 }
 // altimate_change end
 

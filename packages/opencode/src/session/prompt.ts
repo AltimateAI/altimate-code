@@ -904,6 +904,7 @@ export namespace SessionPrompt {
     // altimate_change end
     const sessionStartTime = Date.now()
     let sessionTotalCost = 0
+    let hasFinalText = false
     let sessionTotalTokens = 0
     let toolCallCount = 0
     let compactionCount = 0
@@ -2357,6 +2358,9 @@ export namespace SessionPrompt {
 
       // altimate_change start — accumulate session metrics
       sessionTotalCost += processor.message.cost ?? 0
+      hasFinalText = stepParts.some(
+        (part) => part.type === "text" && !part.synthetic && !part.ignored && part.text.trim().length > 0,
+      )
       const t = processor.message.tokens
       sessionTotalTokens += t.input + t.output + t.reasoning + t.cache.read + t.cache.write
       toolCallCount += stepParts.filter((p) => p.type === "tool").length
@@ -2385,16 +2389,23 @@ export namespace SessionPrompt {
         lastToolName = part.tool
         // altimate_change end
         if (toolChain.length < 50) toolChain.push(part.tool)
-        const isError = part.state?.status === "error"
-        if (isError) {
+        const bashFailure =
+          part.tool === "bash" && part.state.status === "completed"
+            ? Tool.bashFailureKind(part.state.metadata?.failure_kind)
+            : undefined
+        const errorMsg =
+          part.state.status === "error"
+            ? part.state.error ?? "unknown"
+            : bashFailure
+              ? `soft_failure:bash:${bashFailure}`
+              : undefined
+        if (errorMsg !== undefined) {
           toolErrorCount++
           // Flush previous unrecovered error before recording new one
           if (pendingError) {
             if (errorRecords.length < 200) errorRecords.push({ ...pendingError, recovered: false, recoveryTool: "" })
           }
           lastToolWasError = true
-          const errorMsg =
-            part.state.status === "error" && typeof part.state.error === "string" ? part.state.error : "unknown"
           pendingError = {
             toolName: part.tool,
             toolCategory,
@@ -2718,7 +2729,7 @@ export namespace SessionPrompt {
       ? "aborted"
       : sessionHadError
         ? "error"
-        : sessionTotalCost === 0 && toolCallCount === 0
+        : sessionTotalCost === 0 && toolCallCount === 0 && !hasFinalText
           ? "abandoned"
           : "completed"
     // altimate_change start — emit quality signal, tool chain, and error fingerprint events

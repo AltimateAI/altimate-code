@@ -212,7 +212,7 @@ const linkProject = (dir: string) =>
 const turn = (
   dir: string,
   llm: TestLLMServer["Service"],
-  opts: { tool?: boolean; failedTool?: boolean; before?: (id: string) => void } = {},
+  opts: { tool?: boolean; failedTool?: boolean; answer?: string; before?: (id: string) => void } = {},
 ) =>
   Effect.gen(function* () {
     const prompt = yield* SessionPrompt.Service
@@ -227,7 +227,7 @@ const turn = (
       yield* Effect.promise(() => Bun.write(file, "note"))
       yield* llm.tool("read", { filePath: file })
     }
-    yield* llm.text("done")
+    yield* llm.text(opts.answer ?? "done")
     opts.before?.(session.id)
     yield* prompt.prompt({ sessionID: session.id, agent: "build", parts: [{ type: "text", text: "do the thing" }] })
   })
@@ -277,9 +277,46 @@ it.live("a turn with no tool call is a first prompt but not a job, and the job c
       yield* turn(dir, llm)
       expect(firstPrompts()).toEqual([LINKED])
       expect(firstJobs()).toEqual([])
+      expect(named("agent_outcome")).toMatchObject([{ outcome: "completed", cost: 0, tool_calls: 0 }])
+      expect(named("task_outcome_signal")).toMatchObject([{ signal: "accepted" }])
 
       yield* turn(dir, llm, { tool: true })
       expect(firstPrompts()).toEqual([LINKED])
+      expect(firstJobs()).toEqual([[LINKED, "something_else"]])
+    }),
+    { git: true, config: providerCfg },
+  ),
+  { timeout: 30_000 },
+)
+
+it.live("a zero-cost turn with only whitespace still counts as abandoned", () =>
+  provideTmpdirServerLegacy(
+    Effect.fnUntraced(function* ({ dir, llm }) {
+      yield* turn(dir, llm, { answer: "  \n" })
+      expect(named("agent_outcome")).toMatchObject([{ outcome: "abandoned", cost: 0, tool_calls: 0 }])
+    }),
+    { git: true, config: providerCfg },
+  ),
+  { timeout: 30_000 },
+)
+
+it.live("a Bash timeout fails the chain but not the answer, unlike an ordinary nonzero exit", () =>
+  provideTmpdirServerLegacy(
+    Effect.fnUntraced(function* ({ dir, llm }) {
+      yield* linkProject(dir)
+      yield* llm.tool("bash", { command: "sleep 5", timeout: 50, description: "Wait" })
+      yield* turn(dir, llm)
+      expect(named("tool_call")).toMatchObject([{ status: "error" }])
+      expect(named("tool_chain_outcome")).toMatchObject([{ had_errors: true, final_outcome: "completed" }])
+      expect(named("error_fingerprint")).toMatchObject([
+        { tool_name: "bash", error_class: "timeout", recovery_successful: false },
+      ])
+      expect(firstJobs()).toEqual([])
+
+      yield* llm.tool("bash", { command: "exit 1", description: "Return nonzero" })
+      yield* turn(dir, llm)
+      expect(named("tool_chain_outcome").map((row) => row.had_errors)).toEqual([true, false])
+      expect(named("error_fingerprint")).toHaveLength(1)
       expect(firstJobs()).toEqual([[LINKED, "something_else"]])
     }),
     { git: true, config: providerCfg },
