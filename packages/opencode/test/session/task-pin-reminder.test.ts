@@ -203,3 +203,18 @@ it.instance(
     }),
   { git: true },
 )
+
+it.instance(
+  "metadata that is not a message ID does not link two requests in a fork",
+  () =>
+    inConversation(async ({ session, user, compact, reminders }) => {
+      const metadata = { replayOf: true }
+      await user("First request: rename the output file.", { metadata })
+      await compact()
+      await user("Second request: document the new file.", { metadata })
+      const before = await reminders()
+      expect(before.join()).toContain("rename the output file")
+      expect(await reminders(await Session.fork({ sessionID: session.id }))).toEqual(before)
+    }),
+  { git: true },
+)

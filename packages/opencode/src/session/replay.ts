@@ -5,12 +5,17 @@ import { MessageID } from "./schema"
 /** Metadata key on a replayed request's text: the ID of the message the user sent. */
 const REPLAY_OF = "replayOf"
 
+/** Callers can send their own metadata, so anything that is not a message ID is ignored. */
+function sentID(metadata: Record<string, any> | undefined): MessageID | undefined {
+  const id = metadata?.[REPLAY_OF]
+  return typeof id === "string" && id.startsWith("msg") ? MessageID.make(id) : undefined
+}
+
 /** The message the user sent, for a request that may have been replayed any number of times. */
 export function requestID(message: MessageV2.WithParts): MessageID {
   for (const part of message.parts) {
-    // Callers can send their own metadata, so anything that is not a message ID is ignored.
-    const id = part.type === "text" ? part.metadata?.[REPLAY_OF] : undefined
-    if (typeof id === "string" && id.startsWith("msg")) return MessageID.make(id)
+    const id = part.type === "text" ? sentID(part.metadata) : undefined
+    if (id) return id
   }
   return message.info.id
 }
@@ -25,7 +30,7 @@ export function metadata(message: MessageV2.WithParts) {
  * was deleted has none, so its replays share a new one: they are still the same request.
  */
 export function forkMetadata<T extends Record<string, any> | undefined>(value: T, ids: Map<string, MessageID>): T {
-  const sent = value?.[REPLAY_OF]
+  const sent = sentID(value)
   if (!sent) return value
   if (!ids.has(sent)) ids.set(sent, MessageID.ascending())
   return { ...value, [REPLAY_OF]: ids.get(sent) }
