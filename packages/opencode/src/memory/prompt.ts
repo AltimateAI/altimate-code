@@ -11,6 +11,7 @@ import {
   TRAINING_META_COMMENT,
 } from "@/altimate/training/types"
 import { TrainingStore } from "@/altimate/training/store"
+import { Instance } from "@/project/instance"
 // altimate_change - workspace memory overlay (read side of the cloud mirror)
 import { overlayBlocks, whenHydrated, type RemoteMemoryBlock } from "@/altimate/workspace/memory-sync"
 
@@ -44,8 +45,26 @@ const KIND_HEADERS: Record<TrainingKind, { header: string; instruction: string }
 
 const KIND_ORDER: TrainingKind[] = ["rule", "pattern", "standard", "glossary", "context", "playbook"]
 
-// Track which training entries have been applied this session (prevents double-counting)
-const appliedThisSession = new Set<string>()
+const MAX_TRACKED_SESSIONS = 256
+const projectApplications = Instance.state(() => new Map<string | undefined, Set<string>>())
+const unscopedApplications = new Map<string | undefined, Set<string>>()
+
+function applications() {
+  try {
+    return projectApplications()
+  } catch {
+    return unscopedApplications
+  }
+}
+
+function appliedEntries(sessionID?: string) {
+  const sessions = applications()
+  const entries = sessions.get(sessionID) ?? new Set<string>()
+  sessions.delete(sessionID)
+  sessions.set(sessionID, entries)
+  if (sessions.size > MAX_TRACKED_SESSIONS) sessions.delete(sessions.keys().next().value)
+  return entries
+}
 
 // altimate_change start - merge the workspace overlay into the local block set.
 //
@@ -233,9 +252,8 @@ export async function injectionPlan(budget = UNIFIED_INJECTION_BUDGET, ctx?: Inj
 // altimate_change end
 
 export namespace MemoryPrompt {
-  /** Reset per-session applied tracking. Call at session start (step === 1). */
   export function resetSession(): void {
-    appliedThisSession.clear()
+    applications().clear()
   }
 
   /** Format a non-training memory block for display. A block carried in from a
@@ -272,10 +290,12 @@ export namespace MemoryPrompt {
     if (workspaceBlocks > 0) scopesSeen.add("workspace")
 
     // Fire-and-forget: increment applied count for training blocks (once per session)
+    let appliedThisSession: Set<string> | undefined
     for (const block of injectedTraining) {
       // altimate_change - a remote block has no local file; incrementApplied
       // would fabricate one from the cloud copy. Skip them.
       if (isRemote(block)) continue
+      appliedThisSession ??= appliedEntries(ctx?.sessionID)
       const key = `${block.scope}:${block.id}`
       if (!appliedThisSession.has(key)) {
         appliedThisSession.add(key)
