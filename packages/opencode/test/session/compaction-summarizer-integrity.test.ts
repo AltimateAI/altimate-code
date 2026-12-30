@@ -404,6 +404,65 @@ describe("session.compaction summarizer integrity (/ item 3)", () => {
 
     expect(summarizerPromptText()).not.toContain(PIN_ADDITION)
   })
+
+  /** Finished turns, one per request, then the compaction marker. */
+  function requests(sessionID: SessionID, texts: string[]) {
+    const { messages, markerID } = history(sessionID)
+    const [user, assistant, marker] = messages
+    const turns = texts.flatMap((text) => {
+      const userID = MessageID.ascending()
+      const assistantID = MessageID.ascending()
+      return [
+        { info: { ...user.info, id: userID }, parts: [{ ...user.parts[0], id: PartID.ascending(), messageID: userID, text }] },
+        {
+          info: { ...assistant.info, id: assistantID, parentID: userID },
+          parts: [{ ...assistant.parts[0], id: PartID.ascending(), messageID: assistantID }],
+        },
+      ]
+    })
+    return { messages: [...turns, marker], markerID }
+  }
+
+  /** Compacts with only the newest turn kept, and returns the texts the summarizer was given. */
+  async function summarizeKeepingLastTurn(texts: string[], overflow = false) {
+    const sessionID = freshSessionID()
+    const { messages, markerID } = requests(sessionID, texts)
+    processBehaviors = [writeSummary("a real summary")]
+    const config = spyOn(Config, "get").mockImplementation(
+      async () => ({ compaction: { tail_turns: overflow ? 0 : 1 } }) as any,
+    )
+    const converted = spyOn(MessageV2, "toModelMessages")
+    converted.mockClear()
+    try {
+      await SessionCompaction.process({
+        sessionID, messages, parentID: markerID, abort: new AbortController().signal, auto: true, overflow,
+      })
+    } finally {
+      config.mockImplementation(async () => ({}) as any)
+    }
+    const head = converted.mock.calls.at(-1)![0] as MessageV2.WithParts[]
+    return head.filter((m) => m.info.role === "user").flatMap((m) => m.parts.map((p) => (p as MessageV2.TextPart).text))
+  }
+
+  test.each([
+    ["kept in the recent tail", false],
+    ["replayed after an overflow", true],
+  ])("an interactive summary covers an earlier request in full when a newer one is %s", async (_name, overflow) => {
+    process.env.ALTIMATE_RUN_MODE = "0"
+    expect(await summarizeKeepingLastTurn(["build report B", "now build report C"], overflow)).toEqual(["build report B"])
+    expect(summarizerPromptText()).not.toContain(PIN_ADDITION)
+  })
+
+  test("an interactive summary still leaves out the pinned request when only an acknowledgement is kept", async () => {
+    process.env.ALTIMATE_RUN_MODE = "0"
+    expect(await summarizeKeepingLastTurn(["build report B", "yes"])).toEqual(["build report B"])
+    expect(summarizerPromptText()).toContain(PIN_ADDITION)
+  })
+
+  test("a run's summary still leaves out the original task when a newer request is kept", async () => {
+    expect(await summarizeKeepingLastTurn(["build report B", "now build report C"])).toEqual(["build report B"])
+    expect(summarizerPromptText()).toContain(PIN_ADDITION)
+  })
   // altimate_change end
 
   test("does not retry when the first attempt produces summary text", async () => {

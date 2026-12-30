@@ -1852,7 +1852,13 @@ When constructing the summary, try to stick to this template:
     // whichever summary prompt is active — never a replacement.
     const pinRunMode = resolvePinRunMode()
     const taskPinBudget = pinBudget({ cfg, model: sessionModel, sessionID: input.sessionID })
+    // A newer request kept in the recent tail, or replayed after the summary, is the one an interactive pin selects.
+    // The summarizer does not see it, so it would leave out an earlier request that nothing pins.
+    const summarized = new Set(selected.head.map((message) => message.info.id))
+    const newerRequestKept =
+      !pinRunMode && hasPinnableTask(input.messages.filter((message) => !summarized.has(message.info.id)))
     if (
+      !newerRequestKept &&
       pinEnabled(cfg) &&
       taskPinBodyBudget(taskPinBudget, pinRunMode) > 0 &&
       hasPinnableTask(input.unfilteredMessages ?? input.messages)
