@@ -1,6 +1,7 @@
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { httpClient } from "@opencode-ai/core/effect/layer-node-platform"
 import { Effect, Layer, Schema, Context, Stream } from "effect"
+import { PlatformError } from "effect/PlatformError"
 import { serviceUse } from "@opencode-ai/core/effect/service-use"
 import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/unstable/http"
 import { withTransientReadRetry } from "@/util/effect-http-client"
@@ -497,7 +498,14 @@ export const layer: Layer.Layer<Service, never, HttpClient.HttpClient | AppProce
           stderr: result.stderr.toString("utf8"),
         }
       },
-      Effect.catch((err) => Effect.succeed({ code: 1, stdout: "", stderr: errorMessage(err) })),
+      Effect.catch((err) =>
+        Effect.succeed({
+          code: 1,
+          stdout: "",
+          stderr: errorMessage(err),
+          failure: err.cause instanceof PlatformError && err.cause.reason.method === "spawn" ? "spawn" : "process",
+        } as const),
+      ),
     )
 
     const getBrewFormula = Effect.fnUntraced(function* () {
@@ -908,6 +916,12 @@ export const layer: Layer.Layer<Service, never, HttpClient.HttpClient | AppProce
         return data.tag_name.replace(/^v/, "")
       }, Effect.orDie),
       upgrade: Effect.fn("Installation.upgrade")(function* (m: Method, target: string) {
+        const telemetryMethod =
+          m === "curl" && process.platform === "win32"
+            ? "powershell"
+            : m === "curl" || m === "pnpm" || m === "npm" || m === "bun" || m === "brew"
+              ? m
+              : "other"
         // altimate_change start — refuse before shelling out when the target is unwritable (#1305)
         const blocked = yield* preflight(m, target)
         if (blocked) {
@@ -922,14 +936,14 @@ export const layer: Layer.Layer<Service, never, HttpClient.HttpClient | AppProce
             session_id: T0.getContext().sessionId || "cli",
             from_version: InstallationVersion,
             to_version: target,
-            method: (["npm", "bun", "brew"].includes(m) ? m : "other") as "npm" | "bun" | "brew" | "other",
+            method: telemetryMethod,
             status: "error",
             error: `${blocked.code}: preflight`,
           })
           return yield* new UpgradeFailedError({ stderr: blocked.message })
         }
         // altimate_change end
-        let upgradeResult: { code: number; stdout: string; stderr: string } | undefined
+        let upgradeResult: { code: number; stdout: string; stderr: string; failure?: "spawn" | "process" } | undefined
         switch (m) {
           case "curl":
             // altimate_change start — native Windows has no bash; use the PS installer
@@ -995,11 +1009,6 @@ export const layer: Layer.Layer<Service, never, HttpClient.HttpClient | AppProce
             return yield* new UpgradeFailedError({ stderr: `Unknown installation method: ${m}` })
         }
         // altimate_change start — telemetry for upgrade result
-        const telemetryMethod = (["npm", "bun", "brew"].includes(m) ? m : "other") as
-          | "npm"
-          | "bun"
-          | "brew"
-          | "other"
         if (!upgradeResult || upgradeResult.code !== 0) {
           // altimate_change start — make non-permission failures diagnosable (#1305).
           // The success path below logs the same fields; this branch used to drop them
@@ -1038,7 +1047,7 @@ export const layer: Layer.Layer<Service, never, HttpClient.HttpClient | AppProce
             status: "error",
             // A stable classification code, not free text: the old value was the generic
             // message, so every failure looked identical on a dashboard.
-            error: `${classified.code}: exit ${upgradeResult?.code ?? "n/a"}`,
+            error: upgradeResult?.failure ?? `${classified.code}: exit ${upgradeResult?.code ?? "n/a"}`,
           })
           return yield* new UpgradeFailedError({ stderr })
           // altimate_change end
