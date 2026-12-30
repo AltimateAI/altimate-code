@@ -184,6 +184,50 @@ jobs:
           path: packages/opencode/dist/
           compression-level: 1
 
+  # altimate_change start — Bun's own signature on the macOS binaries does not verify
+  # (see script/sign-macos.sh). codesign needs macOS, so re-sign the built artifacts here and
+  # replace them. Publishing waits for this job, so an invalid signature blocks the release.
+  sign-macos:
+    name: Sign (${{ matrix.name }})
+    needs: build
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: "darwin-arm64", runner: "macos-15" }
+          - { name: "darwin-x64", runner: "macos-15-intel" }
+          - { name: "darwin-x64-baseline", runner: "macos-15-intel" }
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      - name: Download build artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: dist-${{ matrix.name }}
+          path: packages/opencode/dist/
+
+      - name: Sign and verify
+        run: packages/opencode/script/sign-macos.sh packages/opencode/dist ${{ matrix.name }}
+
+      - name: Smoke test signed binary
+        run: |
+          BINARY="$PWD/packages/opencode/dist/@altimateai/altimate-code-${{ matrix.name }}/bin/altimate-code"
+          cd "$RUNNER_TEMP"
+          env -u NODE_PATH "$BINARY" --version
+
+      - name: Replace build artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dist-${{ matrix.name }}
+          path: packages/opencode/dist/
+          compression-level: 1
+          overwrite: true
+  # altimate_change end
+
   # ---------------------------------------------------------------------------
   # Verdaccio sanity suite — tests the real `npm install -g` flow BEFORE
   # publishing to npm. Catches broken symlinks, missing files, postinstall
@@ -234,7 +278,7 @@ jobs:
     # altimate_change — gate publishing on the test job. Previously publish-npm only
     # needed [build, sanity-verdaccio], so npm could publish while typecheck/tests
     # were red (found in the 2026-07-22 release retro).
-    needs: [test, build, sanity-verdaccio]
+    needs: [test, build, sign-macos, sanity-verdaccio]
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -414,7 +458,7 @@ jobs:
 
   github-release:
     name: Create GitHub Release
-    needs: [build, publish-npm]
+    needs: [build, sign-macos, publish-npm]
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:

@@ -341,6 +341,16 @@ describe("Bundle Completeness", () => {
     expect(releaseYml).toContain("Build dbt-tools")
     expect(releaseYml).toContain("packages/dbt-tools")
   })
+
+  test("release.yml signs every macOS build before anything is published", () => {
+    const jobs = (Bun.YAML.parse(readFileSync(join(repoRoot, ".github/workflows/release.yml"), "utf-8")) as any).jobs
+    const names = (job: any) => job.strategy.matrix.include.map((entry: any) => entry.name)
+    const macBuilds = names(jobs.build).filter((name: string) => name.startsWith("darwin-"))
+    expect(macBuilds.length).toBeGreaterThan(0)
+    expect(names(jobs["sign-macos"]).sort()).toEqual(macBuilds.sort())
+    expect(jobs["publish-npm"].needs).toContain("sign-macos")
+    expect(jobs["github-release"].needs).toContain("sign-macos")
+  })
 })
 
 // ---------------------------------------------------------------------------
