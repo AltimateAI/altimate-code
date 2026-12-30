@@ -382,7 +382,18 @@ export namespace SessionProcessor {
       },
       // altimate_change end
       // altimate_change start - opt-in text buffering for committed-answer echoes
-      async process({ deferText, ...streamInput }: LLM.StreamInput & { deferText?: MessageV2.TextPart[] }) {
+      // `onError` takes over a failure the caller recovers from: no retry, no session error, no error on the message
+      async process({
+        deferText,
+        onError,
+        onRequest,
+        ...streamInput
+      }: LLM.StreamInput & {
+        deferText?: MessageV2.TextPart[]
+        onError?: (error: unknown) => void
+        /** Called with each request as it is sent, including anything added here. */
+        onRequest?: (request: LLM.StreamInput) => void
+      }) {
         // altimate_change end
         log.info("process")
         needsCompaction = false
@@ -396,7 +407,15 @@ export namespace SessionProcessor {
         // TUI/serve sessions never set ALTIMATE_RUN_MODE, so they can at most
         // receive informational annotations — never directives or stops.
         const processConfig = await Config.get()
-        const shouldBreak = processConfig.experimental?.continue_loop_on_deny !== true
+        // altimate_change start — a rejection no longer leaves the user without an answer
+        // A rejected tool call no longer ends the turn: the model answers without that step. Setting
+        // `continue_loop_on_deny: false` restores the stop. Dismissing a question (or answering "No" to
+        // a plan) still ends the turn unless the setting is true.
+        const continueOnDeny = processConfig.experimental?.continue_loop_on_deny
+        const stopsTurn = (error: unknown) =>
+          (error instanceof PermissionNext.RejectedError && continueOnDeny === false) ||
+          (error instanceof Question.RejectedError && continueOnDeny !== true)
+        // altimate_change end
         const sbConfig = SessionStarvation.resolveConfig(
           processConfig.experimental?.starvation_breaker as SessionStarvation.ConfigShape | undefined,
         )
@@ -513,6 +532,7 @@ export namespace SessionProcessor {
             }))
             // upstream_fix: cancellation must also end a stalled stream open or read
             const signal = AbortSignal.any([input.abort, effectiveStreamInput.abort, requestController.signal])
+            onRequest?.(effectiveStreamInput)
             const stream = abortableStream(
               async () => (await LLM.stream({ ...effectiveStreamInput, abort: signal })).fullStream,
               signal,
@@ -645,6 +665,10 @@ export namespace SessionProcessor {
                     // altimate_change end
                     // altimate_change start — session has now tool-called; suppresses plan refusal warning
                     sessionToolCallsMade++
+                    // altimate_change end
+                    // altimate_change start — a recoverable attempt is thrown away for calling a tool, which never
+                    // runs, so the checks on repeated calls must not ask, nudge the chat or fail the session
+                    if (onError) break
                     // altimate_change end
 
                     // altimate_change start — doom-loop guard re-keyed + escalation ladder.
@@ -957,6 +981,8 @@ export namespace SessionProcessor {
                     const toolErrorText = (() => {
                       const raw = (value.error as any).toString()
                       if (typeof raw !== "string") return raw
+                      if (value.error instanceof PermissionNext.RejectedError && !stopsTurn(value.error))
+                        return `${raw} Continue without it: do not retry it or do the same thing another way. If the task cannot go on without it, say what you need and why.`
                       const capped = ToolResultCap.apply(raw, toolResultCapTokens, { outcome: "error" })
                       if (capped.truncated)
                         log.info("tool error capped at dispatch", {
@@ -973,11 +999,7 @@ export namespace SessionProcessor {
                         error: toolErrorText, // altimate_change — dispatch-capped (see above)
                         // altimate_change start — a rejection that stops the session is recorded as such, so a
                         // provider holding the call open (Claude Agent) ends its turn instead of resuming it
-                        ...((value.error instanceof PermissionNext.RejectedError ||
-                          value.error instanceof Question.RejectedError) &&
-                        shouldBreak
-                          ? { metadata: { rejected: true } }
-                          : {}),
+                        ...(stopsTurn(value.error) ? { metadata: { rejected: true } } : {}),
                         // altimate_change end
                         time: {
                           start: match.state.time.start,
@@ -987,12 +1009,7 @@ export namespace SessionProcessor {
                     })
                     // altimate_change end
 
-                    if (
-                      value.error instanceof PermissionNext.RejectedError ||
-                      value.error instanceof Question.RejectedError
-                    ) {
-                      blocked = shouldBreak
-                    }
+                    if (stopsTurn(value.error)) blocked = true // altimate_change — only when it ends the turn
                     // altimate_change start — delete by the coerced id
                     toolcalls.delete(toolErrorCallID)
                     // altimate_change end
@@ -1049,13 +1066,17 @@ export namespace SessionProcessor {
                   if (value.finishReason === "content-filter") {
                     // altimate_change start — upstream_fix: content-filter
                     // finishes are session errors, not successful stops.
-                    input.assistantMessage.error = new MessageV2.ContentFilterError({
+                    const error = new MessageV2.ContentFilterError({
                       message: "The response was blocked by the provider's content filter",
                     }).toObject()
-                    await Bus.publish(Session.Event.Error, {
-                      sessionID: input.assistantMessage.sessionID,
-                      error: input.assistantMessage.error,
-                    })
+                    if (onError) onError(error)
+                    else {
+                      input.assistantMessage.error = error
+                      await Bus.publish(Session.Event.Error, {
+                        sessionID: input.assistantMessage.sessionID,
+                        error,
+                      })
+                    }
                     // altimate_change end
                   }
                   // altimate_change start — emit per-generation telemetry with token breakdown
@@ -1333,7 +1354,9 @@ export namespace SessionProcessor {
               })
               const error = MessageV2.fromError(e, { providerID: input.model.providerID })
               // altimate_change start — committed echoes and summaries retain recoverable causes without a fatal event
-              if (
+              if (onError && !input.abort.aborted) {
+                onError(error)
+              } else if (
                 (deferText || (input.recoverCommittedAnswer && input.assistantMessage.summary)) &&
                 !input.abort.aborted &&
                 input.assistantMessage.finish !== "content-filter" &&

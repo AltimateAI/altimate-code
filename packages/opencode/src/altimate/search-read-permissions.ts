@@ -27,6 +27,36 @@ export function searchReadApproval(
   }
 }
 
+// The files the default `*.env` and `*.env.*` read rules ask about; `.env.example` is allowed there.
+const ENV_FILE = /\.env(?!\.example$)(\.[^]*)?$/i
+
+/**
+ * Whether a file pattern spells out `env` as a name or extension: `.env*`, `*.{sql,env}`. Judged on
+ * the text after the last `/` alone, so a folder (`env/**`) does not count. A pattern that only happens to match (`.e*`, `*d*`) does not count, so those files
+ * are left out unread and the note tells the agent how to ask for them.
+ */
+function globNamesEnv(glob: string | undefined) {
+  if (glob === undefined || glob.startsWith("!")) return false
+  return /(^|[^a-z])env(?![a-z-])/i.test(glob.slice(glob.lastIndexOf("/") + 1))
+}
+
+/** Whether a search is for `.env` files, by its path or its file pattern, rather than merely passing over them. */
+export function namesEnvFiles(target: string | undefined, glob?: string) {
+  return (target !== undefined && /\.env(\.[^/\\]*)?[/\\]?$/i.test(target)) || globNamesEnv(glob)
+}
+
+/**
+ * Whether a search that does not name `.env` files should leave this one out instead of asking to
+ * read it. The question would interrupt a search for something else, and it asks for secrets.
+ */
+export function skipsEnvFile(patterns: string[]) {
+  return patterns.length > 0 && patterns.every((pattern) => ENV_FILE.test(pattern))
+}
+
+export function skippedEnvNote(count: number) {
+  return `(Left out ${count} .env file${count === 1 ? "" : "s"}: searches skip them unless they name one. Do that only if the task is about it.)`
+}
+
 /** Select readable candidates before the result cap or any output is applied. */
 export function readableSearchResults(files: string[], worktree: string, permissions: PermissionV1.Ruleset = []) {
   const allowed = new Set<string>()

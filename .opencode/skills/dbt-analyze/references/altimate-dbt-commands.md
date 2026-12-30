@@ -14,8 +14,9 @@ altimate-dbt init                          # Auto-detect project root
 altimate-dbt init --project-root /path     # Explicit root
 altimate-dbt init --python-path /path      # Override Python
 altimate-dbt doctor                        # Verify setup
-altimate-dbt info                          # Project name, adapter, root
 ```
+
+No command is needed for the project's name, profile and paths: read `dbt_project.yml`.
 
 ## Build & Run
 
@@ -65,4 +66,4 @@ All errors return JSON with `error` and `fix` fields:
 { "error": "dbt-core is not installed", "fix": "Install it: python3 -m pip install dbt-core" }
 ```
 
-Run `altimate-dbt doctor` as the first diagnostic step for any failure.
+If the error and the project files do not already show the cause, run `altimate-dbt doctor` first.

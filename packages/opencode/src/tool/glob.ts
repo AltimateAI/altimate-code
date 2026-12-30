@@ -7,7 +7,13 @@ import { Ripgrep } from "../file/ripgrep"
 import { Instance } from "../project/instance"
 import { assertExternalDirectoryLegacy } from "./external-directory"
 // altimate_change start — enforce read permissions on bounded search results
-import { readableSearchResults, searchReadApproval } from "@/altimate/search-read-permissions"
+import {
+  namesEnvFiles,
+  readableSearchResults,
+  searchReadApproval,
+  skippedEnvNote,
+  skipsEnvFile,
+} from "@/altimate/search-read-permissions"
 // altimate_change end
 // altimate_change start — glob hardening: timeout, home/root blocking, default exclusions
 import os from "os"
@@ -69,6 +75,8 @@ export const GlobTool = Tool.define("glob", {
     // altimate_change start — 30s timeout with default directory exclusions
     let timedOut = false
     const readPatterns = new Set<string>()
+    const skipEnv = !namesEnvFiles(params.path, params.pattern)
+    let skipped = 0
 
     const defaultExclusions = IGNORE_PATTERNS.map((p) => `!${p}*`)
     const globs = [params.pattern, ...defaultExclusions]
@@ -89,6 +97,10 @@ export const GlobTool = Tool.define("glob", {
         // themselves via the truncation hint. Only returned paths need approval.
         const readable = readableSearchResults([full], Instance.worktree, ctx.permissions)
         if (!readable.allowed.has(full)) continue
+        if (skipEnv && skipsEnvFile(readable.patterns)) {
+          skipped++
+          continue
+        }
         if (files.length >= limit) {
           truncated = true
           break
@@ -148,6 +160,10 @@ export const GlobTool = Tool.define("glob", {
         )
       }
     }
+
+    // altimate_change start — say when `.env` files were left out
+    if (skipped) output.push("", skippedEnvNote(skipped))
+    // altimate_change end
 
     return {
       title: path.relative(Instance.worktree, search),

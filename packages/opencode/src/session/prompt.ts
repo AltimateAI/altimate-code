@@ -32,6 +32,7 @@ import { familyVendor } from "../provider/family"
 import { type Tool as AITool, tool, jsonSchema, type ToolCallOptions, asSchema } from "ai"
 import { SessionCompaction } from "./compaction"
 import { SessionReplay } from "./replay" // altimate_change
+import { CompactionReuse, type ChatRequest } from "./compaction-reuse" // altimate_change — summary reuses the cached prefix
 import { NudgeArbiter } from "./nudge"
 import { SessionTermination } from "./termination"
 import { Instance } from "../project/instance"
@@ -698,6 +699,9 @@ export namespace SessionPrompt {
     // never queue its callback on the signal that was just aborted.
     match.closing = true
     match.abort.abort(reason)
+    // altimate_change start — after the abort, so a rejected approval cannot start the next step
+    await PermissionNext.cancelSession(sessionID)
+    // altimate_change end
     if (!match.loopOwned) {
       // shell() also uses start(), but it has no loop disposer when no prompt
       // callbacks are queued. That owner must restore idle directly.
@@ -787,6 +791,9 @@ export namespace SessionPrompt {
     // counts iterations that run a compaction or a subtask and `continue`, which ended capped
     // agents several requests early.
     let modelSteps = 0
+    // altimate_change end
+    // altimate_change start — the last request of this loop, for a summary that reuses its cached prefix
+    let chatRequest: ChatRequest | undefined
     // altimate_change end
     // altimate_change start — which tool catalogs of this loop run the workspace
     // engine's turn boundary: the first, and the first after a new user request
@@ -1542,6 +1549,7 @@ export namespace SessionPrompt {
           // altimate_change start — compaction replay retains the original retrieval request
           learnDelivery: learnDelivery ? lessonState : undefined,
           // altimate_change end
+          chatRequest, // altimate_change — lets the summary reuse the cached prefix
         })
         // altimate_change start — attached run clients cannot read the compactor's in-memory origin
         if (continuationID) {
@@ -2268,6 +2276,13 @@ export namespace SessionPrompt {
         // altimate_change start - a user output schema still takes precedence over text finalization
         toolChoice:
           echoCommittedAnswer || textFinalStep ? "none" : format.type === "json_schema" ? "required" : undefined,
+        // altimate_change end
+        // altimate_change start — keep an ordinary request for compaction; one sent without tools or with a forced
+        // answer format has a different prefix
+        onRequest: (request) => {
+          const ordinary = !echoCommittedAnswer && !isLastStep && format.type !== "json_schema"
+          chatRequest = ordinary ? CompactionReuse.capture(request, msgs) : undefined
+        },
         // altimate_change end
       })
 

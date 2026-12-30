@@ -13,7 +13,7 @@ describe("opencode run: a turn must end with text (#1334)", () => {
     "an auto-rejected tool call followed by an empty reply gets one follow-up turn, and its answer is printed",
     ({ llm, opencode }) =>
       Effect.gen(function* () {
-        yield* llm.tool("bash", { command: "altimate-dbt info" }) // auto-rejected: no approver
+        yield* llm.tool("bash", { command: "altimate-dbt info", description: "Show the dbt project" }) // auto-rejected: no approver
         yield* llm.text("") // the model stops without saying anything
         yield* llm.text("I could not run altimate-dbt (permission was denied), but from the files read: fix orders.sql first.")
         const result = yield* opencode.run("which model should I fix first?", { timeoutMs: 60_000, bunRun: true })
@@ -28,7 +28,7 @@ describe("opencode run: a turn must end with text (#1334)", () => {
     "when the model stays silent even after being asked, a synthesised line is printed and the exit code is 1",
     ({ llm, opencode }) =>
       Effect.gen(function* () {
-        yield* llm.tool("bash", { command: "git status --short" })
+        yield* llm.tool("bash", { command: "git status --short", description: "Show changed files" })
         yield* llm.text("")
         yield* llm.text("")
         const result = yield* opencode.run("what changed?", { timeoutMs: 60_000, bunRun: true })
@@ -48,7 +48,7 @@ describe("opencode run: a turn must end with text (#1334)", () => {
       Effect.gen(function* () {
         // "Let me check…" then the call fails and the model stops. The user saw a
         // preamble, not an answer — the same silent end one step later. (bot review)
-        yield* llm.textTool("Let me check the project first.", "bash", { command: "altimate-dbt info" })
+        yield* llm.textTool("Let me check the project first.", "bash", { command: "altimate-dbt info", description: "Show the dbt project" })
         yield* llm.text("")
         yield* llm.text("altimate-dbt could not run (permission denied); from the files alone: start with orders.sql.")
         const result = yield* opencode.run("which model should I fix first?", { timeoutMs: 60_000, bunRun: true })

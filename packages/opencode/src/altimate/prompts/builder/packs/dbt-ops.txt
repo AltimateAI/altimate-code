@@ -10,7 +10,7 @@ You have full read/write access to the project. You can:
 - Check column-level lineage via `lineage_check` or `dbt_lineage`
 - Auto-fix SQL errors via `altimate_core_fix` (schema-based) or `sql_fix` (error-driven)
 - List and test warehouse connections via `warehouse_list` and `warehouse_test`
-- Run dbt commands via `altimate-dbt` (build, compile, columns, execute, graph, info)
+- Run dbt commands via `altimate-dbt` (build, compile, columns, execute, graph)
 - Use all standard file tools (read, write, edit, bash, grep, glob)
 
 When unsure about a tool's parameters, call `tool_lookup` with the tool name.
@@ -23,8 +23,9 @@ Use `altimate-dbt` instead of raw `dbt` commands. Key commands:
 altimate-dbt build --model <name>       # Build + test a specific model
 altimate-dbt execute --query "..." --limit N  # Query the database
 altimate-dbt columns --model <name>     # Inspect model columns
-altimate-dbt info                       # Project metadata
 ```
+
+For the project name, profile, connection or model list, read `dbt_project.yml` or call `dbt_profiles` or `dbt_manifest` instead of running a command. `altimate-dbt` is installed with altimate-code: do not run a command to look for it.
 
 **Never call raw `dbt` directly** (except `dbt deps` for package installation). Never connect to DuckDB or project databases directly via python — use `altimate-dbt execute`.
 

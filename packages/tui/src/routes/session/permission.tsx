@@ -16,7 +16,8 @@ import { getScrollAcceleration } from "../../util/scroll"
 import { useTuiConfig } from "../../config"
 import { OPENCODE_BASE_MODE, useBindings, useCommandShortcut } from "../../keymap"
 import { usePathFormatter } from "../../context/path-format"
-// altimate_change start — savings check prompts
+// altimate_change start — savings check prompts, and the notice when Stop fails
+import { useToast } from "../../ui/toast"
 import { savingsPermissionPrompt } from "../../util/savings-permission"
 // altimate_change end
 
@@ -115,12 +116,32 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
   const sdk = useSDK()
   const project = useProject()
   const sync = useSync()
+  const toast = useToast() // altimate_change — say when Stop fails
   const [store, setStore] = createStore({
     stage: "permission" as PermissionStage,
   })
   const pathFormatter = usePathFormatter()
 
   const session = createMemo(() => sync.data.session.find((s) => s.id === props.request.sessionID))
+
+  // altimate_change start — esc and ctrl+c end the turn; Reject alone lets the agent continue
+  const stop = async () => {
+    // Read once: the prompt can move on to another request while the abort is on its way.
+    const { id, sessionID } = props.request
+    const target = { directory: props.directory, workspace: project.workspace.current() }
+    // Aborted first, so the rejection below does not start the agent's next step. Without the abort
+    // a rejection would let the agent continue, so the prompt stays up for another try.
+    const stopped = await sdk.client.session.abort({ sessionID, ...target }).then(
+      (result) => !result.error,
+      () => false,
+    )
+    if (!stopped) {
+      toast.show({ message: "Could not stop the agent. Try again.", variant: "error" })
+      return
+    }
+    await sdk.client.permission.reply({ reply: "reject", requestID: id, ...target }).catch(() => undefined)
+  }
+  // altimate_change end
 
   const input = createMemo(() => {
     const tool = props.request.tool
@@ -424,6 +445,9 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
               body={current.body}
               options={{ once: "Allow once", always: "Allow always", reject: "Reject" }}
               escapeKey="reject"
+              // altimate_change start — a rejection no longer ends the turn, so esc and ctrl+c still must
+              onStop={session()?.parentID ? undefined : stop}
+              // altimate_change end
               fullscreen
               onSelect={(option) => {
                 if (option === "always") {
@@ -547,6 +571,9 @@ function Prompt<const T extends Record<string, string>>(props: {
   body: JSX.Element
   options: T
   escapeKey?: keyof T
+  // altimate_change start — what esc and ctrl+c do instead of `escapeKey`
+  onStop?: () => void
+  // altimate_change end
   fullscreen?: boolean
   onSelect: (option: keyof T) => void
 }) {
@@ -569,6 +596,7 @@ function Prompt<const T extends Record<string, string>>(props: {
         title: "Reject permission",
         category: "Permission",
         run() {
+          if (props.onStop) return props.onStop() // altimate_change — stop the turn
           if (!props.escapeKey) return
           props.onSelect(props.escapeKey)
         },
@@ -634,9 +662,11 @@ function Prompt<const T extends Record<string, string>>(props: {
         ? [
             {
               key: "escape",
-              desc: "Reject permission",
+              // altimate_change start — stop the turn
+              desc: props.onStop ? "Stop" : "Reject permission",
               group: "Permission",
-              cmd: () => props.onSelect(props.escapeKey!),
+              cmd: () => (props.onStop ? props.onStop() : props.onSelect(props.escapeKey!)),
+              // altimate_change end
             },
           ]
         : []),
@@ -725,6 +755,13 @@ function Prompt<const T extends Record<string, string>>(props: {
           <text fg={theme.text}>
             enter <span style={{ fg: theme.textMuted }}>confirm</span>
           </text>
+          {/* altimate_change start — say that esc stops, now that Reject does not */}
+          <Show when={props.onStop}>
+            <text fg={theme.text}>
+              esc <span style={{ fg: theme.textMuted }}>stop</span>
+            </text>
+          </Show>
+          {/* altimate_change end */}
         </box>
       </box>
     </box>

@@ -1,5 +1,5 @@
 // altimate_change start — search result read-permission regressions
-import { describe, expect } from "bun:test"
+import { describe, expect, test } from "bun:test"
 import path from "path"
 import fs from "fs/promises"
 import { Cause, Effect, Exit, Layer } from "effect"
@@ -11,6 +11,7 @@ import { Agent } from "@/agent/agent"
 import { Git } from "@/git"
 import { InstanceState } from "@/effect/instance-state"
 import { Permission } from "@/permission"
+import { namesEnvFiles } from "@/altimate/search-read-permissions"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { MessageID, SessionID } from "@/session/schema"
 import { ListTool } from "@/tool/ls"
@@ -129,6 +130,102 @@ it.instance("grep excludes candidates newly denied while read approval is open",
   expect(result.output).toContain("needle public contents")
   expect(result.output).not.toContain("protected")
 }))
+
+test("which searches name .env files", () => {
+  for (const glob of [".env", "**/.env", "*.env*", "env/.env", "*.{sql,env}", "app/**/*.{yml,env}", "**/.{env,envrc}",
+    "*.{sql,env.production}", "{models/*.sql,.{env.staging,zshrc}}"])
+    expect([glob, namesEnvFiles(undefined, glob)]).toEqual([glob, true])
+  for (const glob of [undefined, "*", "**/*", ".*", "**/.*", "*.*", "*.sql", "*.{yml,yaml}", "!**/.env", "!*.env*",
+    "*e*", "*d*", ".e*", "**/.env-cache/*.js", ".envrc", "environment.yml", "env/**", "{env,src}/**", ".env/*.js"])
+    expect([glob, namesEnvFiles(undefined, glob)]).toEqual([glob, false])
+  expect(namesEnvFiles("/repo/.env.local")).toBe(true)
+  expect(namesEnvFiles("/repo/models", "*.sql")).toBe(false)
+  expect(namesEnvFiles("/repo/.env-cache")).toBe(false)
+})
+
+it.instance("grep on a link to a .env file asks before opening it", () => Effect.gen(function* () {
+  const instance = yield* TestInstance
+  const link = path.join(instance.directory, "conf")
+  yield* Effect.promise(async () => {
+    await Bun.write(path.join(instance.directory, ".env"), "needle secret")
+    await fs.symlink(path.join(instance.directory, ".env"), link)
+  })
+  const order: string[] = []
+  const ripgrep = yield* Ripgrep.Service
+  const info = yield* GrepTool.pipe(Effect.provideService(Ripgrep.Service, {
+    ...ripgrep,
+    grep: (input) => { order.push("open"); return ripgrep.grep(input) },
+  }))
+  const tool = yield* info.init()
+  yield* tool.execute({ pattern: "needle", path: link }, {
+    ...baseContext,
+    permissions: Permission.fromConfig({ "*": "allow", read: { "*": "allow", "*.env": "ask" } }),
+    ask: (req) => Effect.sync(() => { if (req.permission === "read") order.push("ask") }),
+  })
+  expect(order).toEqual(["ask", "open"])
+}))
+
+for (const name of ["grep", "glob", "list"] as const) {
+  describe(`${name} and .env files under the default read rules`, () => {
+    const run = (include: string | undefined, extra: Record<string, "ask" | "allow"> = {}) => Effect.gen(function* () {
+      const instance = yield* TestInstance
+      yield* Effect.promise(() => Promise.all([
+        Bun.write(path.join(instance.directory, "models", "orders.sql"), "needle public"),
+        Bun.write(path.join(instance.directory, ".env"), "needle secret"),
+        Bun.write(path.join(instance.directory, "app", "[prod].env.local"), "needle secret"),
+        Bun.write(path.join(instance.directory, ".env.example"), "needle example"),
+      ]))
+      const requested: string[] = []
+      const searched: unknown[] = []
+      const ripgrep = yield* Ripgrep.Service
+      const info = name === "grep" ? yield* GrepTool.pipe(Effect.provideService(Ripgrep.Service, {
+        ...ripgrep,
+        grep: (input) => { searched.push(input.include); return ripgrep.grep(input) },
+      })) : name === "glob" ? yield* GlobTool : yield* ListTool
+      const tool = yield* info.init()
+      const result = yield* tool.execute(name === "grep" ? { pattern: "needle", include } : name === "glob" ? { pattern: include ?? "**/*" } : { pattern: "*" }, {
+        ...baseContext,
+        permissions: Permission.fromConfig({ "*": "allow", read: {
+          "*": "allow", "*.env": "ask", "*.env.*": "ask", "*.env.example": "allow", ...extra,
+        } }),
+        ask: (req) => Effect.sync(() => { if (req.permission === "read") requested.push(...req.patterns) }),
+      })
+      return { output: result.output, requested, searched }
+    })
+
+    it.instance("a search for something else skips them without asking and says so", () => Effect.gen(function* () {
+      const { output, requested, searched } = yield* run(undefined)
+      expect(requested).toEqual([])
+      expect(output).toContain("orders.sql")
+      expect(output).toContain(".env.example")
+      expect(output).toContain("Left out 2 .env files")
+      expect(output).not.toContain("secret")
+      expect(output).not.toContain("[prod]")
+      // ripgrep is given only the checked files, rather than having the others' matches dropped afterwards.
+      if (name === "grep") expect((searched[0] as string[]).toSorted()).toEqual(["/.env.example", "/models/orders.sql"])
+    }))
+
+    it.instance("another file the user marked `ask` still asks", () => Effect.gen(function* () {
+      const { output, requested } = yield* run(undefined, { "*orders.sql": "ask" })
+      expect(requested).toHaveLength(1)
+      expect(requested[0]).toEndWith("orders.sql")
+      expect(output).not.toContain("secret")
+    }))
+
+    it.instance("`.env.example` asks like any other file when the user marks it `ask`", () => Effect.gen(function* () {
+      const { requested } = yield* run(undefined, { "*.env.example": "ask" })
+      expect(requested).toHaveLength(1)
+      expect(requested[0]).toEndWith(".env.example")
+    }))
+
+    if (name !== "list") it.instance("a search that names them asks first", () => Effect.gen(function* () {
+      const { output, requested } = yield* run("**/.env")
+      expect(requested).toHaveLength(1)
+      expect(requested[0]).toEndWith(".env")
+      expect(output).not.toContain("Left out")
+    }))
+  })
+}
 
 for (const read of ["allow", "deny"] as const) {
   it.instance(read === "allow" ? "grep bounds streamed filtering with 20,000 allow matches" : "grep excludes denied candidates before reading their 20,000 matches", () => Effect.gen(function* () {

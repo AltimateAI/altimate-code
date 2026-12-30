@@ -4,7 +4,7 @@ import { Deferred, Effect, Layer, Context, Stream } from "effect"
 import * as HttpServer from "effect/unstable/http/HttpServer"
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/unstable/http"
 
-export type Usage = { input: number; output: number }
+export type Usage = { input: number; output: number; cached?: number } // altimate_change — `cached` is part of `input`
 
 type Line = Record<string, unknown>
 
@@ -64,6 +64,8 @@ function tokens(input?: Usage) {
     prompt_tokens: input.input,
     completion_tokens: input.output,
     total_tokens: input.input + input.output,
+    // altimate_change — report prompt cache reads
+    ...(input.cached !== undefined ? { prompt_tokens_details: { cached_tokens: input.cached } } : {}),
   }
 }
 
@@ -97,12 +99,12 @@ function finishLine(reason: string, usage?: Usage) {
   return chunk({ finish: reason, usage })
 }
 
-function toolStartLine(id: string, name: string) {
+function toolStartLine(id: string, name: string, index = 0) {
   return chunk({
     delta: {
       tool_calls: [
         {
-          index: 0,
+          index,
           id,
           type: "function",
           function: {
@@ -115,12 +117,12 @@ function toolStartLine(id: string, name: string) {
   })
 }
 
-function toolArgsLine(value: string) {
+function toolArgsLine(value: string, index = 0) {
   return chunk({
     delta: {
       tool_calls: [
         {
-          index: 0,
+          index,
           function: {
             arguments: value,
           },
@@ -156,7 +158,7 @@ function responseCompleted(input: { seq: number; usage?: Usage }) {
       service_tier: null,
       usage: {
         input_tokens: input.usage?.input ?? 0,
-        input_tokens_details: { cached_tokens: null },
+        input_tokens_details: { cached_tokens: input.usage?.cached ?? null }, // altimate_change
         output_tokens: input.usage?.output ?? 0,
         output_tokens_details: { reasoning_tokens: null },
       },
@@ -322,7 +324,13 @@ function flow(item: Sse) {
       if (typeof raw.prompt_tokens === "number" && typeof raw.completion_tokens === "number") {
         out.push({
           type: "usage",
-          usage: { input: raw.prompt_tokens, output: raw.completion_tokens },
+          // altimate_change start — keep the reported cache reads
+          usage: {
+            input: raw.prompt_tokens,
+            output: raw.completion_tokens,
+            cached: (raw.prompt_tokens_details as { cached_tokens?: number } | undefined)?.cached_tokens,
+          },
+          // altimate_change end
         })
       }
     }
@@ -453,6 +461,9 @@ function fail(item: HttpError) {
 export class Reply {
   #head: unknown[] = [role()]
   #tail: unknown[] = []
+  // altimate_change start — each tool call in one reply streams at its own index, so a reply can carry several
+  #tools = 0
+  // altimate_change end
   #usage: Usage | undefined
   #finish: string | undefined
   #wait: PromiseLike<unknown> | undefined
@@ -513,7 +524,8 @@ export class Reply {
   tool(name: string, input: unknown) {
     const id = this.#id()
     const args = JSON.stringify(input)
-    this.#tail = [...this.#tail, toolStartLine(id, name), toolArgsLine(args)]
+    const index = this.#tools++ // altimate_change — own index per call
+    this.#tail = [...this.#tail, toolStartLine(id, name, index), toolArgsLine(args, index)]
     return this.toolCalls()
   }
 
@@ -521,7 +533,8 @@ export class Reply {
     const id = this.#id()
     const args = JSON.stringify(input)
     const size = Math.max(1, Math.floor(args.length / 2))
-    this.#tail = [...this.#tail, toolStartLine(id, name), toolArgsLine(args.slice(0, size))]
+    const index = this.#tools++ // altimate_change — own index per call
+    this.#tail = [...this.#tail, toolStartLine(id, name, index), toolArgsLine(args.slice(0, size), index)]
     return this
   }
 

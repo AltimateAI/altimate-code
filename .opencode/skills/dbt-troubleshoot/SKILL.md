@@ -5,7 +5,7 @@ description: Debug dbt errors — compilation failures, runtime database errors,
 
 # dbt Troubleshooting
 
-The first time you name `altimate-dbt` to the user, say what it is: a command-line tool for dbt tasks, installed with altimate-code.
+The first time you name `altimate-dbt` to the user, say what it is: a command-line tool for dbt tasks, installed with altimate-code. It is always installed, so do not run a command to look for it.
 
 ## Requirements
 **Agent:** any (read-only diagnosis), builder (if applying fixes)
@@ -34,9 +34,10 @@ The first time you name `altimate-dbt` to the user, say what it is: a command-li
 
 ### Step 1: Health Check
 
+Start with what needs no shell command: read the error you were given and the files it names, and read `dbt_project.yml` and `packages.yml`. If the cause is already clear, fix it and skip `doctor`. Otherwise check the environment:
+
 ```bash
 altimate-dbt doctor
-altimate-dbt info
 ```
 
 If `doctor` fails, fix the environment first. Common issues:

@@ -370,7 +370,7 @@ export const Info = Schema.Struct({
         description: "Tools that should only be available to primary agents.",
       }),
       continue_loop_on_deny: Schema.optional(Schema.Boolean).annotate({
-        description: "Continue the agent loop when a tool call is denied",
+        description: "After a rejected tool call the agent continues without it; set to false to end its turn instead. Set to true to also continue after a dismissed question.",
       }),
       mcp_timeout: Schema.optional(PositiveInt).annotate({
         description: "Timeout in milliseconds for model context protocol (MCP) requests",
