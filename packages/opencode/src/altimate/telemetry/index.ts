@@ -352,6 +352,8 @@ export namespace Telemetry {
         method: string
         status: "success" | "error"
         duration_ms: number
+        call_count?: number
+        total_duration_ms?: number
         error?: string
       }
     | {
@@ -2411,7 +2413,8 @@ export namespace Telemetry {
   }
 
   let enabled = false
-  let buffer: Event[] = []
+  type BufferedEvent = Event & { _operation_id?: string; _retried?: boolean }
+  let buffer: BufferedEvent[] = []
   let flushTimer: ReturnType<typeof setInterval> | undefined
   // altimate_change — who the machine is signed in as (backend user uuid + tenant), for the
   // funnel join with web events. Resolved off the stored credential in doInit(); see identity.ts.
@@ -3093,6 +3096,36 @@ export namespace Telemetry {
   }
   // altimate_change end
 
+  function boundBuffer() {
+    if (buffer.length <= MAX_BUFFER_SIZE) return
+    const calls = new Map<string, Extract<BufferedEvent, { type: "native_call" }>>()
+    const kept: BufferedEvent[] = []
+    for (const event of buffer) {
+      if (event.type !== "native_call" || event.status !== "success") {
+        kept.push(event)
+        continue
+      }
+      const key = JSON.stringify([event.session_id, event._operation_id, event.method, event._retried])
+      const previous = calls.get(key)
+      if (!previous) {
+        const copy = { ...event }
+        calls.set(key, copy)
+        kept.push(copy)
+        continue
+      }
+      previous.call_count = (previous.call_count ?? 1) + (event.call_count ?? 1)
+      previous.total_duration_ms =
+        (previous.total_duration_ms ?? previous.duration_ms) + (event.total_duration_ms ?? event.duration_ms)
+    }
+    buffer = kept
+    while (buffer.length > MAX_BUFFER_SIZE) {
+      const native = buffer.findIndex((e) => e.type === "native_call" && e.status === "success")
+      const index = native >= 0 ? native : buffer.findIndex((e) => !ANCHOR_EVENTS.has(e.type))
+      const [lost] = buffer.splice(Math.max(0, index), 1)
+      droppedEvents += lost.type === "native_call" ? (lost.call_count ?? 1) : 1
+    }
+  }
+
   export function track(event: Event) {
     // Before init completes: buffer (flushed once init enables, or cleared if disabled).
     // After init completed and disabled telemetry: drop silently.
@@ -3110,10 +3143,7 @@ export namespace Telemetry {
     // carries none. A process-wide or per-session fallback kept attributing cancelled turns' rows to
     // their replacements.
     buffer.push(event)
-    if (buffer.length > MAX_BUFFER_SIZE) {
-      buffer.shift()
-      droppedEvents++
-    }
+    boundBuffer()
     // altimate_change start — anchor events flush immediately. A frozen-then-killed process otherwise
     // dies with its buffer: the 5 s interval cannot fire while the loop is blocked, and the stall
     // report itself would be the first thing lost.
@@ -3162,15 +3192,18 @@ export namespace Telemetry {
 
     const events = buffer.splice(0, buffer.length)
 
-    if (droppedEvents > 0) {
-      events.push({
+    const dropped = droppedEvents
+    let overflow: BufferedEvent | undefined
+    if (dropped > 0) {
+      overflow = {
         type: "error",
         timestamp: Date.now(),
         session_id: sessionId,
         error_name: "TelemetryBufferOverflow",
-        error_message: `${droppedEvents} events dropped due to buffer overflow`,
+        error_message: `${dropped} events dropped due to buffer overflow`,
         context: "telemetry",
-      } as Event)
+      }
+      events.push(overflow)
       droppedEvents = 0
     }
 
@@ -3205,13 +3238,14 @@ export namespace Telemetry {
       // shipped by whatever lifecycle comes next, under a different launch id.
       if (shuttingDown) return
       // Re-add events that haven't been retried yet to avoid data loss
-      const retriable = events.filter((e) => !sent.has(e) && !(e as any)._retried)
+      if (overflow && !sent.has(overflow)) droppedEvents += dropped
+      const retriable = events.filter((e) => e !== overflow && !sent.has(e) && !e._retried)
       // altimate_change — a batch never attempted (an earlier one failed) keeps its retry.
       for (const e of retriable) {
-        if (attempted.has(e)) (e as any)._retried = true
+        if (attempted.has(e)) e._retried = true
       }
-      const space = Math.max(0, MAX_BUFFER_SIZE - buffer.length)
-      buffer.unshift(...retriable.slice(0, space))
+      buffer.unshift(...retriable)
+      boundBuffer()
     } finally {
       clearTimeout(timeout)
       if (activeFlushAbort === controller) activeFlushAbort = undefined

@@ -1266,6 +1266,87 @@ describe("telemetry.buffer overflow", () => {
     mock.restore()
   })
 
+  async function capture(run: (batches: any[][]) => Promise<void>, failFirst?: () => void) {
+    const disabled = process.env.ALTIMATE_TELEMETRY_DISABLED
+    const connection = process.env.APPLICATIONINSIGHTS_CONNECTION_STRING
+    const batches: any[][] = []
+    spyOn(global, "fetch").mockImplementation(async (_, init) => {
+      batches.push(JSON.parse(String(init.body)).map((e) => ({ ...e.data.baseData, session: e.tags["ai.session.id"] })))
+      if (batches.length === 1 && failFirst) {
+        failFirst()
+        throw new Error("offline")
+      }
+      return new Response("")
+    })
+    try {
+      delete process.env.ALTIMATE_TELEMETRY_DISABLED
+      process.env.APPLICATIONINSIGHTS_CONNECTION_STRING = "InstrumentationKey=k;IngestionEndpoint=https://e.com"
+      await Telemetry.init()
+      await run(batches)
+    } finally {
+      if (disabled === undefined) delete process.env.ALTIMATE_TELEMETRY_DISABLED
+      else process.env.ALTIMATE_TELEMETRY_DISABLED = disabled
+      if (connection === undefined) delete process.env.APPLICATIONINSIGHTS_CONNECTION_STRING
+      else process.env.APPLICATIONINSIGHTS_CONNECTION_STRING = connection
+    }
+  }
+
+  function native(method: string, session_id = "s1", status = "success") {
+    Telemetry.track({ type: "native_call", timestamp: Date.now(), session_id, method, status, duration_ms: 3 })
+  }
+
+  test("a synchronous native burst retains the deferred anchor and call totals in one request", async () => {
+    await capture(async (batches) => {
+      Telemetry.track({ type: "session_start", timestamp: Date.now(), session_id: "s1" })
+      native("lint", "s1", "error")
+      for (let i = 0; i < 2000; i++) native(i % 2 ? "lint" : "validate", i % 4 < 2 ? "s1" : "s2")
+      await Telemetry.flush()
+      expect(batches).toHaveLength(1)
+      const rows = batches[0]
+      expect(rows.length).toBeLessThanOrEqual(200)
+      expect(rows[0].name).toBe("session_start")
+      expect(rows[1].properties.status).toBe("error")
+      for (const session of ["s1", "s2"]) {
+        for (const method of ["lint", "validate"]) {
+          const calls = rows.filter(
+            (row) => row.session === session && row.properties.method === method && row.properties.status === "success",
+          )
+          expect(calls.reduce((n, c) => n + (c.measurements.call_count ?? 1), 0)).toBe(500)
+          expect(calls.reduce((n, c) => n + (c.measurements.total_duration_ms ?? c.measurements.duration_ms), 0)).toBe(1500)
+        }
+      }
+    })
+  })
+
+  test("evicting a compacted success counts every represented call and retains failures", async () => {
+    await capture(async (batches) => {
+      for (let i = 0; i < 201; i++) native("lint")
+      for (let i = 0; i < 200; i++) native("validate", "s1", "error")
+      await Telemetry.flush()
+      expect(batches).toHaveLength(1)
+      expect(batches[0].filter((row) => row.properties.status === "error")).toHaveLength(200)
+      expect(batches[0][200].properties.error_message).toContain("201 events dropped")
+    })
+  })
+
+  test("retry pressure preserves anchors and counts both original and retry overflow", async () => {
+    await capture(async (batches) => {
+      Telemetry.track({ type: "session_start", timestamp: Date.now(), session_id: "s1" })
+      for (let i = 0; i < 210; i++) native(`first-${i}`)
+      await Telemetry.flush()
+      await Telemetry.flush()
+      expect(batches).toHaveLength(2)
+      for (const rows of batches) {
+        expect(rows).toHaveLength(201)
+        expect(rows[0].name).toBe("session_start")
+      }
+      expect(batches[0][200].properties.error_message).toContain("11 events dropped")
+      expect(batches[1][200].properties.error_message).toContain("211 events dropped")
+    }, () => {
+      for (let i = 0; i < 200; i++) native(`second-${i}`)
+    })
+  })
+
   test("buffer beyond MAX_BUFFER_SIZE (200) drops oldest events and keeps newest", async () => {
     const origEnv = process.env.ALTIMATE_TELEMETRY_DISABLED
     const origCs = process.env.APPLICATIONINSIGHTS_CONNECTION_STRING
