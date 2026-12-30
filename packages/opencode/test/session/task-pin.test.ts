@@ -137,7 +137,10 @@ describe("taskPinText — compaction-gated assembly", () => {
       cardCapTokens: 500,
     })
     expect(pin).toBeDefined()
-    expect(pin!).toContain("Original task — authoritative over any summary")
+    expect(pin!).toContain("The user's last request before the conversation was compacted")
+    expect(pin!).toContain("It may already be finished")
+    // Run-mode wording: a finished interactive request must not outrank the summary that says so.
+    expect(pin!).not.toContain("authoritative")
     expect(pin!).toContain(TASK_REDIRECT)
     expect(pin!).not.toContain(TASK_RUN)
   })
@@ -154,7 +157,7 @@ describe("taskPinText — compaction-gated assembly", () => {
       ...interactive,
     })
     expect(before).toContain(TASK_REDIRECT)
-    expect(before).toContain("since then takes precedence over this task")
+    expect(before).toContain("since then takes precedence over it")
     expect(after).toBe(before!)
   })
 

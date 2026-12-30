@@ -1427,11 +1427,12 @@ export namespace SessionCompaction {
     close: "</system-reminder>",
   } as const
 
-  // An interactive pin outlives the user's next messages (see `lastCompactionID` in prompt.ts), so it says they win.
-  const TASK_PIN_INTERACTIVE = "Anything the user has asked for since then takes precedence over this task."
+  // An interactive pin stays until the next compaction, so by then its request may be finished or replaced.
+  const TASK_PIN_INTERACTIVE =
+    "The user's last request before the conversation was compacted into a summary, reproduced verbatim. For what this request asked, rely on this text over the summary. It may already be finished: use the summary and the messages after it to tell, and do not redo finished work. Anything the user has asked for since then takes precedence over it."
 
   export function renderTaskPin(body: string, runMode: boolean): string {
-    const description = runMode ? TASK_PIN_FRAME.description : `${TASK_PIN_FRAME.description} ${TASK_PIN_INTERACTIVE}`
+    const description = runMode ? TASK_PIN_FRAME.description : TASK_PIN_INTERACTIVE
     return [TASK_PIN_FRAME.open, description, "", body, TASK_PIN_FRAME.close].join("\n")
   }
 

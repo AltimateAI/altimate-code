@@ -3995,6 +3995,24 @@ export namespace SessionPrompt {
   }
 
   /**
+   * The message that carries the pin on models that read it from the conversation: the first user message stored after
+   * the compaction. Following the newest one instead would change an already cached message on every user turn.
+   */
+  function pinCarrier(visible: MessageV2.WithParts[], order: MessageOrder) {
+    const summaries = visible.flatMap((message) => completedSummary(message) ?? [])
+    const newest = summaries.toSorted((a, b) => compareMessageOrder(order, b.id, a.id))[0]
+    if (!newest) return undefined
+    return visible
+      .filter(
+        (message) =>
+          message.info.role === "user" &&
+          !message.parts.some((part) => part.type === "compaction") &&
+          compareMessageOrder(order, message.info.id, newest.parentID) > 0,
+      )
+      .toSorted((a, b) => compareMessageOrder(order, a.info.id, b.info.id))[0]
+  }
+
+  /**
    * The message to pin, from a newest-first history. Interactive selection starts at the newest compaction rather
    * than at the newest message. It goes by position, because a caller-provided message ID says nothing about order.
    */
@@ -4192,23 +4210,24 @@ export namespace SessionPrompt {
 
     // altimate_change start — pin the original task
     // verbatim through compaction, hoisted via the trustedReminderParts path
-    // and labeled "Original task — authoritative over any summary". The pin
+    // and labeled as the task (run mode) or the last request before the compaction. The pin
     // text embeds the user's OWN instruction verbatim — the user's directive,
     // not third-party file/resource content — so promoting it through
     // trustedReminderParts does not cross the trust boundary documented above.
     // Not persisted: recomputed per turn, like the plan reminder below.
     const pinText = await taskPinReminder({ visible: input.messages, session: input.session, model: input.model })
     if (pinText) {
+      const carrier = pinCarrier(input.messages, storedMessageOrder(input.session.id)) ?? userMessage
       const part: MessageV2.TextPart = {
         id: PartID.ascending(),
-        messageID: userMessage.info.id,
-        sessionID: userMessage.info.sessionID,
+        messageID: carrier.info.id,
+        sessionID: carrier.info.sessionID,
         type: "text",
         text: pinText,
         synthetic: true,
         ...(nonAnthropic ? { ignored: true } : {}),
       }
-      userMessage.parts.push(part)
+      carrier.parts.push(part)
       trustedReminderParts.push(part)
     }
     // altimate_change end

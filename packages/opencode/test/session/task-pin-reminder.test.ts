@@ -21,6 +21,12 @@ const model = {
   api: { id: "test", npm: "@ai-sdk/openai-compatible" },
   options: {},
 } as unknown as Provider.Model
+// Reads reminders from the conversation instead of the system prompt.
+const claude = {
+  ...model,
+  api: { id: "claude-sonnet-4-5", npm: "@ai-sdk/anthropic" },
+  capabilities: { input: {}, output: {} },
+} as unknown as Provider.Model
 const agent = { name: "build", mode: "primary", permission: [], options: {} } as unknown as Agent.Info
 
 // These tests are about interactive sessions, also when they run in a headless environment.
@@ -92,7 +98,13 @@ async function conversation(directory: string) {
     const result = await SessionPrompt.insertReminders({ messages, agent, session: target, model })
     return result.trustedReminderParts.map((part) => part.text)
   }
-  return { session, user, assistant, compact, reminders }
+  /** The conversation as a Claude model receives it. */
+  async function sent() {
+    const messages = await MessageV2.filterCompacted(SessionPrompt.orderedStream(session.id))
+    const result = await SessionPrompt.insertReminders({ messages, agent, session, model: claude })
+    return MessageV2.toModelMessages(result.messages, claude)
+  }
+  return { session, user, assistant, compact, reminders, sent }
 }
 
 const it = withLegacyInstanceRunner(testEffect(Layer.empty))
@@ -120,6 +132,56 @@ it.instance(
       expect(await reminders()).toEqual(before)
       await assistant(next.id, "Documented.")
       expect(await reminders()).toEqual(before)
+    }),
+  { git: true },
+)
+
+const pinned = (messages: Awaited<ReturnType<typeof MessageV2.toModelMessages>>) =>
+  messages.filter((message) => JSON.stringify(message).includes("last request before the conversation was compacted"))
+
+for (const tail of [false, true]) {
+  it.instance(
+    `a Claude model gets each earlier message unchanged on later turns${tail ? ", with a retained tail" : ""}`,
+    () =>
+      inConversation(async ({ session, user, assistant, compact, sent }) => {
+        const task = await user("Rename the output file to final_report.csv and keep every column.")
+        await assistant(task.id, "Done.")
+        // A tail can start in the middle of a turn, which leaves its request out.
+        const kept = tail ? await user() : undefined
+        if (kept) await assistant(kept.id, "Checked the columns.")
+        await compact({ tail: kept?.id })
+
+        let previous: Awaited<ReturnType<typeof sent>> = []
+        for (const request of ["Document the file.", "Add a test.", "Update the changelog."]) {
+          // IDs that sort backwards, because a caller's IDs say nothing about order.
+          const next = await user(request, { id: `msg_zz${9 - previous.length}_${session.id}` })
+          const messages = await sent()
+          expect(pinned(messages)).toHaveLength(1)
+          expect(JSON.stringify(pinned(messages))).toContain("Document the file.")
+          expect(messages.slice(0, previous.length)).toEqual(previous)
+          previous = messages
+          await assistant(next.id, "Finished.")
+        }
+      }),
+    { git: true },
+  )
+}
+
+it.instance(
+  "the next compaction moves the pin on a Claude model to the message after it",
+  () =>
+    inConversation(async ({ user, assistant, compact, sent }) => {
+      await user("Rename the output file.")
+      await compact()
+      const second = await user("Document the new file.")
+      await assistant(second.id, "Documented.")
+      await compact()
+      await user("Add a test.")
+      const messages = pinned(await sent())
+      expect(messages).toHaveLength(1)
+      expect(JSON.stringify(messages)).toContain("Add a test.")
+      expect(JSON.stringify(messages)).toContain("Document the new file.")
+      expect(JSON.stringify(messages)).not.toContain("Rename the output file.")
     }),
   { git: true },
 )
