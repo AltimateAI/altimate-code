@@ -343,6 +343,8 @@ gh run list --workflow=release.yml --repo AltimateAI/altimate-code --limit 1
 gh run watch --repo AltimateAI/altimate-code
 ```
 
+`publish-npm` and `github-release` each wait for an approver other than the person who pushed the tag. Tell the user when one is waiting and link the run. Never approve on anyone's behalf. If a release is abandoned, ask the approver to reject it: while it waits, no later tag can start. See "Approving a release" in `docs/RELEASING.md`.
+
 Post a one-line status update to the user on every CI state change (job started/failed/passed) — do not go silent until the user asks "done?" (this happened in two of the last three releases).
 
 If a job fails: `gh run view --repo AltimateAI/altimate-code --log-failed`.

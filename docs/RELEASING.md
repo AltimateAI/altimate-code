@@ -105,14 +105,38 @@ git push --atomic origin HEAD:main v0.5.0
 
 The `v*` tag triggers `.github/workflows/release.yml` which:
 
-1. **Runs release-critical tests** — typecheck + branding/install tests (gates npm publish)
-2. **Builds** all platform binaries (linux/darwin/windows, x64/arm64)
-3. **Signs the macOS binaries** — re-signs them ad hoc on macOS runners, verifies the npm and zip copies with `codesign`, and starts each one. A failure blocks all publishing. If the job fails in "Replace build artifact", its input may already be deleted: re-run the `Build` job for that target, not only the failed job
-4. **Validates the tag** — format, tag-SHA == checked-out SHA, CHANGELOG entry present (before any publish)
-5. **Publishes to npm** — platform-specific binary packages + wrapper package
-6. **Creates GitHub Release** — with auto-generated release notes and binary attachments
-7. **Publishes Docker image (best-effort)** — to `ghcr.io/altimateai/altimate-code`; failures are logged but do NOT fail the release, so verify manually if you need the image
-8. ~~Updates AUR~~ — currently **disabled** (the workflow step is commented out; see `publish.ts` for setup steps to re-enable)
+1. **Checks the commit and the approval setup** — a stable tag must be on `main`; a beta tagged on a branch continues with a warning. The release stops here if the `release` environment has no required reviewers
+2. **Runs release-critical tests** — typecheck + branding/install tests (gates npm publish)
+3. **Builds** all platform binaries (linux/darwin/windows, x64/arm64)
+4. **Signs the macOS binaries** — re-signs them ad hoc on macOS runners, verifies the npm and zip copies with `codesign`, and starts each one. A failure blocks all publishing. If the job fails in "Replace build artifact", its input may already be deleted: re-run the `Build` job for that target, not only the failed job
+5. **Waits for approval to publish to npm** — see [Approving a release](#approving-a-release)
+6. **Validates the tag** — format, tag-SHA == checked-out SHA, CHANGELOG entry present (before any publish)
+7. **Publishes to npm** — platform-specific binary packages + wrapper package
+8. **Waits for a second approval** — check the npm release before approving the downloads
+9. **Creates GitHub Release** — with auto-generated release notes and binary attachments
+10. **Publishes Docker image (best-effort)** — to `ghcr.io/altimateai/altimate-code`; failures are logged but do NOT fail the release, so verify manually if you need the image
+11. ~~Updates AUR~~ — currently **disabled** (the workflow step is commented out; see `publish.ts` for setup steps to re-enable)
+
+Release jobs do not use the shared Actions cache, and they install with
+`bun install --frozen-lockfile --ignore-scripts`. A dependency that only works after its install
+script has run will fail here even if it works locally.
+
+#### Approving a release
+
+The `publish-npm` and `github-release` jobs use the `release` environment, which holds the
+publishing tokens. The person who pushed the tag cannot approve their own release. Before
+approving `publish-npm`, check that:
+
+- the release was expected, and the person who pushed the tag confirms it
+- "Verify release commit" passed without a warning, or the branch beta was agreed
+- the changes since the previous tag match the changelog, with a closer look at `.github/`,
+  `packages/opencode/script/`, `package.json`, `bun.lock` and `patches/`
+
+Before approving `github-release`, install the new version from npm and confirm that it starts.
+
+Only one release runs at a time, and a release waiting for approval counts as running. If you decide
+not to approve one, **reject it** rather than leaving it: a later tag, including a hotfix, cannot
+start until then.
 
 ### 6. Verify
 
@@ -138,9 +162,15 @@ Before your first release, set up:
 
 ### npm
 - Create an npm access token with publish permissions
-- Add it as `NPM_TOKEN` in GitHub repository secrets
+- Add it as `NPM_TOKEN` in the `release` environment, not in the repository secrets: any workflow on any branch can read those
 
 ### GitHub
+- Create the `release` environment **before** pushing a tag (Settings → Environments):
+  - add the release approvers as required reviewers and turn on "Prevent self-review"
+  - turn off "Allow administrators to bypass configured protection rules"
+  - under deployment branches and tags, allow only the tag pattern `v*`
+- Keep `NPM_TOKEN` and `HOMEBREW_TAP_TOKEN` only in that environment and delete any repository-level copies
+- Add a tag ruleset for `v*` that limits who can create, update and delete release tags
 - `GITHUB_TOKEN` is automatically provided by GitHub Actions
 - Enable GitHub Packages for Docker image publishing
 

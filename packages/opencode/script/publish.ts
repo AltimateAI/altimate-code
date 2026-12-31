@@ -310,6 +310,8 @@ if (!Script.preview) {
   }
 
   // Homebrew formula (non-fatal — requires homebrew-tap repo)
+  // This step currently fails for lack of a git identity (#1388). Its URLs point at the GitHub
+  // release, which is approved and created after this script, so move it there when fixing #1388.
   try {
     const homebrewFormula = [
       "# typed: false",

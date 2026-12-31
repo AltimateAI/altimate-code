@@ -9,10 +9,65 @@ concurrency:
   group: release
   cancel-in-progress: false
 
+# Releases never read or write the shared Actions cache: any workflow that can write to it
+# could otherwise change what gets published. Dependencies come from the registry, checked
+# against bun.lock, and their install scripts stay off (`--frozen-lockfile --ignore-scripts`).
+cache-mode: none
+
 env:
   GH_REPO: AltimateAI/altimate-code
 
 jobs:
+  # Runs before anyone is asked to approve, so a bad tag never reaches the approver.
+  verify-source:
+    name: Verify release commit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # A stable release must be a commit that went through main. A beta may be cut from a
+      # branch (see .claude/commands/release-beta.md), so the approver gets a warning instead.
+      - name: Check that the tagged commit is on main
+        run: |
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          status=0
+          git merge-base --is-ancestor HEAD origin/main || status=$?
+          if [ "$status" = 0 ]; then
+            echo "$CURRENT_TAG is on main"
+          elif [ "$status" != 1 ]; then
+            echo "::error::Could not compare $CURRENT_TAG with main (git exited $status)"
+            exit 1
+          elif [ "${CURRENT_TAG#*-}" = "$CURRENT_TAG" ]; then
+            echo "::error::$CURRENT_TAG is not on main. Stable releases must be tagged on a main commit"
+            exit 1
+          else
+            echo "::warning::$CURRENT_TAG is a prerelease that is not on main. Review its commits before approving"
+          fi
+        env:
+          CURRENT_TAG: ${{ github.ref_name }}
+
+      # GitHub creates a missing environment without any protection, and the publish jobs would
+      # then run unapproved. Refuse to release until the environment asks for a reviewer.
+      - name: Check that publishing needs approval
+        run: |
+          rules=$(gh api "repos/$GH_REPO/environments/release" --jq '.protection_rules[].type') || {
+            echo "::error::Could not read the release environment. Set it up as described in docs/RELEASING.md"
+            exit 1
+          }
+          if ! grep -qx required_reviewers <<< "$rules"; then
+            echo "::error::The release environment has no required reviewers. Set it up as described in docs/RELEASING.md"
+            exit 1
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+
   test:
     name: Test
     runs-on: ubuntu-latest
@@ -24,21 +79,13 @@ jobs:
         with:
           bun-version: "1.3.14"
 
-      - name: Cache Bun dependencies
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: ~/.bun/install/cache
-          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
-          restore-keys: |
-            bun-${{ runner.os }}-
-
       - name: Configure git for tests
         run: |
           git config --global user.name "CI"
           git config --global user.email "ci@test.local"
 
       - name: Install dependencies
-        run: bun install
+        run: bun install --frozen-lockfile --ignore-scripts
 
       - name: Typecheck
         run: bun turbo typecheck
@@ -77,16 +124,8 @@ jobs:
         with:
           bun-version: "1.3.14"
 
-      - name: Cache Bun dependencies
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: ~/.bun/install/cache
-          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
-          restore-keys: |
-            bun-${{ runner.os }}-
-
       - name: Install dependencies
-        run: bun install
+        run: bun install --frozen-lockfile --ignore-scripts
 
       - name: Build ${{ matrix.name }}
         # altimate_change start — retry a failed build once, so one flaky target can't hold up
@@ -134,6 +173,10 @@ jobs:
           # as its bundled models.dev catalog — newest entry 2026-03-30. Release
           # builds fetch models.dev live, matching upstream's publish.yml. build.ts
           # validates the payload and fails the build if it is unusable.
+
+      # build.ts adds the other platforms' native packages with its own installs.
+      - name: Check that the build kept the locked dependencies
+        run: git diff --exit-code -- bun.lock
 
       # Smoke-test: verify the compiled binary actually starts.
       # Only possible for native linux-x64 builds on the ubuntu runner.
@@ -248,16 +291,8 @@ jobs:
         with:
           bun-version: "1.3.14"
 
-      - name: Cache Bun dependencies
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: ~/.bun/install/cache
-          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
-          restore-keys: |
-            bun-${{ runner.os }}-
-
       - name: Install dependencies
-        run: bun install
+        run: bun install --frozen-lockfile --ignore-scripts
 
       - name: Download linux-x64 build artifact
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -281,9 +316,11 @@ jobs:
     # altimate_change — gate publishing on the test job. Previously publish-npm only
     # needed [build, sanity-verdaccio], so npm could publish while typecheck/tests
     # were red (found in the 2026-07-22 release retro).
-    needs: [test, build, sign-macos, sanity-verdaccio]
+    needs: [verify-source, test, build, sign-macos, sanity-verdaccio]
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    # Holds the publishing tokens and waits for an approver (docs/RELEASING.md).
+    environment: release
     permissions:
       contents: read
     steps:
@@ -334,16 +371,8 @@ jobs:
         with:
           bun-version: "1.3.14"
 
-      - name: Cache Bun dependencies
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: ~/.bun/install/cache
-          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
-          restore-keys: |
-            bun-${{ runner.os }}-
-
       - name: Install dependencies
-        run: bun install
+        run: bun install --frozen-lockfile --ignore-scripts
 
       - name: Build dbt-tools (bundled with CLI)
         run: bun run build
@@ -464,6 +493,8 @@ jobs:
     needs: [build, sign-macos, publish-npm]
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    # Second approval: check the npm release before publishing the downloads.
+    environment: release
     permissions:
       contents: write
     steps:
