@@ -15,7 +15,11 @@ const BUILD_TS = readFileSync(join(REPO_ROOT, "packages/opencode/script/build.ts
 
 type Step = { name?: string; uses?: string; run?: string; env?: Record<string, string> }
 type Job = { needs?: string | string[]; environment?: string; permissions?: Record<string, string>; steps: Step[] }
-const workflow = Bun.YAML.parse(RELEASE_YML) as { "cache-mode"?: string; jobs: Record<string, Job> }
+const workflow = Bun.YAML.parse(RELEASE_YML) as {
+  "cache-mode"?: string
+  concurrency: Record<string, unknown>
+  jobs: Record<string, Job>
+}
 const jobs = Object.entries(workflow.jobs)
 const PUBLISHING_SECRETS = ["NPM_TOKEN", "HOMEBREW_TAP_TOKEN", "AUR_SSH_PRIVATE_KEY"]
 
@@ -32,6 +36,10 @@ describe("release approval", () => {
     for (const name of publishers) expect(workflow.jobs[name].environment).toBe("release")
   })
 
+  test("a release waiting for approval does not cancel the ones queued behind it", () => {
+    expect(workflow.concurrency).toEqual({ group: "release", "cancel-in-progress": false, queue: "max" })
+  })
+
   test("the source check finishes before approval is requested", () => {
     expect(workflow.jobs["publish-npm"].needs).toContain("verify-source")
     expect(workflow.jobs["github-release"].needs).toContain("publish-npm")
@@ -42,20 +50,59 @@ describe("release approval", () => {
 describe.skipIf(process.platform === "win32")("release environment must ask for approval", () => {
   const script = workflow.jobs["verify-source"].steps.find((step) => step.run?.includes("environments/release"))!.run!
 
-  // Stands in for `gh api --jq`: prints the rule types GitHub returned, or fails as it does on a 404.
-  async function check(gh: string) {
+  const approved = {
+    can_admins_bypass: false,
+    protection_rules: [
+      { type: "branch_policy" },
+      { type: "required_reviewers", prevent_self_review: true, reviewers: [{ type: "User" }] },
+    ],
+  }
+
+  // A `gh` that applies the script's own --jq filter to the given API response, or fails like a 404.
+  async function check(response: unknown) {
     await using tmp = await tmpdir()
-    await Bun.write(join(tmp.path, "gh"), `#!/bin/bash\n${gh}\n`)
+    const body = join(tmp.path, "response.json")
+    if (response) await Bun.write(body, JSON.stringify(response))
+    await Bun.write(join(tmp.path, "gh"), `#!/bin/bash\n[ "$3" = "--jq" ] && exec jq -r "$4" ${body}\n`)
     await $`chmod +x ${join(tmp.path, "gh")}`.quiet()
     const env = { ...process.env, PATH: `${tmp.path}:${process.env.PATH}`, GH_REPO: "owner/repo" }
     return (await $`bash -e -c ${script}`.env(env).quiet().nothrow()).exitCode
   }
+  const reviewers = (change: object) => ({
+    ...approved,
+    protection_rules: [{ ...approved.protection_rules[1], ...change }],
+  })
 
-  test("continues only when a reviewer is required", async () => {
-    expect(await check("printf 'required_reviewers\\nbranch_policy\\n'")).toBe(0)
-    expect(await check("printf 'branch_policy\\n'")).toBe(1)
-    expect(await check("true")).toBe(1)
-    expect(await check("echo 'gh: Not Found (HTTP 404)' >&2; exit 1")).toBe(1)
+  test("continues when someone else has to approve", async () => {
+    expect(await check(approved)).toBe(0)
+  })
+
+  test("refuses every weaker setup", async () => {
+    expect(await check(undefined)).toBe(1)
+    expect(await check({ can_admins_bypass: true, protection_rules: [] })).toBe(1)
+    expect(await check({ ...approved, protection_rules: [{ type: "branch_policy" }] })).toBe(1)
+    expect(await check({ ...approved, can_admins_bypass: true })).toBe(1)
+    expect(await check({ protection_rules: approved.protection_rules })).toBe(1)
+    expect(await check(reviewers({ prevent_self_review: false }))).toBe(1)
+    expect(await check(reviewers({ reviewers: [] }))).toBe(1)
+  })
+})
+
+describe.skipIf(process.platform === "win32")("release tag", () => {
+  const script = workflow.jobs["verify-source"].steps.find((step) => step.name === "Validate release tag")!.run!
+
+  async function check(tag: string) {
+    await using tmp = await tmpdir()
+    await Bun.write(join(tmp.path, "CHANGELOG.md"), "## [1.2.3] - 2026-01-01\n")
+    const env = { ...process.env, CURRENT_TAG: tag }
+    return (await $`bash -e -c ${script}`.cwd(tmp.path).env(env).quiet().nothrow()).exitCode
+  }
+
+  test("is checked before anyone is asked to approve", async () => {
+    expect(await check("v1.2.3")).toBe(0)
+    expect(await check("v1.2.4-beta.1")).toBe(0)
+    expect(await check("v1.2.4")).toBe(1) // no changelog entry
+    for (const tag of ["v01.2.3", "v1.2.3-01", "v1.2", "v1.2.3-a..b"]) expect(await check(tag)).toBe(1)
   })
 })
 

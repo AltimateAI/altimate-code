@@ -105,17 +105,17 @@ git push --atomic origin HEAD:main v0.5.0
 
 The `v*` tag triggers `.github/workflows/release.yml` which:
 
-1. **Checks the commit and the approval setup** — a stable tag must be on `main`; a beta tagged on a branch continues with a warning. The release stops here if the `release` environment has no required reviewers
+1. **Checks the tag, the commit and the approval setup** — tag format and CHANGELOG entry; a stable tag must be on `main`, while a beta tagged on a branch continues with a warning. The release stops here if the `release` environment does not require approval from someone else
 2. **Runs release-critical tests** — typecheck + branding/install tests (gates npm publish)
 3. **Builds** all platform binaries (linux/darwin/windows, x64/arm64)
 4. **Signs the macOS binaries** — re-signs them ad hoc on macOS runners, verifies the npm and zip copies with `codesign`, and starts each one. A failure blocks all publishing. If the job fails in "Replace build artifact", its input may already be deleted: re-run the `Build` job for that target, not only the failed job
 5. **Waits for approval to publish to npm** — see [Approving a release](#approving-a-release)
-6. **Validates the tag** — format, tag-SHA == checked-out SHA, CHANGELOG entry present (before any publish)
+6. **Checks that the tag has not moved** since it was approved
 7. **Publishes to npm** — platform-specific binary packages + wrapper package
-8. **Waits for a second approval** — check the npm release before approving the downloads
-9. **Creates GitHub Release** — with auto-generated release notes and binary attachments
-10. **Publishes Docker image (best-effort)** — to `ghcr.io/altimateai/altimate-code`; failures are logged but do NOT fail the release, so verify manually if you need the image
-11. ~~Updates AUR~~ — currently **disabled** (the workflow step is commented out; see `publish.ts` for setup steps to re-enable)
+8. **Publishes Docker image (best-effort)** — to `ghcr.io/altimateai/altimate-code`; failures are logged but do NOT fail the release, so verify manually if you need the image
+9. ~~Updates AUR~~ — currently **disabled** (the workflow step is commented out; see `publish.ts` for setup steps to re-enable)
+10. **Waits for a second approval** — check the npm release before approving the downloads
+11. **Creates GitHub Release** — with auto-generated release notes and binary attachments
 
 Release jobs do not use the shared Actions cache, and they install with
 `bun install --frozen-lockfile --ignore-scripts`. A dependency that only works after its install
@@ -136,7 +136,8 @@ Before approving `github-release`, install the new version from npm and confirm 
 
 Only one release runs at a time, and a release waiting for approval counts as running. If you decide
 not to approve one, **reject it** rather than leaving it: a later tag, including a hotfix, cannot
-start until then.
+start until then. Later tags queue and then run in turn, so cancel any queued release you no longer
+want.
 
 ### 6. Verify
 

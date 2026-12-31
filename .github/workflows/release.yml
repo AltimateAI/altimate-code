@@ -8,6 +8,8 @@ on:
 concurrency:
   group: release
   cancel-in-progress: false
+  # Releases can wait days for approval. By default only the newest waiting tag is kept.
+  queue: max
 
 # Releases never read or write the shared Actions cache: any workflow that can write to it
 # could otherwise change what gets published. Dependencies come from the registry, checked
@@ -32,6 +34,23 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Validate release tag
+        run: |
+          # Strict SemVer: no leading zeros in numeric identifiers, no empty
+          # prerelease identifiers (rejects v01.2.3, v1.2.3-01, v1.2.3-a..b).
+          SEMVER_ID='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
+          if ! echo "$CURRENT_TAG" | grep -qE "^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-${SEMVER_ID}(\.${SEMVER_ID})*)?$"; then
+            echo "::error::Invalid tag format: $CURRENT_TAG — refusing to publish"
+            exit 1
+          fi
+          VERSION="${CURRENT_TAG#v}"
+          if ! grep -q "\[$VERSION\]" CHANGELOG.md && [ "${CURRENT_TAG#*-}" = "$CURRENT_TAG" ]; then
+            echo "::error::CHANGELOG.md has no entry for $VERSION — stable releases require a changelog entry"
+            exit 1
+          fi
+        env:
+          CURRENT_TAG: ${{ github.ref_name }}
+
       # A stable release must be a commit that went through main. A beta may be cut from a
       # branch (see .claude/commands/release-beta.md), so the approver gets a warning instead.
       - name: Check that the tagged commit is on main
@@ -54,15 +73,18 @@ jobs:
           CURRENT_TAG: ${{ github.ref_name }}
 
       # GitHub creates a missing environment without any protection, and the publish jobs would
-      # then run unapproved. Refuse to release until the environment asks for a reviewer.
+      # then run unapproved. Refuse to release until someone else really has to approve it.
       - name: Check that publishing needs approval
         run: |
-          rules=$(gh api "repos/$GH_REPO/environments/release" --jq '.protection_rules[].type') || {
+          protected=$(gh api "repos/$GH_REPO/environments/release" --jq '
+            .can_admins_bypass == false and any(.protection_rules[];
+              .type == "required_reviewers" and .prevent_self_review == true and (.reviewers | length) > 0)
+          ') || {
             echo "::error::Could not read the release environment. Set it up as described in docs/RELEASING.md"
             exit 1
           }
-          if ! grep -qx required_reviewers <<< "$rules"; then
-            echo "::error::The release environment has no required reviewers. Set it up as described in docs/RELEASING.md"
+          if [ "$protected" != "true" ]; then
+            echo "::error::The release environment must require a reviewer, prevent self-review and not let admins bypass it. See docs/RELEASING.md"
             exit 1
           fi
         env:
@@ -326,18 +348,10 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
 
-      # altimate_change — validate the tag BEFORE any publish work. Tag-format
-      # validation previously lived in github-release, which runs AFTER publish-npm,
-      # so a malformed tag could publish to npm and only fail afterwards.
-      - name: Validate release tag
+      # Approval can take days, so check again that the tag still points at the approved commit.
+      # verify-source has already checked the tag's format and changelog entry.
+      - name: Check that the tag has not moved
         run: |
-          # Strict SemVer: no leading zeros in numeric identifiers, no empty
-          # prerelease identifiers (rejects v01.2.3, v1.2.3-01, v1.2.3-a..b).
-          SEMVER_ID='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
-          if ! echo "$CURRENT_TAG" | grep -qE "^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-${SEMVER_ID}(\.${SEMVER_ID})*)?$"; then
-            echo "::error::Invalid tag format: $CURRENT_TAG — refusing to publish"
-            exit 1
-          fi
           # Ask origin directly what the tag points to — the event payload and
           # the checkout's local tag ref are both stale if the tag was force-moved
           # between the push event and this job. An unforced `git fetch` would
@@ -358,12 +372,7 @@ jobs:
             echo "::error::Tag $CURRENT_TAG points at $TAG_SHA on origin but workflow checked out $HEAD_SHA (tag moved since the push event?)"
             exit 1
           fi
-          VERSION="${CURRENT_TAG#v}"
-          if ! grep -q "\[$VERSION\]" CHANGELOG.md && [ "${CURRENT_TAG#*-}" = "$CURRENT_TAG" ]; then
-            echo "::error::CHANGELOG.md has no entry for $VERSION — stable releases require a changelog entry"
-            exit 1
-          fi
-          echo "Tag validation passed: $CURRENT_TAG @ $TAG_SHA"
+          echo "$CURRENT_TAG still points at $TAG_SHA"
         env:
           CURRENT_TAG: ${{ github.ref_name }}
 
