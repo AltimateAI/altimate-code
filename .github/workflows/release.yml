@@ -44,7 +44,7 @@ jobs:
             exit 1
           fi
           VERSION="${CURRENT_TAG#v}"
-          if ! grep -q "\[$VERSION\]" CHANGELOG.md && [ "${CURRENT_TAG#*-}" = "$CURRENT_TAG" ]; then
+          if ! grep -qF "[$VERSION]" CHANGELOG.md && [ "${CURRENT_TAG#*-}" = "$CURRENT_TAG" ]; then
             echo "::error::CHANGELOG.md has no entry for $VERSION — stable releases require a changelog entry"
             exit 1
           fi

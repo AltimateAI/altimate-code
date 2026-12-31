@@ -93,7 +93,7 @@ describe.skipIf(process.platform === "win32")("release tag", () => {
 
   async function check(tag: string) {
     await using tmp = await tmpdir()
-    await Bun.write(join(tmp.path, "CHANGELOG.md"), "## [1.2.3] - 2026-01-01\n")
+    await Bun.write(join(tmp.path, "CHANGELOG.md"), "## [1.2.3] - 2026-01-01\n## [1x2y5]\n")
     const env = { ...process.env, CURRENT_TAG: tag }
     return (await $`bash -e -c ${script}`.cwd(tmp.path).env(env).quiet().nothrow()).exitCode
   }
@@ -102,6 +102,7 @@ describe.skipIf(process.platform === "win32")("release tag", () => {
     expect(await check("v1.2.3")).toBe(0)
     expect(await check("v1.2.4-beta.1")).toBe(0)
     expect(await check("v1.2.4")).toBe(1) // no changelog entry
+    expect(await check("v1.2.5")).toBe(1) // dots are not wildcards
     for (const tag of ["v01.2.3", "v1.2.3-01", "v1.2", "v1.2.3-a..b"]) expect(await check(tag)).toBe(1)
   })
 })
