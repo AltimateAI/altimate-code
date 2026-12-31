@@ -106,6 +106,52 @@ describe.skipIf(process.platform === "win32")("release tag", () => {
   })
 })
 
+describe.skipIf(process.platform === "win32")("moved release tag", () => {
+  const script = join(REPO_ROOT, "script/check-release-tag.sh")
+
+  test("both publishing jobs check it right after approval", () => {
+    for (const name of ["publish-npm", "github-release"]) {
+      const steps = workflow.jobs[name].steps
+      expect(steps[0].uses).toStartWith("actions/checkout@")
+      expect(steps[1].run).toBe("script/check-release-tag.sh")
+      expect(steps[1].env).toEqual({ CURRENT_TAG: "${{ github.ref_name }}" })
+    }
+  })
+
+  test("stops when the tag was moved or deleted while waiting", async () => {
+    await using tmp = await tmpdir()
+    const origin = join(tmp.path, "origin")
+    const clone = join(tmp.path, "clone")
+    const git = (...args: string[]) =>
+      $`git -c user.name=test -c user.email=test@example.com -c commit.gpgsign=false -c tag.gpgsign=false -C ${origin} ${args}`.quiet()
+    const check = async (tag: string) =>
+      (
+        await $`${script}`
+          .cwd(clone)
+          .env({ ...process.env, CURRENT_TAG: tag })
+          .quiet()
+          .nothrow()
+      ).exitCode
+
+    await $`git init -q -b main ${origin}`.quiet()
+    await git("commit", "-q", "--allow-empty", "-m", "approved")
+    await git("tag", "v1.0.0")
+    await git("tag", "-a", "v1.0.1", "-m", "annotated")
+    await $`git clone -q ${origin} ${clone}`.quiet()
+    expect(await check("v1.0.0")).toBe(0)
+    expect(await check("v1.0.1")).toBe(0)
+
+    await git("commit", "-q", "--allow-empty", "-m", "swapped")
+    await git("tag", "-f", "v1.0.0")
+    await git("tag", "-f", "-a", "v1.0.1", "-m", "annotated")
+    expect(await check("v1.0.0")).toBe(1)
+    expect(await check("v1.0.1")).toBe(1)
+
+    await git("tag", "-d", "v1.0.0")
+    expect(await check("v1.0.0")).toBe(1)
+  })
+})
+
 describe("release dependencies", () => {
   test("no release job uses the shared cache", () => {
     expect(workflow["cache-mode"]).toBe("none")

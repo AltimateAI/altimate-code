@@ -115,7 +115,7 @@ The `v*` tag triggers `.github/workflows/release.yml` which:
 8. **Publishes Docker image (best-effort)** — to `ghcr.io/altimateai/altimate-code`; failures are logged but do NOT fail the release, so verify manually if you need the image
 9. ~~Updates AUR~~ — currently **disabled** (the workflow step is commented out; see `publish.ts` for setup steps to re-enable)
 10. **Waits for a second approval** — check the npm release before approving the downloads
-11. **Creates GitHub Release** — with auto-generated release notes and binary attachments
+11. **Creates GitHub Release** — after checking again that the tag has not moved, with auto-generated release notes and binary attachments
 
 Release jobs do not use the shared Actions cache, and they install with
 `bun install --frozen-lockfile --ignore-scripts`. A dependency that only works after its install
