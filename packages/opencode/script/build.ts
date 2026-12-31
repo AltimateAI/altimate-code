@@ -385,12 +385,14 @@ const optionalExternals = [
 
 const binaries: Record<string, string> = {}
 if (!skipInstall) {
-  await $`bun install --os="*" --cpu="*" @opentui/core@${pkg.dependencies["@opentui/core"]}`
-  await $`bun install --os="*" --cpu="*" @parcel/watcher@${pkg.dependencies["@parcel/watcher"]}`
+  // altimate_change start — release builds run no dependency install scripts
+  await $`bun install --ignore-scripts --os="*" --cpu="*" @opentui/core@${pkg.dependencies["@opentui/core"]}`
+  await $`bun install --ignore-scripts --os="*" --cpu="*" @parcel/watcher@${pkg.dependencies["@parcel/watcher"]}`
   // Ensure every @altimateai/altimate-core platform prebuild is resolvable in
   // node_modules. Each per-target build below picks one and embeds its .node
   // file into the Bun binary.
-  await $`bun install --os="*" --cpu="*" @altimateai/altimate-core@${pkg.dependencies["@altimateai/altimate-core"]}`
+  await $`bun install --ignore-scripts --os="*" --cpu="*" @altimateai/altimate-core@${pkg.dependencies["@altimateai/altimate-core"]}`
+  // altimate_change end
 }
 
 // Map a build target to the altimate-core NAPI prebuild package name and the

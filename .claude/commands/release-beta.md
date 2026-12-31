@@ -101,7 +101,7 @@ git log "${LAST_BETA_TAG}..HEAD" --oneline   # the commits this beta actually ad
 # has no such dependency — commit it there and tag.
 
 # 1. FULL monorepo typecheck (what the release workflow runs — clean install to match CI)
-rm -rf node_modules && bun install --frozen-lockfile
+rm -rf node_modules && bun install --frozen-lockfile --ignore-scripts
 bun turbo typecheck --force            # all packages, not just changed ones
 
 # 2. Mandatory pre-release sanity (restored gate; builds a binary that starts)
@@ -158,6 +158,9 @@ what triggers the workflow.
 gh run list --workflow=release.yml --repo AltimateAI/altimate-code --limit 1
 gh run watch --repo AltimateAI/altimate-code
 ```
+`publish-npm` and `github-release` each wait for an approver other than the person
+who pushed the tag. Never approve on anyone's behalf. A beta tagged on a branch shows
+a "not on main" warning, so tell the approver to expect it.
 The workflow's native linux-x64 smoke + pre-publish smoke are the last gates.
 If it fails, do NOT delete the tag — investigate (`gh run view --log-failed`).
 
